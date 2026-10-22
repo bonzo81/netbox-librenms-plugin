@@ -551,9 +551,11 @@ class LibreNMSAPI:
         """
         return stored_librenms_id(obj, server_key or self.server_key)
 
-    def get_cached_librenms_id(self, obj, server_key=None):
-        """Return the LibreNMS ID cached for *obj* on the server, or None."""
-        return cache.get(librenms_id_cache_key(obj, server_key or self.server_key))
+    def get_cached_librenms_ids(self, objs, server_key=None):
+        """Return the LibreNMS ID cached for each of *objs* on the server, or None, in one cache read."""
+        keys = [librenms_id_cache_key(obj, server_key or self.server_key) for obj in objs]
+        cached = cache.get_many(keys)
+        return [cached.get(key) for key in keys]
 
     def get_librenms_id(self, obj, *, store, merged=None):
         """
