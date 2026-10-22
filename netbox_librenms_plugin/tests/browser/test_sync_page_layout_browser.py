@@ -70,6 +70,10 @@ def _engine():
     @stubs.filter(name="name_text")
     def name_text(value):
         return "" if value is None else str(value)
+    # The real tag reads the request's page query, which this request-less render has none of.
+    sync_query = Library()
+    sync_query.simple_tag(lambda *args, **kwargs: "?", name="sync_tab_url")
+    sync_query.simple_tag(lambda *args, **kwargs: [], name="sync_tab_query_items")
 
     base = ("django.template.loaders.locmem.Loader", {"generic/object.html": "{% block content %}{% endblock %}"})
     engine = Engine(dirs=[str(TEMPLATES_DIR)], loaders=[base, "django.template.loaders.filesystem.Loader"])
@@ -78,6 +82,7 @@ def _engine():
         {name: Library() for name in ("buttons", "helpers", "plugins", "static", "i18n", "librenms_serial")}
     )
     engine.template_libraries["django_tables2"] = stubs
+    engine.template_libraries["librenms_sync_query"] = sync_query
     return engine
 
 
