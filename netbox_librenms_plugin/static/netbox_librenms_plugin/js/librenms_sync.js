@@ -1865,10 +1865,10 @@ const SELECTABLE_TABLE_IDS = [
 /**
  * Build the sessionStorage key for one table.
  *
- * Scoped to the object being synced (the path), the table, the LibreNMS server, and the filter
- * signature the server renders on a filtered table, so two devices, two tabs, two servers or two
- * filters never share a selection. The page number, sort and page size are deliberately left out:
- * carrying the selection across pages is the whole point.
+ * Scoped to the object being synced (the path), the table, the LibreNMS server, and the selection
+ * scope the server renders on the table (the name field and the ignored toggle), so two devices, two
+ * tabs or two servers never share a selection. The page number, sort, page size and filters are left
+ * out: the selection follows the user across pages and filters.
  *
  * @param {HTMLElement} table - The table element.
  * @returns {string} The storage key.
@@ -1876,8 +1876,8 @@ const SELECTABLE_TABLE_IDS = [
 function _selectionStorageKey(table) {
     const serverKey = syncServerKey();
     const key = 'lnmsSelection:' + window.location.pathname + ':' + table.id + ':' + serverKey;
-    const signature = table.dataset.filterSignature;
-    return signature ? key + ':' + signature : key;
+    const scope = table.dataset.selectionScope;
+    return scope ? key + ':' + scope : key;
 }
 
 /**
@@ -2630,8 +2630,7 @@ document.addEventListener('htmx:confirm', function (e) {
  *
  * The relationship is applied when that interface already exists in NetBox, but an interface
  * NetBox does not have yet is only created by syncing its own row, so the notice says where to
- * find it rather than promising it is handled. The selection stays on another page of the same
- * filter, but another filter has its own selection.
+ * find it rather than promising it is handled. The selection survives the trip.
  *
  * The notice auto-dismisses after 5 seconds.
  *
@@ -2670,7 +2669,7 @@ function _showRequiredRowCrossPageNotice(relatedName, kind) {
     notice.appendChild(
         document.createTextNode(
             ' is not shown on this page (another page, or excluded by the filter). If it is not in NetBox yet,'
-            + ' select it on its page too. If you change the filter to show it, select both interfaces again.'
+            + ' show it and select it too; this page keeps your selection.'
         )
     );
     const closeBtn = document.createElement('button');
@@ -3172,7 +3171,6 @@ function initializeVlanModalSave() {
                 alertEl.textContent = 'Failed to save VLAN group overrides: CSRF token not found.';
                 return;
             }
-            const endHold = holdAutomaticFilter();
             fetch('/plugins/librenms_plugin/save-vlan-group-overrides/', {
                 method: 'POST',
                 headers: {
@@ -3201,7 +3199,7 @@ function initializeVlanModalSave() {
                     modalEl.querySelector('.modal-body')?.appendChild(alertEl);
                 }
                 alertEl.textContent = 'Failed to save VLAN group overrides: ' + error.message;
-            }).finally(endHold);
+            });
         } else {
             // No server persist needed — apply DOM mutations and close immediately
             applyButtonUpdates();
@@ -4168,7 +4166,7 @@ function updateBulkActionButton() {
  *
  * The server chose the rows at the last load. A client-side repaint can change the text or the
  * state that the filter matched, and the cells alone cannot prove a match, so the row is marked
- * and never hidden or moved. Apply reloads the table and clears every mark.
+ * and never hidden or moved. A filter load renders the table again and clears every mark.
  *
  * @param {?HTMLTableRowElement} row - The repainted row.
  * @returns {void}
@@ -4203,7 +4201,7 @@ function showFilterStaleNotice(table) {
     notice.setAttribute('role', 'status');
     table.parentNode.insertBefore(notice, table);
     // The live region is in the page before its text changes, so a screen reader announces it.
-    notice.textContent = 'Results reflect the last load. Apply to update.';
+    notice.textContent = 'Results reflect the last load. Filter again or reload the page to update.';
 }
 
 // ============================================
@@ -4258,61 +4256,40 @@ function applyFilterDisclosureState(section, button, expanded) {
     }
 }
 
-let liveSearchTimer;
-let runningRequests = 0;
-let pageLeaves = false;
-
-/**
- * Hold the automatic filter submits while a request runs: a submit loads the page and loses the response.
- *
- * @returns {function(): void} Ends the hold; call it once, when the request ends.
- */
-function holdAutomaticFilter() {
-    runningRequests += 1;
-    clearTimeout(liveSearchTimer);
-    return () => { runningRequests -= 1; };
-}
-
-function automaticFilterHeld() {
-    return pageLeaves || runningRequests > 0 || interfaceNameFieldSaving;
-}
-
-function initializeSyncFilters() {
-    document.querySelectorAll('.sync-filter-form').forEach((form) => {
-        if (form.dataset.liveSearchBound) return;
-        form.dataset.liveSearchBound = 'true';
-        const cancel = () => clearTimeout(liveSearchTimer);
-        const schedule = () => {
-            cancel();
-            if (!automaticFilterHeld()) liveSearchTimer = setTimeout(() => form.requestSubmit(), 400);
-        };
-        Array.from(form.elements).forEach((field) => {
-            if (field.type === 'search') {
-                // An IME composition is no search text until it ends.
-                field.addEventListener('compositionstart', cancel);
-                field.addEventListener('compositionend', schedule);
-                field.addEventListener('input', (event) => { if (!event.isComposing) schedule(); });
-            } else if (field.name.endsWith('_sync_state')) {
-                field.addEventListener('change', () => {
-                    if (!automaticFilterHeld()) form.requestSubmit();
-                    // The table still shows the rows of the rendered state.
-                    else field.value = Array.from(field.options).find((option) => option.defaultSelected)?.value ?? '';
-                });
-            }
-        });
-    });
-}
-
-// A form or link that loads a page starts here; a later filter submit would replace that load.
-window.addEventListener('beforeunload', () => {
-    clearTimeout(liveSearchTimer);
-    pageLeaves = true;
+// An empty field means no filter, so it stays out of the page URL that the response pushes.
+document.addEventListener('htmx:configRequest', function (event) {
+    if (event.detail.elt instanceof HTMLFormElement && event.detail.elt.matches('.sync-filter-form')) {
+        const parameters = event.detail.parameters;
+        [...parameters.keys()].filter(key => parameters.getAll(key).every(value => value === '')).forEach(key => parameters.delete(key));
+    }
 });
-window.addEventListener('pageshow', () => { pageLeaves = false; });
 
-// Every sent request ends with loadend, also when it fails, stops, or its response throws in htmx.
-document.addEventListener('htmx:beforeSend', (event) => {
-    event.detail.xhr.addEventListener('loadend', holdAutomaticFilter());
+// The swap renders the search with the value the request sent; text typed during the request comes back.
+let typedFilterSearch = null;
+
+document.addEventListener('htmx:beforeSwap', function () {
+    const active = document.activeElement;
+    typedFilterSearch = active?.matches?.('.sync-filter-search')
+        ? { id: active.id, value: active.value, start: active.selectionStart, end: active.selectionEnd }
+        : null;
+});
+
+// afterSwap runs in the task of the swap, so no key press comes between the swap and this restore.
+document.addEventListener('htmx:afterSwap', function () {
+    const typed = typedFilterSearch;
+    typedFilterSearch = null;
+    const search = typed && document.getElementById(typed.id);
+    if (!search || search.value === typed.value) return;
+    search.value = typed.value;
+    search.setSelectionRange(typed.start, typed.end);
+});
+
+// htmx binds the new filter form at settle, so a search that differs from the rendered one filters again then.
+document.addEventListener('htmx:afterSettle', function () {
+    const search = document.activeElement;
+    if (search?.matches?.('.sync-filter-search') && search.value !== search.defaultValue) {
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+    }
 });
 
 function initializeFilterDisclosures() {
@@ -4518,7 +4495,6 @@ function updateInterfaceNameField() {
             const target = interfaceNameFieldUrl(this.value);
             // One choice loads the page, so an earlier save cannot navigate after a later choice.
             interfaceNameFieldSaving = true;
-            clearTimeout(liveSearchTimer);
             setInterfaceNameFieldsDisabled(true);
             saveInterfaceNameFieldPreference(this.closest('[data-save-pref-url]'), this.value)
                 .then(() => window.location.assign(target));
@@ -4701,7 +4677,6 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
     deleteButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Deleting...';
     deleteButton.disabled = true;
 
-    const endHold = holdAutomaticFilter();
     fetch(deleteUrl, {
         method: 'POST',
         body: formData,
@@ -4739,7 +4714,6 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
             showErrorToast('Error deleting interfaces: ' + error.message);
         })
         .finally(() => {
-            endHold();
             // Restore button state
             deleteButton.innerHTML = originalText;
             deleteButton.disabled = false;
@@ -5055,7 +5029,6 @@ function initializeScripts() {
     initializeVlanGroupSelects();
     initializeVlanModalSave();
     initializeFilterDisclosures();
-    initializeSyncFilters();
     initializeCountdowns();
     initializeCheckboxListeners();
     initializeBulkEditApply();
@@ -5325,7 +5298,6 @@ document.addEventListener('click', function (e) {
     btn.disabled = true;
     btn.innerHTML = '<i class="mdi mdi-loading mdi-spin"></i>';
 
-    const endHold = holdAutomaticFilter();
     fetch(url, {
         method: 'POST',
         headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -5363,6 +5335,5 @@ document.addEventListener('click', function (e) {
             btn.disabled = false;
             btn.innerHTML = '<i class="mdi mdi-alert text-danger"></i>';
             btn.title = e.message || 'Request failed';
-        })
-        .finally(endHold);
+        });
 });
