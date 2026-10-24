@@ -85,6 +85,10 @@ unchecked until that review.
 | `librenms-number-through-helper` | error | Package code reads `entPhysicalIndex`, `entPhysicalContainedIn`, `entPhysicalParentRelPos`, `entity_physical_index`, `ifIndex` or `port_id` with `int()`, also of a local that a `.get()` of the field set earlier, or uses the raw `.get()` or `[...]` value as a dict or set key, lookup or membership test. Use `entity_number()`, `entity_index()`, `inventory_row_key()`, `normalize_librenms_port_id()` or `coerce_positive_int()`. Limits: a raw value copied into a local and used as a key later, a comprehension key, and a coercion inside another helper are not followed. Tests and migrations are excluded. |
 | `module-type-name-through-view-scope` | error | A template reads a related module type (`<object>.module_type`) in a `{{ }}` or `{% %}` tag. The view loads the type through `restricted_queryset(ModuleType)` and passes it as its own variable. This guard checks one case of the disclosure rule in `import_utils/disclosure.py`. Limits: templates only and the `module_type` relation only; Python code, other relations, and an unscoped type that a view passes under its own name are not checked. |
 
+The `sync-tab-attributes-through-parser` rule rejects a sync container regex that closes the tag
+immediately after `data-active-tab`. It checks direct `re.search` calls in tests. Other attribute
+orders and regex API aliases are outside this narrow check.
+
 ## Scope
 
 `import-disclosure` and its sanitizer-shadow guard exclude tests and migrations. Canonical helper
