@@ -5,7 +5,7 @@
         <div>The filters are not valid, so the tab shows no rows. <a class="alert-link sync-filter-clear" href="{% sync_tab_url prefix=prefix tab=tab reset='page filters' %}">Clear filters</a></div>
         <ul class="mb-0">
             {% for error in form.non_field_errors %}<li>{{ error }}</li>{% endfor %}
-            {% for field in form %}{% for error in field.errors %}<li>{{ field.label }}: {{ error }}</li>{% endfor %}{% endfor %}
+            {% for field in form %}{% for error in field.errors %}<li data-filter-error-for="{{ field.auto_id }}">{{ field.label }}: {{ error }}</li>{% endfor %}{% endfor %}
         </ul>
     </div>
 </div>
