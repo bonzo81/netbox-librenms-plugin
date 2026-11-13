@@ -1471,6 +1471,7 @@ class TestInstallAndUpdateViews:
             device.virtual_chassis = vc
             device.vc_position = position
             device.save()
+        VirtualChassis.objects.filter(pk=vc.pk).update(master=page)
         seed_stored_mapping(page, {"default": {"id": 77}}, save=True)
         module_type = ModuleType.objects.create(manufacturer=member_mfr, model="TargetRulesModule")
         # Scoped to the MEMBER's manufacturer, so only a target-resolved lookup finds it.
@@ -1520,6 +1521,7 @@ class TestInstallAndUpdateViews:
             device.virtual_chassis = vc
             device.vc_position = position
             device.save()
+        VirtualChassis.objects.filter(pk=vc.pk).update(master=page)
         seed_stored_mapping(page, {"default": {"id": 78}}, save=True)
         module_type = ModuleType.objects.create(manufacturer=member_mfr, model="AncestorRulesOptic")
         # Scoped to the member's vendor: the serial-less parent stays with the page member, its child goes to the member.

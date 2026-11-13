@@ -155,6 +155,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         from netbox_librenms_plugin.import_utils.bulk_import import search_serial_discoveries, validate_search_row
         from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.import_utils.device_operations import read_chassis_models
+        from netbox_librenms_plugin.import_utils.virtual_chassis import load_numbering_rules
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         job_data = job.data or {}
@@ -206,6 +207,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         validated_devices = []
         serial_rules = SerialRules.load()
         serial_discoveries = search_serial_discoveries(devices, serial_rules)
+        numbering_rules = load_numbering_rules()
         for device in devices:
             validation = validate_search_row(
                 self._librenms_api,
@@ -216,6 +218,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 serial_rules=serial_rules,
                 serial_discoveries=serial_discoveries,
                 chassis_models=job_chassis_models,
+                numbering_rules=numbering_rules,
                 # The job read each stack; the page starts no detection for a stack that left the cache.
                 cached_vc_only=True,
             )

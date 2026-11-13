@@ -61,6 +61,7 @@ class InventoryPolicy:
         members (tuple): The Virtual Chassis members ordered by pk, or only the page device.
         inventory_rules (tuple): Every InventoryIgnoreRule, enabled or not, ordered by pk.
         serial_rules (tuple): Every serial-scope NormalizationRule, ordered by pk.
+        numbering_rules (tuple): Every VCMemberNumberingRule, ordered by pk.
         fingerprint (str): The SHA-256 of the canonical JSON of all the inputs above, of the module type and module
             bay NormalizationRules, and of every ModuleBayMapping, ModuleTypeMapping and CarrierAutoInstallRule.
         rule_error (RuleConfigurationError | None): The error of the first rule that does not work, or None.
@@ -72,6 +73,7 @@ class InventoryPolicy:
     members: tuple
     inventory_rules: tuple
     serial_rules: tuple
+    numbering_rules: tuple
     fingerprint: str
     rule_error: Exception | None = field(default=None, compare=False)
 
@@ -127,6 +129,26 @@ class InventoryPolicy:
             return SerialContext(None, (), unavailable=UNAVAILABLE_MASTER_LINK)
         return self.serial_identity_rules.for_module_target(master)
 
+    def chassis_numbering_mode(self) -> str:
+        """
+        Return the member numbering mode of the page device's Virtual Chassis: the rule of its master's DeviceType.
+
+        Raises:
+            VCNumberingError: The chassis has no master among its loaded members.
+            RuleConfigurationError: A candidate numbering rule stores a pattern that does not compile.
+
+        """
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            VC_NUMBERING_NO_MASTER,
+            VCNumberingError,
+            numbering_mode_for,
+        )
+
+        master = self.member(self.master_id) if self.master_id is not None else None
+        if master is None:
+            raise VCNumberingError(VC_NUMBERING_NO_MASTER)
+        return numbering_mode_for(master.device_type, self.numbering_rules)
+
 
 def load_inventory_policy(page_device_id) -> InventoryPolicy:
     """
@@ -174,6 +196,7 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
         ModuleTypeMapping,
         NormalizationRule,
         RuleConfigurationError,
+        VCMemberNumberingRule,
     )
 
     page = Device.objects.select_related("virtual_chassis").get(pk=page_device_id)
@@ -189,6 +212,7 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
         raise Device.DoesNotExist(f"Device {page_device_id} changed while its inventory policy was read")
     inventory_rules = tuple(InventoryIgnoreRule.objects.order_by("pk"))
     serial_rules = tuple(NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).order_by("pk"))
+    numbering_rules = tuple(VCMemberNumberingRule.objects.order_by("pk"))
     # The other NormalizationRule scopes that the Modules table applies: the module type and module bay lookups.
     module_scopes = (NormalizationRule.SCOPE_MODULE_TYPE, NormalizationRule.SCOPE_MODULE_BAY)
     module_rules = tuple(NormalizationRule.objects.filter(scope__in=module_scopes).order_by("pk"))
@@ -205,6 +229,7 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
         "devices": [_device_identity(member) for member in members],
         "inventory_rules": [_concrete_values(rule) for rule in inventory_rules],
         "serial_rules": [_concrete_values(rule) for rule in serial_rules],
+        "numbering_rules": [_concrete_values(rule) for rule in numbering_rules],
         # The table and the writers load these rule tables on their own; an edit to one refuses the earlier forms.
         "module_rules": [_concrete_values(rule) for rule in module_rules],
         "bay_mappings": [_concrete_values(mapping) for mapping in bay_mappings],
@@ -218,6 +243,7 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
         members=members,
         inventory_rules=inventory_rules,
         serial_rules=serial_rules,
+        numbering_rules=numbering_rules,
         fingerprint=hashlib.sha256(serialized.encode()).hexdigest(),
         rule_error=rule_error,
     )

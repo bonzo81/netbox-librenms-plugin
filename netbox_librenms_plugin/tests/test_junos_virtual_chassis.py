@@ -189,7 +189,7 @@ def test_an_fpc_accessory_container_follows_the_fpc_that_it_names(descr, is_fpc)
     }
 
     inventory = [*junos_vc_inventory(), accessory]
-    owners = attribute_inventory(inventory, [master, member], SerialRules.load().for_device(master))
+    owners = attribute_inventory(inventory, [master, member], SerialRules.load().for_device(master), "reported")
 
     assert owners[-1] == (member, "junos-member")
 
