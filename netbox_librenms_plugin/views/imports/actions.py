@@ -1331,7 +1331,9 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     "placement_method": placement_method,
                     "declared": plan.declared,
                     "needs_declared": lacks_address(libre_device) and not validation.get("existing_device"),
-                    "executable": not identity_blocks_import(validation),
+                    # A row whose stack cannot be numbered is shown with its refusal and not submitted.
+                    "executable": not identity_blocks_import(validation)
+                    and not (validation.get("virtual_chassis") or {}).get("numbering_error"),
                 }
             )
 
