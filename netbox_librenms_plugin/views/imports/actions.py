@@ -68,7 +68,6 @@ from netbox_librenms_plugin.import_utils import (
     scope_bulk_collisions,
     scope_validation_disclosure,
     scope_validation_disclosures,
-    update_vc_member_suggested_names,
     validate_device_for_import,
     visible_object_label,
 )
@@ -83,8 +82,15 @@ from netbox_librenms_plugin.import_utils.device_operations import (
     match_import_device_type,
 )
 from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
+from netbox_librenms_plugin.import_utils.naming import _resolve_device_name
 from netbox_librenms_plugin.import_utils.permissions import VM_IMPORT_PERMISSIONS
-from netbox_librenms_plugin.import_utils.virtual_chassis import vc_master_view
+from netbox_librenms_plugin.import_utils.virtual_chassis import (
+    VCNumberingError,
+    load_numbering_rules,
+    numbering_refusal_text,
+    prepare_virtual_chassis,
+    unnumbered_virtual_chassis,
+)
 from netbox_librenms_plugin.import_validation_helpers import (
     MERGE_WITHHELD,
     VM_SITE_PLACEMENT_ISSUE,
@@ -102,6 +108,7 @@ from netbox_librenms_plugin.import_validation_helpers import (
 from netbox_librenms_plugin.ip_addressing import parse_host_address
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.librenms_ids import row_identity_matches
+from netbox_librenms_plugin.models import RuleConfigurationError
 from netbox_librenms_plugin.platform_versions import (
     NewOSPlatform,
     PlatformFacts,
@@ -1133,6 +1140,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         # The rows of *refused* as the collision check reads them: a refused row still claims its match.
         refused_rows = []
         serial_rules = SerialRules.load()
+        numbering_rules = load_numbering_rules()
 
         def refuse(device_id, device_name, validation, error):
             refused.append((device_id, error))
@@ -1174,22 +1182,14 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 # detect VC membership so stack members are visible before import.
                 include_vc_detection=True,
                 serial_rules=serial_rules,
+                numbering_rules=numbering_rules,
             )
             # Mark validation with VC detection flag for proper URL generation in table
             # Bulk confirm should respect the initial filter's VC detection preference
             validation["_vc_detection_enabled"] = vc_detection_enabled
 
+            # The validation prepared the stack the way import does: numbers, names and master.
             device_name = validation.get("resolved_name") or f"device-{device_id}"
-
-            if validation.get("virtual_chassis", {}).get("is_stack"):
-                # Preview the names and the master the way import makes them: with the resolved DeviceType's rules.
-                device_type = effective_import_device_type((validation.get("device_type") or {}).get("device_type"))
-                validation["virtual_chassis"] = update_vc_member_suggested_names(
-                    validation["virtual_chassis"], device_name, serial_rules=serial_rules, device_type=device_type
-                )
-                validation["virtual_chassis"] = vc_master_view(
-                    validation["virtual_chassis"], libre_device.get("serial"), serial_rules.for_device_type(device_type)
-                )
 
             # An incomplete placement refuses the row after validation, so its match still counts for collisions.
             try:
@@ -1854,10 +1854,26 @@ class DeviceVCDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         serial_rules = SerialRules.load()
         vc_data = get_virtual_chassis_data(self.librenms_api, device_id, serial_rules=serial_rules)
         if vc_data["is_stack"]:
-            # Preview the master under the matched DeviceType's rules.
+            # Preview the stack the way import will prepare it: for the matched DeviceType, under the row's naming.
             match = match_import_device_type(libre_device, self.librenms_api)
             device_type = effective_import_device_type(match.get("device_type") if match and match["matched"] else None)
-            vc_data = vc_master_view(vc_data, libre_device.get("serial"), serial_rules.for_device_type(device_type))
+            use_sysname, strip_domain = resolve_naming_preferences(request)
+            master_name, _source = _resolve_device_name(
+                libre_device,
+                use_sysname=use_sysname,
+                strip_domain=strip_domain,
+                device_id=libre_device.get("device_id"),
+            )
+            try:
+                vc_data = prepare_virtual_chassis(
+                    vc_data,
+                    device_type=device_type,
+                    master_name=master_name,
+                    device_serial=libre_device.get("serial"),
+                    serial_rules=serial_rules,
+                )
+            except (VCNumberingError, RuleConfigurationError) as exc:
+                vc_data = unnumbered_virtual_chassis(vc_data, numbering_refusal_text(exc))
 
         context = {
             "libre_device": libre_device,

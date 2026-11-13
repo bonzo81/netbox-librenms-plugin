@@ -9727,8 +9727,8 @@ def test_a_standalone_device_with_a_junos_vc_inventory_keeps_every_row(client, s
 
 
 @pytest.mark.django_db
-def test_a_decorated_junos_fpc_serial_is_serial_evidence_on_the_page(client, settings, librenms_server):
-    """Juniper reports "S/N 12350"; after the serial rules it names its member even where the position disagrees."""
+def test_a_decorated_junos_fpc_serial_that_names_another_member_refuses_the_table(client, settings, librenms_server):
+    """Juniper reports "S/N 12350"; after the serial rules it names the member at the other position, so no row shows."""
     from django.core.cache import cache
     from django.urls import reverse
 
@@ -9765,9 +9765,8 @@ def test_a_decorated_junos_fpc_serial_is_serial_evidence_on_the_page(client, set
 
     assert any("/inventory/" in request["path"] for request in librenms_server.requests)
     assert response.status_code == 200
-    rows = {row["ent_physical_index"]: row for row in response.context["module_sync"]["table"].data}
-    assert rows[1210]["selected_device_id"] == master.pk
-    assert rows[1210]["member_resolution_source"] == "ancestor-serial"
+    assert response.context["module_sync"]["table"] is None
+    assert response.context["module_sync"]["vc_numbering_error"]
 
 
 @pytest.mark.django_db

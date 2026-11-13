@@ -559,7 +559,44 @@ def make_virtual_chassis_members(tag, count=2):
         member.vc_position = position
         member.save()
         members.append(member)
+    # Module sync reads the member numbering rule of the master's DeviceType.
+    virtual_chassis.master = members[0]
+    virtual_chassis.save()
     return virtual_chassis, members
+
+
+def prepared_stack(master, members, *, master_index=0):
+    """
+    Return ``(prepared, master entry)``: *members* prepared for *master*'s DeviceType, as import prepares a stack.
+
+    Each member dict's ``position`` is its reported number, so no numbering rule keeps it.
+    """
+    from netbox_librenms_plugin.import_utils.virtual_chassis import prepare_virtual_chassis
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    detected = {
+        "is_stack": True,
+        "member_count": len(members),
+        "members": [{**member, "inventory_position": member.get("position")} for member in members],
+    }
+    prepared = prepare_virtual_chassis(
+        detected,
+        device_type=master.device_type,
+        master_name=master.name,
+        device_serial=members[master_index].get("serial"),
+        serial_rules=SerialRules.load(),
+    )
+    return prepared, prepared["members"][master_index]
+
+
+def create_prepared_stack(master, members, libre_device, *args, master_index=0, **kwargs):
+    """Create the Virtual Chassis of *master* from *members*, prepared as import prepares them."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+
+    prepared, master_member = prepared_stack(master, members, master_index=master_index)
+    return create_virtual_chassis_with_members(
+        master, prepared, libre_device, *args, master_member=master_member, **kwargs
+    )
 
 
 def junos_vc_inventory():
@@ -661,6 +698,9 @@ def make_virtual_chassis(name, *devices):
         dev.virtual_chassis = vc
         dev.vc_position = position
         dev.save()
+    if devices:
+        vc.master = devices[0]
+        vc.save()
     return vc
 
 

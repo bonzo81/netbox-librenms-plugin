@@ -8,6 +8,7 @@ from typing import List, NamedTuple
 
 from dcim.models import Device, DeviceType, VirtualChassis
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.db import DatabaseError, connection, transaction
 from redis.exceptions import RedisError
 
@@ -58,8 +59,6 @@ def empty_virtual_chassis_data() -> dict:
 def _clone_virtual_chassis_data(data: dict) -> dict:
     """Return a defensive copy of VC data; its writers always set the five keys of ``empty_virtual_chassis_data``."""
     members = [member.copy() for member in data["members"]]
-    for member, position in zip(members, _member_positions([m.get("position") for m in members]), strict=True):
-        member["position"] = position
 
     return {
         "is_stack": data["is_stack"],
@@ -331,10 +330,22 @@ def identify_vc_master(members: list, device_serial, context) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
-# A fixed text: the refusal reaches any Modules tab viewer, so it names no member, serial or rule.
+# Fixed texts: a numbering refusal reaches any import or module viewer, so it names no member, serial or rule.
+VC_NUMBERING_INVALID = "The virtual chassis member numbers that LibreNMS reports cannot be numbered in NetBox, so the stack is not imported."
+VC_NUMBERING_RULE_INVALID = (
+    "A virtual chassis member numbering rule does not work, so the stack is not imported. Fix the rule, then try again."
+)
+VC_NUMBERING_MISMATCH = (
+    "The virtual chassis member numbers in NetBox do not agree with the LibreNMS inventory under the current "
+    "member numbering rules. Restore a matching rule or correct the members, then refresh Modules."
+)
 VC_NUMBERING_UNRECOGNIZED = (
     "The LibreNMS inventory of this virtual chassis does not describe its stack members, so no row can be given "
     "to a member. Refresh Modules when LibreNMS reports the stack."
+)
+VC_NUMBERING_NO_MASTER = (
+    "This virtual chassis has no master among its members, so its member numbering rule is unknown. "
+    "Set the master, then refresh Modules."
 )
 
 
@@ -342,15 +353,144 @@ class VCNumberingError(Exception):
     """The member numbers of a stack cannot be decided; the message is one of the fixed ``VC_NUMBERING_*`` texts."""
 
 
-def vc_master_view(vc_data: dict, device_serial, context) -> dict:
-    """Return a display copy of detection data that marks the master the way import will identify it."""
-    members = vc_data.get("members", [])
-    master = identify_vc_master(members, device_serial, context) if vc_data.get("is_stack") else None
+def numbering_refusal_text(exc) -> str:
+    """Return the fixed text of a numbering refusal; a broken rule shows its details only through ``shown_to``."""
+    return str(exc) if isinstance(exc, VCNumberingError) else VC_NUMBERING_RULE_INVALID
+
+
+def load_numbering_rules() -> tuple:
+    """Return every VCMemberNumberingRule in id order, read once for a request or a batch."""
+    from ..models import VCMemberNumberingRule
+
+    return tuple(VCMemberNumberingRule.objects.order_by("pk"))
+
+
+def select_numbering_rule(rules, device_type):
+    """
+    Return the rule that numbers the members of a stack of *device_type*, or None.
+
+    Every rule of the type's manufacturer and every unscoped rule compiles first, so a broken
+    pattern never loses to a broader rule. A lower tier wins, then the lowest id.
+
+    Raises:
+        RuleConfigurationError: A candidate rule stores a pattern that does not compile.
+
+    """
+    candidates = [rule for rule in rules if rule.manufacturer_id in (None, device_type.manufacturer_id)]
+    for rule in candidates:
+        _ = rule._compiled_device_type_pattern
+    matching = [rule for rule in candidates if rule.matches(device_type)]
+    return min(matching, key=lambda rule: (rule.tier, rule.pk), default=None)
+
+
+def numbering_mode_for(device_type, rules) -> str:
+    """Return the numbering mode of *device_type*: its rule's mode, or ``reported`` without a rule."""
+    from ..models import VCMemberNumberingRule
+
+    rule = select_numbering_rule(rules, device_type)
+    return VCMemberNumberingRule.MODE_REPORTED if rule is None else rule.numbering_mode
+
+
+def project_vc_members(members: list, mode: str) -> list[dict]:
+    """
+    Return copies of *members* whose ``position`` is the NetBox ``vc_position`` under *mode*.
+
+    This is the one numbering arithmetic. It reads only ``inventory_position``, so a second
+    projection gives the same result. ``one_based`` adds 1 when the stack is numbered from 0.
+
+    Raises:
+        VCNumberingError: The reported numbers are no unique positions, *mode* is no mode, or a
+            number is outside the range of ``Device.vc_position``.
+
+    """
+    from ..models import VCMemberNumberingRule
+
+    sources = [member.get("inventory_position") for member in members]
+    if not sources or not all(is_vc_position(source) for source in sources) or len(set(sources)) != len(sources):
+        raise VCNumberingError(VC_NUMBERING_INVALID)
+    if mode == VCMemberNumberingRule.MODE_ONE_BASED:
+        shift = 1 if min(sources) == 0 and max(sources) > 0 else 0
+    elif mode == VCMemberNumberingRule.MODE_REPORTED:
+        shift = 0
+    else:
+        raise VCNumberingError(VC_NUMBERING_RULE_INVALID)
+    projected = [{**member, "position": member["inventory_position"] + shift} for member in members]
+    field = Device._meta.get_field("vc_position")
+    for member in projected:
+        try:
+            field.run_validators(member["position"])
+        except ValidationError as exc:
+            raise VCNumberingError(VC_NUMBERING_INVALID) from exc
+    return projected
+
+
+def unnumbered_virtual_chassis(vc_data: dict, error: str | None = None) -> dict:
+    """Return *vc_data* without NetBox numbers, names or a master: no DeviceType, or the numbering *error*."""
+    members = [
+        {**member, "position": None, "suggested_name": None, "is_master": False} for member in vc_data["members"]
+    ]
     return {
         **vc_data,
-        "members": [{**member, "is_master": member is master} for member in members],
-        "master_identified": master is not None,
+        "members": members,
+        "master_identified": False,
+        "numbering_available": False,
+        "numbering_error": error,
+        "device_type_id": None,
     }
+
+
+def prepare_virtual_chassis(
+    vc_data: dict, *, device_type, master_name, device_serial, serial_rules, numbering_rules=None
+) -> dict:
+    """
+    Return the import view of detected stack data for *device_type*; the one preparation that previews and import read.
+
+    It selects the numbering rule, projects the reported numbers, names the members and marks the
+    master from the projected list. Without a DeviceType the numbers are unavailable.
+
+    Args:
+        vc_data: Detection data, or data that this function prepared before.
+        device_type: The DeviceType the device imports as, or None.
+        master_name: The name the device imports with.
+        device_serial: The LibreNMS serial of the device that becomes the master.
+        serial_rules: The batch's :class:`SerialRules`.
+        numbering_rules: The batch's numbering rules; None reads them.
+
+    Raises:
+        VCNumberingError: The members cannot be numbered.
+        RuleConfigurationError: A candidate numbering rule stores a pattern that does not compile.
+
+    """
+    if not vc_data or not vc_data.get("is_stack"):
+        return vc_data
+    if device_type is None:
+        return unnumbered_virtual_chassis(vc_data)
+    rules = load_numbering_rules() if numbering_rules is None else numbering_rules
+    members = project_vc_members(vc_data["members"], numbering_mode_for(device_type, rules))
+    master = None
+    if display(device_serial):
+        master = identify_vc_master(members, device_serial, serial_rules.for_device_type(device_type))
+    for member in members:
+        member["is_master"] = member is master
+    prepared = {
+        **vc_data,
+        "members": members,
+        "master_identified": master is not None,
+        "numbering_available": True,
+        "numbering_error": None,
+        "device_type_id": device_type.pk,
+    }
+    if master_name:
+        update_vc_member_suggested_names(prepared, master_name, serial_rules=serial_rules, device_type=device_type)
+    else:
+        for member in members:
+            member["suggested_name"] = f"Member-{member['position']}"
+    return prepared
+
+
+def prepared_master(prepared: dict) -> dict | None:
+    """Return the member entry of *prepared* that import makes the master, or None."""
+    return next((member for member in prepared.get("members", ()) if member.get("is_master")), None)
 
 
 def _member_entries(rows: list, *, model_field: str) -> list[dict]:
@@ -359,6 +499,8 @@ def _member_entries(rows: list, *, model_field: str) -> list[dict]:
     members = [
         {
             "serial": row.get("entPhysicalSerialNum", ""),
+            # The reported number; only project_vc_members derives a NetBox position from it.
+            "inventory_position": position,
             "position": position,
             "model": row.get(model_field, ""),
             "name": row.get("entPhysicalName", ""),
@@ -448,10 +590,11 @@ class _StackRows(NamedTuple):
     """The inventory rows that :func:`extract_vc_members` reads as a stack, keyed by raw index."""
 
     root_index: object
+    # {member row index: NetBox position under the stack's numbering mode}.
     positions: dict
     # False when the positions come from row order, which names a member only for a member row without a serial.
     positions_reported: bool
-    # Junos only: {FPC slot: FPC row index} for slots that exactly one FPC reports.
+    # Junos only: {reported FPC slot: FPC row index} for slots that exactly one FPC reports.
     fpc_slots: dict
 
     def fpc_named_by(self, row: dict):
@@ -465,8 +608,8 @@ class _StackRows(NamedTuple):
         return slot is not None, self.fpc_slots.get(slot)
 
 
-def _stack_rows(rows, contexts) -> _StackRows:
-    """Return the stack root, the member rows' positions and the Junos FPC slots of an inventory."""
+def _stack_rows(rows, contexts, numbering_mode) -> _StackRows:
+    """Return the stack root, the member rows' projected positions and the Junos FPC slots of an inventory."""
     stack = extract_vc_stack(rows, contexts)
     if stack.root is None:
         return _StackRows(None, {}, False, {})
@@ -481,7 +624,7 @@ def _stack_rows(rows, contexts) -> _StackRows:
     reported = [_as_int(row.get("entPhysicalParentRelPos")) for row in stack.member_rows]
     return _StackRows(
         stack.root.get("entPhysicalIndex"),
-        {member["index"]: member["position"] for member in stack.members},
+        {member["index"]: member["position"] for member in project_vc_members(stack.members, numbering_mode)},
         _member_positions(reported) == reported,
         fpc_slots,
     )
@@ -494,13 +637,17 @@ UNATTRIBUTED_SOURCE = "unattributed"
 class _Attribution:
     """Attribute the rows of one inventory to Virtual Chassis members; see :func:`attribute_inventory`."""
 
-    def __init__(self, rows, vc_members, context, member_context=None):
+    def __init__(self, rows, vc_members, context, numbering_mode, member_context=None):
         self.vc_members = vc_members
-        # Without members every row stays on the page, and context can be None.
+        # Without members every row stays on the page, and context and numbering_mode can be None.
         self.by_serial = MemberSerials(vc_members, member_context or (lambda _member: context))
         self.by_index = {index: row for row in rows if (index := row.get("entPhysicalIndex")) is not None}
         # The stack holds when the rules of any member explain it, as by_serial admits each row.
-        self.stack = _stack_rows(rows, self.by_serial.contexts()) if vc_members else _StackRows(None, {}, False, {})
+        self.stack = (
+            _stack_rows(rows, self.by_serial.contexts(), numbering_mode)
+            if vc_members
+            else _StackRows(None, {}, False, {})
+        )
         # The members that a member row owns by its serial; a position gives none of them to another member row.
         claims = [
             member.pk
@@ -511,12 +658,22 @@ class _Attribution:
         # A member that two member rows claim by serial goes to neither of them.
         self.contested = {pk for pk in self.serial_owned if claims.count(pk) > 1}
         self.results = {}
+        if vc_members and rows:
+            self._check_numbering(rows)
+
+    def _check_numbering(self, rows):
+        """Refuse an inventory whose member rows do not name the stored members by the current numbering."""
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
         # A row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
         # of the root rows, so a row at index 0 or at another index that is no number makes the parents unknown.
         unindexed = any((index := _as_int(row.get("entPhysicalIndex"))) is None or index < 1 for row in rows)
-        if vc_members and rows and (not self.stack.positions or unindexed):
+        if not self.stack.positions or unindexed:
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
+        stored = {member.vc_position for member in self.vc_members}
+        for index, position in self.stack.positions.items():
+            owner = self.serial_owner(self.by_index[index])
+            if position not in stored or (owner is not None and owner.vc_position != position):
+                raise VCNumberingError(VC_NUMBERING_MISMATCH)
 
     def member_at(self, position):
         """Return the member at *position*, or None."""
@@ -633,24 +790,26 @@ class _Attribution:
         return None, "default"
 
 
-def attribute_inventory(rows: list, vc_members: list, context, member_context=None) -> list[tuple]:
+def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, member_context=None) -> list[tuple]:
     """
     Return the Virtual Chassis member that owns each inventory row, in row order.
 
     This is all of module sync's member attribution. A row's own serial decides first. Only a
     member row of the stack that :func:`extract_vc_members` recognizes gives a member, by its
-    position (a position from row order gives none to a member row that reports a serial no member
-    owns, and no position gives a member that another member row owns by serial; such a member row,
-    and the rows below it, are unattributed); its descendants inherit it unless a nearer serial
-    names another member, and the stack root and the other rows directly under it own no member. A
-    Junos PSU or fan tray named "FPC <n> ..." follows the FPC that reports slot n. A row that no
-    rule attributes has the source "default", or :data:`UNATTRIBUTED_SOURCE` when it or an ancestor
-    below the stack root reports a serial that has no identity, because such a serial names no member.
+    position under *numbering_mode* (a position from row order gives none to a member row that
+    reports a serial no member owns, and no position gives a member that another member row owns
+    by serial; such a member row, and the rows below it, are unattributed); its descendants inherit
+    it unless a nearer serial names another member, and the stack root and the other rows directly
+    under it own no member. A Junos PSU or fan tray named "FPC <n> ..." follows the FPC that
+    reports slot n. A row that no rule attributes has the source "default", or
+    :data:`UNATTRIBUTED_SOURCE` when it or an ancestor below the stack root reports a serial that
+    has no identity, because such a serial names no member.
 
     Args:
         rows: The main inventory rows of one device; OOB controller rows are no part of it.
         vc_members: The NetBox Virtual Chassis member Devices.
         context: The serial context of the stack's master; unused without members.
+        numbering_mode: The numbering mode of the master's DeviceType; unused without members.
         member_context: Return the context of one member's Device serial; None uses *context* for every member.
 
     Returns:
@@ -658,10 +817,11 @@ def attribute_inventory(rows: list, vc_members: list, context, member_context=No
 
     Raises:
         VCNumberingError: The members have rows, and the inventory describes no stack or has a row without an
-            index of 1 or more.
+            index of 1 or more, or a member row's projected position is no stored member or disagrees with the
+            member its serial names.
 
     """
-    attribution = _Attribution(rows, vc_members, context, member_context)
+    attribution = _Attribution(rows, vc_members, context, numbering_mode, member_context)
     return [attribution.owner(row) for row in rows]
 
 
@@ -679,8 +839,9 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
 
     Returns:
         dict | None: ``{is_stack, member_count, members, detection_failed, detection_error}``.
-            Each member carries serial, position, model, name, index, description and
-            suggested_name. None when the inventory confirms that the device is not a stack.
+            Each member carries serial, inventory_position (the reported number), position
+            (the same number until :func:`prepare_virtual_chassis` projects it), model, name,
+            index, description and a provisional suggested_name. None when the inventory confirms that the device is not a stack.
             A failed inventory read returns an empty payload with detection_failed=True so callers
             can fail closed without caching the failure as a negative result.
 
@@ -810,11 +971,8 @@ def unnamed_members(members_info, pattern, context) -> list[tuple]:
     """Return ``(member, position)`` for each stack member that *pattern* gives no name; the import refuses the stack."""
     if not _vc_name_uses_serial(pattern):
         return []
-    positions = _member_positions([member.get("position") for member in members_info])
     return [
-        (member, position)
-        for member, position in zip(members_info, positions, strict=True)
-        if not naming_token(member.get("serial"), context)
+        (member, member.get("position")) for member in members_info if not naming_token(member.get("serial"), context)
     ]
 
 
@@ -913,12 +1071,11 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_
     members = vc_data.get("members", [])
     # A member that the pattern gives no name gets no suggestion; validation reports why.
     unnamed = {id(member) for member, _position in unnamed_members(members, vc_pattern, context)}
-    for member, position in zip(members, _member_positions([m.get("position") for m in members]), strict=True):
-        member["position"] = position
+    for member in members:
         member["suggested_name"] = (
             ""
             if id(member) in unnamed
-            else _member_name(master_name, position, member.get("serial"), vc_pattern, context)
+            else _member_name(master_name, member["position"], member.get("serial"), vc_pattern, context)
         )
 
     return vc_data
@@ -960,7 +1117,7 @@ VC_MASTER_UNKNOWN_WARNING = (
 
 def create_virtual_chassis_with_members(
     master_device: Device,
-    members_info: list,
+    prepared: dict,
     libre_device: dict,
     server_key: str | None = None,
     *,
@@ -968,46 +1125,42 @@ def create_virtual_chassis_with_members(
     serial_rules: SerialRules | None = None,
 ) -> VirtualChassis:
     """
-    Create Virtual Chassis and member devices from detection info.
+    Create Virtual Chassis and member devices from a prepared stack.
 
     This function creates a NetBox VirtualChassis with the master device
     and all detected member devices, wrapped in a transaction for safety.
 
     Args:
         master_device: The imported device (becomes VC master)
-        members_info: List of member dicts from VC detection, the master included
+        prepared: The stack that :func:`prepare_virtual_chassis` prepared for the master's DeviceType;
+            its members, the master included, carry the NetBox positions that this function writes.
         libre_device: Original LibreNMS device data
         server_key: LibreNMS server key stored with the created members.
-        master_member: The entry of *members_info* that is *master_device*, as the caller decided
-            it with :func:`identify_vc_master`.
+        master_member: The member entry of *prepared* that is *master_device*.
         serial_rules: The batch's :class:`SerialRules`; None reads them.
 
     Returns:
         VirtualChassis: The created virtual chassis instance
 
     Raises:
-        ValueError: If *master_member* is not one of the *members_info* entries
-        StackRefused: If *master_member* is not the master under the device type that the locked master
-            row holds, a member gets no name, or a member serial refuses the stack
+        ValueError: If *prepared* was prepared for another DeviceType than the locked master row
+            holds, its positions are no unique NetBox positions, or *master_member* is not one of its members
+        StackRefused: If *master_member* is not the master under that DeviceType, a member gets no name,
+            or a member serial refuses the stack
         IntegrityError: If duplicate serials/names are detected
         Exception: For other creation errors
-
-    Example members_info:
-        [
-            {'serial': 'ABC123', 'position': 0, 'model': 'C9300-48U', 'name': 'Switch 1'},
-            {'serial': 'ABC124', 'position': 1, 'model': 'C9300-48U', 'name': 'Switch 2'}
-        ]
 
     """
     # Members store the raw serial; names and the duplicate check use the serial context of the master.
     serial_rules = serial_rules or SerialRules.load()
-    # Caller-supplied members can lack positions; the stack rule then numbers them in row order.
-    positions = _member_positions([member.get("position") for member in members_info])
-    master_pos = next(
-        (pos for member, pos in zip(members_info, positions, strict=True) if member is master_member), None
-    )
+    members_info = prepared["members"]
+    positions = [member.get("position") for member in members_info]
+    # Creation writes the prepared numbers and never numbers a stack itself.
+    if not all(is_vc_position(position) for position in positions) or len(set(positions)) != len(positions):
+        raise ValueError("The stack was not numbered for import; no chassis was created.")
+    master_pos = next((member["position"] for member in members_info if member is master_member), None)
     if master_pos is None:
-        raise ValueError("master_member must be one of the members_info entries")
+        raise ValueError("master_member must be one of the prepared members")
 
     # Save originals for in-memory rollback — transaction.atomic() rolls back DB but
     # not in-memory model fields.
@@ -1026,6 +1179,8 @@ def create_virtual_chassis_with_members(
             # The master row decides the member context: a type change of the master is waited for, then read.
             # The master decision and the member type follow the type that the locked row holds now.
             locked_master = Device.objects.select_for_update(no_key=True).get(pk=master_device.pk)
+            if prepared.get("device_type_id") != locked_master.device_type_id:
+                raise ValueError("The stack was numbered for another device type; no chassis was created.")
             # The member inserts write the type row's device count anyway; lock it now, so the context is its maker.
             member_type = DeviceType.objects.select_for_update(no_key=True).get(pk=locked_master.device_type_id)
             context = serial_rules.for_device_type(member_type)
@@ -1148,12 +1303,10 @@ def _create_member_devices(master_device, created, vc) -> int:
 
 def stack_members(members_info, master_member) -> list[tuple]:
     """Return ``(member, position, serial text)`` for each stack member apart from *master_member*, in order."""
-    # Caller-supplied members can lack positions; the stack rule then numbers them in row order.
-    positions = _member_positions([member.get("position") for member in members_info])
-    # Text keys: the JSON numbers 123 and 123.0 are one dict key, but two serials.
+    # The prepared numbers only: no caller numbers a stack itself. Text keys: 123 and 123.0 are two serials.
     return [
-        (member, position, display(member.get("serial")))
-        for member, position in zip(members_info, positions, strict=True)
+        (member, member.get("position"), display(member.get("serial")))
+        for member in members_info
         if member is not master_member
     ]
 
@@ -1270,8 +1423,7 @@ def _taken_names(planned, exclude_pks) -> list:
 
 def _shared_names(members_info, master_member, planned, master_name, pattern) -> list:
     """Return a refusal for each planned member whose name the master or an earlier planned member has too."""
-    positions = _member_positions([member.get("position") for member in members_info])
-    master_position = next(pos for member, pos in zip(members_info, positions, strict=True) if member is master_member)
+    master_position = master_member.get("position")
     # NetBox compares device names without case.
     named = {master_name.casefold(): master_position} if master_name else {}
     refusals = []

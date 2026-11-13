@@ -188,6 +188,13 @@ def _mutate_rule(device, entities, form, writer):
     return "Inventory rules or device identity changed. Refresh Modules and try again."
 
 
+def _mutate_numbering_rule(device, entities, form, writer):
+    from netbox_librenms_plugin.models import VCMemberNumberingRule
+
+    VCMemberNumberingRule.objects.create(device_type_pattern="NO-SUCH-MODEL", numbering_mode="one_based")
+    return "Inventory rules or device identity changed. Refresh Modules and try again."
+
+
 def _mutate_serial(device, entities, form, writer):
     from dcim.models import Device
 
@@ -203,6 +210,7 @@ def _mutate_ancestor(device, entities, form, writer):
 
 MUTATIONS = {
     "rule-added": _mutate_rule,
+    "numbering-rule-added": _mutate_numbering_rule,
     "device-serial": _mutate_serial,
     "ancestor-row": _mutate_ancestor,
 }
