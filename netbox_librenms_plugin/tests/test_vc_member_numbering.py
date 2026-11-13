@@ -828,6 +828,25 @@ class TestModuleAttribution:
         assert ("SECRET-MARKER" in content) is (viewer == "rule-viewer")
         assert (broken.get_absolute_url() in content) is (viewer == "rule-viewer")
 
+    def test_a_broken_numbering_rule_of_another_manufacturer_refuses_the_tab_at_the_policy_load(self, live_librenms):
+        """The policy load checks every numbering rule, as it checks every other rule that the tab applies."""
+        from dcim.models import Manufacturer
+
+        from netbox_librenms_plugin.models import VCMemberNumberingRule
+
+        recording, _rule_row, members = self._imported(live_librenms, "attr-broken-other")
+        other = Manufacturer.objects.create(name="Numbering other vendor", slug="numbering-other-vendor")
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        (broken,) = VCMemberNumberingRule.objects.bulk_create(
+            [VCMemberNumberingRule(manufacturer=other, device_type_pattern="(")]
+        )
+        self._serve_inventory(live_librenms, recording, _inventory_rows(recording, extra=[_board(101, 100)]))
+
+        module_sync = _module_refresh(members[1])
+
+        assert module_sync["table"] is None
+        assert module_sync["inventory_rule_error"].rule_pk == broken.pk
+
     def test_a_device_outside_a_virtual_chassis_keeps_every_row(self, live_librenms):
         """Without members there is no numbering to check: the rows stay on the page device."""
         from netbox_librenms_plugin.tests.conftest import make_device, map_device_to_librenms

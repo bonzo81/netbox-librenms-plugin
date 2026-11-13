@@ -32,7 +32,7 @@ def _device_identity(device):
     }
 
 
-def _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules):
+def _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules, numbering_rules):
     """Raise RuleConfigurationError for the first rule whose regex or replacement does not work."""
     from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -48,6 +48,8 @@ def _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, c
         _ = mapping._compiled_pattern
     for rule in carrier_rules:
         _ = rule._compiled_device_type_pattern, rule._compiled_child_name_pattern, rule._compiled_bay_name_pattern
+    for rule in numbering_rules:
+        _ = rule._compiled_device_type_pattern
 
 
 @dataclass(frozen=True)
@@ -180,8 +182,8 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
 
     Returns:
         InventoryPolicy: The loaded inputs and their fingerprint. Its ``rule_error`` holds the error when an enabled
-            InventoryIgnoreRule, a serial, module type or module bay NormalizationRule, a ModuleBayMapping or a
-            CarrierAutoInstallRule stores a pattern or replacement that does not work.
+            InventoryIgnoreRule, a serial, module type or module bay NormalizationRule, a ModuleBayMapping, a
+            CarrierAutoInstallRule or a VCMemberNumberingRule stores a pattern or replacement that does not work.
 
     Raises:
         Device.DoesNotExist: When the page device no longer exists.
@@ -219,7 +221,7 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
     bay_mappings = tuple(ModuleBayMapping.objects.order_by("pk"))
     carrier_rules = tuple(CarrierAutoInstallRule.objects.order_by("pk"))
     try:
-        _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules)
+        _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules, numbering_rules)
     except RuleConfigurationError as exc:
         rule_error = exc
     else:
