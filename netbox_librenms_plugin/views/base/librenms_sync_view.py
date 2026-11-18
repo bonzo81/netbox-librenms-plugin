@@ -804,8 +804,7 @@ class BaseLibreNMSSyncView(
                         "serial_matches": self._serial_matches(obj, librenms_serial),
                         "serial_unavailable": self._serial_context(obj).unavailable,
                         # A serial without an identity matches nothing, so the page shows no mismatch for it.
-                        "serial_admitted": is_serial_value(librenms_serial)
-                        and is_identity(librenms_serial, self._serial_context(obj)),
+                        "serial_admitted": is_identity(librenms_serial, self._serial_context(obj)),
                         # A legacy stored form names the same hardware; the update action writes the LibreNMS text.
                         "serial_stored_form_differs": obj._meta.model_name == "device"
                         and stored_form_differs(obj.serial, librenms_serial, self._serial_context(obj)),
@@ -1080,8 +1079,7 @@ class BaseLibreNMSSyncView(
         result = []
         # Like admits(), the stack holds when the rules of any member explain it; the dialog shows the LibreNMS text.
         for component in extract_vc_members(inventory, members_by_serial.contexts()):
-            # The dialog posts text, so the writer can no longer tell a boolean or a list from a serial.
-            if not is_serial_value(component["serial"]) or not members_by_serial.admits(component["serial"]):
+            if not members_by_serial.admits(component["serial"]):
                 continue
             # A serial that two members share assigns neither.
             holders = members_by_serial.find(component["serial"])
