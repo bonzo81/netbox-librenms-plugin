@@ -36,13 +36,19 @@ def post(view, request, **kwargs):
     A request to an import action gets the digest of an import dialog that was opened now, unless it has one.
     """
     from netbox_librenms_plugin.views.imports.actions import DeviceImportHelperMixin, DeviceImportPlanUpdateView
-    from netbox_librenms_plugin.views.imports.shown import SHOWN_FIELD
 
     if isinstance(view, DeviceImportHelperMixin) and not isinstance(view, DeviceImportPlanUpdateView):
-        request.POST = request.POST.copy()
-        if SHOWN_FIELD not in request.POST:
-            request.POST.update(shown_values(request.user, kwargs["device_id"], request.POST.dict()))
+        open_dialog(request, kwargs["device_id"])
     return bind_and_call(view, request, "post", **kwargs)
+
+
+def open_dialog(request, device_id):
+    """Give the POST *request* the digest of an import dialog that its user opens now, unless it has one."""
+    from netbox_librenms_plugin.views.imports.shown import SHOWN_FIELD
+
+    if SHOWN_FIELD not in request.POST:
+        request.POST = request.POST.copy()
+        request.POST.update(shown_values(request.user, device_id, request.POST.dict()))
 
 
 def shown_values(user, device_id, data):

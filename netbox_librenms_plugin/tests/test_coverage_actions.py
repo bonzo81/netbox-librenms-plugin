@@ -56,6 +56,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     make_request as make_view_request,
     make_user_with_perms as make_view_user,
     message_texts as view_message_texts,
+    open_dialog,
     post as post_view,
     retype_shape,
 )
@@ -68,6 +69,7 @@ from netbox_librenms_plugin.views.imports.offers import (
     VALUE_NOT_OFFERED,
     Action,
 )
+from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
 
 
 def _importable_row():
@@ -4965,6 +4967,22 @@ class TestDeviceConflictActionBranches:
 
         self._assert_success(response)
         assert stored_mapping_for_test(Device.objects.get(pk=target.pk)) == {self.server_key: 42}
+
+    def test_a_serial_match_reads_a_replaced_serial_live_and_links_no_device(self):
+        """LibreNMS reports new hardware under the same ID after the dialog opened; the old Device gets no link."""
+        from dcim.models import Device
+
+        view = self._make_view()
+        target = make_device("branches-serial-replaced", serial="SERIAL-REPLACED-1")
+        self._register_device(42, f"{target.name}-source", serial="SERIAL-REPLACED-1")
+        request = self._request("update", target, f"{target.name}-user")
+        open_dialog(request, 42)
+        self._register_device(42, f"{target.name}-source", serial="SERIAL-REPLACED-2")
+
+        response = post_view(view, request, device_id=42)
+
+        self._assert_htmx_error(response, SHOWN_CHANGED)
+        assert stored_mapping_for_test(Device.objects.get(pk=target.pk)) is None
 
     @pytest.mark.parametrize("action", ["link", "update_type"])
     def test_a_forced_type_change_refuses_when_another_device_then_holds_the_stored_serial(self, action):
