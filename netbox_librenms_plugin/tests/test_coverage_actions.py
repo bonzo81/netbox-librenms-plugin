@@ -4683,7 +4683,7 @@ class TestDeviceConflictActionBranches:
 
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 42}),
-            with_shown(client, 42, {**server, "action": "update_serial", "existing_device_id": target.pk}),
+            with_shown(client, 42, {**server, "action": "link", "existing_device_id": target.pk}),
             HTTP_HX_REQUEST="true",
         )
 
@@ -4820,7 +4820,7 @@ class TestDeviceConflictActionBranches:
         assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
 
     @pytest.mark.parametrize("serial", ["", "-"])
-    def test_update_by_primary_ip_without_a_serial_preserves_the_stored_serial(self, serial):
+    def test_link_of_a_chassis_member_by_primary_ip_without_a_serial_keeps_its_name_and_serial(self, serial):
         from dcim.models import Device
 
         from netbox_librenms_plugin.tests.conftest import ip_on
@@ -4834,12 +4834,13 @@ class TestDeviceConflictActionBranches:
             device_id=42, hostname=hostname, hardware=target.device_type.model, serial=serial, ip=str(ip.address.ip)
         )
         self.librenms_server.vc_inventory_callable(42, [], {})
-        request = self._request("update", target, "update-primary-ip-user")
+        name = target.name
+        request = self._request("link", target, "update-primary-ip-user")
 
         post_view(self._make_view(), request, device_id=42)
 
         target.refresh_from_db()
-        assert target.name == hostname
+        assert target.name == name
         assert target.serial == "STORED-SERIAL"
         assert stored_mapping_for_test(target) == {self.server_key: 42}
 
@@ -5598,6 +5599,19 @@ class TestDeviceConflictActionBranches:
 
         self._assert_htmx_error(response, NOT_OFFERED)
         assert Device.objects.get(pk=target.pk).serial == "BRANCHES-SYNC-SERIAL-KEEP"
+
+    @pytest.mark.parametrize("action", ["sync_serial", "update_serial"])
+    def test_a_serial_write_refuses_a_json_boolean_serial(self, action):
+        """LibreNMS sends `serial: true`; its text "True" has an identity, but the value is no serial."""
+        from dcim.models import Device
+
+        target = make_device(f"branches-boolean-serial-{action}".replace("_", "-"))
+        self._register_device(42, target.name, serial=True)
+
+        response = post_view(self._make_view(), self._request(action, target, f"boolean-serial-{action}"), device_id=42)
+
+        self._assert_htmx_error(response, "Validation error")
+        assert Device.objects.get(pk=target.pk).serial == ""
 
     def test_sync_serial_reports_when_the_row_is_deleted_before_the_lock(self):
         from dcim.models import Device

@@ -43,6 +43,7 @@ from netbox_librenms_plugin.server_mappings import (
 )
 from netbox_librenms_plugin.serial_identity import (
     DEVICE_TYPE_GONE,
+    MALFORMED_SERIAL,
     RETYPE_HELD,
     SerialRules,
     assignment_fit_refusal,
@@ -94,7 +95,6 @@ FIELD_CHANGE_REFUSAL = "You cannot change this device, so this page cannot sync 
 NAME_ALREADY_MATCHES = "The NetBox name already matches LibreNMS."
 NO_LIBRENMS_HARDWARE = "No hardware information available in LibreNMS"
 DEVICE_TYPE_ALREADY_MATCHES = "The NetBox device type already matches LibreNMS."
-SERIAL_NOT_A_VALUE = "LibreNMS reports a serial that is not text or a number."
 SERIAL_NO_IDENTITY = "The LibreNMS serial identifies no hardware."
 SERIAL_ALREADY_MATCHES = "The NetBox serial already matches LibreNMS."
 # The refusals that report a state, not an error; the page shows a check mark for the ALREADY_MATCHES ones.
@@ -241,7 +241,7 @@ def device_serial_refusal(*, permission_refusal, incoming, fit_refusal, assignme
 
 def _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text) -> str:
     if not is_serial_value(incoming):
-        return SERIAL_NOT_A_VALUE
+        return MALFORMED_SERIAL
     if fit_refusal:
         return fit_refusal
     if assignment is None:

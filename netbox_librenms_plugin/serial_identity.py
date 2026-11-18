@@ -163,6 +163,9 @@ def _text(value) -> str:
     return str(value).strip() if value is not None and is_serial_value(value) else ""
 
 
+MALFORMED_SERIAL = "LibreNMS reports a serial that is not text or a number."
+
+
 def _stored_text(value) -> str:
     """Return the persisted text of a NetBox serial field, untrimmed."""
     return "" if value is None else str(value)
@@ -365,6 +368,8 @@ SERIAL_UNSTORABLE_REFUSAL = "The LibreNMS serial holds a NUL byte or a lone surr
 
 def stored_form_refusal(value, model) -> str:
     """Return why a serial writer refuses to store the LibreNMS *value* in ``model.serial``, or "" when it can."""
+    if not is_serial_value(value):
+        return MALFORMED_SERIAL
     text = display(value)
     if _UNSTORABLE.search(text):
         return SERIAL_UNSTORABLE_REFUSAL
@@ -402,7 +407,8 @@ def stored_form(value, model) -> str:
     Return the text that a plugin writer stores in ``model.serial`` for the LibreNMS *value*.
 
     Raises:
-        ValidationError: The text is longer than the field; the writer refuses rather than cut it.
+        ValidationError: The value is not text or a number, or the text is longer than the field; the
+            writer refuses rather than store the text of a boolean or a list, or cut the text.
 
     """
     if refusal := stored_form_refusal(value, model):
