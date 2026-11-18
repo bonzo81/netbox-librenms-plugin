@@ -2908,7 +2908,7 @@ class ModuleMismatchPreviewView(
             incoming, serial_context, rules=serial_rules, exclude_pk=installed_module.pk
         )
         if elsewhere.kind is ResolutionKind.UNIQUE:
-            # The dialog names only a holder that the user may view.
+            # The dialog names the Device and the bay of a holder only when the user may view all three.
             serial_conflict = (
                 displayable_modules(self)
                 .filter(pk=elsewhere.object.pk)
