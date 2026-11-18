@@ -3331,11 +3331,14 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 # Remove the serial-conflicting module from its current location.
                 if conflict_module:
                     c_model = shown.name("type", conflict_module.module_type_id)
-                    c_bay = shown.name("bay", conflict_module.module_bay_id)
                     conflict_device = conflict_module.device
-                    c_device = conflict_device.name
+                    # The delete scope does not include view scope, so name the place only when the viewer may see it.
+                    if shown.shows("module", conflict_module.pk):
+                        c_place = f"{conflict_device.name}/{shown.name('bay', conflict_module.module_bay_id)}"
+                        conflict_removed_msg = f"Removed {c_model} from {c_place}."
+                    else:
+                        conflict_removed_msg = f"Removed {c_model} from its other location."
                     conflict_module.delete()
-                    conflict_removed_msg = f"Removed {c_model} from {c_device}/{c_bay}."
 
                 # Delete the currently installed module in the target bay
                 installed_module.delete()
