@@ -846,16 +846,13 @@ def _serial_text(value):
     return "" if is_librenms_placeholder(serial) else serial
 
 
-def _holds_serial(obj):
-    """Return whether the walk of *obj* reaches a serial field value that a serial rule reads."""
+def _holds_serial(obj, key=None):
+    """Return whether the walk of *obj* under field *key* reaches a serial field value that a serial rule reads."""
     if isinstance(obj, dict):
-        return any(
-            _holds_serial(value)
-            if isinstance(value, (dict, list))
-            else key in SERIAL_KEYS and bool(_serial_text(value))
-            for key, value in obj.items()
-        )
-    return isinstance(obj, list) and any(_holds_serial(item) for item in obj)
+        return any(_holds_serial(value, key if key in SERIAL_KEYS else name) for name, value in obj.items())
+    if isinstance(obj, list):
+        return any(_holds_serial(item, key) for item in obj)
+    return key in SERIAL_KEYS and bool(_serial_text(obj))
 
 
 def has_serial_input(recording) -> bool:
@@ -919,6 +916,9 @@ def _anon_value(key, value, rules, container=None):  # noqa: C901
         return _anon_route_distinguisher(value, rules)
     if key in HOSTNAME_KEYS:
         return f"device-{_hash(value, salt)}"
+    if key in INTERFACE_NAME_KEYS:
+        # The name map has no name that is held in a list.
+        return _interface_token(value, rules)
     if key in MFG_KEYS:
         return f"MFG-{_hash(value, salt)}"
     if key in ENTITY_TEXT_KEYS:
@@ -1161,18 +1161,26 @@ def _map_interface_names(ports_by_name, rules):
 def _walk(obj, rules, container=None):
     """Recursively anonymize a parsed JSON body (dict/list/scalar)."""
     if isinstance(obj, dict):
-        anonymized = {}
-        for key, value in obj.items():
-            if isinstance(value, (dict, list)):
-                anonymized[key] = _walk(value, rules, key)
-            elif _is_interface_name(key, value):
-                anonymized[key] = rules.interface_names[_name_owner(key, obj, rules.recorded_devices)][value]
-            else:
-                anonymized[key] = _anon_value(key, value, rules, container)
-        return anonymized
+        return {
+            key: rules.interface_names[_name_owner(key, obj, rules.recorded_devices)][value]
+            if _is_interface_name(key, value)
+            else _anon_field(key, value, rules, container)
+            for key, value in obj.items()
+        }
     if isinstance(obj, list):
         return [_walk(item, rules, container) for item in obj]
     return obj
+
+
+def _anon_field(key, value, rules, container=None):
+    """Anonymize the value of field *key*: a scalar in a list takes the rule of *key*, as does all text under a serial."""
+    if isinstance(value, dict) and key not in SERIAL_KEYS:
+        return _walk(value, rules, key)
+    if isinstance(value, dict):
+        return {name: _anon_field(key, item, rules, container) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_anon_field(key, item, rules, container) for item in value]
+    return _anon_value(key, value, rules, container)
 
 
 def anonymize_recording(recording, *, salt="", serial_context=None):
@@ -1234,9 +1242,7 @@ def anonymize_recording(recording, *, salt="", serial_context=None):
         if isinstance(virtual_chassis, dict) and isinstance(virtual_chassis.get("member_serials"), list):
             out["expected"]["virtual_chassis"] = {
                 **virtual_chassis,
-                "member_serials": [
-                    _anon_value("serial", serial, rules) for serial in virtual_chassis["member_serials"]
-                ],
+                "member_serials": _anon_field("serial", virtual_chassis["member_serials"], rules),
             }
     # Pseudonymize meta.os too (it's outside `responses`, so _walk doesn't reach it) and key the
     # neutral name off the pseudonymized token, so neither the metadata nor the name leaks the OS.
