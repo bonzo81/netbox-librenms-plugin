@@ -28,11 +28,13 @@ from ..serial_identity import (
     MemberSerials,
     ResolutionKind,
     SerialGroups,
+    MALFORMED_SERIAL,
     SerialRules,
     assignment_lock,
     compare,
     display,
     group,
+    is_serial_value,
     message_text,
     naming_token,
     plain_context,
@@ -1326,7 +1328,7 @@ def create_virtual_chassis_with_members(
                 raise StackRefused(STACK_MASTER_CHANGED)
             # Load naming pattern once to avoid a DB query per member
             vc_pattern = _load_vc_member_name_pattern()
-            others = stack_members(members_info, master_member)
+            others = readable_stack_members(members_info, master_member)
             # One lookup for the whole stack, after the serial identity locks. A holder's own rules can admit a serial
             # that the master's rules blank. The master holds its own entry's serial, apart from every other member.
             taken = resolve_devices_write(
@@ -1422,7 +1424,7 @@ def _create_member_devices(master_device, created, vc) -> int:
     """Create a device for each stack member of *created* at its stack position; return how many were created."""
     member_rack = master_device.rack
     member_location = master_device.location or (member_rack.location if member_rack and member_rack.location else None)
-    for member, position, serial, member_name in created:
+    for member, position, _serial, member_name in created:
         Device.objects.create(
             name=member_name,
             device_type=master_device.device_type,
@@ -1447,6 +1449,26 @@ def stack_members(members_info, master_member) -> list[tuple]:
         for member in members_info
         if member is not master_member
     ]
+
+
+def unreadable_member_serials(members) -> list:
+    """
+    Return ``(member, position, refusal)`` for each :func:`stack_members` triple whose LibreNMS serial no lookup reads.
+
+    One such serial refuses the whole stack before its lookup, also for a member that an existing Device holds.
+    """
+    return [
+        (member, position, MALFORMED_SERIAL)
+        for member, position, _serial in members
+        if not is_serial_value(member.get("serial"))
+    ]
+
+
+def readable_stack_members(members_info, master_member) -> list[tuple]:
+    """Return the :func:`stack_members` triples whose serial a lookup reads; the member lookup and create read these."""
+    members = stack_members(members_info, master_member)
+    unreadable = {id(member) for member, _position, _refusal in unreadable_member_serials(members)}
+    return [entry for entry in members if id(entry[0]) not in unreadable]
 
 
 def members_to_create(members, taken, name_of):
@@ -1491,7 +1513,7 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
         master_member: The entry of *members_info* that the import creates as the chassis master.
         pattern: The member name pattern.
         context: The serial context of the chassis master.
-        taken: The ``resolve_devices_write`` result of the :func:`stack_members` serials.
+        taken: The ``resolve_devices_write`` result of the :func:`readable_stack_members` serials.
         planned: The ``(member, position, serial, name)`` rows that :func:`members_to_create` yields.
         master_name: The name that the import gives the chassis master.
         exclude_pks: The Devices whose current names a member may take, because the write renames them.
@@ -1510,6 +1532,17 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
     named_rows = [row for row in planned if id(row[0]) not in unnamed_ids]
     master_name = "" if id(master_member) in unnamed_ids else master_name
     others = stack_members(members_info, master_member)
+    # The lookup reads no such serial, so the stack is refused before the lookup result is read.
+    if unreadable := unreadable_member_serials(others):
+        return " ".join(
+            [
+                *refusals,
+                *(
+                    f"{_stack_member_label(position, member.get('serial'))}: {refusal}"
+                    for member, position, refusal in unreadable
+                ),
+            ]
+        )
     # A member serial that the writer cannot create safely refuses the stack, whatever the member creation skips.
     serial_refusals = [
         f"{_stack_member_label(position, serial)}: {refusal}"

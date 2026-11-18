@@ -99,7 +99,7 @@ from .virtual_chassis import (
     members_to_create,
     numbering_refusal_text,
     prepare_virtual_chassis,
-    stack_members,
+    readable_stack_members,
     stack_refusal,
     unnumbered_virtual_chassis,
 )
@@ -860,7 +860,7 @@ def _stack_import(validation, incoming_serial, serial_rules, device_type) -> tup
     # A stack without an identified master imports as one device and creates no member.
     if master is None:
         return False, ""
-    members = stack_members(vc["members"], master)
+    members = readable_stack_members(vc["members"], master)
     taken = resolve_devices_write([serial for _member, _position, serial in members], context, rules=serial_rules)
     pattern = _load_vc_member_name_pattern()
     base_name = validation["resolved_name"]
