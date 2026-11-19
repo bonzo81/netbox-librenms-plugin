@@ -783,7 +783,7 @@ class DeviceImportHelperMixin:
             self._forget_import_row(device_id)
         found, row = self.librenms_api.get_device_info(device_id, use_cache=False)
         if not found:
-            return None, "Device not found in LibreNMS." if row is None else row.message
+            return None, "Device not found in LibreNMS." if row is None else f"{row.message} Try again."
         return row, None
 
     def get_live_validated_device(self, device_id, request):
