@@ -107,7 +107,6 @@ from netbox_librenms_plugin.import_validation_helpers import (
 )
 from netbox_librenms_plugin.ip_addressing import parse_host_address
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-from netbox_librenms_plugin.librenms_ids import row_identity_matches
 from netbox_librenms_plugin.models import RuleConfigurationError
 from netbox_librenms_plugin.platform_versions import (
     NewOSPlatform,
@@ -784,10 +783,8 @@ class DeviceImportHelperMixin:
             self._forget_import_row(device_id)
         found, row = self.librenms_api.get_device_info(device_id, use_cache=False)
         if not found:
-            return None, "Device not found in LibreNMS." if row is None else (
-                "Failed to retrieve device info from LibreNMS."
-            )
-        return (row, None) if row_identity_matches(row, device_id) else (None, ANOTHER_DEVICE_ROW)
+            return None, "Device not found in LibreNMS." if row is None else row.message
+        return row, None
 
     def get_live_validated_device(self, device_id, request):
         """

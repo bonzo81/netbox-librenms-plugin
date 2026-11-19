@@ -19,12 +19,13 @@ from types import MappingProxyType
 from netbox_librenms_plugin.constants import OOB_TYPES, PERM_CHANGE_PLUGIN, normalize_oob_type
 from netbox_librenms_plugin.ip_addressing import parse_host_address
 from netbox_librenms_plugin.librenms_api import (
+    ANOTHER_DEVICE_ROW,
     LIBRENMS_ID_OWNED_MESSAGE,
     LibreNMSIDConflictError,
     LibreNMSLookupError,
     stored_librenms_id,
 )
-from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
 from netbox_librenms_plugin.server_mappings import (
     CHASSIS_LINK_HELD_ELSEWHERE,
     MappingRole,
@@ -133,7 +134,7 @@ class RowFacts:
         device_id = coerce_librenms_id(row.get("device_id"))
         if device_id is None:
             raise ValueError("The LibreNMS row names no device ID.")
-        if requested_id is not None and device_id != coerce_librenms_id(requested_id):
+        if requested_id is not None and not row_identity_matches(row, requested_id):
             raise ValueError("The LibreNMS row belongs to another device ID.")
         hostname, sys_name = _text(row.get("hostname")), _text(row.get("sysName"))
         addresses = {_address_text(value) for value in (row.get("ip"), hostname, lookup_address)}
@@ -232,8 +233,6 @@ REFUSALS: Mapping[Reason, str] = MappingProxyType(
         Reason.IDENTITY_CHANGED: "The LibreNMS link of this object changed. Refresh and try again.",
     }
 )
-
-ANOTHER_DEVICE_ROW = "LibreNMS did not answer with the requested device."
 
 
 @dataclass(frozen=True)
