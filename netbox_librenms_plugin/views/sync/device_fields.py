@@ -43,7 +43,6 @@ from netbox_librenms_plugin.server_mappings import (
 )
 from netbox_librenms_plugin.serial_identity import (
     DEVICE_TYPE_GONE,
-    MALFORMED_SERIAL,
     RETYPE_HELD,
     SerialRules,
     assignment_fit_refusal,
@@ -58,6 +57,7 @@ from netbox_librenms_plugin.serial_identity import (
     retype_conflict,
     retype_lock,
     retype_scope,
+    stored_form_refusal,
     written_device_conflict,
 )
 from netbox_librenms_plugin.server_selection import build_server_mappings, get_librenms_sync_device, mapping_owner
@@ -240,8 +240,9 @@ def device_serial_refusal(*, permission_refusal, incoming, fit_refusal, assignme
 
 
 def _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text) -> str:
-    if not is_serial_value(incoming):
-        return MALFORMED_SERIAL
+    # A value that is not a serial, or that the database cannot hold, is refused before it locks or resolves.
+    if refusal := stored_form_refusal(incoming, Device):
+        return refusal
     if fit_refusal:
         return fit_refusal
     if assignment is None:
