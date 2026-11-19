@@ -149,6 +149,7 @@ def _validate_api_url(url):
 
 # It names neither the owner nor the LibreNMS ID: the owner search is unrestricted.
 LIBRENMS_ID_OWNED_MESSAGE = "This LibreNMS device is already assigned to another NetBox object."
+ANOTHER_DEVICE_ROW = "LibreNMS did not answer with the requested device."
 
 
 class LibreNMSIDConflictError(ValueError):
@@ -681,7 +682,7 @@ class LibreNMSAPI:
         Successful lookups are cached briefly (``DEVICE_INFO_CACHE_TIMEOUT``) per
         server/device so the device-info header doesn't re-hit LibreNMS on every
         sync-tab render. Failures are never cached, so a transient error doesn't
-        persist for the cache window. The row of another device is returned, but not cached.
+        persist for the cache window.
 
         Args:
             device_id: LibreNMS device ID
@@ -692,7 +693,8 @@ class LibreNMSAPI:
         Returns:
             tuple: ``(success, data)``. On success, ``data`` is the device dictionary. For an
                 absent device, ``data`` is ``None``. For a transport failure
-                or another non-2xx response, ``data`` is a :class:`LibreNMSLookupError`.
+                or another non-2xx response, or for the row of another device, ``data`` is a
+                :class:`LibreNMSLookupError`.
 
         """
         cache_key = f"librenms_device_info_{self.server_key}_{device_id}"
@@ -729,10 +731,12 @@ class LibreNMSAPI:
             device_data = response.json()["devices"][0]
             if not isinstance(device_data, dict):
                 return False, None
+            if not row_identity_matches(device_data, device_id):
+                # A row for another device ID leaves this device's existence unknown: unavailable, and not cached.
+                logger.warning("LibreNMS answered the request for device %s with another device", device_id)
+                return False, LibreNMSLookupError(ANOTHER_DEVICE_ROW, response.status_code)
             result = (True, with_location_name(device_data))
-            # The readers of this entry take it as the row of device_id.
-            if row_identity_matches(device_data, device_id):
-                cache.set(cache_key, result, timeout=DEVICE_INFO_CACHE_TIMEOUT)
+            cache.set(cache_key, result, timeout=DEVICE_INFO_CACHE_TIMEOUT)
             return result
         except (ValueError, IndexError, KeyError, TypeError):
             # A 2xx whose body carries no usable device is treated as absent, as before.

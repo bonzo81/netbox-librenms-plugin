@@ -803,15 +803,18 @@ class TestLibreNMSAPIDeviceOperations:
         assert [request["path"] for request in librenms_server.requests] == [path]
 
     @pytest.mark.parametrize("answered", [{"device_id": 7781}, {}], ids=["another device", "no device ID"])
-    def test_get_device_info_does_not_cache_the_row_of_another_device(
-        self, local_librenms_api, librenms_server, answered
-    ):
-        """The caller gets the row, and the next caller reads LibreNMS again."""
+    def test_get_device_info_refuses_the_row_of_another_device(self, local_librenms_api, librenms_server, answered):
+        """The client caches nothing, and the next caller reads LibreNMS again."""
+        from netbox_librenms_plugin.librenms_api import ANOTHER_DEVICE_ROW, LibreNMSLookupError
+
         path = "/api/v0/devices/7780"
         other = {**answered, "hostname": "other-device"}
         librenms_server.register(path, {"status": "ok", "devices": [other]}, method="GET")
 
-        assert local_librenms_api.get_device_info(device_id=7780) == (True, other)
+        assert local_librenms_api.get_device_info(device_id=7780) == (
+            False,
+            LibreNMSLookupError(ANOTHER_DEVICE_ROW, status_code=200),
+        )
 
         requested = {"device_id": "7780", "hostname": "requested-device"}
         librenms_server.register(path, {"status": "ok", "devices": [requested]}, method="GET")

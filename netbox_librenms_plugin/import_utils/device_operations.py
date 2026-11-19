@@ -2571,7 +2571,7 @@ def get_librenms_device_by_id(api: LibreNMSAPI, device_id: int, use_cache: bool 
     try:
         # Use the dedicated API endpoint to get device by ID
         success, device = api.get_device_info(device_id, use_cache=use_cache)
-        if success and row_identity_matches(device, device_id):
+        if success:
             return device
 
         logger.warning("LibreNMS did not answer with the row of device %s", device_id)
@@ -2638,8 +2638,7 @@ def fetch_device_with_cache(
         # or the confirm modal / re-rendered row shows metadata that disagrees with what import uses.
         fetched_at = fetch_time()
         live = get_librenms_device_by_id(api, device_id, use_cache=False)
-        # A payload of another device is no read of this one: it stores nothing.
-        if not row_identity_matches(live, device_id):
+        if live is None:
             return None
         libre_device = device_row(live, fetched_at)
         store_device_rows([libre_device], fetched_at, server_key or api.server_key, api.cache_timeout)

@@ -461,12 +461,8 @@ def bulk_import_devices_shared(  # noqa: C901
                 # live LibreNMS data: bypass the short device-info read cache so a value the user
                 # just corrected in LibreNMS isn't read back stale within the cache window.
                 fetched_at = fetch_time()
+                # The client refuses a row for another device ID, so a row here describes this one.
                 success, libre_device = api.get_device_info(device_id, use_cache=False)
-                # Same fail-closed identity rule as the collision pre-check (row_identity_matches):
-                # a payload that isn't a dict carrying the requested device_id must be neither
-                # imported nor written into the shared cache — treat it as a failed retrieval.
-                if success and not row_identity_matches(libre_device, device_id):
-                    success, libre_device = False, None
                 # The row of this request names its device with an int ID, as each raw row does.
                 if success and libre_device is not None:
                     libre_device = device_row(libre_device, fetched_at)

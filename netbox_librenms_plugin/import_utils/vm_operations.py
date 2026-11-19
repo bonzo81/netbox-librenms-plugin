@@ -275,7 +275,7 @@ def bulk_import_vms(
             if not row_identity_matches(libre_device, vm_id):
                 libre_device = get_librenms_device_by_id(api, vm_id, use_cache=False)
 
-            if not row_identity_matches(libre_device, vm_id):
+            if libre_device is None:
                 result["failed"].append(
                     {
                         "device_id": vm_id,
