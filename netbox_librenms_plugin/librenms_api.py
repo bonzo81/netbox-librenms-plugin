@@ -700,7 +700,8 @@ class LibreNMSAPI:
         cache_key = f"librenms_device_info_{self.server_key}_{device_id}"
         if use_cache:
             cached = cache.get(cache_key)
-            if cached is not None:
+            # The one identity check covers a cached row too: a row for another device ID is read again.
+            if isinstance(cached, tuple) and len(cached) == 2 and row_identity_matches(cached[1], device_id):
                 return cached
         try:
             response = _session.get(
