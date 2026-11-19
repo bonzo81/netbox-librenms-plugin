@@ -692,8 +692,8 @@ class LibreNMSAPI:
 
         Returns:
             tuple: ``(success, data)``. On success, ``data`` is the device dictionary. For an
-                absent device, ``data`` is ``None``. For a transport failure
-                or another non-2xx response, or for the row of another device, ``data`` is a
+                absent device (HTTP 404, or an empty ``devices`` list), ``data`` is ``None``. For a
+                transport failure, another non-2xx response, or any other body, ``data`` is a
                 :class:`LibreNMSLookupError`.
 
         """
@@ -736,20 +736,24 @@ class LibreNMSAPI:
             return False, LibreNMSLookupError(
                 "LibreNMS answered with a body that is not JSON for this device.", response.status_code
             )
-        try:
-            device_data = body["devices"][0]
-            if not isinstance(device_data, dict):
-                return False, None
-            if not row_identity_matches(device_data, device_id):
-                # A row for another device ID leaves this device's existence unknown: unavailable, and not cached.
-                logger.warning("LibreNMS answered the request for device %s with another device", device_id)
-                return False, LibreNMSLookupError(ANOTHER_DEVICE_ROW, response.status_code)
-            result = (True, with_location_name(device_data))
-            cache.set(cache_key, result, timeout=DEVICE_INFO_CACHE_TIMEOUT)
-            return result
-        except (IndexError, KeyError, TypeError):
-            # A JSON body that carries no usable device is treated as absent, as before.
+        devices = body.get("devices") if isinstance(body, dict) else None
+        if devices == []:
+            # An empty device list is LibreNMS's answer for no such device.
             return False, None
+        device_data = devices[0] if isinstance(devices, list) else None
+        if not isinstance(device_data, dict):
+            # Another shape, such as an error body without "devices", says nothing about the device: unavailable.
+            logger.warning("LibreNMS answered the request for device %s without a device row", device_id)
+            return False, LibreNMSLookupError(
+                "LibreNMS answered without a device row for this device.", response.status_code
+            )
+        if not row_identity_matches(device_data, device_id):
+            # A row for another device ID leaves this device's existence unknown: unavailable, and not cached.
+            logger.warning("LibreNMS answered the request for device %s with another device", device_id)
+            return False, LibreNMSLookupError(ANOTHER_DEVICE_ROW, response.status_code)
+        result = (True, with_location_name(device_data))
+        cache.set(cache_key, result, timeout=DEVICE_INFO_CACHE_TIMEOUT)
+        return result
 
     def _raw_get(self, path: str, params: dict | None = None) -> tuple[int, object]:
         """
