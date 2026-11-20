@@ -1476,26 +1476,54 @@ class TestLibreNMSChanges:
 
 
 class TestCachedLibreNMSInputs:
-    """A warm search reads the device list and the stack detection from the cache."""
+    """A warm search reads the device list, the stack detection and the chassis inventory from the cache."""
 
-    def test_a_warm_search_sends_no_librenms_request(self, librenms):
+    def _rows(self, librenms):
+        from dcim.models import DeviceType
+
         from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
 
+        _site, manufacturer, _type, _role = _shared_infra()
+        chassis_type = DeviceType.objects.create(manufacturer=manufacturer, model="WARM-CHASSIS", slug="warm-chassis")
         stack = _row(5530, "warm-cached-stack", serial="SN-CACHED-1")
         _register_stack(librenms, 5530, stack, [_chassis(100, "SN-CACHED-1"), _chassis(200, "SN-CACHED-2", position=2)])
-        single = _row(5531, "warm-cached-single")
-        _serve(librenms, single)
-        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [stack, single]})
+        unmatched = _row(5531, "warm-cached-chassis", hardware="NO-SUCH-HARDWARE")
+        librenms.server.register("/api/v0/devices/5531", {"status": "ok", "devices": [unmatched]})
+        librenms.server.vc_inventory_callable(
+            5531, [{"entPhysicalIndex": 1, "entPhysicalClass": "chassis", "entPhysicalName": "WARM-CHASSIS"}], {}
+        )
+        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [stack, unmatched]})
+        return chassis_type
+
+    def test_a_warm_search_sends_no_librenms_request(self, librenms):
+        chassis_type = self._rows(librenms)
         cold = _search(librenms, clear_cache=True)
         assert cold[5530]["virtual_chassis"]["is_stack"] is True
-        assert cold[5531]["device_type"]["found"] is True
+        assert cold[5531]["device_type"]["device_type"] == chassis_type
         librenms.server.requests.clear()
 
         warm = _search(librenms)
 
         assert librenms.server.requests == []
         assert warm[5530]["virtual_chassis"]["is_stack"] is True
-        assert warm[5531]["device_type"]["found"] is True
+        assert (warm[5531]["device_type"]["device_type"], warm[5531]["device_type"]["match_type"]) == (
+            chassis_type,
+            "chassis",
+        )
+
+    def test_clear_cache_reads_the_chassis_inventory_again(self, librenms):
+        self._rows(librenms)
+        _search(librenms, clear_cache=True)
+        librenms.server.requests.clear()
+
+        _search(librenms, clear_cache=True)
+
+        chassis_reads = [
+            request
+            for request in librenms.server.requests
+            if request["path"] == "/api/v0/inventory/5531" and request["query"].get("entPhysicalClass") == ["chassis"]
+        ]
+        assert len(chassis_reads) == 1
 
     def test_a_failed_clear_cache_inventory_read_leaves_no_older_detection_to_import(self, client, librenms):
         """The Clear Cache read of a cached stack fails; the search and the import must not use the older members."""
