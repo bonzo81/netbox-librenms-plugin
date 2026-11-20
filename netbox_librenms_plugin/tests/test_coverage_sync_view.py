@@ -1720,6 +1720,34 @@ class TestVirtualChassisInventory:
 
         assert form["fields"] == {}
 
+    def test_the_dialog_names_and_offers_only_the_members_the_viewer_may_view(self, client, librenms_server):
+        """A hidden member holds a reported serial: the dialog shows the row, but no name, link or choice of it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        _vc, (page, visible, hidden) = make_virtual_chassis_members("inventory-scope", count=3)
+        hidden.serial = "VC-HIDDEN-SERIAL"
+        hidden.save()
+        seed_mapping(page, SERVER_KEY, own=6653)
+        inventory = _stack_inventory(
+            {"entPhysicalSerialNum": "VC-PAGE-SERIAL"}, {"entPhysicalSerialNum": "VC-HIDDEN-SERIAL"}
+        )
+        _register_device(librenms_server, 6653, page.name, inventory=inventory)
+        user = make_user_with_perms("inventory-scope-viewer", [])
+        client.force_login(grant(user, "view", Device, constraints={"pk__in": [page.pk, visible.pk]}))
+
+        response = client.get(_sync_url(page))
+
+        html = response.content.decode()
+        start = html.index('id="vc-serials-form"')
+        form = html[start : html.index("</form>", start)]
+        assert "VC-HIDDEN-SERIAL" in form
+        assert hidden.name not in form
+        assert hidden.get_absolute_url() not in form
+        assert f'value="{hidden.pk}"' not in form
+        assert f'value="{visible.pk}"' in form
+
     def test_the_serials_form_submits_the_active_server_and_tab(self, logged_in_client, librenms_server):
         """AssignVCSerialView can only preserve the context the rendered form posts."""
         _vc, members = make_virtual_chassis_members("inventory-form-context", count=2)
