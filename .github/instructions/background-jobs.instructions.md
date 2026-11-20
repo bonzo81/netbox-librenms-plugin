@@ -38,7 +38,7 @@ description: Background job architecture, import workflow, and task management p
 - **`ImportDevicesJob`** — background device/VM import. Calls `bulk_import_devices_shared()` for devices and `bulk_import_vms()` for VMs. `job.data` keys: `imported_device_pks`, `imported_vm_pks`, `imported_libre_device_ids`, `imported_libre_vm_ids`, `server_key`, `total`, `success_count`, `failed_count`, `skipped_count`, `virtual_chassis_created`, `errors`, `completed`.
 
 ## Shared Cache Key Pattern
-- The LibreNMS data is cached: the device list, the stack detection and the raw row of each device. Every search and `_load_job_results()` validate each row again with `validate_search_row()`, so a cached row never shows an old NetBox match.
+- The LibreNMS data is cached: the device list, the stack detection, the chassis inventory and the raw row of each device. Every search and `_load_job_results()` validate each row again with `validate_search_row()`, so a cached row never shows an old NetBox match.
 - `store_device_rows()` stores the raw row of a device with the time of its LibreNMS read (`DEVICE_ROW_FETCHED_AT`), and replaces it only with a row of the same read or a later one. The cached device list keeps the time of its read, and a list of an earlier read never replaces it. `get_librenms_devices_for_import()` stores every row that LibreNMS returned (also the rows that a client filter drops), and the rows of a cached list each time it returns that list. So the dialog and the import never read a row older than the row that the page shows.
 - Validation also caches NetBox reference data: the role and cluster choices and the racks of each site. These choices keep their values until the cache timeout or a cache clear, so a new role, cluster or rack can be absent from the dropdowns until then.
 - `get_active_cached_searches()` manages multi-search cache to let users run and switch between searches.
@@ -77,7 +77,7 @@ Filter fields: `librenms_location`, `librenms_type`, `librenms_os`, `librenms_ho
 - `filters.py` — `process_device_filters(filters, ...)`, `fetch_device_with_cache(device_id, ...)`.
 - `device_operations.py` — `validate_device_for_import(device, ...)`, `bulk_import_devices_shared(devices, user, ...)`.
 - `vm_operations.py` — `bulk_import_vms(vm_imports, user, ...)`.
-- `cache.py` — `get_cache_metadata_key()`, `get_active_cached_searches()`, `get_import_device_cache_key()`.
+- `cache.py` — `get_cache_metadata_key()`, `get_active_cached_searches()`, `get_import_device_cache_key()`, `get_chassis_inventory_cache_key()`.
 - `permissions.py` — `check_user_permissions(user, permissions)`, `require_permissions(user, permissions, action_description)`.
 - `virtual_chassis.py` — `create_virtual_chassis_with_members()`, `_sync_module_bay_counter()`.
 

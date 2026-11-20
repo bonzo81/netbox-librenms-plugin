@@ -567,11 +567,8 @@ def test_cached_search_navigation_restores_its_server_and_naming_namespace(clien
     assert b"secondary-shared-edge" not in restored_response.content
     assert restored_response.context["use_sysname"] is True
     assert restored_response.context["strip_domain"] is False
-    # The device list comes from the cache; only the device type fallback reads the chassis inventory again.
-    assert [(key, request["path"]) for key, request in _requests_by_server(servers)] == [
-        ("primary", "/api/v0/inventory/46111"),
-        ("primary", "/api/v0/inventory/46111/all"),
-    ]
+    # The device list and the chassis inventory of the device type fallback come from the cache.
+    assert _requests_by_server(servers) == []
 
 
 @pytest.mark.django_db
