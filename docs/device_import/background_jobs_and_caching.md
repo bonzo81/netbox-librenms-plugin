@@ -47,6 +47,7 @@ The cache includes both LibreNMS device data AND NetBox reference data used in t
 - Device lists matching your search filters
 - Device details (hostname, sysName, location, hardware, etc.)
 - Virtual chassis detection results
+- Chassis inventory used to match a device type when the hardware string matches none
 
 **From NetBox:**
 - Available device roles (for the role dropdown in each row)

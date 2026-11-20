@@ -32,6 +32,7 @@ from .cache import (
     device_row,
     fetch_time,
     get_cache_index_key,
+    get_chassis_inventory_cache_key,
     get_cache_metadata_key,
     read_lifetime_left,
     search_entry_lock,
@@ -883,6 +884,10 @@ def process_device_filters(  # noqa: C901
     if job and _is_job_cancelled(job):
         job.logger.warning("Job was stopped before VC pre-fetch")
         return _empty_return(return_cache_status)
+
+    if clear_cache and libre_devices:
+        # The DeviceType fallback reads the chassis inventory again, as the VC prefetch reads the stacks again.
+        cache.delete_many([get_chassis_inventory_cache_key(d["device_id"], api.server_key) for d in libre_devices])
 
     # The prefetch and the validation read one rule snapshot, so validation reads the detections that the prefetch read.
     serial_rules = serial_rules or SerialRules.load()
