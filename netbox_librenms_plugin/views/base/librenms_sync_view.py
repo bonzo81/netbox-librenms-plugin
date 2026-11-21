@@ -722,6 +722,7 @@ class BaseLibreNMSSyncView(
             "librenms_device_location": "-",
             "librenms_device_hardware_match": None,
             "vc_inventory_serials": [],
+            "vc_inventory_unavailable": False,
         }
 
         # A lookup that failed for its own reason must not be reported as a missing device.
@@ -833,7 +834,9 @@ class BaseLibreNMSSyncView(
 
                 # For Virtual Chassis, fetch inventory
                 if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
-                    librenms_device_details["vc_inventory_serials"] = self._get_vc_inventory_serials(obj)
+                    serials = self._get_vc_inventory_serials(obj)
+                    librenms_device_details["vc_inventory_serials"] = serials or []
+                    librenms_device_details["vc_inventory_unavailable"] = serials is None
                 # The serial row and its stored-form badge offer Sync to NetBox on one condition.
                 librenms_device_details["serial_sync_offered"] = (
                     is_device and not serial_refusal and not librenms_device_details["vc_inventory_serials"]
@@ -1032,7 +1035,7 @@ class BaseLibreNMSSyncView(
             obj: NetBox device object (VC member)
 
         Returns:
-            list: [
+            list | None: None if the read failed, or a list of:
                 {
                     'description': 'Member component description',
                     'serial': 'the LibreNMS serial, as the dialog shows it',
@@ -1047,12 +1050,11 @@ class BaseLibreNMSSyncView(
                     'shared_holder': whether another row has the same assigned member
                     'fit_refusal': why the writer cannot store the serial, or ""
                 }
-            ]
 
         """
         success, inventory = self.librenms_api.get_device_inventory(self.librenms_id)
         if not success:
-            return []
+            return None
 
         # Each member reads its own serial context, so load the rows that decide it with the members.
         vc_members = obj.virtual_chassis.members.select_related("device_type", "virtual_chassis__master__device_type")
