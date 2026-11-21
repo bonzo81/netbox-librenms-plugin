@@ -424,9 +424,12 @@ class ImportOffers(Mapping):
         else:
             return None
         # A chassis member gets a link only: a link writes no serial.
-        return (
-            Action.LINK if isinstance(self._existing, Device) and direct_serial_sync_refusal(self._existing) else action
-        )
+        return Action.LINK if self._is_chassis_member else action
+
+    @property
+    def _is_chassis_member(self) -> bool:
+        """Whether the row describes the chassis of the matched Device, so it gives the member no name and no serial."""
+        return isinstance(self._existing, Device) and bool(direct_serial_sync_refusal(self._existing))
 
     def _field_operations(self) -> Iterator[Action]:
         if self._validation.get("name_sync_available"):
@@ -546,7 +549,7 @@ class ImportOffers(Mapping):
         forced = bool(validation.get("device_type_mismatch"))
         plan = replace(
             plan,
-            name=self.resolved_name if action in _NAME_WRITERS else None,
+            name=self.resolved_name if action in _NAME_WRITERS and not self._is_chassis_member else None,
             device_type=validation["device_type"]["device_type"] if forced else None,
         )
         if refused := self._refused_after(plan.checked, plan.fields):
