@@ -791,7 +791,7 @@ class BaseLibreNMSSyncView(
                         context=self._serial_context(obj),
                         permission_refusal=permission_refusal,
                         # Only the VC Serials dialog assigns the serial of a chassis member.
-                        chassis_member=obj.virtual_chassis_id is not None,
+                        direct=True,
                     )
                     if is_device
                     else ("", None)

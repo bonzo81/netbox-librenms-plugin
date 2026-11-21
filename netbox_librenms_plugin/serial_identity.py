@@ -362,6 +362,13 @@ def keeps_stored_serial(stored, incoming, model) -> bool:
         return False
 
 
+def direct_serial_sync_refusal(device) -> str:
+    """Return why a device-level serial cannot be synced directly, or an empty string."""
+    if device.virtual_chassis_id is not None:
+        return "The LibreNMS device serial cannot identify this virtual chassis member."
+    return ""
+
+
 # NetBox stores a serial in a PostgreSQL text column, which refuses a NUL byte.
 SERIAL_UNSTORABLE_REFUSAL = "The LibreNMS serial holds a NUL byte or a lone surrogate, which NetBox cannot store."
 
