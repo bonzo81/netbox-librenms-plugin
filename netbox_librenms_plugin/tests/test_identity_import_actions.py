@@ -317,20 +317,21 @@ class TestAChassisHasOneLinkHolder:
         assert stored(member) is None
 
     @pytest.mark.parametrize(
-        ("action", "row"),
+        "row",
         [
-            ("link", {"hostname": "member.example.net"}),
-            ("update_serial", {"hostname": "member.example.net", "serial": SERIAL}),
-            ("update", {"hostname": "renamed.example.net", "serial": "MEMBER-SERIAL"}),
+            {"hostname": "member.example.net"},
+            {"hostname": "member.example.net", "serial": SERIAL},
+            {"hostname": "renamed.example.net", "serial": "MEMBER-SERIAL"},
         ],
+        ids=["same name", "other serial", "other name"],
     )
-    def test_a_member_beside_a_link_holder_is_refused(self, client, server, action, row):
+    def test_a_member_beside_a_link_holder_is_refused(self, client, server, row):
         holder = seed_mapping(make_device(HIDDEN), SERVER, own=HOST_ID)
         member = make_device("member.example.net", serial="MEMBER-SERIAL")
         make_virtual_chassis("identity-action-vc", holder, member)
         serve(server, **{"serial": "MEMBER-SERIAL", **row})
 
-        text = post(client, LINK, action=action, existing_device_id=str(member.pk))
+        text = post(client, LINK, action="link", existing_device_id=str(member.pk))
 
         assert REFUSALS[Reason.LINK_HELD_ELSEWHERE] in text
         assert holder.name not in text

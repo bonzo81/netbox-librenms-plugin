@@ -45,7 +45,7 @@ from netbox_librenms_plugin.platform_versions import (
     platform_visible,
     reason_text,
 )
-from netbox_librenms_plugin.serial_identity import SerialRules
+from netbox_librenms_plugin.serial_identity import SerialRules, direct_serial_sync_refusal
 from netbox_librenms_plugin.server_mappings import (
     ContainerStatus,
     MappingRole,
@@ -404,16 +404,29 @@ class ImportOffers(Mapping):
         if serial_action == "merge_netbox_devices":
             yield from map(Merge, sorted(merge_candidate_pks(validation)))
             return
-        if match == "hostname":
-            yield Action.UPDATE_SERIAL if serial_action in ("update_serial", "conflict") else Action.LINK
-        elif match == "primary_ip" or (match == "serial" and serial_action == "hostname_differs"):
-            yield Action.UPDATE
-        elif match == "serial" and serial_action == "link":
-            yield Action.LINK
+        if host_action := self._host_action:
+            yield host_action
         if validation.get("promote_to_host"):
             yield from (Promote(*values) for values in product(*self._promotion_values))
         if match in ("hostname", "serial", "primary_ip") and self._may_be_controller:
             yield Action.ATTACH_OOB
+
+    @property
+    def _host_action(self) -> Action | None:
+        """The operation that binds the row as the host of the matched object, or None."""
+        match, serial_action = self._validation.get("existing_match_type"), self._validation.get("serial_action")
+        if match == "hostname":
+            action = Action.UPDATE_SERIAL if serial_action in ("update_serial", "conflict") else Action.LINK
+        elif match == "primary_ip" or (match == "serial" and serial_action == "hostname_differs"):
+            action = Action.UPDATE
+        elif match == "serial" and serial_action == "link":
+            action = Action.LINK
+        else:
+            return None
+        # A chassis member gets a link only: a link writes no serial.
+        return (
+            Action.LINK if isinstance(self._existing, Device) and direct_serial_sync_refusal(self._existing) else action
+        )
 
     def _field_operations(self) -> Iterator[Action]:
         if self._validation.get("name_sync_available"):

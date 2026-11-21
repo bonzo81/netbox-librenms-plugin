@@ -1134,7 +1134,7 @@ def _move_the_link_to_a_new_sibling(server, device):
 @pytest.mark.usefixtures("user")
 @pytest.mark.parametrize(
     "operation",
-    ["link", "update", "update_serial", "attach", "merge", "map_type", "map_platform", "create_platform"],
+    ["link", "attach", "merge", "map_type", "map_platform", "create_platform"],
 )
 def test_an_edited_member_with_the_link_of_the_chassis_is_refused(client, server, operation):
     """A promotion needs the link on the matched Device, so no other member has it."""
