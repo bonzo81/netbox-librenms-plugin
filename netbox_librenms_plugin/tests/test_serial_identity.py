@@ -621,6 +621,38 @@ class TestLookup:
             assert resolve_device_write(value, context, rules=rules) == writes[key]
             assert resolve_module(value, rules=rules) == module_reads[key]
 
+    @pytest.mark.parametrize("value", [True, ["ABC123"], {"serial": "ABC123"}], ids=["boolean", "list", "object"])
+    def test_batches_do_not_match_the_string_representation_of_malformed_serials(self, value):
+        from netbox_librenms_plugin.serial_identity import (
+            ResolutionKind,
+            SerialRules,
+            resolve_devices,
+            resolve_devices_write,
+            resolve_modules,
+        )
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        _rules_only()
+        text = str(value)
+        device = make_device_with_module_bays("lookup-malformed", ["Slot 1"], serial=text)
+        module = install_module(device, "Slot 1", "MALFORMED-CARD", serial=text)
+        rules = SerialRules.load()
+        context = rules.for_device(device)
+
+        # A malformed value has no text of its own, so each result of a batch of it alone is Absent.
+        for results in (
+            resolve_devices([value], rules=rules),
+            resolve_devices_write([value], context, rules=rules),
+            resolve_modules([value], rules=rules),
+        ):
+            assert {result.kind for result in results.values()} == {ResolutionKind.ABSENT}
+
+        # A real text serial still matches when it shares the malformed value's result key.
+        for serials in ([value, text], [text, value]):
+            assert resolve_devices(serials, rules=rules)[text].object == device
+            assert resolve_devices_write(serials, context, rules=rules)[text].object == device
+            assert resolve_modules(serials, rules=rules)[text].object == module
+
     @pytest.mark.parametrize("lock", [False, True], ids=["read", "locked"])
     def test_a_large_batch_confirms_each_row_only_against_the_values_of_its_key(self, monkeypatch, lock):
         from dcim.models import Device
