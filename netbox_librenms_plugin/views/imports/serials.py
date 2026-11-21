@@ -21,6 +21,7 @@ from netbox_librenms_plugin.serial_identity import (
     assignment_lock,
     compare,
     device_assignment,
+    direct_serial_sync_refusal,
     display,
     follows_plan,
     is_identity,
@@ -169,6 +170,9 @@ def _serial_decision(
         return None, None
     if not display(incoming):
         return (NO_VALID_SERIAL if use is SerialUse.REQUIRE else None), None
+    # Only the VC Serials dialog assigns the serial of a chassis member.
+    if use is not SerialUse.COMPARE and (refusal := direct_serial_sync_refusal(device)):
+        return refusal, None
     context = locked_context(device, rules=rules) if locked else rules.for_device(device)
     if use is SerialUse.KEEP_MATCH:
         lost = serial_matched and compare(device.serial, incoming, context) is not Comparison.SAME

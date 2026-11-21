@@ -48,6 +48,7 @@ from netbox_librenms_plugin.serial_identity import (
     assignment_fit_refusal,
     assignment_lock,
     device_assignment,
+    direct_serial_sync_refusal,
     display,
     is_serial_value,
     is_sole_holder,
@@ -96,7 +97,6 @@ NAME_ALREADY_MATCHES = "The NetBox name already matches LibreNMS."
 NO_LIBRENMS_HARDWARE = "No hardware information available in LibreNMS"
 DEVICE_TYPE_ALREADY_MATCHES = "The NetBox device type already matches LibreNMS."
 SERIAL_NO_IDENTITY = "The LibreNMS serial identifies no hardware."
-SERIAL_CHASSIS_MEMBER = "The LibreNMS device serial cannot identify this virtual chassis member."
 SERIAL_ALREADY_MATCHES = "The NetBox serial already matches LibreNMS."
 # The refusals that report a state, not an error; the page shows a check mark for the ALREADY_MATCHES ones.
 _REFUSAL_LEVELS = {
@@ -230,22 +230,18 @@ def _device_type_field_refusal(hardware, match, current_type, retype_refusal) ->
 
 
 def device_serial_refusal(
-    *, permission_refusal, incoming, fit_refusal, assignment, conflict_text, chassis_member=False
+    *, permission_refusal, incoming, fit_refusal, assignment, conflict_text, chassis_refusal=""
 ) -> str:
     """
     Return why a device serial write stores nothing, else ""; the Sync page and the serial writers call it.
 
     *assignment* is the ``device_assignment`` of *incoming*, or None before it is read. *fit_refusal* is the
     ``assignment_fit_refusal``, and *conflict_text* the text of ``assignment.conflict`` for the viewer.
-    *chassis_member* is true for a direct serial sync of a virtual chassis member: only the VC Serials dialog
-    assigns a member serial.
+    *chassis_refusal* is the ``direct_serial_sync_refusal`` of a direct device serial sync: only the VC Serials
+    dialog assigns the serial of a chassis member.
     """
     # Only the VC Serials dialog assigns the serial of a chassis member.
-    refusal = (
-        SERIAL_CHASSIS_MEMBER
-        if chassis_member
-        else _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text)
-    )
+    refusal = chassis_refusal or _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text)
     return _permission_first(permission_refusal, refusal, SERIAL_ALREADY_MATCHES)
 
 
@@ -288,12 +284,13 @@ def _report_refusal(request, refusal, default=messages.ERROR):
 
 
 def device_serial_sync(
-    device, incoming, *, rules, user, context, permission_refusal, write_set_pks=(), chassis_member=False
+    device, incoming, *, rules, user, context, permission_refusal, write_set_pks=(), direct=False
 ) -> tuple:
     """
     Return the ``device_serial_refusal`` of *incoming* on *device* under the serial *context*, and its assignment.
 
     The Sync page passes the context of the device that it shows; a writer passes ``locked_context`` of its row.
+    *direct* is true for the device serial row of the Sync page and its writer, not for the VC Serials dialog.
     """
     admitted = is_serial_value(incoming)
     fit = assignment_fit_refusal(incoming, Device, context) if admitted else ""
@@ -313,7 +310,7 @@ def device_serial_sync(
         fit_refusal=fit,
         assignment=assignment,
         conflict_text=serial_conflict_text(conflict, display(incoming), user) if conflict is not None else "",
-        chassis_member=chassis_member,
+        chassis_refusal=direct_serial_sync_refusal(device) if direct else "",
     )
     return refusal, assignment
 
@@ -516,7 +513,7 @@ def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
             user=request.user,
             context=locked_context(row, rules=serial_rules),
             permission_refusal="",
-            chassis_member=row.virtual_chassis_id is not None,
+            direct=True,
         )
         if refusal:
             raise _WriteRefused(refusal, _REFUSAL_LEVELS.get(refusal, messages.ERROR))
