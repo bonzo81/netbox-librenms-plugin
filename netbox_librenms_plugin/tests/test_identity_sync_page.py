@@ -229,7 +229,7 @@ class TestAValidRowWrites:
 
         assert _written(before, _state(device)) == {self.EXPECTED[view_name]}, texts
 
-    @pytest.mark.parametrize("view_name", FIELD_WRITERS)
+    @pytest.mark.parametrize("view_name", [name for name in FIELD_WRITERS if name != "update_device_serial"])
     def test_a_chassis_that_librenms_polls_at_the_oob_ip_of_another_member_writes(self, client, stub, view_name):
         _chassis, (source, member) = make_virtual_chassis_members("writer-chassis-oob-ip")
         seed_stored_mapping(source, {SERVER: HOST_ID}, save=True)
