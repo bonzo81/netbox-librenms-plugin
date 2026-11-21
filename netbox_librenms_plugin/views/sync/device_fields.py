@@ -96,6 +96,7 @@ NAME_ALREADY_MATCHES = "The NetBox name already matches LibreNMS."
 NO_LIBRENMS_HARDWARE = "No hardware information available in LibreNMS"
 DEVICE_TYPE_ALREADY_MATCHES = "The NetBox device type already matches LibreNMS."
 SERIAL_NO_IDENTITY = "The LibreNMS serial identifies no hardware."
+SERIAL_CHASSIS_MEMBER = "The LibreNMS device serial cannot identify this virtual chassis member."
 SERIAL_ALREADY_MATCHES = "The NetBox serial already matches LibreNMS."
 # The refusals that report a state, not an error; the page shows a check mark for the ALREADY_MATCHES ones.
 _REFUSAL_LEVELS = {
@@ -228,14 +229,23 @@ def _device_type_field_refusal(hardware, match, current_type, retype_refusal) ->
     return retype_refusal
 
 
-def device_serial_refusal(*, permission_refusal, incoming, fit_refusal, assignment, conflict_text) -> str:
+def device_serial_refusal(
+    *, permission_refusal, incoming, fit_refusal, assignment, conflict_text, chassis_member=False
+) -> str:
     """
     Return why a device serial write stores nothing, else ""; the Sync page and the serial writers call it.
 
     *assignment* is the ``device_assignment`` of *incoming*, or None before it is read. *fit_refusal* is the
     ``assignment_fit_refusal``, and *conflict_text* the text of ``assignment.conflict`` for the viewer.
+    *chassis_member* is true for a direct serial sync of a virtual chassis member: only the VC Serials dialog
+    assigns a member serial.
     """
-    refusal = _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text)
+    # Only the VC Serials dialog assigns the serial of a chassis member.
+    refusal = (
+        SERIAL_CHASSIS_MEMBER
+        if chassis_member
+        else _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text)
+    )
     return _permission_first(permission_refusal, refusal, SERIAL_ALREADY_MATCHES)
 
 
@@ -277,7 +287,9 @@ def _report_refusal(request, refusal, default=messages.ERROR):
     messages.add_message(request, _REFUSAL_LEVELS.get(refusal, default), refusal)
 
 
-def device_serial_sync(device, incoming, *, rules, user, context, permission_refusal, write_set_pks=()) -> tuple:
+def device_serial_sync(
+    device, incoming, *, rules, user, context, permission_refusal, write_set_pks=(), chassis_member=False
+) -> tuple:
     """
     Return the ``device_serial_refusal`` of *incoming* on *device* under the serial *context*, and its assignment.
 
@@ -301,6 +313,7 @@ def device_serial_sync(device, incoming, *, rules, user, context, permission_ref
         fit_refusal=fit,
         assignment=assignment,
         conflict_text=serial_conflict_text(conflict, display(incoming), user) if conflict is not None else "",
+        chassis_member=chassis_member,
     )
     return refusal, assignment
 
@@ -481,7 +494,7 @@ def _write_device_field(
 
 def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
     """
-    Write the LibreNMS serial *incoming* to the locked device, and report a refusal or failure to *request*.
+    Write the LibreNMS serial *incoming* to the locked standalone device.
 
     *incoming* comes from *checked*, the LibreNMS row of the device. The identity rule decides it again under the lock.
     The serial identity locks come before the row lock, then the conflict check reads the locked row.
@@ -503,6 +516,7 @@ def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
             user=request.user,
             context=locked_context(row, rules=serial_rules),
             permission_refusal="",
+            chassis_member=row.virtual_chassis_id is not None,
         )
         if refusal:
             raise _WriteRefused(refusal, _REFUSAL_LEVELS.get(refusal, messages.ERROR))
@@ -513,7 +527,6 @@ def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
         with atomic_with_events():
             serial_rules = SerialRules.load()
             assignment_lock([incoming], model=Device, rules=serial_rules)
-            lock_chassis_of(pk)
             update_existing_row(view.restricted_queryset(Device, "change").filter(pk=pk), apply)
     except Device.DoesNotExist:
         messages.error(request, DEVICE_GONE)
