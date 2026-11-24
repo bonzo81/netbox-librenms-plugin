@@ -88,12 +88,14 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import vc_master_view
 from netbox_librenms_plugin.import_validation_helpers import (
     MERGE_WITHHELD,
     VM_SITE_PLACEMENT_ISSUE,
+    VM_PLACEMENT_ISSUES,
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
     apply_role_to_validation,
     is_controller_by_serial,
     merge_candidate_pks,
+    remove_validation_issue,
     reset_cluster,
     set_missing_vm_placement,
 )
@@ -1048,7 +1050,7 @@ def _apply_import_intent_to_validation(
                 "host_device": None,
             }
             if placement_found:
-                validation["issues"] = [item for item in validation["issues"] if "VM placement" not in item]
+                remove_validation_issue(validation, *VM_PLACEMENT_ISSUES)
             else:
                 set_missing_vm_placement(validation, method.value, VM_SITE_PLACEMENT_ISSUE)
         elif method is VMPlacementMethod.CLUSTER:

@@ -28,6 +28,13 @@ ROLE_SELECTION_ISSUE = "Device role must be manually selected before import"
 
 # The issue of a VM row with matched-site placement and no Site that the viewer may place it on.
 VM_SITE_PLACEMENT_ISSUE = "VM placement requires a LibreNMS location that matches a NetBox site"
+# The other create-time blockers that a selection removes. A removal matches the start of an issue: other issues
+# can quote LibreNMS text, which can contain any word.
+VM_PLACEMENT_ISSUE = "VM placement requires a matching site, selected cluster, or selected host device"
+VM_HOST_CLUSTER_ISSUE = "NetBox requires a clustered host device for VM placement"
+VM_PLACEMENT_ISSUES = ("VM placement requires", VM_HOST_CLUSTER_ISSUE)
+SITE_ISSUE_PREFIX = "No matching site found for location:"
+DEVICE_TYPE_ISSUES = ("No matching device type found for hardware:", "Multiple device types match hardware")
 
 
 def shows_vm_setup(validation: dict) -> bool:
@@ -137,7 +144,7 @@ def apply_cluster_to_validation(validation: dict, cluster) -> None:
         "found": True,
         "host_device": None,
     }
-    remove_validation_issue(validation, "VM placement")
+    remove_validation_issue(validation, *VM_PLACEMENT_ISSUES)
     recalculate_validation_status(validation, is_vm=True)
 
 
@@ -147,7 +154,7 @@ def vm_host_placement_issue(host_device) -> str | None:
 
     if host_device.cluster_id or netbox_allows_standalone_vm_host():
         return None
-    return "NetBox requires a clustered host device for VM placement"
+    return VM_HOST_CLUSTER_ISSUE
 
 
 def apply_host_to_validation(validation: dict, host_device) -> str | None:
@@ -163,7 +170,7 @@ def apply_host_to_validation(validation: dict, host_device) -> str | None:
         validation["cluster"]["cluster"] = host_device.cluster
     else:
         reset_cluster(validation)
-    remove_validation_issue(validation, "VM placement")
+    remove_validation_issue(validation, *VM_PLACEMENT_ISSUES)
     if issue is not None:
         validation["issues"].append(issue)
     recalculate_validation_status(validation, is_vm=True)
@@ -190,20 +197,16 @@ def apply_rack_to_validation(validation: dict, rack) -> None:
     validation["rack"]["rack"] = rack
 
 
-def remove_validation_issue(validation: dict, keyword: str) -> None:
+def remove_validation_issue(validation: dict, *prefixes: str) -> None:
     """
-    Remove validation issues containing the specified keyword.
+    Remove the validation issues that start with one of *prefixes*.
 
     Args:
         validation: Validation dict
-        keyword: Keyword to search for in issue messages (case-insensitive)
-
-    Example:
-        >>> remove_validation_issue(validation, "role")
-        # Removes "Device role must be manually selected before import"
+        prefixes: The start of each issue text to remove, for example ``ROLE_SELECTION_ISSUE``
 
     """
-    validation["issues"] = [issue for issue in validation["issues"] if keyword.lower() not in issue.lower()]
+    validation["issues"] = [issue for issue in validation["issues"] if not issue.startswith(prefixes)]
 
 
 def is_controller_by_serial(validation) -> bool:
@@ -385,7 +388,7 @@ def set_missing_vm_placement(validation: dict, method: str, issue: str) -> None:
     """Set an incomplete VM placement of *method* with *issue*, and keep the row non-executable."""
     reset_cluster(validation)
     validation["vm_placement"] = {"method": method, "found": False, "host_device": None}
-    validation["issues"] = [item for item in validation["issues"] if "VM placement" not in item]
+    remove_validation_issue(validation, *VM_PLACEMENT_ISSUES)
     validation["issues"].append(issue)
     recalculate_validation_status(validation, is_vm=True)
 
