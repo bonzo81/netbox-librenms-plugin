@@ -879,6 +879,46 @@ class TestImportListRequest:
         assert row["_validation"]["existing_device"] == first
 
     @pytest.mark.django_db
+    @pytest.mark.parametrize("linked", [True, False])
+    def test_the_background_results_page_validates_a_row_whose_location_quotes_the_unavailable_text(
+        self,
+        client,
+        django_user_model,
+        librenms_server,
+        linked,
+    ):
+        """The site issue quotes the LibreNMS location, so a location with the blocker's words is no blocker."""
+        from netbox_librenms_plugin.import_validation_helpers import SITE_ISSUE_PREFIX
+
+        device_id = 4114 if linked else 4115
+        location = "Site cannot be matched: annex"
+        device = {**_device(device_id), "location": location}
+        _register_devices(librenms_server, [device])
+        user = _create_user(django_user_model, f"results-quoted-location-{linked}")
+        client.force_login(user)
+        (searched,) = client.get(_import_url(), _search_params()).context["table"].data
+        site_issue = f"{SITE_ISSUE_PREFIX} '{location}'"
+        assert site_issue in searched["_validation"]["issues"]
+        job = _completed_filter_job(user)
+        if linked:
+            holder = make_device("results-quoted-location-linked", librenms_cf={SERVER_KEY: {"id": device_id}})
+
+        results = client.get(_import_url(), {"job_id": job.pk})
+
+        (row,) = results.context["table"].data
+        validation = row["_validation"]
+        if linked:
+            # The page validates the row again and finds the Device that was linked after the search.
+            assert validation["existing_device"] == holder
+            assert site_issue not in validation["issues"]
+        else:
+            assert validation["existing_device"] is None
+            assert site_issue in validation["issues"]
+            # The site issue is no serial blocker, so the import refusal names the site, not the serial.
+            assert validation["serial_unavailable"] == ""
+        assert validation["can_import"] is False
+
+    @pytest.mark.django_db
     def test_clear_cache_forces_a_fresh_http_search(
         self,
         client,
