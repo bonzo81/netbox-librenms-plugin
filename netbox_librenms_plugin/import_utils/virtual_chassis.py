@@ -988,11 +988,18 @@ STACK_MASTER_CHANGED = "The stack master does not match under the current device
 MEMBER_NAME_RULES_UNAVAILABLE = "Cannot determine the chassis member name because its serial rules are unavailable."
 
 
+def _stack_member_label(position, serial) -> str:
+    """Return how a stack member issue names a member: its position, or its serial in a stack without numbers."""
+    return f"Stack member {position}" if position is not None else f"Stack member with serial '{display(serial)}'"
+
+
 def unnamed_member_refusal(position, serial, pattern) -> str:
     """Return the issue of a stack member at *position* that *pattern* gives no name."""
     reported = message_text(serial)
     reason = f"its serial '{reported}' has no identity" if reported else "it reports no serial"
-    return f"Stack member {position}: {reason}, so the member name pattern '{pattern}' gives it no name."
+    return (
+        f"{_stack_member_label(position, serial)}: {reason}, so the member name pattern '{pattern}' gives it no name."
+    )
 
 
 def _vc_name_fields(pattern):
@@ -1373,13 +1380,13 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
     others = stack_members(members_info, master_member)
     # A member serial that the writer cannot create safely refuses the stack, whatever the member creation skips.
     serial_refusals = [
-        f"Stack member {position}: {refusal}"
+        f"{_stack_member_label(position, serial)}: {refusal}"
         for _member, position, serial in others
         if (refusal := member_serial_refusal(serial, taken[serial]))
     ]
     # The text comes from the LibreNMS members only: the lookup is unrestricted, so it selects and names nothing.
     fit_refusals = [
-        f"Stack member {position}: {refusal}"
+        f"{_stack_member_label(position, serial)}: {refusal}"
         for member, position, serial in others
         if not serial_refusals and id(member) in created and (refusal := stored_form_refusal(serial, Device))
     ]
