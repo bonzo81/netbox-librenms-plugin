@@ -20,6 +20,7 @@ from ..serial_identity import (
     assignment_lock,
     display,
     fingerprint,
+    is_serial_value,
     resolve_devices,
 )
 from ..transactions import atomic_with_events
@@ -726,7 +727,10 @@ def search_serial_discoveries(devices, serial_rules):
 
     @functools.cache
     def discover():
-        return resolve_devices((display(row.get("serial")) for row in devices), rules=serial_rules)
+        # A value that is not text or a number gets the single lookup, which finds no holder.
+        return resolve_devices(
+            (display(row.get("serial")) for row in devices if is_serial_value(row.get("serial"))), rules=serial_rules
+        )
 
     return discover
 
