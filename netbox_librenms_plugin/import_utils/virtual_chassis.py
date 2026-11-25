@@ -28,13 +28,12 @@ from ..serial_identity import (
     MemberSerials,
     ResolutionKind,
     SerialGroups,
-    MALFORMED_SERIAL,
     SerialRules,
     assignment_lock,
     compare,
     display,
     group,
-    is_serial_value,
+    lookup_refusal,
     message_text,
     naming_token,
     plain_context,
@@ -1456,11 +1455,13 @@ def unreadable_member_serials(members) -> list:
     Return ``(member, position, refusal)`` for each :func:`stack_members` triple whose LibreNMS serial no lookup reads.
 
     One such serial refuses the whole stack before its lookup, also for a member that an existing Device holds.
+    A serial that is only too long refuses only a member that ``members_to_create`` yields. The chassis create
+    and import validation both apply this rule through :func:`stack_refusal`.
     """
     return [
-        (member, position, MALFORMED_SERIAL)
+        (member, position, refusal)
         for member, position, _serial in members
-        if not is_serial_value(member.get("serial"))
+        if (refusal := lookup_refusal(member.get("serial")))
     ]
 
 

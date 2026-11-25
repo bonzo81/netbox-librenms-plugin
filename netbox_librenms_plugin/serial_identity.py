@@ -373,13 +373,20 @@ def direct_serial_sync_refusal(device) -> str:
 SERIAL_UNSTORABLE_REFUSAL = "The LibreNMS serial holds a NUL byte or a lone surrogate, which NetBox cannot store."
 
 
-def stored_form_refusal(value, model) -> str:
-    """Return why a serial writer refuses to store the LibreNMS *value* in ``model.serial``, or "" when it can."""
+def lookup_refusal(value) -> str:
+    """Return why no serial lookup can read the LibreNMS *value*, or "": it is not text or a number, or not storable."""
     if not is_serial_value(value):
         return MALFORMED_SERIAL
-    text = display(value)
-    if _UNSTORABLE.search(text):
+    if _UNSTORABLE.search(display(value)):
         return SERIAL_UNSTORABLE_REFUSAL
+    return ""
+
+
+def stored_form_refusal(value, model) -> str:
+    """Return why a serial writer refuses to store the LibreNMS *value* in ``model.serial``, or "" when it can."""
+    if refusal := lookup_refusal(value):
+        return refusal
+    text = display(value)
     max_length = model._meta.get_field("serial").max_length
     if max_length is not None and len(text) > max_length:
         return f"The LibreNMS serial has {len(text)} characters; the field holds at most {max_length}."
