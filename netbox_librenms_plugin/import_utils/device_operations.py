@@ -2404,7 +2404,8 @@ def import_single_device(  # noqa: C901
         # Create device in NetBox
         with atomic_with_events():
             # The serial identity locks come first; then the lookup sees a concurrent import's committed device.
-            incoming_serial = display(libre_device.get("serial"))
+            # The LibreNMS value, not its text: the text of a boolean or a list is no serial.
+            incoming_serial = stored_form(libre_device.get("serial"), Device)
             assignment_lock([incoming_serial], model=Device, rules=serial_rules)
             # The insert writes the type row's device count anyway; lock it now, so the context is its manufacturer.
             device_type = DeviceType.objects.select_for_update(no_key=True).get(pk=device_type.pk)
@@ -2469,9 +2470,8 @@ def import_single_device(  # noqa: C901
                 device_data["platform"] = platform_plan.platform
 
             # Persist the trimmed LibreNMS text; serial_identity keys it when it compares.
-            serial = stored_form(incoming_serial, Device)
-            if serial:
-                device_data["serial"] = serial
+            if incoming_serial:
+                device_data["serial"] = incoming_serial
 
             location_name = libre_device.get("location", "")
             parsed_location = parse_location_for_import(location_name)
