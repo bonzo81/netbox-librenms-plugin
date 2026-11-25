@@ -1424,7 +1424,8 @@ def _taken_names(planned, exclude_pks) -> list:
     return [
         member_name_taken_refusal(position)
         for _member, position, _serial, name in planned
-        if others.filter(name__iexact=name).exists()
+        # A member without a name collides with no Device, also not with an unnamed one.
+        if name and others.filter(name__iexact=name).exists()
     ]
 
 
