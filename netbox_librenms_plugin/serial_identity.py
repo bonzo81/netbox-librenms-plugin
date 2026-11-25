@@ -50,6 +50,7 @@ _TRIM_LITERAL = "'" + TRIM_CHARACTERS.replace("'", "''") + "'"
 _IDENTITY_RUN = re.compile(r"[A-Za-z0-9]{3}")
 # PostgreSQL text holds neither a NUL byte nor a lone surrogate, in a column or in a query parameter.
 _UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+_SURROGATE = re.compile("[\ud800-\udfff]")
 _LOCK_PREFIX = "netbox-librenms-plugin:serial-identity"
 # Stop reading candidate rows when every incoming value has this many confirmed matches.
 _AMBIGUOUS_AT = 2
@@ -414,6 +415,11 @@ def _has_identity_run(value) -> bool:
 def message_text(value) -> str:
     r"""Return the source text of a serial for a message; a NUL byte and a lone surrogate show as escapes, which JSON data can hold."""
     return display(value).replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def page_text(value):
+    """Return *value* with each unpaired surrogate in its text replaced by U+FFFD: a UTF-8 page cannot encode one."""
+    return _SURROGATE.sub("\ufffd", value) if isinstance(value, str) else value
 
 
 def stored_form(value, model) -> str:

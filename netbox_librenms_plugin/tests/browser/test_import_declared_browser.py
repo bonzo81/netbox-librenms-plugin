@@ -42,8 +42,12 @@ def _confirmation(declared, device_ids=(7,), refused=(), withheld=()):
         settings.configure(USE_I18N=False, USE_TZ=True)
     urls = Library()
     urls.simple_tag(lambda name, **kwargs: UPDATE_URL, name="url")
+    # The plugin package needs NetBox, so the serial and name text filters are stubs.
+    for name in ("page_text", "name_text"):
+        urls.filter(name, lambda value: "" if value is None else str(value))
     engine = Engine(dirs=[PLUGIN_ROOT / "templates"])
     engine.template_builtins.append(urls)
+    engine.template_libraries["librenms_serial"] = Library()
     entries = [
         {
             "device_id": device_id,
