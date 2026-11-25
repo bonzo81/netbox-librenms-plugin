@@ -212,4 +212,4 @@ def _conflict_text(conflict, incoming, user) -> str:
     unavailable = conflict.kind is ResolutionKind.UNAVAILABLE
     reason = "cannot be matched" if unavailable else "is already assigned to another device"
     logger.warning("Serial assignment blocked: '%s' %s", message_text(incoming), reason)
-    return serial_conflict_text(conflict, message_text(incoming), user)
+    return serial_conflict_text(conflict, display(incoming), user)
