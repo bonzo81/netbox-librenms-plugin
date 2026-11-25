@@ -24,8 +24,12 @@ def _render(template, **context):
         settings.configure(USE_I18N=False, USE_TZ=True)
     urls = Library()
     urls.simple_tag(lambda name, **kwargs: f"{ORIGIN}/{name.rpartition(':')[2]}", name="url")
+    # The plugin package needs NetBox, so the serial and name text filters are stubs.
+    for name in ("page_text", "name_text"):
+        urls.filter(name, lambda value: "" if value is None else str(value))
     engine = Engine(dirs=[PLUGIN_ROOT / "templates"])
     engine.template_builtins.append(urls)
+    engine.template_libraries["librenms_serial"] = Library()
     return engine.get_template(f"netbox_librenms_plugin/{template}").render(Context(context))
 
 
