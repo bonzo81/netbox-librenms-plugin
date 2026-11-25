@@ -417,9 +417,9 @@ def message_text(value) -> str:
     return display(value).replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def page_text(value):
-    """Return *value* with each unpaired surrogate in its text replaced by U+FFFD: a UTF-8 page cannot encode one."""
-    return _SURROGATE.sub("\ufffd", value) if isinstance(value, str) else value
+def page_text(value) -> str:
+    """Return ``display(value)`` with each unpaired surrogate replaced by U+FFFD: a UTF-8 page cannot encode one."""
+    return _SURROGATE.sub("\ufffd", display(value))
 
 
 def stored_form(value, model) -> str:
