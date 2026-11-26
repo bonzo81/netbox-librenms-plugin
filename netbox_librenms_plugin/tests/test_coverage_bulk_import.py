@@ -977,14 +977,25 @@ def test_the_bulk_confirmation_blocks_a_stack_whose_member_serial_does_not_fit(c
     assert f"Device ID 294 cannot be imported: {reason}" in content
 
 
+def _validation_details(client, device_id):
+    """Return the details dialog response of the row *device_id* and its validation."""
+    from django.urls import reverse
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": device_id}),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+    assert response.status_code == 200
+    return response, response.context["validation"]
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize(("unnamed_device", "held"), [(False, False), (True, False), (False, True)])
-def test_the_bulk_confirmation_names_a_member_of_a_stack_without_numbers_by_its_serial(
+def test_the_details_dialog_names_a_member_of_a_stack_without_numbers_by_its_serial(
     client, live_librenms, unnamed_device, held
 ):
     """No DeviceType matches, so the members have no position; the refusal names the member by its serial."""
-    from django.urls import reverse
-    from django.utils.html import escape
 
     from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
@@ -1015,28 +1026,20 @@ def test_the_bulk_confirmation_names_a_member_of_a_stack_without_numbers_by_its_
     cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
     client.force_login(make_superuser("confirm-stack-unnumbered-user"))
 
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
-        {"server_key": "default", "select": [str(device_id)]},
-        HTTP_HX_REQUEST="true",
-    )
+    response, validation = _validation_details(client, device_id)
 
-    assert response.status_code == 200
-    # The writer refuses the member serial, so the row leaves the form and the errors name the member by its serial.
-    content = response.content.decode()
-    assert escape(f"Device ID {device_id} cannot be imported: ") in content
-    assert escape(f"Stack member with serial '{member_serial}': {refusal}") in content
-    assert "Stack member None" not in content
+    # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
+    assert f"Stack member with serial '{member_serial}': {refusal}" in validation["issues"]
+    assert not any(issue.startswith("Stack member None") for issue in validation["issues"])
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(("member_serial", "refused"), [("12", True), ("SN-UNNUMBERED-B", False)])
-def test_the_bulk_confirmation_names_an_unnamed_member_of_a_stack_without_numbers_by_its_serial(
+def test_the_details_dialog_names_an_unnamed_member_of_a_stack_without_numbers_by_its_serial(
     client, live_librenms, member_serial, refused
 ):
     """A ``-{serial}`` pattern gives serial 12 no name; the issue names the member by its serial, not its position."""
     from django.urls import reverse
-    from django.utils.html import escape
 
     from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
     from netbox_librenms_plugin.models import LibreNMSSettings
@@ -1058,30 +1061,26 @@ def test_the_bulk_confirmation_names_an_unnamed_member_of_a_stack_without_number
     cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
     client.force_login(make_superuser(f"confirm-stack-unnumbered-unnamed-user-{refused}"))
 
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
-        {"server_key": "default", "select": [str(device_id)]},
-        HTTP_HX_REQUEST="true",
-    )
+    response, validation = _validation_details(client, device_id)
 
-    assert response.status_code == 200
     issue = (
         f"Stack member with serial '{member_serial}': its serial '{member_serial}' has no identity, "
         "so the member name pattern '-{serial}' gives it no name."
     )
+    assert validation["virtual_chassis"]["numbering_available"] is False
+    assert not any(issue.startswith("Stack member None") for issue in validation["issues"])
     if refused:
-        # The writer refuses the unnamed member, so the row leaves the form and the errors name it by its serial.
-        content = response.content.decode()
-        assert escape(f"Device ID {device_id} cannot be imported: ") in content
-        assert escape(issue) in content
-        assert "Stack member None" not in content
+        # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
+        assert issue in validation["issues"]
         return
-    (entry,) = response.context["devices"]
-    assert entry["validation"]["virtual_chassis"]["numbering_available"] is False
-    assert issue not in entry["validation"]["issues"]
-    assert not any(issue.startswith("Stack member None") for issue in entry["validation"]["issues"])
-    # The member list shows the serial that identifies the member without a number.
-    assert f"SN {member_serial}" in response.content.decode()
+    assert issue not in validation["issues"]
+    # The member list of the stack dialog shows the serial that identifies the member without a number.
+    stack = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_vc_details", kwargs={"device_id": device_id}),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+    assert f"<code>{member_serial}</code>" in stack.content.decode()
 
 
 @pytest.mark.django_db
