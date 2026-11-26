@@ -1330,12 +1330,11 @@ def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogat
     )
 
     assert response.status_code == 200
-    (entry,) = response.context["devices"]
+    # The writer refuses the member serial, so the row leaves the form and the errors quote the refusal.
     label = "Stack member 2" if numbered else "Stack member with serial 'ABC\ufffdDEF'"
-    assert f"{label}: {stored_form_refusal(member_serial, Device)}" in entry["validation"]["issues"]
     content = response.content.decode()
-    assert "SN ABC\ufffdDEF" in content
-    assert escape(label) in content
+    assert escape(f"Device ID {device_id} cannot be imported: ") in content
+    assert escape(f"{label}: {stored_form_refusal(member_serial, Device)}") in content
 
 
 @pytest.mark.django_db
@@ -1619,9 +1618,9 @@ def test_the_bulk_confirmation_quotes_an_unnamed_member_serial_with_an_unpaired_
     )
 
     assert response.status_code == 200
-    (entry,) = response.context["devices"]
     # No lookup reads a serial that the database cannot hold, so the stack refusal names that reason.
     reason = lookup_refusal("A\ud800")
     label = "Stack member 2" if numbered else "Stack member with serial 'A�'"
-    assert f"{label}: {reason}" in entry["validation"]["issues"]
-    assert escape(f"{label}: {reason}") in response.content.decode()
+    content = response.content.decode()
+    assert escape(f"Device ID {device_id} cannot be imported: ") in content
+    assert escape(f"{label}: {reason}") in content
