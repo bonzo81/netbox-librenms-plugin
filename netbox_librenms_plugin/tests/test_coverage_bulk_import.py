@@ -1327,7 +1327,11 @@ def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogat
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
-        {"server_key": "default", "select": [str(device_id)]},
+        {
+            "server_key": "default",
+            "select": [str(device_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+        },
         HTTP_HX_REQUEST="true",
     )
 
@@ -1339,10 +1343,16 @@ def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogat
         assert entry["validation"]["virtual_chassis"]["is_stack"] is True
         assert "SN ABC\ufffdDEF" in content
         return
-    # The writer refuses the member serial, so the row leaves the form and the errors quote the refusal.
     label = "Stack member 2" if case == "numbered" else "Stack member with serial 'ABC\ufffdDEF'"
+    issue = f"{label}: {stored_form_refusal(member_serial, Device)}"
     assert escape(f"Device ID {device_id} cannot be imported: ") in content
-    assert escape(f"{label}: {stored_form_refusal(member_serial, Device)}") in content
+    if case == "numbered":
+        # The writer refuses the member serial, so the row leaves the form and the errors quote the refusal.
+        assert escape(issue) in content
+        return
+    # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
+    _response, validation = _validation_details(client, device_id)
+    assert issue in validation["issues"]
 
 
 @pytest.mark.django_db
@@ -1368,7 +1378,11 @@ def test_the_bulk_confirmation_shows_a_numeric_zero_member_serial(client, live_l
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
-        {"server_key": "default", "select": [str(device_id)]},
+        {
+            "server_key": "default",
+            "select": [str(device_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+        },
         HTTP_HX_REQUEST="true",
     )
 
@@ -1621,7 +1635,11 @@ def test_the_bulk_confirmation_quotes_an_unnamed_member_serial_with_an_unpaired_
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
-        {"server_key": "default", "select": [str(device_id)]},
+        {
+            "server_key": "default",
+            "select": [str(device_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+        },
         HTTP_HX_REQUEST="true",
     )
 
@@ -1631,4 +1649,11 @@ def test_the_bulk_confirmation_quotes_an_unnamed_member_serial_with_an_unpaired_
     label = "Stack member 2" if numbered else "Stack member with serial 'A�'"
     content = response.content.decode()
     assert escape(f"Device ID {device_id} cannot be imported: ") in content
-    assert escape(f"{label}: {reason}") in content
+    if numbered:
+        # The writer refuses the unnamed member, so the row leaves the form and the errors quote the refusal.
+        assert escape(f"{label}: {reason}") in content
+        return
+    # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
+    _response, validation = _validation_details(client, device_id)
+    # The stack refusal is one issue that holds the text of each refused member.
+    assert any(f"{label}: {reason}" in issue for issue in validation["issues"])
