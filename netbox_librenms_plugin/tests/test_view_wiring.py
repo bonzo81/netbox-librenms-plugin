@@ -3389,6 +3389,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
                 "target_bay_id": str(target_bay.pk),
                 "selected_device_id": str(target_device.pk),
                 "server_key": server_key,
+                **move_offer_fields(None, moving, target_bay.pk),
             },
         )
 
