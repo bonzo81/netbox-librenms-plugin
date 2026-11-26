@@ -353,15 +353,23 @@ class TestEmptyPolicy:
 
     def test_a_vc_shows_no_alert_when_no_row_uses_the_refusing_policy(self, client, settings):
         """The member policy alone must not raise the alert when no row belongs to that member."""
-        from types import SimpleNamespace
+        from dcim.models import Device
 
         from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
 
         page_row = _entity(163, "module", "Page card", "Page card", contained_in=0)
 
         def stack_of(page, _member):
-            # The stack names the page and a member that NetBox does not hold, so no row belongs to the member.
-            return stack_inventory([page_row], [page, SimpleNamespace(serial="", vc_position=3)])
+            # A third member of the page vendor; the stack names it and the page, so no row belongs to the member.
+            third = Device.objects.create(
+                name="vc-alert-page-only-third",
+                device_type=page.device_type,
+                role=page.role,
+                site=page.site,
+                virtual_chassis=page.virtual_chassis,
+                vc_position=3,
+            )
+            return stack_inventory([page_row], [page, third])
 
         page, _member, rows, alert = self._render_vc_modules_tab(
             client, settings, "vc-alert-page-only", stack_of, "page"
