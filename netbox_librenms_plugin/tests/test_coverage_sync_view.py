@@ -1840,7 +1840,9 @@ class TestVirtualChassisInventory:
         )
         _register_device(librenms_server, 6653, page.name, inventory=inventory)
         user = make_user_with_perms("inventory-scope-viewer", [])
-        client.force_login(grant(user, "view", Device, constraints={"pk__in": [page.pk, visible.pk]}))
+        user = grant(user, "view", Device, constraints={"pk__in": [page.pk, visible.pk]})
+        # The dialog offers a member only to a user who may change the page device.
+        client.force_login(grant(user, "change", Device))
 
         response = client.get(_sync_url(page))
 
