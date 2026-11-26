@@ -1080,6 +1080,8 @@ def test_the_bulk_confirmation_names_an_unnamed_member_of_a_stack_without_number
     assert entry["validation"]["virtual_chassis"]["numbering_available"] is False
     assert issue not in entry["validation"]["issues"]
     assert not any(issue.startswith("Stack member None") for issue in entry["validation"]["issues"])
+    # The member list shows the serial that identifies the member without a number.
+    assert f"SN {member_serial}" in response.content.decode()
 
 
 @pytest.mark.django_db
