@@ -230,6 +230,8 @@ class TestImport:
     def test_a_number_outside_the_vc_position_range_imports_nothing(self, live_librenms):
         from dcim.models import Device
 
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_INVALID
+
         cisco_type = _cisco_type()
         _rule(manufacturer=cisco_type.manufacturer)
         top = Device._meta.get_field("vc_position").validators[-1].limit_value
@@ -238,6 +240,8 @@ class TestImport:
         result = _bulk_import([row])
 
         assert [failure["device_id"] for failure in result["failed"]] == [row["device_id"]]
+        # The numbering refusal, not a generic detection failure.
+        assert VC_NUMBERING_INVALID in result["failed"][0]["error"]
         assert not Device.objects.filter(name__startswith="cisco-overflow").exists()
 
     def test_a_broken_stored_rule_imports_nothing_and_never_falls_back_to_a_broader_rule(self, live_librenms):
