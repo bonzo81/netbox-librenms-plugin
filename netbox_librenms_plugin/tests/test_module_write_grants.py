@@ -543,10 +543,18 @@ def test_the_table_and_the_dialog_offer_move_only_with_every_permission_of_its_w
     table = render(client, device)
     # The dialog of the occupied bay offers the Move of the holder too.
     install_module(device, _bay_name(entities, REAL_NIM), _nim(entities)[0], "OLD")
-    dialog = client.get(rendered_preview_url(render(client, device), REAL_NIM), HTTP_HX_REQUEST="true")
+    occupied = render(client, device)
 
+    assert bool(_move_forms(table)) is bay_view
+    if not bay_view:
+        # The dialog names the installed bay, so the table offers no dialog either.
+        assert not [
+            link for link in module_tab_forms(occupied).links if "module-mismatch-preview" in link.get("hx-get", "")
+        ]
+        return
+    dialog = client.get(rendered_preview_url(occupied, REAL_NIM), HTTP_HX_REQUEST="true")
     assert dialog.status_code == 200, dialog.content
-    assert (bool(_move_forms(table)), bool(_move_forms(dialog.content.decode()))) == (bay_view, bay_view)
+    assert _move_forms(dialog.content.decode())
 
 
 @pytest.mark.parametrize("owns_destination", [True, False], ids=["ancestor", "sibling"])
@@ -1929,15 +1937,15 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
 @pytest.mark.parametrize("module_view", [True, False], ids=["module-view", "no-module-view"])
 def test_the_table_offers_the_comparison_dialog_only_to_a_user_who_may_open_it(client, c8300, module_view):
     """Update Serial Only needs no Module view, but the dialog that offers it does."""
-    from dcim.models import Device, Module
+    from dcim.models import Device
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
-    from netbox_librenms_plugin.views.base.modules_view import module_serial_permissions
+    from netbox_librenms_plugin.views.base.modules_view import mismatch_preview_permissions, module_serial_permissions
 
     device, entities = c8300
     install_module(device, _bay_name(entities, REAL_NIM), entities[REAL_NIM]["entPhysicalModelName"], "OLD12345")
     user = make_user_with_perms(f"comparison-view-{module_view}", [("view", Device)])
-    for action, model in {*module_serial_permissions(), *([("view", Module)] if module_view else [])}:
+    for action, model in {*module_serial_permissions(), *(mismatch_preview_permissions() if module_view else [])}:
         user = grant(user, action, model)
     client.force_login(user)
 

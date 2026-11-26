@@ -696,9 +696,10 @@ MODULE_SERIAL_HELD = "Serial '{serial}' is already installed on this device."
 
 def mismatch_preview_permissions():
     """Return the object permissions of the comparison dialog; the table offers the dialog only with them."""
-    from dcim.models import Device, Module
+    from dcim.models import Device, Module, ModuleBay
 
-    return [("view", Device), ("view", Module)]
+    # The dialog names the bay of the installed module.
+    return [("view", Device), ("view", Module), ("view", ModuleBay)]
 
 
 def module_serial_permissions():
