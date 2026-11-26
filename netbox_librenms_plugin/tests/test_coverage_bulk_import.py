@@ -978,9 +978,9 @@ def test_the_bulk_confirmation_blocks_a_stack_whose_member_serial_does_not_fit(c
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("unnamed_device", [False, True])
+@pytest.mark.parametrize(("unnamed_device", "held"), [(False, False), (True, False), (False, True)])
 def test_the_bulk_confirmation_names_a_member_of_a_stack_without_numbers_by_its_serial(
-    client, live_librenms, unnamed_device
+    client, live_librenms, unnamed_device, held
 ):
     """No DeviceType matches, so the members have no position; the refusal names the member by its serial."""
     from django.urls import reverse
@@ -995,6 +995,15 @@ def test_the_bulk_confirmation_names_a_member_of_a_stack_without_numbers_by_its_
         make_device(None, serial="UNRELATED-UNNAMED")
     device_id = 391
     member_serial = "N" * 51
+    refusal = "The LibreNMS serial has 51 characters; the field holds at most 50."
+    if held:
+        # The member serial lookup refuses the stack before the serial length check.
+        member_serial = "SN-UNNUMBERED-HELD"
+        for index in range(2):
+            make_device(f"confirm-stack-unnumbered-holder-{index}", serial=member_serial)
+        refusal = (
+            f"Cannot create VC member with serial '{member_serial}': several NetBox devices already hold this serial."
+        )
     row = _libre_device(
         device_id,
         "confirm-stack-unnumbered",
@@ -1015,7 +1024,6 @@ def test_the_bulk_confirmation_names_a_member_of_a_stack_without_numbers_by_its_
     assert response.status_code == 200
     # The writer refuses the member serial, so the row leaves the form and the errors name the member by its serial.
     content = response.content.decode()
-    refusal = "The LibreNMS serial has 51 characters; the field holds at most 50."
     assert escape(f"Device ID {device_id} cannot be imported: ") in content
     assert escape(f"Stack member with serial '{member_serial}': {refusal}") in content
     assert "Stack member None" not in content
