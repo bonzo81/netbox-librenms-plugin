@@ -1680,7 +1680,8 @@ def test_the_stack_writer_refuses_two_planned_members_with_one_name_under_its_lo
     """The writer decides again with the names it plans; two members with one name refuse the chassis."""
     from dcim.models import Device, VirtualChassis
 
-    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, create_virtual_chassis_with_members
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused
+    from netbox_librenms_plugin.tests.conftest import create_prepared_stack
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
 
     _name_pattern("-{position}{serial}")
@@ -1691,7 +1692,7 @@ def test_the_stack_writer_refuses_two_planned_members_with_one_name_under_its_lo
     ]
 
     with pytest.raises(StackRefused) as refused:
-        create_virtual_chassis_with_members(master, members, {"device_id": 96422}, "default", master_member=members[0])
+        create_prepared_stack(master, members, {"device_id": 96422}, "default")
 
     assert str(refused.value) == (
         "Stack member 22: the member name pattern '-{position}{serial}' gives it the name of stack member 2."
