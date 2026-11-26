@@ -1298,8 +1298,8 @@ def test_the_details_dialog_names_an_unnamed_member_of_a_stack_without_numbers_b
     assert f"<code>{member_serial}</code>" in stack.content.decode()
 
 
-@pytest.mark.parametrize("numbered", [True, False], ids=["numbered", "unnumbered"])
-def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogate(client, live_librenms, numbered):
+@pytest.mark.parametrize("case", ["numbered", "unnumbered", "masterless"])
+def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogate(client, live_librenms, case):
     """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the dialog shows a replacement character."""
     from dcim.models import Device
     from django.urls import reverse
@@ -1310,18 +1310,20 @@ def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogat
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
 
     prerequisites = TestBulkImportIntegration()._prerequisites()
-    device_id = 396 if numbered else 397
+    device_id = 396 + ["numbered", "unnumbered", "masterless"].index(case) * 2
     member_serial = "ABC\ud800DEF"
     row = _libre_device(
         device_id,
-        f"confirm-stack-surrogate-{numbered}",
+        f"confirm-stack-surrogate-{case}",
         serial=f"STACK-MASTER-{device_id}",
-        hardware=prerequisites["hardware"] if numbered else "Unmatched stack hardware",
+        hardware="Unmatched stack hardware" if case == "unnumbered" else prerequisites["hardware"],
         location=prerequisites["location"],
     )
-    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], member_serial))
+    # No member has the device serial, so the import identifies no master and creates no member.
+    first_serial = f"STACK-OTHER-{device_id}" if case == "masterless" else row["serial"]
+    _seed_stack(live_librenms.server, device_id, serials=(first_serial, member_serial))
     cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
-    client.force_login(make_superuser(f"confirm-stack-surrogate-user-{numbered}"))
+    client.force_login(make_superuser(f"confirm-stack-surrogate-user-{case}"))
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
@@ -1330,9 +1332,15 @@ def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogat
     )
 
     assert response.status_code == 200
-    # The writer refuses the member serial, so the row leaves the form and the errors quote the refusal.
-    label = "Stack member 2" if numbered else "Stack member with serial 'ABC\ufffdDEF'"
     content = response.content.decode()
+    if case == "masterless":
+        # The row stays in the form, and its member list shows the member serial.
+        (entry,) = response.context["devices"]
+        assert entry["validation"]["virtual_chassis"]["is_stack"] is True
+        assert "SN ABC\ufffdDEF" in content
+        return
+    # The writer refuses the member serial, so the row leaves the form and the errors quote the refusal.
+    label = "Stack member 2" if case == "numbered" else "Stack member with serial 'ABC\ufffdDEF'"
     assert escape(f"Device ID {device_id} cannot be imported: ") in content
     assert escape(f"{label}: {stored_form_refusal(member_serial, Device)}") in content
 
