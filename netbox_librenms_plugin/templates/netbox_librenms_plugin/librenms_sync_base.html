@@ -1248,7 +1248,7 @@ that may well be correct.
                         <tbody>
                             {% for item in vc_inventory_serials %}
                             <tr>
-                                <td class="text-break">{{ item.model }}</td>
+                                <td class="text-break">{{ item.model|page_text|default:"-" }}</td>
                                 <td class="text-break"><code>{{ item.serial|page_text }}</code></td>
                                 <td class="text-break">
                                     {% if item.assigned_member and item.holder_visible %}

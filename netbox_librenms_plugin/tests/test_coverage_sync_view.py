@@ -1650,6 +1650,25 @@ class TestVirtualChassisInventory:
         other.refresh_from_db()
         assert other.serial != "WRITE-B"
 
+    def test_an_unpaired_surrogate_in_a_chassis_model_renders(self, logged_in_client, librenms_server):
+        """UTF-8 cannot encode an unpaired surrogate, so the dialog shows a replacement character in the model."""
+        _vc, (page, _other) = make_virtual_chassis_members("inventory-surrogate-model", count=2)
+        seed_mapping(page, SERVER_KEY, own=6690)
+        inventory = _stack_inventory(
+            {"entPhysicalModelName": "C9300\ud800-48P", "entPhysicalSerialNum": "SURROGATE-A"},
+            {"entPhysicalModelName": "C9300-48P", "entPhysicalSerialNum": "SURROGATE-B"},
+        )
+        _register_device(librenms_server, 6690, page.name, inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(page))
+
+        assert response.status_code == 200
+        html = response.content.decode()
+        start = html.index('id="vc-serials-form"')
+        form = html[start : html.index("</form>", start)]
+        assert "C9300\ufffd-48P" in form
+        assert "SURROGATE-A" in form
+
     def test_two_rows_that_match_one_holder_select_no_member(self, logged_in_client, librenms_server):
         """Two rows report the serial of A, so neither row selects A and the post of a third row succeeds."""
         _vc, (holder, other) = make_virtual_chassis_members("inventory-shared-holder", count=2)
