@@ -145,11 +145,24 @@ class TestNumberingRefusals:
         "inventory",
         [
             [_row(3, "module", 0, entPhysicalName="2/1/1")],
+            [_row(3, "module", 0, entPhysicalName=2), _row(4, "module", 0, entPhysicalDescr=2)],
+            [_row(5, "module", 0, entPhysicalName="0/0")],
+            [_row(120, "module", 0, entPhysicalName="1/FPC0"), _row(121, "fan", 120, position=2)],
             [_row(130, "stack", 0), _row(131, "chassis", 130, position=2), _row(132, "module", 131)],
+            [_row(140, "chassis", 0, position=0), _row(141, "chassis", 140, position=1), _row(142, "powerSupply", 141)],
             [_row(170, "container", 0, position=0), _row(171, "chassis", 170, position=1), _row(172, "fan", 171)],
             [_row(190, "chassis", 0, position=1), _row(191, "powerSupply", 190)],
         ],
-        ids=["lone-row", "one-chassis-under-a-stack", "one-chassis-under-a-container", "lone-chassis"],
+        ids=[
+            "lone-row",
+            "numeric-name-hints",
+            "zero-name-hint",
+            "descendant-position",
+            "one-chassis-under-a-stack",
+            "one-chassis-under-a-chassis",
+            "one-chassis-under-a-container",
+            "lone-chassis",
+        ],
     )
     def test_an_inventory_without_a_recognized_stack_is_refused(self, inventory):
         from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError
@@ -159,6 +172,28 @@ class TestNumberingRefusals:
 
         with pytest.raises(VCNumberingError):
             attribute_inventory(inventory, [page, member], SerialRules.load().for_device(page), "reported")
+
+    def test_a_row_that_names_a_member_by_serial_is_refused_too(self):
+        """A serial alone names no stack, so even a row that carries a member's serial gets no member."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        page, member = _vc_members(["100020", "100021"])
+
+        with pytest.raises(VCNumberingError):
+            attribute_inventory(
+                [_row(3, "module", 0, entPhysicalSerialNum="100021")],
+                [page, member],
+                SerialRules.load().for_device(page),
+                "reported",
+            )
+
+    def test_members_without_rows_are_not_refused(self):
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        page, member = _vc_members(["100022", "100023"])
+
+        assert attribute_inventory([], [page, member], SerialRules.load().for_device(page), "reported") == []
 
     def test_a_member_row_position_that_no_member_holds_is_refused(self):
         from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError
