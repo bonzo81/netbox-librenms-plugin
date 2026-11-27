@@ -649,6 +649,18 @@ class TestCachedValidations:
 
         assert _positions(_search(caching_librenms, row)) == [0, 1, 2]
 
+    def test_a_cached_search_shows_a_rule_edit_that_sends_no_save_signal(self, caching_librenms):
+        """A queryset update sends no signal; the search validates every row again, so it shows the new numbers."""
+        from netbox_librenms_plugin.models import VCMemberNumberingRule
+
+        rule = _rule(manufacturer=_cisco_type().manufacturer)
+        row = _serve(caching_librenms.server, _cisco_recording(), "cached-bulk-rule-edit", CISCO_MODEL)
+        assert _positions(_search(caching_librenms, row)) == [1, 2, 3]
+
+        VCMemberNumberingRule.objects.filter(pk=rule.pk).update(numbering_mode="reported")
+
+        assert _positions(_search(caching_librenms, row)) == [0, 1, 2]
+
     @pytest.mark.parametrize("change", ["rule-deleted", "mapping-remapped", "device-type-renamed"])
     def test_a_completed_job_shows_the_numbers_of_the_current_configuration(
         self, caching_librenms, django_capture_on_commit_callbacks, change
