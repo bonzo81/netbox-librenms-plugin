@@ -1,7 +1,10 @@
 """Bulk-import behavior tests against real HTTP, cache, and NetBox rows."""
 
+import re
+
 import pytest
 from django.core.cache import cache
+from django.utils.html import escape
 
 from netbox_librenms_plugin.tests.conftest import (
     delete_keeping_pk,
@@ -1031,6 +1034,10 @@ def test_the_details_dialog_names_a_member_of_a_stack_without_numbers_by_its_ser
     # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
     assert f"Stack member with serial '{member_serial}': {refusal}" in validation["issues"]
     assert not any(issue.startswith("Stack member None") for issue in validation["issues"])
+    # The dialog shows the refusal, not only the generic "Cannot Import" state.
+    shown = re.search(r"<ul[^>]*data-import-refusals>(.*?)</ul>", response.content.decode(), flags=re.S)
+    assert shown is not None
+    assert escape(f"Stack member with serial '{member_serial}': {refusal}") in shown.group(1)
 
 
 @pytest.mark.django_db
