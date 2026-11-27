@@ -5,6 +5,8 @@ Plain ENTITY-MIB rows and real NetBox member Devices; the modules-tab tests in
 ``test_modules_view.py`` cover the same rules end to end.
 """
 
+import re
+
 import pytest
 
 from netbox_librenms_plugin.import_utils.virtual_chassis import attribute_inventory
@@ -207,6 +209,47 @@ class TestNumberingRefusals:
         ]
 
         with pytest.raises(VCNumberingError):
+            attribute_inventory(inventory, [page, member], SerialRules.load().for_device(page), "reported")
+
+    @pytest.mark.parametrize(
+        ("reported", "members", "refused"),
+        [((1, 2), 3, True), ((1, 2, 3), 3, False), ((1, 2), 2, False)],
+        ids=["two-of-three-without-member-0", "a-complete-one-based-stack", "no-third-member-to-shift-to"],
+    )
+    def test_a_stack_without_member_0_refuses_when_both_numberings_name_stored_members(
+        self, reported, members, refused
+    ):
+        """Under "Number from 1", reported 1 and 2 can be the members at 1 and 2, or at 2 and 3 without member 0."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_AMBIGUOUS, VCNumberingError
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        stored = _vc_members([f"10004{number}" for number in range(members)])
+        inventory = [_row(160, "stack", 0)]
+        for offset, position in enumerate(reported, start=1):
+            inventory += [_row(160 + 2 * offset - 1, "chassis", 160, position=position)]
+            inventory += [_row(160 + 2 * offset, "module", 160 + 2 * offset - 1)]
+        rules = SerialRules.load().for_device(stored[0])
+
+        if refused:
+            with pytest.raises(VCNumberingError, match=re.escape(VC_NUMBERING_AMBIGUOUS)):
+                attribute_inventory(inventory, stored, rules, "one_based")
+        else:
+            owners = attribute_inventory(inventory, stored, rules, "one_based")
+            assert [owner.vc_position for owner, _source in owners[1::2]] == list(reported)
+
+    def test_a_member_row_without_an_index_refuses_the_inventory(self):
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, VCNumberingError
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        page, member = _vc_members(["100050", "100051"])
+        inventory = [
+            _row(170, "stack", 0),
+            _row(None, "chassis", 170, position=1),
+            _row(172, "chassis", 170, position=2),
+            _row(173, "module", 172),
+        ]
+
+        with pytest.raises(VCNumberingError, match=re.escape(VC_NUMBERING_UNRECOGNIZED)):
             attribute_inventory(inventory, [page, member], SerialRules.load().for_device(page), "reported")
 
     def test_the_numbering_mode_projects_the_member_rows(self):
