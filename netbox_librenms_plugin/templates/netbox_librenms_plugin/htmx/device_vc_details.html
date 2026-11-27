@@ -100,7 +100,7 @@
                 </div>
                 <div class="text-muted mt-2 d-flex flex-wrap gap-3">
                   {% if member.model %}
-                    <span><strong>Model:</strong> {{ member.model }}</span>
+                    <span><strong>Model:</strong> {{ member.model|page_text }}</span>
                   {% endif %}
                   {% with member_serial=member.serial|page_text %}
                   {% if member_serial %}
