@@ -802,16 +802,21 @@ class TestLibreNMSChanges:
 
         assert (refusal in warm["issues"]) is (after == "S" * 51)
 
-    def test_a_stack_row_reads_the_member_serials_when_its_serial_starts_naming_the_master(self, librenms):
+    @pytest.mark.parametrize(
+        ("standalone", "master"), [("SN-WARM-ROOT", "SN-WARM-MASTER"), (True, "True")], ids=["serial", "boolean"]
+    )
+    def test_a_stack_row_reads_the_member_serials_when_its_serial_starts_naming_the_master(
+        self, librenms, standalone, master
+    ):
+        """JSON true is no serial, but the text "True" names the master, as a changed serial does."""
         from dcim.models import Device
 
         from netbox_librenms_plugin.import_utils.cache import get_import_search_cache_key
         from netbox_librenms_plugin.serial_identity import stored_form_refusal
         from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
 
-        master = "SN-WARM-MASTER"
         members = [_chassis(100, master, position=1), _chassis(200, "M" * 51, position=2)]
-        row = _row(5529, "warm-stack-serial", serial="SN-WARM-ROOT")
+        row = _row(5529, "warm-stack-serial", serial=standalone)
         _register_stack(librenms, 5529, row, members)
         librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
         refusal = stored_form_refusal("M" * 51, Device)
