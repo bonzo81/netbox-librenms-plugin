@@ -227,6 +227,34 @@ class TestImport:
         assert sorted(members) == stored
         assert {member.device_type_id for member in members.values()} == {override.pk}
 
+    def test_a_device_type_override_names_the_members_by_the_override_numbering(self, live_librenms):
+        """Reported numbers give two members one name; the override's numbering names them apart, so it imports."""
+        from netbox_librenms_plugin.models import LibreNMSSettings
+
+        plugin_settings = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
+        plugin_settings.vc_member_name_pattern = "-{position}{serial}"
+        plugin_settings.save()
+        matched = _cisco_type()
+        override = _cisco_type(model="C9300-48P")
+        _rule("reported", matched.manufacturer, pattern=CISCO_MODEL)
+        _rule("one_based", override.manufacturer, pattern="C9300-48P")
+        recording = _cisco_recording((0, 1, 12))
+        for value in recording["responses"].values():
+            rows = [
+                row for row in unwrap_response(value)[1].get("inventory", []) if row["entPhysicalClass"] == "chassis"
+            ]
+            # Members 1 and 12 get the suffixes "-123ABC" and "-123ABC" under the reported numbers.
+            for row, serial in zip(rows[1:], ("23ABC", "3ABC"), strict=True) if rows else ():
+                row["entPhysicalSerialNum"] = serial
+        row = _serve(live_librenms.server, recording, "override-names", CISCO_MODEL)
+
+        refused = _bulk_import([row])
+        imported = _bulk_import([row], {row["device_id"]: {"device_type_id": override.pk}})
+
+        assert [failure["device_id"] for failure in refused["failed"]] == [row["device_id"]]
+        assert imported["failed"] == []
+        assert sorted(_chassis(row)[1]) == [1, 2, 13]
+
     def test_a_number_outside_the_vc_position_range_imports_nothing(self, live_librenms):
         from dcim.models import Device
 
