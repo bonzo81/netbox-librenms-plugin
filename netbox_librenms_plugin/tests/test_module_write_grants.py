@@ -3353,6 +3353,71 @@ def test_a_stack_member_that_netbox_does_not_hold_takes_its_cards_off_every_memb
     _assert_numbering_refused(render(ui, page), VC_NUMBERING_MISMATCH)
 
 
+def _one_based_rule():
+    from netbox_librenms_plugin.models import VCMemberNumberingRule
+
+    return VCMemberNumberingRule.objects.create(device_type_pattern="", numbering_mode="one_based")
+
+
+@pytest.mark.parametrize(("serials", "refused"), [(("", ""), True), (("VCA-0001", ""), False)], ids=["blank", "serial"])
+def test_a_stack_without_member_0_needs_a_member_serial_under_number_from_1(ui, vc_grants, serials, refused):
+    """NetBox has no member 3, as when import skipped it, so only a serial rules out members 2 and 3 for 1 and 2."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_AMBIGUOUS
+
+    _one_based_rule()
+    page, member = vc_grants(rows=_stack_rows((1, 2), serials=serials))
+    content = render(ui, page)
+    if refused:
+        _assert_numbering_refused(content, VC_NUMBERING_AMBIGUOUS)
+        return
+
+    _action, fields = rendered_module_form(content, "install-module", CARD + 1)
+    assert fields["selected_device_id"] == str(member.pk)
+
+
+def test_a_numbering_rule_deletion_refuses_the_rows_rendered_under_the_rule(ui, vc_grants):
+    """The rule numbered members 0 and 1 as 1 and 2; the rendered form must not write under the numbers without it."""
+    from netbox_librenms_plugin.module_grants import GrantRefusal
+
+    rule = _one_based_rule()
+    page, member = vc_grants(rows=_stack_rows((0, 1), serials=("", "")))
+    action, fields = rendered_module_form(render(ui, page), "install-module", CARD + 1)
+    assert fields["selected_device_id"] == str(member.pk)
+    rule.delete()
+
+    response = post(ui, action, fields)
+
+    assert GrantRefusal.POLICY.message in messages_of(response)
+    assert (_installed(page), _installed(member)) == (set(), set())
+
+
+@pytest.mark.parametrize("zero", ["member-row", "module-row"])
+def test_a_row_at_entity_index_0_gives_no_member_to_a_root_level_row(ui, vc_grants, zero):
+    """A parent index of 0 means no parent, so a root-level card never follows a row at index 0."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    rows = _stack_rows((1, 2), serials=("", ""))
+    card = next(row for row in rows if row["entPhysicalIndex"] == CARD + 1)
+    loose = {**card, "entPhysicalIndex": CARD + 5, "entPhysicalContainedIn": 0, "entPhysicalSerialNum": ""}
+    if zero == "member-row":
+        # Switch 3 and its card move to index 0.
+        rows = [{**row, "entPhysicalIndex": 0} if row["entPhysicalIndex"] == 3 else row for row in rows]
+        rows = [{**row, "entPhysicalContainedIn": 0} if row["entPhysicalContainedIn"] == 3 else row for row in rows]
+    else:
+        rows.append({**card, "entPhysicalIndex": 0, "entPhysicalModelName": "GR-OTHER", "entPhysicalSerialNum": ""})
+    page, member = vc_grants(rows=[*rows, loose])
+    content = render(ui, page)
+    if zero == "member-row":
+        _assert_numbering_refused(content, VC_NUMBERING_UNRECOGNIZED)
+        return
+
+    installs = [
+        form for form in _row_forms(module_tab_forms(content), CARD + 5) if "/install-module/" in form["action"]
+    ]
+    assert installs
+    assert {form["fields"]["selected_device_id"] for form in installs} == {str(page.pk)}
+
+
 def test_a_broken_numbering_rule_keeps_the_rows_of_a_device_outside_a_virtual_chassis(ui, c8300):
     """Only a virtual chassis numbers members, so the rule cannot hide the table of a standalone device."""
     from netbox_librenms_plugin.models import VCMemberNumberingRule

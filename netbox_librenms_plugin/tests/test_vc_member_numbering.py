@@ -817,6 +817,28 @@ class TestModuleAttribution:
         assert module_sync["table"] is None
         assert module_sync["vc_numbering_error"]
 
+    def test_row_order_names_no_member_for_a_blank_row_after_a_member_that_the_inventory_leaves_out(
+        self, live_librenms
+    ):
+        """Without reported positions the rows count 1 and 2, but the blank second row can be member 3."""
+        recording, _rule_row, members = self._imported(live_librenms, "attr-row-order-gap")
+        rows = [
+            {
+                key: value
+                for key, value in row.items()
+                if row["entPhysicalClass"] != "chassis" or key != "entPhysicalParentRelPos"
+            }
+            for row in _inventory_rows(recording, drop_serial_of=300, extra=[_board(101, 100), _board(301, 300)])
+            if row["entPhysicalIndex"] != 200
+        ]
+        self._serve_inventory(live_librenms, recording, rows)
+
+        module_sync = _module_refresh(members[1])
+
+        rendered = {row["ent_physical_index"]: row for row in module_sync["table"].data}
+        assert (rendered[101]["selected_device_id"], rendered[101]["member_unattributed"]) == (members[1].pk, False)
+        assert rendered[301]["member_unattributed"] is True
+
     def test_a_partial_inventory_after_a_rule_deletion_refuses_the_module_table(self, live_librenms):
         """One serial-less member row is no stack; it must not land on a member by its raw number."""
         recording, rule, members = self._imported(live_librenms, "attr-partial")

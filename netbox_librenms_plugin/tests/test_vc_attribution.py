@@ -212,22 +212,25 @@ class TestNumberingRefusals:
             attribute_inventory(inventory, [page, member], SerialRules.load().for_device(page), "reported")
 
     @pytest.mark.parametrize(
-        ("reported", "members", "refused"),
-        [((1, 2), 3, True), ((1, 2, 3), 3, False), ((1, 2), 2, False)],
-        ids=["two-of-three-without-member-0", "a-complete-one-based-stack", "no-third-member-to-shift-to"],
+        ("reported", "members", "serial", "refused"),
+        [((1, 2), 3, "", True), ((1, 2, 3), 3, "", True), ((1, 2), 2, "", True), ((1, 2), 3, "10040", False)],
+        ids=["two-of-three", "a-complete-stack-numbered-from-1", "no-netbox-member-3", "a-member-serial-decides"],
     )
-    def test_a_stack_without_member_0_refuses_when_both_numberings_name_stored_members(
-        self, reported, members, refused
-    ):
-        """Under "Number from 1", reported 1 and 2 can be the members at 1 and 2, or at 2 and 3 without member 0."""
+    def test_a_stack_without_member_0_refuses_unless_a_member_serial_decides(self, reported, members, serial, refused):
+        """Under "Number from 1", reported 1 and 2 can be the members at 1 and 2, or at 2 and 3 without member 0.
+
+        NetBox can lack a member that import skipped, so a member that NetBox does not hold rules out no reading.
+        """
         from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_AMBIGUOUS, VCNumberingError
         from netbox_librenms_plugin.serial_identity import SerialRules
 
-        stored = _vc_members([f"10004{number}" for number in range(members)])
+        stored = _vc_members([f"1004{number}" for number in range(members)])
         inventory = [_row(160, "stack", 0)]
         for offset, position in enumerate(reported, start=1):
             inventory += [_row(160 + 2 * offset - 1, "chassis", 160, position=position)]
             inventory += [_row(160 + 2 * offset, "module", 160 + 2 * offset - 1)]
+        # The first member row reports the serial of the member at 1.
+        inventory[1]["entPhysicalSerialNum"] = serial
         rules = SerialRules.load().for_device(stored[0])
 
         if refused:
@@ -235,7 +238,7 @@ class TestNumberingRefusals:
                 attribute_inventory(inventory, stored, rules, "one_based")
         else:
             owners = attribute_inventory(inventory, stored, rules, "one_based")
-            assert [owner.vc_position for owner, _source in owners[1::2]] == list(reported)
+            assert [owner.vc_position for owner, _source in owners[2::2]] == list(reported)
 
     def test_a_member_row_without_an_index_refuses_the_inventory(self):
         from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, VCNumberingError
