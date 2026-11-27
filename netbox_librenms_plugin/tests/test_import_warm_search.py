@@ -1511,6 +1511,20 @@ class TestCachedLibreNMSInputs:
             "chassis",
         )
 
+    def test_a_device_without_inventory_rows_is_read_once(self, librenms):
+        """LibreNMS answers 404 for a device that holds no inventory rows; the warm search reads that from the cache."""
+        unmatched = _row(5532, "warm-empty-inventory", hardware="NO-SUCH-HARDWARE-EMPTY", ip="")
+        librenms.server.register("/api/v0/devices/5532", {"status": "ok", "devices": [unmatched]})
+        librenms.server.register("/api/v0/inventory/5532", {"status": "error", "message": "No inventory"}, status=404)
+        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [unmatched]})
+        cold = _search(librenms, clear_cache=True)
+        assert cold[5532]["device_type"]["device_type"] is None
+        librenms.server.requests.clear()
+
+        _search(librenms)
+
+        assert librenms.server.requests == []
+
     def test_clear_cache_reads_the_chassis_inventory_again(self, librenms):
         self._rows(librenms)
         _search(librenms, clear_cache=True)
