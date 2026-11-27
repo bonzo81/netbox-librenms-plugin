@@ -1299,6 +1299,42 @@ def test_the_details_dialog_names_an_unnamed_member_of_a_stack_without_numbers_b
 
 
 @pytest.mark.django_db
+def test_a_bulk_stack_import_takes_no_identity_lock_of_a_malformed_member_serial(live_librenms):
+    """A member that reports JSON `true` has no identity, so the import waits for no writer of the text "True"."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack, _text_lock_statements
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 4188
+    row = _libre_device(
+        device_id,
+        "bulk-stack-malformed-member",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware=prerequisites["hardware"],
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], True))
+    text_locks = _text_lock_statements("True")
+
+    with CaptureQueriesContext(connection) as captured:
+        result = bulk_import_devices(
+            [device_id],
+            server_key="default",
+            manual_mappings_per_device={
+                device_id: {"site_id": prerequisites["site_id"], "device_role_id": prerequisites["device_role_id"]}
+            },
+            libre_devices_cache={device_id: row},
+            user=make_superuser("bulk-stack-malformed-member-user"),
+        )
+
+    assert [failure["device_id"] for failure in result["failed"]] == [device_id]
+    assert text_locks.isdisjoint(query["sql"] for query in captured.captured_queries)
+
+
+@pytest.mark.django_db
 def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate(client, live_librenms):
     """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the dialog shows a replacement character."""
     from django.urls import reverse

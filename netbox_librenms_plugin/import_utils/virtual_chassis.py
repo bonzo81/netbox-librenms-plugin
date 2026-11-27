@@ -1309,7 +1309,8 @@ def create_virtual_chassis_with_members(
         with atomic_with_events():
             # The serial identity locks of every member come before any row lock.
             assignment_lock(
-                [display(member.get("serial")) for member in members_info if member is not master_member],
+                # The raw values: a JSON true has no identity, so it takes no lock of the text "True".
+                [member.get("serial") for member in members_info if member is not master_member],
                 model=Device,
                 rules=serial_rules,
             )

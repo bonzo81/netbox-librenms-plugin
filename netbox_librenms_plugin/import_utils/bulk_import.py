@@ -579,7 +579,8 @@ def bulk_import_devices_shared(  # noqa: C901
                     if builds_vc:
                         # The serial write set of the whole stack, locked before any row lock.
                         serials = [libre_device.get("serial"), *(member.get("serial") for member in vc_data["members"])]
-                        assignment_lock([display(serial) for serial in serials], model=Device, rules=serial_rules)
+                        # The raw values: a JSON true has no identity, so it takes no lock of the text "True".
+                        assignment_lock(serials, model=Device, rules=serial_rules)
                     result = import_single_device(
                         device_id,
                         server_key=api.server_key,  # use resolved key, not raw parameter (may be None)
