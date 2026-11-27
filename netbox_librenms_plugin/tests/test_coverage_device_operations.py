@@ -1798,7 +1798,7 @@ class TestValidationWithRealLibreNMS:
         }
 
         unreadable = unreadable_member_serials(stack_members(members, members[0]))
-        stack = _stack_import(result, "MEMBER-OK", SerialRules.load())
+        stack = _stack_import(result, "MEMBER-OK", SerialRules.load(), infrastructure.device_type)
 
         assert unreadable == [(members[1], 2, MALFORMED_SERIAL)]
         assert stack == (True, f"Stack member 2: {MALFORMED_SERIAL}")
