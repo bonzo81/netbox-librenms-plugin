@@ -1041,6 +1041,36 @@ def test_the_details_dialog_names_a_member_of_a_stack_without_numbers_by_its_ser
 
 
 @pytest.mark.django_db
+def test_the_details_dialog_lists_the_numbering_refusal_of_a_stack(client, live_librenms):
+    """A member number above the vc_position range refuses the stack in the writer; the dialog names the reason."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_INVALID
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _chassis, _stack_root
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 392
+    row = _cached_row(device_id, "details-numbering", f"STACK-MASTER-{device_id}", prerequisites)
+    live_librenms.server.device_info_response(
+        device_id=device_id, hostname=row["hostname"], hardware=row["hardware"], serial=row["serial"]
+    )
+    top = Device._meta.get_field("vc_position").validators[-1].limit_value
+    members = [_chassis(100, row["serial"], position=1), _chassis(101, "SN-NUMBERING-B", position=top + 1)]
+    live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
+    client.force_login(make_superuser("details-numbering-user"))
+
+    response, validation = _validation_details(client, device_id)
+
+    assert (validation["virtual_chassis"]["numbering_error"], validation["write_refusals"]) == (
+        VC_NUMBERING_INVALID,
+        [],
+    )
+    shown = re.search(r"<ul[^>]*data-import-refusals>(.*?)</ul>", response.content.decode(), flags=re.S)
+    assert shown is not None
+    assert escape(VC_NUMBERING_INVALID) in shown.group(1)
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize(("member_serial", "refused"), [("12", True), ("SN-UNNUMBERED-B", False)])
 def test_the_details_dialog_names_an_unnamed_member_of_a_stack_without_numbers_by_its_serial(
     client, live_librenms, member_serial, refused
