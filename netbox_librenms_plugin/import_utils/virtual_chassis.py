@@ -1420,6 +1420,11 @@ def create_virtual_chassis_with_members(
         raise
 
 
+def _comment_name(member) -> str:
+    """Return the LibreNMS name of *member* as text that PostgreSQL can store: no NUL and no unpaired surrogate."""
+    return page_text(member.get("name")).replace("\x00", "\ufffd") or "Unknown"
+
+
 def _create_member_devices(master_device, created, vc) -> int:
     """Create a device for each stack member of *created* at its stack position; return how many were created."""
     member_rack = master_device.rack
@@ -1436,7 +1441,7 @@ def _create_member_devices(master_device, created, vc) -> int:
             serial=stored_form(member.get("serial"), Device),
             virtual_chassis=vc,
             vc_position=position,
-            comments=f"VC member (LibreNMS: {member.get('name', 'Unknown')})\nAuto-created from stack inventory",
+            comments=f"VC member (LibreNMS: {_comment_name(member)})\nAuto-created from stack inventory",
         )
     return len(created)
 

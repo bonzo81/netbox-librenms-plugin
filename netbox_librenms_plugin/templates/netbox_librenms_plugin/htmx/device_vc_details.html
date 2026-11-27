@@ -93,7 +93,7 @@
                       Pos —
                     {% endif %}
                   </span>
-                  <code class="flex-grow-1 mb-0">{{ member.suggested_name|default:member.name|default:"(unknown)" }}</code>
+                  <code class="flex-grow-1 mb-0">{{ member.suggested_name|default:member.name|page_text|default:"(unknown)" }}</code>
                   {% if member.is_master %}
                     <span class="badge bg-success text-white">Master</span>
                   {% endif %}
