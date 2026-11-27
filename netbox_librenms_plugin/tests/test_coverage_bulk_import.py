@@ -1298,6 +1298,32 @@ def test_the_details_dialog_names_an_unnamed_member_of_a_stack_without_numbers_b
     assert f"<code>{member_serial}</code>" in stack.content.decode()
 
 
+@pytest.mark.django_db
+def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate(client, live_librenms):
+    """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the dialog shows a replacement character."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _chassis, _stack_root
+
+    device_id = 4187
+    live_librenms.server.device_info_response(device_id=device_id, hostname=f"sw-{device_id}", serial="SN-SURR-A")
+    members = [
+        _chassis(100, "SN-SURR-A", position=1),
+        {**_chassis(101, "SN-SURR-B", position=2), "entPhysicalModelName": "C9300\ud800-48P"},
+    ]
+    live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
+    client.force_login(make_superuser("vc-details-surrogate-user"))
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_vc_details", kwargs={"device_id": device_id}),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    assert "C9300\ufffd-48P" in response.content.decode()
+
+
 @pytest.mark.parametrize("case", ["numbered", "unnumbered", "masterless"])
 def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogate(client, live_librenms, case):
     """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the dialog shows a replacement character."""
