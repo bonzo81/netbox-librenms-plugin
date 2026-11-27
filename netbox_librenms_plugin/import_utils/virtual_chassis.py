@@ -344,8 +344,9 @@ VC_NUMBERING_UNRECOGNIZED = (
     "to a member. Refresh Modules when LibreNMS reports the stack."
 )
 VC_NUMBERING_AMBIGUOUS = (
-    'The LibreNMS inventory of this virtual chassis reports no member 0, so the "Number from 1" rule cannot tell '
-    "which members its rows describe. Refresh Modules when LibreNMS reports every member."
+    "The LibreNMS inventory of this virtual chassis reports no member 0, and no member row reports the serial of a "
+    'member, so the "Number from 1" rule cannot tell which members its rows describe. Refresh Modules when '
+    "LibreNMS reports every member."
 )
 VC_NUMBERING_NO_MASTER = (
     "This virtual chassis has no master among its members, so its member numbering rule is unknown. "
@@ -596,12 +597,12 @@ class _StackRows(NamedTuple):
     root_index: object
     # {member row index: NetBox position under the stack's numbering mode}.
     positions: dict
-    # False when the positions come from row order, which names a member only for a member row without a serial.
+    # False when the positions come from row order; see _Attribution._row_order_names_no_member.
     positions_reported: bool
     # Junos only: {reported FPC slot: FPC row index} for slots that exactly one FPC reports.
     fpc_slots: dict
-    # The positions if the stack is a zero-based stack without member 0; None when the numbering leaves no doubt.
-    alternative_positions: dict | None = None
+    # True when each position can also be one higher: a zero-based stack without member 0 under "Number from 1".
+    shift_in_doubt: bool = False
 
     def fpc_named_by(self, row: dict):
         """Return ``(names_a_slot, FPC index)`` of a Junos "FPC <n> ..." row directly under the root.
@@ -630,21 +631,16 @@ def _stack_rows(rows, contexts, numbering_mode) -> _StackRows:
     from ..models import VCMemberNumberingRule
 
     reported = [_as_int(row.get("entPhysicalParentRelPos")) for row in stack.member_rows]
+    positions_reported = _member_positions(reported) == reported
     projected = project_vc_members(stack.members, numbering_mode)
     positions = {member["index"]: member["position"] for member in projected}
     # "Number from 1" adds 1 only when member 0 is in the inventory, so a stack without it can lack member 0.
-    alternative = None
-    if numbering_mode == VCMemberNumberingRule.MODE_ONE_BASED and all(
-        member["position"] == member["inventory_position"] for member in projected
-    ):
-        alternative = {index: position + 1 for index, position in positions.items()}
-    return _StackRows(
-        stack.root.get("entPhysicalIndex"),
-        positions,
-        _member_positions(reported) == reported,
-        fpc_slots,
-        alternative,
+    shift_in_doubt = (
+        positions_reported
+        and numbering_mode == VCMemberNumberingRule.MODE_ONE_BASED
+        and all(member["position"] == member["inventory_position"] for member in projected)
     )
+    return _StackRows(stack.root.get("entPhysicalIndex"), positions, positions_reported, fpc_slots, shift_in_doubt)
 
 
 # The source of a row that no rule attributes while it or an ancestor reports a serial without an identity.
@@ -658,7 +654,8 @@ class _Attribution:
         self.vc_members = vc_members
         # Without members every row stays on the page, and context and numbering_mode can be None.
         self.by_serial = MemberSerials(vc_members, member_context or (lambda _member: context))
-        self.by_index = {index: row for row in rows if (index := row.get("entPhysicalIndex")) is not None}
+        # ENTITY-MIB indexes start at 1: a parent index 0 means no parent, so no row is found under index 0.
+        self.by_index = {index: row for row in rows if _is_entity_index(index := row.get("entPhysicalIndex"))}
         # The stack holds when the rules of any member explain it, as by_serial admits each row.
         self.stack = (
             _stack_rows(rows, self.by_serial.contexts(), numbering_mode)
@@ -688,8 +685,10 @@ class _Attribution:
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
         if not self._names_stored_members(self.stack.positions):
             raise VCNumberingError(VC_NUMBERING_MISMATCH)
-        alternative = self.stack.alternative_positions
-        if alternative is not None and self._names_stored_members(alternative):
+        # Only a member row serial rules out the shifted numbers: NetBox can lack a member that import skipped.
+        if self.stack.shift_in_doubt and not any(
+            self.serial_owner(self.by_index[index]) is not None for index in self.stack.positions
+        ):
             raise VCNumberingError(VC_NUMBERING_AMBIGUOUS)
 
     def _names_stored_members(self, positions):
@@ -778,9 +777,17 @@ class _Attribution:
         return None if member is not None and member.pk in self.serial_owned else member
 
     def _row_order_names_no_member(self, row):
-        """Return whether a member row's position comes from row order and it reports a serial no member owns."""
-        serial = row.get("entPhysicalSerialNum")
-        return not self.stack.positions_reported and bool(display(serial)) and self.serial_owner(row) is None
+        """
+        Return whether a member row without a member serial takes its position from row order, and it names no member.
+
+        Row order names a member only for a member row without a serial, and only when the member rows cover every
+        stored member: a member that the inventory leaves out moves each later row to the wrong member.
+        """
+        if self.stack.positions_reported:
+            return False
+        if display(row.get("entPhysicalSerialNum")):
+            return True
+        return set(self.stack.positions.values()) != {member.vc_position for member in self.vc_members}
 
     def _in_stack(self, row):
         """Attribute a row of a recognized stack to the member row it is or sits under."""
@@ -1113,6 +1120,12 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_
         )
 
     return vc_data
+
+
+def _is_entity_index(value) -> bool:
+    """Return whether *value* is an ENTITY-MIB index: 1 or more."""
+    number = _as_int(value)
+    return number is not None and number >= 1
 
 
 def _as_int(value) -> int | None:
