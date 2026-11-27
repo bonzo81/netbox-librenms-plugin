@@ -359,14 +359,14 @@ class TestModuleTableShowsTheWriterChoice:
 
     def test_an_interface_the_user_may_not_change_offers_no_update(self, live_librenms):
         """The writer skips a choice outside the change scope, so the table offers no Update Interface."""
-        from dcim.models import Device, Interface, Module
+        from dcim.models import Device, Interface, Module, ModuleBay
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
         device, module, _row, cache_key = self._seed("nochange", ["Uplink"], {"_librenms_ifdescr": "Unmatched Label"})
         user = make_user_with_perms(
-            "table-choice-nochange-user", [("view", Device), ("view", Module), ("view", Interface)]
+            "table-choice-nochange-user", [("view", Device), ("view", Module), ("view", ModuleBay), ("view", Interface)]
         )
         user = grant(user, "change", Interface, constraints={"name": "Management1"})
         try:
@@ -580,14 +580,14 @@ class TestUpdateModuleInterfaceAdoption:
         assert any("no matching standalone interfaces found" in text for text in message_texts(request, "warning"))
 
     def test_an_interface_outside_the_change_grant_is_not_adopted(self, live_librenms):
-        from dcim.models import Device, Interface, Module
+        from dcim.models import Device, Interface, Module, ModuleBay
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
 
         device, module = self._module_with_templates("adopt-scoped", ["Ethernet1/1"])
         blocked = make_interface(device, "Ethernet1/1")
-        user = make_user_with_perms("adopt-scoped-user", [("view", Device), ("view", Module)])
+        user = make_user_with_perms("adopt-scoped-user", [("view", Device), ("view", Module), ("view", ModuleBay)])
         user = grant(user, "change", Interface, constraints={"name": "Management1"})
 
         _view, request, response = self._post(UpdateModuleInterfaceView, device, live_librenms, module, user=user)

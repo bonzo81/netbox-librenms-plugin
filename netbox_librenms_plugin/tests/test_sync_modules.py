@@ -1405,7 +1405,7 @@ class TestInstallAndUpdateViews:
 
     def test_update_module_interface_refuses_an_oob_row_named_with_the_grant_of_a_host_row(self, live_librenms):
         """OOB rows render no action, so a crafted ent_index for one carries another row's grant and binds nothing."""
-        from dcim.models import Device, Interface, Module
+        from dcim.models import Device, Interface, Module, ModuleBay
 
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
@@ -1416,7 +1416,7 @@ class TestInstallAndUpdateViews:
         interface = make_interface(device, "Ethernet59")
         user = make_user_with_perms(
             "view-update-interface-oob",
-            [("view", Device), ("view", Module), ("view", Interface), ("change", Interface)],
+            [("view", Device), ("view", Module), ("view", ModuleBay), ("view", Interface), ("change", Interface)],
         )
         # The host row renders the update; the OOB row carries everything a successful bind needs.
         host = _inventory_item(
@@ -1741,7 +1741,7 @@ class TestInstallAndUpdateViews:
         assert message_texts(request) == ["Skipped 2: Hidden Scope Bay: no matching type; Child: no matching bay"]
 
     def test_interface_outside_change_grant_is_not_bound_to_module(self, live_librenms):
-        from dcim.models import Device, Interface, Module
+        from dcim.models import Device, Interface, Module, ModuleBay
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
@@ -1752,7 +1752,9 @@ class TestInstallAndUpdateViews:
         hidden = make_interface(device, "Te1/1/1")
         allowed = make_interface(device, "Te1/1/2")
         seed_mapping(hidden, own=42)
-        user = make_user_with_perms("module-interface-scope", [("view", Device), ("view", Module), ("view", Interface)])
+        user = make_user_with_perms(
+            "module-interface-scope", [("view", Device), ("view", Module), ("view", ModuleBay), ("view", Interface)]
+        )
         user = grant(user, "change", Interface, constraints={"pk": allowed.pk})
         user = grant(user, "change", Interface, name="module-interface-scope-wide")
         item = _inventory_item(

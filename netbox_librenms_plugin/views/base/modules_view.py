@@ -3652,8 +3652,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # prediction (get_module_adoptable_interface_names → naming-plugin rule lookup) reads
         # installed_module.device.device_type/platform, which is otherwise an N+1 per
         # installed-module row (all resolving to the same page device).
+        # A bay that the viewer may not see gives no row a bay, so the table never names it.
         bays = (
-            ModuleBay.objects.filter(device=obj)
+            displayable(self, ModuleBay)
+            .filter(device=obj)
             .select_related(
                 "installed_module__module_type",
                 "installed_module__device__device_type",

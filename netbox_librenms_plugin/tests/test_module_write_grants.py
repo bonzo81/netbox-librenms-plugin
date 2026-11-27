@@ -1934,6 +1934,36 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
         assert written_state(device) == before
 
 
+@pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "other-bay-view"])
+def test_the_table_names_and_offers_only_a_bay_in_the_view_scope(client, c8300, bay_view):
+    """A user who may view the device, but not the bay of its module, gets no bay link and no comparison dialog."""
+    from dcim.models import Device, ModuleBay
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import mismatch_preview_permissions, module_serial_permissions
+
+    device, entities = c8300
+    bay = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM))
+    install_module(device, bay.name, entities[REAL_NIM]["entPhysicalModelName"], "OLD12345")
+    user = make_user_with_perms(f"bay-scope-{bay_view}", [("view", Device)])
+    for action, model in {*module_serial_permissions(), *mismatch_preview_permissions()}:
+        if model is not ModuleBay:
+            user = grant(user, action, model)
+    # A view grant constrained to one bay, as an object permission gives it.
+    other = ModuleBay.objects.filter(device=device).exclude(pk=bay.pk).first()
+    user = grant(user, "view", ModuleBay, constraints={"pk": (bay if bay_view else other).pk})
+    client.force_login(user)
+
+    html = render(client, device)
+
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{REAL_NIM}".*?</tr>', html, flags=re.S)
+    links = [link for link in module_tab_forms(html).links if "module-mismatch-preview" in link.get("hx-get", "")]
+    assert (bay.get_absolute_url() in row) is bay_view
+    assert bool(links) is bay_view
+    for link in links:
+        assert client.get(link["hx-get"], HTTP_HX_REQUEST="true").status_code == 200
+
+
 @pytest.mark.parametrize(
     "withheld", [None, "Module", "ModuleBay"], ids=["every-permission", "no-module-view", "no-bay-view"]
 )

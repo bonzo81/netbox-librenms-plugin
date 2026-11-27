@@ -8885,7 +8885,7 @@ def test_a_name_match_bound_to_another_port_is_not_shown(client, settings, ifnam
 @pytest.mark.django_db
 def test_the_stored_form_badge_does_not_show_the_stored_serial(client, settings):
     """The bay loader is not scoped to the viewer's Module access, so the badge names no NetBox serial."""
-    from dcim.models import Device
+    from dcim.models import Device, ModuleBay
     from django.core.cache import cache
     from django.urls import reverse
 
@@ -8915,7 +8915,7 @@ def test_the_stored_form_badge_does_not_show_the_stored_serial(client, settings)
     cache.set(DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default"), payload, 300)
     cache.set("librenms_device_info_default_9304", (True, {"device_id": 9304, "hostname": device.name}), 300)
     # The viewer may see the Device but not its Modules.
-    client.force_login(make_user_with_perms("stored-form-device-viewer", [("view", Device)]))
+    client.force_login(make_user_with_perms("stored-form-device-viewer", [("view", Device), ("view", ModuleBay)]))
 
     response = client.get(
         reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]),
