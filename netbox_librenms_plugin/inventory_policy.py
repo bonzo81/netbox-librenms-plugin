@@ -183,7 +183,8 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
     Returns:
         InventoryPolicy: The loaded inputs and their fingerprint. Its ``rule_error`` holds the error when an enabled
             InventoryIgnoreRule, a serial, module type or module bay NormalizationRule, a ModuleBayMapping, a
-            CarrierAutoInstallRule or a VCMemberNumberingRule stores a pattern or replacement that does not work.
+            CarrierAutoInstallRule or, for a page device in a Virtual Chassis, a VCMemberNumberingRule stores a pattern
+            or replacement that does not work.
 
     Raises:
         Device.DoesNotExist: When the page device no longer exists.
@@ -220,8 +221,10 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
     module_rules = tuple(NormalizationRule.objects.filter(scope__in=module_scopes).order_by("pk"))
     bay_mappings = tuple(ModuleBayMapping.objects.order_by("pk"))
     carrier_rules = tuple(CarrierAutoInstallRule.objects.order_by("pk"))
+    # Only a Virtual Chassis page numbers members, so a numbering rule cannot break a device outside one.
+    checked_numbering = numbering_rules if page.virtual_chassis_id else ()
     try:
-        _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules, numbering_rules)
+        _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules, checked_numbering)
     except RuleConfigurationError as exc:
         rule_error = exc
     else:
