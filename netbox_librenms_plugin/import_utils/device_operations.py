@@ -862,6 +862,10 @@ def validate_device_for_import(  # noqa: C901
             logger.info(f"Found existing VM: {existing_vm.name} (matched by librenms_id={librenms_id})")
             result["existing_device"] = existing_vm
             result["existing_match_type"] = "librenms_id"
+            # The OOB sub-key matched, as on the device path: the row is the VM's controller, not its host.
+            existing_oob_id = read_mapping(existing_vm).oob_id(server_key)
+            if existing_oob_id is not None and existing_oob_id == coerce_librenms_id(librenms_id):
+                result["existing_match_type"] = "librenms_oob"
             result["import_as_vm"] = True  # Force VM mode since VM exists
             result["can_import"] = False
             # Surface the host/OOB linkage so a librenms_id-matched VM renders as linked
@@ -873,7 +877,10 @@ def validate_device_for_import(  # noqa: C901
                 result["librenms_id_needs_migration"] = True
 
             # Check if name matches resolved name (accounts for use_sysname/strip_domain)
-            if hostname and existing_vm.name == hostname:
+            if result["existing_match_type"] == "librenms_oob":
+                # The row carries the controller's hostname, so it never names the VM.
+                pass
+            elif hostname and existing_vm.name == hostname:
                 result["name_matches"] = True
             elif hostname and existing_vm.name != hostname:
                 result["name_sync_available"] = True

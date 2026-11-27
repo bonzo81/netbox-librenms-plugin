@@ -813,6 +813,20 @@ class TestValidateDeviceForImport:
         assert result["import_as_vm"] is True
         assert vm.cluster in result["cluster"]["available_clusters"]
 
+    def test_a_vm_oob_id_match_is_the_oob_link_and_offers_no_name_from_the_controller(self):
+        vm = make_vm("validation-linked-vm-oob")
+        seed_mapping(vm, SERVER_KEY, own=5428, oob=5429, oob_type="idrac")
+        payload = _device_payload(
+            5429, hostname="validation-vm-oob-idrac", sysName="validation-vm-oob-idrac", serial="-"
+        )
+
+        result = self._validate(payload)
+
+        assert result["existing_device"] == vm
+        assert result["existing_match_type"] == "librenms_oob"
+        assert result["import_as_vm"] is True
+        assert result["name_sync_available"] is False
+
     @pytest.mark.parametrize("legacy_value", [5406, " 5406 "])
     def test_legacy_id_matches_and_requests_migration(self, legacy_value):
         device = make_device("validation-legacy", librenms_cf=legacy_value)
