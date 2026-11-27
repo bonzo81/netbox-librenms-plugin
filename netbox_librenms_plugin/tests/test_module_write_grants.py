@@ -1934,9 +1934,11 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
         assert written_state(device) == before
 
 
-@pytest.mark.parametrize("module_view", [True, False], ids=["module-view", "no-module-view"])
-def test_the_table_offers_the_comparison_dialog_only_to_a_user_who_may_open_it(client, c8300, module_view):
-    """Update Serial Only needs no Module view, but the dialog that offers it does."""
+@pytest.mark.parametrize(
+    "withheld", [None, "Module", "ModuleBay"], ids=["every-permission", "no-module-view", "no-bay-view"]
+)
+def test_the_table_offers_the_comparison_dialog_only_to_a_user_who_may_open_it(client, c8300, withheld):
+    """Update Serial Only needs no Module or bay view, but the dialog that offers it needs each of them."""
     from dcim.models import Device
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
@@ -1944,15 +1946,16 @@ def test_the_table_offers_the_comparison_dialog_only_to_a_user_who_may_open_it(c
 
     device, entities = c8300
     install_module(device, _bay_name(entities, REAL_NIM), entities[REAL_NIM]["entPhysicalModelName"], "OLD12345")
-    user = make_user_with_perms(f"comparison-view-{module_view}", [("view", Device)])
-    for action, model in {*module_serial_permissions(), *(mismatch_preview_permissions() if module_view else [])}:
+    user = make_user_with_perms(f"comparison-view-{withheld}", [("view", Device)])
+    dialog = [(action, model) for action, model in mismatch_preview_permissions() if model.__name__ != withheld]
+    for action, model in {*module_serial_permissions(), *dialog}:
         user = grant(user, action, model)
     client.force_login(user)
 
     html = render(client, device)
 
     links = [link for link in module_tab_forms(html).links if "module-mismatch-preview" in link.get("hx-get", "")]
-    assert bool(links) is module_view
+    assert bool(links) is (withheld is None)
     for link in links:
         assert client.get(link["hx-get"], HTTP_HX_REQUEST="true").status_code == 200
 
