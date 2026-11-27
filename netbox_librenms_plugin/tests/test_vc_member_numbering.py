@@ -890,6 +890,11 @@ class TestModuleAttribution:
 
         assert module_sync["table"] is None
         assert module_sync["inventory_rule_error"].rule_pk == broken.pk
+        # The snapshot holds LibreNMS facts, so it and the ready state stay; the status check keeps the named rule.
+        status = SyncCacheConsistency(members[1]).status("default")[SyncTab.MODULES.value]
+        assert (status["state"], status["snapshot_available"]) == ("ready", True)
+        read = _module_render(members[1])
+        assert (read["table"], read["inventory_rule_error"].rule_pk) == (None, broken.pk)
 
     def test_a_device_outside_a_virtual_chassis_keeps_every_row(self, live_librenms):
         """Without members there is no numbering to check: the rows stay on the page device."""
