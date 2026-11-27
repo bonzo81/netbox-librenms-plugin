@@ -1335,8 +1335,12 @@ def test_a_bulk_stack_import_takes_no_identity_lock_of_a_malformed_member_serial
 
 
 @pytest.mark.django_db
-def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate(client, live_librenms):
-    """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the dialog shows a replacement character."""
+@pytest.mark.parametrize("field", ["entPhysicalModelName", "entPhysicalName"], ids=["model", "name"])
+def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate(client, live_librenms, field):
+    """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the dialog shows a replacement character.
+
+    No DeviceType matches, so the member has no suggested name and the dialog shows its LibreNMS name.
+    """
     from django.urls import reverse
 
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _chassis, _stack_root
@@ -1345,7 +1349,7 @@ def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate
     live_librenms.server.device_info_response(device_id=device_id, hostname=f"sw-{device_id}", serial="SN-SURR-A")
     members = [
         _chassis(100, "SN-SURR-A", position=1),
-        {**_chassis(101, "SN-SURR-B", position=2), "entPhysicalModelName": "C9300\ud800-48P"},
+        {**_chassis(101, "SN-SURR-B", position=2), field: "C9300\ud800-48P"},
     ]
     live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
     client.force_login(make_superuser("vc-details-surrogate-user"))
@@ -1358,6 +1362,46 @@ def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate
 
     assert response.status_code == 200
     assert "C9300\ufffd-48P" in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_a_bulk_stack_import_stores_a_member_name_with_an_unpaired_surrogate(live_librenms):
+    """The member comment quotes the LibreNMS name, and PostgreSQL text holds no unpaired surrogate."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _chassis, _stack_root
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 4189
+    row = _libre_device(
+        device_id,
+        "bulk-stack-surrogate-name",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware=prerequisites["hardware"],
+        location=prerequisites["location"],
+    )
+    live_librenms.server.device_info_response(
+        device_id=device_id, hostname=row["hostname"], hardware=row["hardware"], serial=row["serial"]
+    )
+    members = [
+        _chassis(100, row["serial"], position=1),
+        {**_chassis(101, "SN-SURR-NAME-B", position=2), "entPhysicalName": "Switch\ud800 2"},
+    ]
+    live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
+
+    result = bulk_import_devices(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={
+            device_id: {"site_id": prerequisites["site_id"], "device_role_id": prerequisites["device_role_id"]}
+        },
+        libre_devices_cache={device_id: row},
+        user=make_superuser("bulk-stack-surrogate-name-user"),
+    )
+
+    assert result["failed"] == []
+    assert "VC member (LibreNMS: Switch\ufffd 2)" in Device.objects.get(serial="SN-SURR-NAME-B").comments
 
 
 @pytest.mark.parametrize("case", ["numbered", "unnumbered", "masterless"])
