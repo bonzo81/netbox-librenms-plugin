@@ -3353,6 +3353,20 @@ def test_a_stack_member_that_netbox_does_not_hold_takes_its_cards_off_every_memb
     _assert_numbering_refused(render(ui, page), VC_NUMBERING_MISMATCH)
 
 
+def test_a_broken_numbering_rule_keeps_the_rows_of_a_device_outside_a_virtual_chassis(ui, c8300):
+    """Only a virtual chassis numbers members, so the rule cannot hide the table of a standalone device."""
+    from netbox_librenms_plugin.models import VCMemberNumberingRule
+
+    device, _entities = c8300
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    VCMemberNumberingRule.objects.bulk_create([VCMemberNumberingRule(device_type_pattern="(")])
+
+    content = render(ui, device)
+
+    assert "data-ent-index" in content
+    assert rendered_module_form(content, "install-module", REAL_NIM)
+
+
 @pytest.mark.parametrize("occupant", [None, "GR-OTHER", "GR-CARD"], ids=["empty-bay", "other-type", "same-type"])
 @pytest.mark.parametrize(
     ("card", "withheld"),
