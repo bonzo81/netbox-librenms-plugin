@@ -845,6 +845,42 @@ def test_a_malformed_member_serial_refuses_the_stack_whatever_device_stores_its_
     assert Device.objects.get(pk=master.pk).virtual_chassis_id is None
 
 
+def _text_lock_statements(text):
+    """Return the advisory lock statements that a Device writer of the serial *text* takes."""
+    from dcim.models import Device
+    from django.db import connection, transaction
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.serial_identity import SerialRules, assignment_lock
+
+    with transaction.atomic(), CaptureQueriesContext(connection) as captured:
+        assignment_lock([text], model=Device, rules=SerialRules.load())
+    statements = {query["sql"] for query in captured.captured_queries if "pg_advisory_xact_lock" in query["sql"]}
+    assert statements
+    return statements
+
+
+@pytest.mark.django_db
+def test_a_malformed_member_serial_takes_no_identity_lock_of_its_text():
+    """A member that reports JSON `true` has no identity, so the stack writer waits for no writer of "True"."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, create_virtual_chassis_with_members
+
+    _name_pattern()
+    master = make_device("malformed-member-lock-master", serial="MALFORMED-LOCK-MASTER")
+    prepared, master_member = prepared_stack(
+        master, [{"serial": master.serial, "position": 1}, {"serial": True, "position": 2}]
+    )
+    text_locks = _text_lock_statements("True")
+
+    with CaptureQueriesContext(connection) as captured, pytest.raises(StackRefused):
+        create_virtual_chassis_with_members(master, prepared, {"device_id": 8021}, master_member=master_member)
+
+    assert text_locks.isdisjoint(query["sql"] for query in captured.captured_queries)
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize("held", [True, False], ids=["held", "created"])
 def test_only_a_member_that_the_create_writes_refuses_a_serial_that_does_not_fit(held):
