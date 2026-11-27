@@ -343,6 +343,10 @@ VC_NUMBERING_UNRECOGNIZED = (
     "The LibreNMS inventory of this virtual chassis does not describe its stack members, so no row can be given "
     "to a member. Refresh Modules when LibreNMS reports the stack."
 )
+VC_NUMBERING_AMBIGUOUS = (
+    'The LibreNMS inventory of this virtual chassis reports no member 0, so the "Number from 1" rule cannot tell '
+    "which members its rows describe. Refresh Modules when LibreNMS reports every member."
+)
 VC_NUMBERING_NO_MASTER = (
     "This virtual chassis has no master among its members, so its member numbering rule is unknown. "
     "Set the master, then refresh Modules."
@@ -596,6 +600,8 @@ class _StackRows(NamedTuple):
     positions_reported: bool
     # Junos only: {reported FPC slot: FPC row index} for slots that exactly one FPC reports.
     fpc_slots: dict
+    # The positions if the stack is a zero-based stack without member 0; None when the numbering leaves no doubt.
+    alternative_positions: dict | None = None
 
     def fpc_named_by(self, row: dict):
         """Return ``(names_a_slot, FPC index)`` of a Junos "FPC <n> ..." row directly under the root.
@@ -621,12 +627,23 @@ def _stack_rows(rows, contexts, numbering_mode) -> _StackRows:
             for row, slot in zip(stack.member_rows, slots, strict=True)
             if is_vc_position(slot) and slots.count(slot) == 1
         }
+    from ..models import VCMemberNumberingRule
+
     reported = [_as_int(row.get("entPhysicalParentRelPos")) for row in stack.member_rows]
+    projected = project_vc_members(stack.members, numbering_mode)
+    positions = {member["index"]: member["position"] for member in projected}
+    # "Number from 1" adds 1 only when member 0 is in the inventory, so a stack without it can lack member 0.
+    alternative = None
+    if numbering_mode == VCMemberNumberingRule.MODE_ONE_BASED and all(
+        member["position"] == member["inventory_position"] for member in projected
+    ):
+        alternative = {index: position + 1 for index, position in positions.items()}
     return _StackRows(
         stack.root.get("entPhysicalIndex"),
-        {member["index"]: member["position"] for member in project_vc_members(stack.members, numbering_mode)},
+        positions,
         _member_positions(reported) == reported,
         fpc_slots,
+        alternative,
     )
 
 
@@ -669,11 +686,20 @@ class _Attribution:
         unindexed = any((index := _as_int(row.get("entPhysicalIndex"))) is None or index < 1 for row in rows)
         if not self.stack.positions or unindexed:
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
+        if not self._names_stored_members(self.stack.positions):
+            raise VCNumberingError(VC_NUMBERING_MISMATCH)
+        alternative = self.stack.alternative_positions
+        if alternative is not None and self._names_stored_members(alternative):
+            raise VCNumberingError(VC_NUMBERING_AMBIGUOUS)
+
+    def _names_stored_members(self, positions):
+        """Return whether every member row position names a stored member that no member row serial contradicts."""
         stored = {member.vc_position for member in self.vc_members}
-        for index, position in self.stack.positions.items():
+        for index, position in positions.items():
             owner = self.serial_owner(self.by_index[index])
             if position not in stored or (owner is not None and owner.vc_position != position):
-                raise VCNumberingError(VC_NUMBERING_MISMATCH)
+                return False
+        return True
 
     def member_at(self, position):
         """Return the member at *position*, or None."""
