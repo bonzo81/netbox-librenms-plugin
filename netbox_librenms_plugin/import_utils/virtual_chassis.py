@@ -719,9 +719,9 @@ class _Attribution:
         current = row
         visited = set()
         # The stack shape names its member rows, so a short serial on another row names no member.
-        while isinstance(current, dict) and current.get("entPhysicalIndex") != self.stack.root_index:
-            # A parent loop proves no member.
-            if id(current) in visited:
+        while current.get("entPhysicalIndex") != self.stack.root_index:
+            # Only a walk that reaches the stack root gives the open page device; any other end proves no member.
+            if id(current) in visited or not _is_entity_index(current.get("entPhysicalIndex")):
                 return None, UNATTRIBUTED_SOURCE
             visited.add(id(current))
             if current is not row and (member := self.serial_owner(current)) is not None:
@@ -741,9 +741,8 @@ class _Attribution:
                     return None, UNATTRIBUTED_SOURCE
                 return member, "junos-member" if current is row else "parent-context"
             parent = current.get("entPhysicalContainedIn")
-            current = self.by_index.get(parent)
-            # A parent that the inventory leaves out can be a member row, so the chain proves no member.
-            if current is None and _is_entity_index(parent):
+            current = self.by_index.get(parent) if _is_entity_index(parent) else None
+            if current is None:
                 return None, UNATTRIBUTED_SOURCE
         return None, "default"
 
@@ -755,12 +754,14 @@ def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, m
     This is all of module sync's member attribution. A row's own serial decides first, then the
     nearest ancestor serial. A member row of the stack that :func:`extract_vc_members` recognizes
     names a member only by its own serial; its position never names one. A member row whose serial
-    names no member, and the rows below it, are unattributed, as is a row whose parent chain
-    names a row that the inventory leaves out or loops. The stack root and the other rows
-    directly under it own no member. A Junos PSU or fan tray named "FPC <n> ..." follows the member
-    that the serial of the FPC reporting slot n names. A row that no rule attributes has the source "default", or
-    :data:`UNATTRIBUTED_SOURCE` when it or an ancestor below the stack root reports a serial that
-    has no identity, because such a serial names no member.
+    names no member, and the rows below it, are unattributed. A Junos PSU or fan tray named
+    "FPC <n> ..." follows the member that the serial of the FPC reporting slot n names. The stack
+    root, and a row whose walk up reaches it through valid indexes without a member row, belong to
+    the open page device (source "default"). Any other row is unattributed
+    (:data:`UNATTRIBUTED_SOURCE`): its walk ends before the stack root, at parent 0, at a missing or
+    invalid containment, at a row that the inventory leaves out, or in a loop. A "default" row is
+    also unattributed when it or an ancestor below the stack root reports a serial that has no
+    identity.
 
     Args:
         rows: The main inventory rows of one device; OOB controller rows are no part of it.
@@ -1054,7 +1055,8 @@ def _is_entity_index(value) -> bool:
 
 def _as_int(value) -> int | None:
     """Return an ENTITY-MIB number (position, index, containment) as an int, or None."""
-    if isinstance(value, bool):
+    # int() truncates 1.5 to 1, which would name another slot or parent.
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
         return None
     try:
         return int(value)

@@ -351,13 +351,15 @@ def rendered_module_form(html, path_part, ent_index=None):
 
 
 def assert_unattributed_module_row(html, ent_index):
-    """Assert that row *ent_index* renders as unattributed, with no form and no Replace or Move control."""
-    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{ent_index}".*?</tr>', html, flags=re.S)
+    """Assert that each row of *ent_index* renders as unattributed, with no form and no Replace or Move control."""
+    rows = re.findall(rf'<tr[^>]*data-ent-index="{ent_index}".*?</tr>', html, flags=re.S)
     parsed = module_tab_forms(html)
-    assert "data-member-unattributed" in row
-    # A Move form names no inventory index, so the row must hold no form and no POST control at all.
-    assert module_tab_forms(row).forms == []
-    assert "hx-post" not in row
+    assert rows
+    for row in rows:
+        assert "data-member-unattributed" in row
+        # A Move form names no inventory index, so the row must hold no form and no POST control at all.
+        assert module_tab_forms(row).forms == []
+        assert "hx-post" not in row
     assert not [
         form
         for form in parsed.forms

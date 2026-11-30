@@ -25,6 +25,7 @@ from netbox_librenms_plugin.tests.test_inventory_rule_filters import (
 )
 from netbox_librenms_plugin.views.sync.modules import REPLACE_NO_TYPE
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    STACK_ROOT_INDEX,
     assert_unattributed_module_row,
     module_tab_forms,
     rendered_module_form,
@@ -2637,7 +2638,7 @@ def vc_grants(settings, recording_server):
         map_device_to_librenms,
     )
 
-    def build(*, optic_1_on_member=False, card=None, extra_rows=(), rows=None):
+    def build(*, optic_1_on_member=False, card=None, extra_rows=(), rows=None, transceivers=()):
         member_vendor = Manufacturer.objects.create(name="Grants Member Vendor", slug="grants-member-vendor")
         bays = ["Carrier Slot", "Cage 1", "Cage 2", "Card Slot"]
         page = make_device_with_module_bays("vc-grants-page", bays, serial="VCA-0001")
@@ -2655,7 +2656,10 @@ def vc_grants(settings, recording_server):
             "responses": {
                 f"GET /api/v0/inventory/{VC_LIBRENMS_ID}/all": {"status": "ok", "inventory": rows},
                 f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": []},
-                f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {"status": "ok", "transceivers": []},
+                f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {
+                    "status": "ok",
+                    "transceivers": list(transceivers),
+                },
             },
         }
         server, _api = recording_server(recording, server_key=SERVER_KEY)
@@ -3209,9 +3213,14 @@ def test_a_card_below_a_junos_fpc_with_a_short_serial_is_offered_on_no_member(ui
 def test_a_carrier_whose_typed_children_no_member_reported_offers_no_install_branch(
     ui, vc_grants, optic_serials, branch
 ):
-    """The carrier sits outside the stack root and its optics report "12" and "34"; it offers its own Install only."""
+    """The carrier sits directly under the stack root and its optics report "12" and "34"; it offers its own Install."""
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX
+
     rows = _vc_rows("VCA-0001", "VCB-0001", optic_1_serial=optic_serials[0])
-    changes = {OPTIC_2: {"entPhysicalSerialNum": optic_serials[1]}, CARRIER: {"entPhysicalContainedIn": 0}}
+    changes = {
+        OPTIC_2: {"entPhysicalSerialNum": optic_serials[1]},
+        CARRIER: {"entPhysicalContainedIn": STACK_ROOT_INDEX},
+    }
     rows = [{**row, **changes.get(row["entPhysicalIndex"], {})} for row in rows]
     page, _member = vc_grants(rows=rows)
     content = render(ui, page)
@@ -3413,7 +3422,7 @@ def test_a_member_row_serial_gives_its_card_to_its_member_at_any_position(
 
 @pytest.mark.parametrize("zero", ["member-row", "module-row"])
 def test_a_row_at_entity_index_0_gives_no_member_to_a_root_level_row(ui, vc_grants, zero):
-    """A parent index of 0 means no parent, so a root-level card never follows a row at index 0."""
+    """A parent index of 0 means no parent, so a root-level card never follows a row at index 0, nor the page."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
 
     rows = _stack_rows((1, 2), serials=("", ""))
@@ -3431,35 +3440,94 @@ def test_a_row_at_entity_index_0_gives_no_member_to_a_root_level_row(ui, vc_gran
         _assert_numbering_refused(content, VC_NUMBERING_UNRECOGNIZED)
         return
 
-    installs = [
-        form for form in _row_forms(module_tab_forms(content), CARD + 5) if "/install-module/" in form["action"]
-    ]
-    assert installs
-    assert {form["fields"]["selected_device_id"] for form in installs} == {str(page.pk)}
+    assert_unattributed_module_row(content, CARD + 5)
 
 
-@pytest.mark.parametrize("parent", [4, 0], ids=["missing-switch", "root-level"])
-def test_a_card_whose_parent_row_is_missing_is_offered_on_no_member(ui, vc_grants, parent):
-    """Index 4 can be a switch that the inventory leaves out, so its card gets no member; a root-level card stays."""
+@pytest.mark.parametrize(
+    "walk",
+    [
+        "missing-switch",
+        "synthetic-optic-at-the-missing-index",
+        "outside-the-stack",
+        "no-containment",
+        "null-containment",
+    ],
+)
+def test_a_card_whose_walk_misses_the_stack_root_is_offered_on_no_member(ui, vc_grants, walk):
+    """Only a walk up to the stack root gives the page device; index 4 can be a switch that the inventory leaves out."""
     lost = {
         "entPhysicalIndex": CARD + 5,
-        "entPhysicalContainedIn": parent,
+        "entPhysicalContainedIn": 0 if walk == "outside-the-stack" else 4,
         "entPhysicalClass": "module",
         "entPhysicalName": "Card Slot",
         "entPhysicalDescr": "Card Slot",
         "entPhysicalSerialNum": "SN-CARD-LOST",
         "entPhysicalModelName": "GR-CARD",
     }
-    page, _member = vc_grants(rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), lost])
+    if walk == "no-containment":
+        del lost["entPhysicalContainedIn"]
+    elif walk == "null-containment":
+        lost["entPhysicalContainedIn"] = None
+    # The transceiver API reports an optic at index 4, which the merge adds at the top level.
+    optic = {"entity_physical_index": 4, "model": "GR-OPTIC", "serial": "SN-SYNTH-4", "port_id": 9}
+    transceivers = [optic] if walk == "synthetic-optic-at-the-missing-index" else []
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), lost], transceivers=transceivers
+    )
     content = render(ui, page)
 
-    if parent:
-        assert_unattributed_module_row(content, CARD + 5)
-        return
-    installs = [
-        form for form in _row_forms(module_tab_forms(content), CARD + 5) if "/install-module/" in form["action"]
+    assert_unattributed_module_row(content, CARD + 5)
+    if transceivers:
+        assert_unattributed_module_row(content, 4)
+
+
+def test_a_card_directly_under_the_stack_root_is_offered_on_the_page_device(ui, vc_grants):
+    """The walk reaches the stack root without a member row, so the card belongs to the open page device."""
+    card = {
+        "entPhysicalIndex": CARD + 5,
+        "entPhysicalContainedIn": 1,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Card Slot",
+        "entPhysicalDescr": "Card Slot",
+        "entPhysicalSerialNum": "SN-CARD-ROOT",
+        "entPhysicalModelName": "GR-CARD",
+    }
+    page, member = vc_grants(rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), card])
+    action, fields = rendered_module_form(render(ui, page), "install-module", CARD + 5)
+    assert fields["selected_device_id"] == str(page.pk)
+
+    post(ui, action, fields)
+
+    assert ("Card Slot", "GR-CARD") in _installed(page)
+    assert _installed(member) == set()
+
+
+def test_a_fractional_fpc_slot_names_no_fpc(ui, vc_grants):
+    """FPC 0 reports slot 1.5, which is no slot, so "FPC 1 Card 0" names no FPC and gets no member."""
+
+    def row(index, entity_class, descr, serial, **fields):
+        return {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": 1,
+            "entPhysicalClass": entity_class,
+            "entPhysicalName": descr,
+            "entPhysicalDescr": descr,
+            "entPhysicalSerialNum": serial,
+            **fields,
+        }
+
+    rows = [
+        {**row(1, "chassis", "Juniper Virtual Chassis Switch", "VCA-0001"), "entPhysicalContainedIn": 0},
+        row(120, "container", "FPC: EX4400-24X @ 1/*/*", "VCA-0001", entPhysicalParentRelPos=1.5),
+        row(121, "container", "FPC: EX4400-24X @ 2/*/*", "VCB-0001", entPhysicalParentRelPos=2),
+        {
+            **row(CARD, "module", "FPC 1 Card 0", "SN-CARD-1", entPhysicalModelName="GR-CARD"),
+            "entPhysicalName": "Card Slot",
+        },
     ]
-    assert {form["fields"]["selected_device_id"] for form in installs} == {str(page.pk)}
+    page, _member = vc_grants(rows=rows)
+
+    assert_unattributed_module_row(render(ui, page), CARD)
 
 
 def test_a_junos_stack_root_at_entity_index_0_refuses_the_tab(ui, vc_grants):
@@ -3526,14 +3594,20 @@ def test_a_broken_numbering_rule_keeps_the_rows_of_a_device_outside_a_virtual_ch
 @pytest.mark.parametrize(
     ("card", "withheld"),
     [
-        ({"entPhysicalContainedIn": 0, "entPhysicalSerialNum": "12"}, True),
-        ({"entPhysicalContainedIn": 0, "entPhysicalSerialNum": ""}, False),
+        ({"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": "12"}, True),
+        ({"entPhysicalContainedIn": 0, "entPhysicalSerialNum": ""}, True),
+        ({"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": ""}, False),
         ({"entPhysicalSerialNum": ""}, False),
     ],
-    ids=["unattributed-short-serial", "unattributed-blank-serial", "attributed-by-the-page-serial"],
+    ids=[
+        "unattributed-short-serial",
+        "unattributed-outside-the-stack",
+        "page-device-under-the-stack-root",
+        "attributed-by-the-page-serial",
+    ],
 )
 def test_a_stack_row_that_no_member_reported_offers_no_write(ui, vc_grants, card, withheld, occupant):
-    """The card sits at the root and reports "12", so no rule names its member, and the page device must not take it.
+    """The card reports "12", or sits outside the stack root, so no rule names its member and the page must not take it.
 
     With a module in the bay, the row keeps the read-only Report VC issue control and loses Replace and the
     interface type review.
@@ -3577,7 +3651,7 @@ def test_a_stack_row_that_no_member_reported_offers_no_write(ui, vc_grants, card
 
 @pytest.mark.parametrize(
     ("card", "withheld"),
-    [({"entPhysicalContainedIn": 0, "entPhysicalSerialNum": "12"}, True), ({}, False)],
+    [({"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": "12"}, True), ({}, False)],
     ids=["unattributed-short-serial", "attributed-by-the-page-serial"],
 )
 def test_a_stack_row_that_no_member_reported_offers_no_module_type_fix(ui, vc_grants, card, withheld):
@@ -3622,8 +3696,8 @@ def test_an_attributed_card_takes_no_bay_suggestion_from_a_daughter_no_member_re
         "entPhysicalModelName": "GR-DAUGHTER",
         "entPhysicalSerialNum": daughter_serial,
     }
-    # The card sits outside the stack root, so it is the page device's and its daughter inherits no member row.
-    page, _member = vc_grants(card={"entPhysicalContainedIn": 0}, extra_rows=[child])
+    # The card sits directly under the stack root, so it is the page device's and its daughter inherits no member row.
+    page, _member = vc_grants(card={"entPhysicalContainedIn": STACK_ROOT_INDEX}, extra_rows=[child])
     install_module(page, "Card Slot", "GR-CARD", "SN-CARD")
     content = render(ui, page)
     (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
@@ -3636,7 +3710,7 @@ def test_an_attributed_card_takes_no_bay_suggestion_from_a_daughter_no_member_re
 
 @pytest.mark.parametrize(
     ("card", "withheld"),
-    [({"entPhysicalContainedIn": 0}, True), ({"entPhysicalSerialNum": ""}, False)],
+    [({"entPhysicalContainedIn": STACK_ROOT_INDEX}, True), ({"entPhysicalSerialNum": ""}, False)],
     ids=["unattributed-short-serial", "attributed-by-the-page-serial"],
 )
 def test_a_stack_row_that_no_member_reported_offers_no_device_type_fix_or_bay_mapping(ui, vc_grants, card, withheld):
@@ -3682,7 +3756,7 @@ def test_the_device_type_fix_names_and_posts_a_device_type_only_with_view_or_cha
 
 @pytest.mark.parametrize(
     ("card", "withheld"),
-    [({"entPhysicalContainedIn": 0}, True), ({"entPhysicalSerialNum": ""}, False)],
+    [({"entPhysicalContainedIn": STACK_ROOT_INDEX}, True), ({"entPhysicalSerialNum": ""}, False)],
     ids=["unattributed-short-serial", "attributed-by-the-page-serial"],
 )
 def test_a_stack_row_that_no_member_reported_offers_no_bay_mapping_suggestion(ui, vc_grants, card, withheld):
@@ -3700,7 +3774,7 @@ def test_a_stack_row_that_no_member_reported_offers_no_bay_mapping_suggestion(ui
 
 @pytest.mark.parametrize(
     ("card", "withheld"),
-    [({"entPhysicalContainedIn": 0}, True), ({"entPhysicalSerialNum": ""}, False)],
+    [({"entPhysicalContainedIn": STACK_ROOT_INDEX}, True), ({"entPhysicalSerialNum": ""}, False)],
     ids=["unattributed-short-serial", "attributed-by-the-page-serial"],
 )
 def test_a_stack_row_that_no_member_reported_names_no_bay_in_its_type_mapping(ui, vc_grants, card, withheld):
@@ -3740,7 +3814,11 @@ def test_a_stack_row_that_no_member_reported_prefills_no_manufacturer_in_its_typ
     """The row can belong to a member of another vendor, so only a confirmed member gives the manufacturer."""
     serial = "" if attribution == "attributed" else "12"
     page, member = vc_grants(
-        card={"entPhysicalModelName": "GR-UNKNOWN", "entPhysicalContainedIn": 0, "entPhysicalSerialNum": serial}
+        card={
+            "entPhysicalModelName": "GR-UNKNOWN",
+            "entPhysicalContainedIn": STACK_ROOT_INDEX,
+            "entPhysicalSerialNum": serial,
+        }
     )
     content = render(ui, page)
     if attribution == "pinned":
@@ -3765,7 +3843,7 @@ def test_a_member_pick_offers_the_install_of_a_stack_row_that_no_member_reported
 
     The select shows no member, so a pick of the page device is a change that runs the verify too.
     """
-    page, member = vc_grants(card={"entPhysicalContainedIn": 0, "entPhysicalSerialNum": "12"})
+    page, member = vc_grants(card={"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": "12"})
     picked, other = (page, member) if pick_page else (member, page)
     content = render(ui, page)
     (select,) = re.findall(rf'<select[^>]*data-module="{CARD}".*?</select>', content, flags=re.S)

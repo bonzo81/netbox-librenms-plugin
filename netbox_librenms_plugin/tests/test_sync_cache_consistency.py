@@ -1216,7 +1216,12 @@ def test_htmx_module_action_delivers_the_cache_notice_with_the_fragment(client, 
 
     response = client.post(
         install_url,
-        {"server_key": "primary", "module_bay_id": bay.pk, "module_type_id": module_type.pk, "serial": "REFRESH-1"},
+        {
+            "server_key": "primary",
+            "module_bay_id": bay.pk,
+            "module_type_id": module_type.pk,
+            "serial": "REFRESH-1",
+        },
         HTTP_HX_REQUEST="true",
         HTTP_HX_CURRENT_URL=f"http://testserver{sync_page}?tab=modules&server_key=primary#librenms-module-table",
     )
