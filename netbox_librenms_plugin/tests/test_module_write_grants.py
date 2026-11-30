@@ -25,6 +25,7 @@ from netbox_librenms_plugin.tests.test_inventory_rule_filters import (
 )
 from netbox_librenms_plugin.views.sync.modules import REPLACE_NO_TYPE
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    assert_unattributed_module_row,
     module_tab_forms,
     rendered_module_form,
     rendered_preview_url,
@@ -3051,33 +3052,18 @@ def _stack_rows(positions, serials=("AB-12", "CD-34")):
     return [row(1, 0, "stack", "Stack", ""), *members, *cards]
 
 
-@pytest.mark.parametrize(
-    ("positions", "withheld"),
-    [((-1, -1), True), ((1, 2), False), ((2, 1), False)],
-    ids=["row-order", "reported", "reported-reversed"],
-)
+@pytest.mark.parametrize("positions", [(-1, -1), (1, 2), (2, 1)], ids=["row-order", "reported", "reported-reversed"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
-def test_a_row_order_position_attributes_no_stack_member_with_a_short_serial(
-    ui, vc_grants, positions, withheld, reverse
-):
-    """Row order is no identity of "AB-12" or "CD-34", so neither card is offered on any member in either row order."""
+def test_a_position_attributes_no_stack_member_with_a_short_serial(ui, vc_grants, positions, reverse):
+    """No position is an identity of "AB-12" or "CD-34", so neither card is offered on any member in either order."""
     rows = _stack_rows(positions)
     if reverse:
         rows[1:3] = rows[2:0:-1]
-    page, member = vc_grants(rows=rows)
+    page, _member = vc_grants(rows=rows)
     content = render(ui, page)
-    parsed = module_tab_forms(content)
 
     for index in (CARD, CARD + 1):
-        (row,) = re.findall(rf'<tr[^>]*data-ent-index="{index}".*?</tr>', content, flags=re.S)
-        assert ("data-member-unattributed" in row) is withheld
-        assert bool(_row_forms(parsed, index)) is (not withheld)
-    if not withheld:
-        on_page = CARD if positions[0] == 1 else CARD + 1
-        _action, fields = rendered_module_form(content, "install-module", on_page)
-        assert fields["selected_device_id"] == str(page.pk)
-        _action, fields = rendered_module_form(content, "install-module", CARD + CARD + 1 - on_page)
-        assert fields["selected_device_id"] == str(member.pk)
+        assert_unattributed_module_row(content, index)
 
 
 @pytest.mark.parametrize("index_twice", [False, True], ids=["indexes-unique", "index-twice"])
@@ -3154,16 +3140,13 @@ def test_an_open_move_form_refuses_after_a_refresh_that_no_longer_recognizes_the
         assert Module.objects.filter(pk=occupant.pk).exists()
 
 
-@pytest.mark.parametrize(
-    ("second_serial", "withheld"), [("NEW123", True), ("", False)], ids=["unowned-serial", "blank"]
-)
+@pytest.mark.parametrize("second_serial", ["NEW123", ""], ids=["unowned-serial", "blank"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
 def test_a_row_order_position_attributes_no_stack_member_with_a_serial_no_member_owns(
-    ui, vc_grants, second_serial, withheld, reverse
+    ui, vc_grants, second_serial, reverse
 ):
-    """Switch 2 reports the member's serial; row order names no member for Switch 3's unowned "NEW123".
+    """Switch 2 reports the member's serial; row order names no member for Switch 3, unowned or blank.
 
-    A blank Switch 3 takes position 1 in reversed order, the page device, which Switch 2 does not own.
     In order, Switch 2's serial disagrees with its row order position, so the tab refuses.
     """
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_MISMATCH
@@ -3180,11 +3163,10 @@ def test_a_row_order_position_attributes_no_stack_member_with_a_serial_no_member
         return
 
     (owned,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
-    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD + 1}".*?</tr>', content, flags=re.S)
     assert "data-member-unattributed" not in owned
     assert f'<option value="{member.pk}" selected>' in owned
-    assert ("data-member-unattributed" in row) is withheld
-    assert bool(_row_forms(parsed, CARD + 1)) is (not withheld)
+    assert _row_forms(parsed, CARD)
+    assert_unattributed_module_row(content, CARD + 1)
 
 
 @pytest.mark.parametrize(("fpc_serial", "withheld"), [("12", True), ("VCB-0001", False)], ids=["short", "identity"])
@@ -3324,33 +3306,41 @@ def test_a_junos_row_that_names_an_fpc_with_a_short_serial_is_offered_on_no_memb
     assert bool(_row_forms(parsed, CARD)) is (not withheld)
 
 
-@pytest.mark.parametrize(("first_serial", "withheld"), [("VCB-0001", True), ("VCA-0001", False)], ids=["taken", "free"])
-def test_a_reported_position_gives_no_member_that_another_switch_owns_by_serial(ui, vc_grants, first_serial, withheld):
-    """Switch 2 reports the member's serial at position 1, so the tab refuses and Switch 3 never takes that member."""
+@pytest.mark.parametrize("first_serial", ["VCB-0001", "VCA-0001"], ids=["taken", "free"])
+def test_a_reported_position_gives_no_member_that_another_switch_owns_by_serial(ui, vc_grants, first_serial):
+    """Switch 2 reports the member's serial at position 1, so the tab refuses; Switch 3 at 2 never takes a member."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_MISMATCH
 
-    page, member = vc_grants(rows=_stack_rows((1, 2), serials=(first_serial, "12")))
+    page, _member = vc_grants(rows=_stack_rows((1, 2), serials=(first_serial, "12")))
     content = render(ui, page)
-    parsed = module_tab_forms(content)
-    if withheld:
+    if first_serial == "VCB-0001":
         _assert_numbering_refused(content, VC_NUMBERING_MISMATCH)
         return
 
-    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD + 1}".*?</tr>', content, flags=re.S)
-    assert ("data-member-unattributed" in row) is withheld
-    assert (f'<option value="{member.pk}" selected>' in row) is (not withheld)
-    assert bool(_row_forms(parsed, CARD + 1)) is (not withheld)
+    _action, fields = rendered_module_form(content, "install-module", CARD)
+    assert fields["selected_device_id"] == str(page.pk)
+    assert_unattributed_module_row(content, CARD + 1)
 
 
-@pytest.mark.parametrize("third_serial", ["NEW123", "VCB-0001"], ids=["new", "owned"])
+@pytest.mark.parametrize("third_serial", ["NEW123", "", "VCB-0001"], ids=["new", "blank", "owned"])
 def test_a_stack_member_that_netbox_does_not_hold_takes_its_cards_off_every_member(ui, vc_grants, third_serial):
-    """Switch 4 reports position 3, which no NetBox member holds, so the tab refuses and no card is the page's."""
+    """Switch 4 reports position 3, which no NetBox member holds, so its card goes to no member.
+
+    The member's serial at position 3 names the member at 2, so the tab refuses.
+    """
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_MISMATCH
 
     rows = _stack_rows((1, 2, 3), serials=("VCA-0001", "CD-34", third_serial))
     page, _member = vc_grants(rows=rows)
+    content = render(ui, page)
+    if third_serial == "VCB-0001":
+        _assert_numbering_refused(content, VC_NUMBERING_MISMATCH)
+        return
 
-    _assert_numbering_refused(render(ui, page), VC_NUMBERING_MISMATCH)
+    _action, fields = rendered_module_form(content, "install-module", CARD)
+    assert fields["selected_device_id"] == str(page.pk)
+    for index in (CARD + 1, CARD + 2):
+        assert_unattributed_module_row(content, index)
 
 
 def _one_based_rule():
@@ -3359,20 +3349,22 @@ def _one_based_rule():
     return VCMemberNumberingRule.objects.create(device_type_pattern="", numbering_mode="one_based")
 
 
-@pytest.mark.parametrize(("serials", "refused"), [(("", ""), True), (("VCA-0001", ""), False)], ids=["blank", "serial"])
-def test_a_stack_without_member_0_needs_a_member_serial_under_number_from_1(ui, vc_grants, serials, refused):
-    """NetBox has no member 3, as when import skipped it, so only a serial rules out members 2 and 3 for 1 and 2."""
-    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_AMBIGUOUS
+@pytest.mark.parametrize("serials", [("", ""), ("VCA-0001", "")], ids=["blank", "serial"])
+def test_a_stack_without_member_0_gives_a_member_only_by_serial_under_number_from_1(ui, vc_grants, serials):
+    """NetBox has no member 3, as when import skipped it, so reported 1 and 2 can be the members at 2 and 3.
 
+    Only a member row serial names a member: a serial-less member row offers its card on no member.
+    """
     _one_based_rule()
-    page, member = vc_grants(rows=_stack_rows((1, 2), serials=serials))
+    page, _member = vc_grants(rows=_stack_rows((1, 2), serials=serials))
     content = render(ui, page)
-    if refused:
-        _assert_numbering_refused(content, VC_NUMBERING_AMBIGUOUS)
-        return
 
-    _action, fields = rendered_module_form(content, "install-module", CARD + 1)
-    assert fields["selected_device_id"] == str(member.pk)
+    if serials[0]:
+        _action, fields = rendered_module_form(content, "install-module", CARD)
+        assert fields["selected_device_id"] == str(page.pk)
+    else:
+        assert_unattributed_module_row(content, CARD)
+    assert_unattributed_module_row(content, CARD + 1)
 
 
 def test_a_numbering_rule_deletion_refuses_the_rows_rendered_under_the_rule(ui, vc_grants):
@@ -3380,7 +3372,7 @@ def test_a_numbering_rule_deletion_refuses_the_rows_rendered_under_the_rule(ui, 
     from netbox_librenms_plugin.module_grants import GrantRefusal
 
     rule = _one_based_rule()
-    page, member = vc_grants(rows=_stack_rows((0, 1), serials=("", "")))
+    page, member = vc_grants(rows=_stack_rows((0, 1), serials=("VCA-0001", "VCB-0001")))
     action, fields = rendered_module_form(render(ui, page), "install-module", CARD + 1)
     assert fields["selected_device_id"] == str(member.pk)
     rule.delete()
@@ -3389,6 +3381,34 @@ def test_a_numbering_rule_deletion_refuses_the_rows_rendered_under_the_rule(ui, 
 
     assert GrantRefusal.POLICY.message in messages_of(response)
     assert (_installed(page), _installed(member)) == (set(), set())
+
+
+@pytest.mark.parametrize(
+    ("positions", "serials", "one_based", "on_member"),
+    [
+        ((1, 2), ("VCA-0001", "VCB-0001"), False, CARD + 1),
+        ((2, 1), ("VCB-0001", "VCA-0001"), False, CARD),
+        ((-1, -1), ("VCA-0001", "VCB-0001"), False, CARD + 1),
+        ((0, 1), ("VCA-0001", "VCB-0001"), True, CARD + 1),
+    ],
+    ids=["reported", "reported-swapped", "row-order", "number-from-1"],
+)
+def test_a_member_row_serial_gives_its_card_to_its_member_at_any_position(
+    ui, vc_grants, positions, serials, one_based, on_member
+):
+    """Each member row names its member by its serial, so the Install of the member's card writes to that member."""
+    if one_based:
+        _one_based_rule()
+    page, member = vc_grants(rows=_stack_rows(positions, serials=serials))
+    content = render(ui, page)
+    _action, fields = rendered_module_form(content, "install-module", CARD + CARD + 1 - on_member)
+    assert fields["selected_device_id"] == str(page.pk)
+    action, fields = rendered_module_form(content, "install-module", on_member)
+    assert fields["selected_device_id"] == str(member.pk)
+
+    post(ui, action, fields)
+
+    assert (_installed(page), _installed(member)) == (set(), {("Card Slot", "GR-CARD")})
 
 
 @pytest.mark.parametrize("zero", ["member-row", "module-row"])

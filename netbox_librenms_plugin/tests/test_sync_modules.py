@@ -3178,12 +3178,14 @@ def test_bulk_install_reads_serial_rules_once_per_policy_phase(client, endpoint,
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type, make_superuser
     from netbox_librenms_plugin.views.mixins import CacheMixin
 
-    device = make_device_with_module_bays("serial-rule-batch", ["Slot 1", "Slot 2", "Slot 3"])
+    device = make_device_with_module_bays("serial-rule-batch", ["Slot 1", "Slot 2", "Slot 3"], serial="BATCH-PAGE")
     module_type = make_module_type("Batch Card", manufacturer=device.device_type.manufacturer)
     member = None
     if mixed_manufacturers:
         manufacturer = Manufacturer.objects.create(name="Batch Vendor", slug="batch-vendor")
-        member = make_device_with_module_bays("serial-rule-member", ["Slot 2"], manufacturer=manufacturer)
+        member = make_device_with_module_bays(
+            "serial-rule-member", ["Slot 2"], manufacturer=manufacturer, serial="BATCH-MEMBER"
+        )
         chassis = VirtualChassis.objects.create(name="serial-rule-chassis", master=device)
         device.virtual_chassis = chassis
         device.vc_position = 1
@@ -3224,10 +3226,16 @@ def test_bulk_install_reads_serial_rules_once_per_policy_phase(client, endpoint,
         for number in (1, 2, 3)
     )
     if member is not None:
-        # The stack's member rows give Slot 2 to the member, so the table renders it there.
+        # The stack's member rows name the members by serial and give Slot 2 to the member.
         rows.extend(
-            {"entPhysicalIndex": index, "entPhysicalContainedIn": 1, "entPhysicalClass": "chassis", **position}
-            for index, position in ((10, {"entPhysicalParentRelPos": 1}), (11, {"entPhysicalParentRelPos": 2}))
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalContainedIn": 1,
+                "entPhysicalClass": "chassis",
+                "entPhysicalParentRelPos": position,
+                "entPhysicalSerialNum": serial,
+            }
+            for index, position, serial in ((10, 1, device.serial), (11, 2, member.serial))
         )
         for row, chassis_index in zip(rows[1:4], (10, 11, 10), strict=True):
             row["entPhysicalContainedIn"] = chassis_index
@@ -5013,8 +5021,8 @@ def _chassis_card_tab(settings, tag, *, in_chassis):
     configure_librenms_servers(
         settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
     )
-    page = make_device_with_module_bays(f"{tag}-page", ["Slot 1"])
-    member = make_device_with_module_bays(f"{tag}-member", ["Slot 1"])
+    page = make_device_with_module_bays(f"{tag}-page", ["Slot 1"], serial=f"{tag.upper()}-PAGE")
+    member = make_device_with_module_bays(f"{tag}-member", ["Slot 1"], serial=f"{tag.upper()}-MEMBER")
     if in_chassis:
         make_virtual_chassis(f"{tag}-vc", page, member)
     card = make_module_type(f"{tag} card", manufacturer=page.device_type.manufacturer)

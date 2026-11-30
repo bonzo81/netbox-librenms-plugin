@@ -445,7 +445,7 @@ class TestMarkBuiltIn:
 
         page = ixr_device("ixr-vc-page", part_number="")
         vendor = Manufacturer.objects.create(name="IXR member vendor", slug="ixr-member-vendor")
-        member = make_device_with_module_bays("ixr-vc-member", [], manufacturer=vendor)
+        member = make_device_with_module_bays("ixr-vc-member", [], manufacturer=vendor, serial="IXR-VC-MEMBER")
         chassis = VirtualChassis.objects.create(name="ixr-vc", master=page)
         for position, device in ((1, page), (2, member)):
             device.virtual_chassis, device.vc_position = chassis, position

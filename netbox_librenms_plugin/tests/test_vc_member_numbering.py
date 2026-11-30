@@ -724,6 +724,13 @@ def _module_render(device):
     return view.get_context_data(request, device, server_key="default")
 
 
+def _module_html(device):
+    """Render the Modules tab fragment of *device* from its cached snapshot; return the HTML."""
+    from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab
+
+    return render_module_tab(device, user=make_superuser("vc-numbering-html"))
+
+
 def _inventory_rows(recording, *, drop_serial_of=None, extra=()):
     """Return the recorded ``/all`` rows, without the serial of the member row *drop_serial_of*, plus *extra*."""
     device_id = recording["device_id"]
@@ -770,8 +777,10 @@ class TestModuleAttribution:
             f"/api/v0/devices/{device_id}/transceivers", {"status": "ok", "transceivers": []}, method="GET"
         )
 
-    def test_a_row_under_the_member_reported_at_0_goes_to_the_member_at_1(self, live_librenms):
-        """Member 0's row has no serial, so only its projected position can name its NetBox member."""
+    def test_only_a_member_row_serial_names_the_member_of_its_rows(self, live_librenms):
+        """Member 0's row has no serial, so its board goes to no member; the serial reported at 2 names member 3."""
+        from netbox_librenms_plugin.tests.view_test_helpers import assert_unattributed_module_row
+
         recording, _rule_row, members = self._imported(live_librenms, "attr-cisco")
         rows = _inventory_rows(recording, drop_serial_of=100, extra=[_board(101, 100), _board(301, 300)])
         self._serve_inventory(live_librenms, recording, rows)
@@ -779,9 +788,49 @@ class TestModuleAttribution:
         module_sync = _module_refresh(members[2])
 
         assert module_sync.get("vc_numbering_error") is None
-        owners = {row["ent_physical_index"]: row["selected_device_id"] for row in module_sync["table"].data}
-        assert owners[101] == members[1].pk
-        assert owners[301] == members[3].pk
+        rendered = {row["ent_physical_index"]: row for row in module_sync["table"].data}
+        assert rendered[101]["member_unattributed"] is True
+        assert (rendered[301]["selected_device_id"], rendered[301]["member_unattributed"]) == (members[3].pk, False)
+        assert_unattributed_module_row(_module_html(members[2]), 101)
+
+    @staticmethod
+    def _serial_less_members_1_and_2(recording):
+        """Return the recorded inventory without member 0, whose member rows 1 and 2 report no serial, with boards."""
+        rows = _inventory_rows(recording, extra=[_board(201, 200), _board(301, 300)])
+        return [
+            {**row, "entPhysicalSerialNum": ""} if row["entPhysicalIndex"] in (200, 300) else row
+            for row in rows
+            if row["entPhysicalIndex"] != 100
+        ]
+
+    def _assert_no_member(self, device, indexes):
+        """Refresh the Modules tab of *device*; assert that each row of *indexes* is unattributed and offers no write."""
+        from netbox_librenms_plugin.tests.view_test_helpers import assert_unattributed_module_row
+
+        module_sync = _module_refresh(device)
+
+        assert module_sync.get("vc_numbering_error") is None
+        rendered = {row["ent_physical_index"]: row for row in module_sync["table"].data}
+        assert [rendered[index]["member_unattributed"] for index in indexes] == [True] * len(indexes)
+        html = _module_html(device)
+        for index in indexes:
+            assert_unattributed_module_row(html, index)
+
+    def test_a_rule_deletion_gives_serial_less_member_rows_no_member(self, live_librenms):
+        """Import numbered hardware 1 and 2 as members 2 and 3; without the rule their numbers name members 1 and 2."""
+        recording, rule, members = self._imported(live_librenms, "attr-rule-gone")
+        rule.delete()
+        self._serve_inventory(live_librenms, recording, self._serial_less_members_1_and_2(recording))
+
+        self._assert_no_member(members[1], (201, 301))
+
+    def test_a_member_that_netbox_lacks_gives_serial_less_member_rows_no_member(self, live_librenms):
+        """NetBox lacks member 3, as when import skipped it, so reported 1 and 2 can be members 1 and 2, or 2 and 3."""
+        recording, _rule_row, members = self._imported(live_librenms, "attr-member-gone")
+        members[3].delete()
+        self._serve_inventory(live_librenms, recording, self._serial_less_members_1_and_2(recording))
+
+        self._assert_no_member(members[1], (201, 301))
 
     @pytest.mark.parametrize("change", ["rule-deleted", "rule-reported"])
     def test_a_rule_change_after_the_import_refuses_the_module_table(self, live_librenms, change):
@@ -817,18 +866,26 @@ class TestModuleAttribution:
         assert module_sync["table"] is None
         assert module_sync["vc_numbering_error"]
 
+    @pytest.mark.parametrize("new_switch", [False, True], ids=["gap", "gap-filled-by-a-new-switch"])
     def test_row_order_names_no_member_for_a_blank_row_after_a_member_that_the_inventory_leaves_out(
-        self, live_librenms
+        self, live_librenms, new_switch
     ):
-        """Without reported positions the rows count 1 and 2, but the blank second row can be member 3."""
+        """Without reported positions the rows count 1, 2 (and 3), but the blank row after the gap is member 3."""
+        from netbox_librenms_plugin.tests.view_test_helpers import assert_unattributed_module_row
+
         recording, _rule_row, members = self._imported(live_librenms, "attr-row-order-gap")
+        rows = _inventory_rows(recording, drop_serial_of=300, extra=[_board(101, 100), _board(301, 300)])
+        if new_switch:
+            # A switch new to NetBox after the gap: the row count covers every member again.
+            switch = next(row for row in rows if row["entPhysicalIndex"] == 300)
+            rows += [{**switch, "entPhysicalIndex": 400}, _board(401, 400)]
         rows = [
             {
                 key: value
                 for key, value in row.items()
                 if row["entPhysicalClass"] != "chassis" or key != "entPhysicalParentRelPos"
             }
-            for row in _inventory_rows(recording, drop_serial_of=300, extra=[_board(101, 100), _board(301, 300)])
+            for row in rows
             if row["entPhysicalIndex"] != 200
         ]
         self._serve_inventory(live_librenms, recording, rows)
@@ -837,7 +894,11 @@ class TestModuleAttribution:
 
         rendered = {row["ent_physical_index"]: row for row in module_sync["table"].data}
         assert (rendered[101]["selected_device_id"], rendered[101]["member_unattributed"]) == (members[1].pk, False)
-        assert rendered[301]["member_unattributed"] is True
+        blank = (301, 401) if new_switch else (301,)
+        assert [rendered[index]["member_unattributed"] for index in blank] == [True] * len(blank)
+        html = _module_html(members[1])
+        for index in blank:
+            assert_unattributed_module_row(html, index)
 
     def test_a_partial_inventory_after_a_rule_deletion_refuses_the_module_table(self, live_librenms):
         """One serial-less member row is no stack; it must not land on a member by its raw number."""

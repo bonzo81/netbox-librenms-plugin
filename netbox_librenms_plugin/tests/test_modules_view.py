@@ -8949,6 +8949,10 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
 
     bind_librenms_server(settings, librenms_server, server_key="default")
     _, members = make_virtual_chassis_members("module-serial-lookup", count=3)
+    for member in members:
+        # Only a member row serial names a member, so each stack row carries its member's serial.
+        member.serial = f"SERIAL-LOOKUP-MEMBER-{member.vc_position}"
+        member.save(update_fields=["serial"])
     owner = members[0]
     module_type = make_module_type("SERIAL-LOOKUP-CARD", manufacturer=owner.device_type.manufacturer)
     inventory = []
@@ -9478,6 +9482,7 @@ def test_a_rule_admitted_row_keeps_its_attributed_member_context():
             "entPhysicalName": "Chassis 1",
             "entPhysicalParentRelPos": 1,
             "entPhysicalContainedIn": 140,
+            "entPhysicalSerialNum": page.serial,
         },
         {
             "entPhysicalIndex": 141,
@@ -9485,8 +9490,9 @@ def test_a_rule_admitted_row_keeps_its_attributed_member_context():
             "entPhysicalName": "Chassis 2",
             "entPhysicalParentRelPos": 2,
             "entPhysicalContainedIn": 140,
+            "entPhysicalSerialNum": member.serial,
         },
-        # No serial and no position of its own: only the parent chassis ties it to the member.
+        # No serial and no position of its own: only the parent chassis serial ties it to the member.
         {
             "entPhysicalIndex": 142,
             "entPhysicalClass": "other",
@@ -9501,7 +9507,7 @@ def test_a_rule_admitted_row_keeps_its_attributed_member_context():
 
     admitted = next(row for row in rows if row["ent_physical_index"] == 142)
     assert admitted["selected_device_id"] == member.pk
-    assert admitted["member_resolution_source"] == "parent-context"
+    assert admitted["member_resolution_source"] == "ancestor-serial"
 
 
 @pytest.mark.django_db

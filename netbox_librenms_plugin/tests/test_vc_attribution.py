@@ -24,7 +24,7 @@ def _owners(page, members, inventory):
 
 
 def _attribution(page, members, row):
-    """Return ``(owning Device, source)`` for *row*, a member row of a stack whose other member rows have no serial."""
+    """Return ``(member | None, source)`` for *row*, a member row of a stack whose other member rows have no serial."""
     from netbox_librenms_plugin.serial_identity import SerialRules
 
     taken = {row["entPhysicalParentRelPos"]}
@@ -34,8 +34,7 @@ def _attribution(page, members, row):
         if member.vc_position not in taken
     ]
     inventory = [_row(900, "stack", 0), {**row, "entPhysicalClass": "chassis", "entPhysicalContainedIn": 900}, *others]
-    member, source = attribute_inventory(inventory, members, SerialRules.load().for_device(page), "reported")[1]
-    return member or page, source
+    return attribute_inventory(inventory, members, SerialRules.load().for_device(page), "reported")[1]
 
 
 def _row(index, entity_class, contained_in, position=None, **fields):
@@ -65,19 +64,19 @@ def _vc_members(serials):
 
 
 def _zero_based_members(tag):
-    """Return two real VC members at positions 0 and 1 whose NetBox serials are blank."""
+    """Return two real VC members at positions 0 and 1 whose NetBox serials are ``<tag>-0`` and ``<tag>-1``."""
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
 
     _chassis, members = make_virtual_chassis_members(tag, count=2)
     for member in members:
         member.vc_position -= 1
-        member.serial = ""
+        member.serial = f"{tag}-{member.vc_position}"
         member.save(update_fields=["vc_position", "serial"])
     return members
 
 
 class TestSerialEvidence:
-    """A member row's own serial decides first; serials can arrive as JSON numbers."""
+    """Only a member row's own serial names its member; serials can arrive as JSON numbers."""
 
     def test_numeric_item_serial_matches_the_member_stored_as_text(self):
         """An all-digit ENTITY serial arriving as an int must still resolve to its VC member instead of raising."""
@@ -91,12 +90,12 @@ class TestSerialEvidence:
 
     def test_a_serial_without_three_letters_or_digits_is_no_serial_evidence(self):
         """A serial of JSON number 0 has no hardware identity, so it never attributes a row to a member."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE
+
         master, member2 = _vc_members(["0", "100003"])
         item = {"entPhysicalIndex": 2, "entPhysicalSerialNum": 0, "entPhysicalParentRelPos": 1}
 
-        target, source = _attribution(member2, [master, member2], item)
-
-        assert (target, source) == (master, "position")
+        assert _attribution(member2, [master, member2], item) == (None, UNATTRIBUTED_SOURCE)
 
     def test_a_decorated_serial_is_serial_evidence(self):
         """Juniper reports "S/N 100007"; the serial rules strip the mark, so it matches the stored "100007"."""
@@ -115,17 +114,17 @@ class TestSerialEvidence:
 
     def test_a_default_serial_is_no_serial_evidence(self):
         """LibreNMS reports "default" for no serial, so a member stored with it claims nothing."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE
+
         first, second = _vc_members(["100014", "default"])
         item = {"entPhysicalIndex": 7, "entPhysicalSerialNum": "default", "entPhysicalParentRelPos": 1}
 
-        target, source = _attribution(second, [first, second], item)
-
-        assert target.pk == first.pk
-        assert source == "position"
+        assert _attribution(second, [first, second], item) == (None, UNATTRIBUTED_SOURCE)
 
     @pytest.mark.parametrize("stored", [("100015", "S/N 100015"), ("S/N 100015", "100015")])
     def test_two_members_with_one_serial_key_are_no_serial_evidence(self, stored):
-        """Both members normalize to one key, so the serial names neither and the position decides."""
+        """Both members normalize to one key, so the serial names neither, and the position names no member."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE
         from netbox_librenms_plugin.models import NormalizationRule
 
         NormalizationRule.objects.get_or_create(
@@ -134,14 +133,11 @@ class TestSerialEvidence:
         first, second = _vc_members(list(stored))
         item = {"entPhysicalIndex": 8, "entPhysicalSerialNum": "100015", "entPhysicalParentRelPos": 1}
 
-        target, source = _attribution(second, [first, second], item)
-
-        assert target.pk == first.pk
-        assert source == "position"
+        assert _attribution(second, [first, second], item) == (None, UNATTRIBUTED_SOURCE)
 
 
 class TestNumberingRefusals:
-    """Rows of a virtual chassis get a member only from a stack whose member rows agree with the stored members."""
+    """Rows of a virtual chassis get a member only from a stack whose member row serials agree with the positions."""
 
     @pytest.mark.parametrize(
         "inventory",
@@ -197,31 +193,42 @@ class TestNumberingRefusals:
 
         assert attribute_inventory([], [page, member], SerialRules.load().for_device(page), "reported") == []
 
-    def test_a_member_row_position_that_no_member_holds_is_refused(self):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError
+    @pytest.mark.parametrize("serial", ["", "100016"], ids=["blank", "member-serial"])
+    def test_a_member_row_position_that_no_member_holds_names_no_member(self, serial):
+        """No member is at 0; a serial-less row there is unattributed, and the serial of the member at 1 refuses."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            UNATTRIBUTED_SOURCE,
+            VC_NUMBERING_MISMATCH,
+            VCNumberingError,
+        )
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         page, member = _vc_members(["100016", "100017"])
         inventory = [
             _row(140, "stack", 0),
-            _row(141, "chassis", 140, position=0),
+            _row(141, "chassis", 140, position=0, entPhysicalSerialNum=serial),
             _row(142, "chassis", 140, position=1),
         ]
+        context = SerialRules.load().for_device(page)
 
-        with pytest.raises(VCNumberingError):
-            attribute_inventory(inventory, [page, member], SerialRules.load().for_device(page), "reported")
+        if serial:
+            with pytest.raises(VCNumberingError, match=re.escape(VC_NUMBERING_MISMATCH)):
+                attribute_inventory(inventory, [page, member], context, "reported")
+            return
+        owners = attribute_inventory(inventory, [page, member], context, "reported")
+        assert owners[1:] == [(None, UNATTRIBUTED_SOURCE)] * 2
 
     @pytest.mark.parametrize(
-        ("reported", "members", "serial", "refused"),
-        [((1, 2), 3, "", True), ((1, 2, 3), 3, "", True), ((1, 2), 2, "", True), ((1, 2), 3, "10040", False)],
+        ("reported", "members", "serial"),
+        [((1, 2), 3, ""), ((1, 2, 3), 3, ""), ((1, 2), 2, ""), ((1, 2), 3, "10040")],
         ids=["two-of-three", "a-complete-stack-numbered-from-1", "no-netbox-member-3", "a-member-serial-decides"],
     )
-    def test_a_stack_without_member_0_refuses_unless_a_member_serial_decides(self, reported, members, serial, refused):
+    def test_a_stack_without_member_0_gives_a_member_only_to_a_member_serial(self, reported, members, serial):
         """Under "Number from 1", reported 1 and 2 can be the members at 1 and 2, or at 2 and 3 without member 0.
 
-        NetBox can lack a member that import skipped, so a member that NetBox does not hold rules out no reading.
+        Only the member serial of a member row tells them apart, so a row without one is unattributed.
         """
-        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_AMBIGUOUS, VCNumberingError
+        from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         stored = _vc_members([f"1004{number}" for number in range(members)])
@@ -231,14 +238,11 @@ class TestNumberingRefusals:
             inventory += [_row(160 + 2 * offset, "module", 160 + 2 * offset - 1)]
         # The first member row reports the serial of the member at 1.
         inventory[1]["entPhysicalSerialNum"] = serial
-        rules = SerialRules.load().for_device(stored[0])
 
-        if refused:
-            with pytest.raises(VCNumberingError, match=re.escape(VC_NUMBERING_AMBIGUOUS)):
-                attribute_inventory(inventory, stored, rules, "one_based")
-        else:
-            owners = attribute_inventory(inventory, stored, rules, "one_based")
-            assert [owner.vc_position for owner, _source in owners[2::2]] == list(reported)
+        owners = attribute_inventory(inventory, stored, SerialRules.load().for_device(stored[0]), "one_based")
+
+        expected = [(stored[0], "ancestor-serial") if serial else (None, UNATTRIBUTED_SOURCE)]
+        assert owners[2::2] == expected + [(None, UNATTRIBUTED_SOURCE)] * (len(reported) - 1)
 
     def test_a_member_row_without_an_index_refuses_the_inventory(self):
         from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, VCNumberingError
@@ -256,20 +260,25 @@ class TestNumberingRefusals:
             attribute_inventory(inventory, [page, member], SerialRules.load().for_device(page), "reported")
 
     def test_the_numbering_mode_projects_the_member_rows(self):
-        """Under "number from 1" the rows reported at 0 and 1 belong to the members at 1 and 2."""
+        """Under "number from 1" the rows reported at 0 and 1 carry the serials of the members at 1 and 2."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_MISMATCH, VCNumberingError
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         page, member = _vc_members(["100018", "100019"])
         inventory = [
             _row(150, "stack", 0),
-            _row(151, "chassis", 150, position=0),
-            _row(152, "chassis", 150, position=1),
+            _row(151, "chassis", 150, position=0, entPhysicalSerialNum="100018"),
+            _row(152, "chassis", 150, position=1, entPhysicalSerialNum="100019"),
             _row(153, "module", 151),
         ]
+        context = SerialRules.load().for_device(page)
 
-        owners = attribute_inventory(inventory, [page, member], SerialRules.load().for_device(page), "one_based")
+        owners = attribute_inventory(inventory, [page, member], context, "one_based")
 
         assert [owner for owner, _source in owners] == [None, page, member, page]
+        # Without the rule, the serial at 0 names the member at 1, which the cross-check refuses.
+        with pytest.raises(VCNumberingError, match=re.escape(VC_NUMBERING_MISMATCH)):
+            attribute_inventory(inventory, [page, member], context, "reported")
 
     def test_a_device_outside_a_virtual_chassis_keeps_every_row_on_its_page(self):
         owners = attribute_inventory([_row(3, "module", 0, entPhysicalName="2/1/1")], [], None, None)
@@ -278,17 +287,18 @@ class TestNumberingRefusals:
 
 
 class TestRecognizedStack:
-    """Only a member row gives a member by position; its subtree inherits it."""
+    """Only a member row's own serial gives it a member; its subtree inherits it."""
 
     @pytest.mark.parametrize("page_position", [0, 1])
     def test_chassis_stack_members_own_their_subtrees_from_any_page(self, page_position):
-        """Each chassis member row owns its subtree by its position, whichever member's page is open."""
-        first, second = _zero_based_members(f"chassis-stack-{page_position}")
+        """Each chassis member row owns its subtree by its serial, whichever member's page is open."""
+        tag = f"chassis-stack-{page_position}"
+        first, second = _zero_based_members(tag)
         page = (first, second)[page_position]
         inventory = [
             _row(180, "chassis", 0),
-            _row(181, "chassis", 180, position=0),
-            _row(182, "chassis", 180, position=1),
+            _row(181, "chassis", 180, position=0, entPhysicalSerialNum=f"{tag}-0"),
+            _row(182, "chassis", 180, position=1, entPhysicalSerialNum=f"{tag}-1"),
             _row(183, "powerSupply", 181, entPhysicalModelName="PSU-0"),
             _row(184, "powerSupply", 182, entPhysicalModelName="PSU-1"),
             # A row directly under the stack root is no member row, so its slot number is no member id.
@@ -342,8 +352,8 @@ class TestRecognizedStack:
 
     @pytest.mark.parametrize("reported", [False, True], ids=["row-order", "reported"])
     @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
-    def test_a_row_order_position_does_not_attribute_a_member_row_with_a_short_serial(self, reported, reverse):
-        """Row order names no member of a serial without an identity, so its subtree is unattributed in any order."""
+    def test_a_position_does_not_attribute_a_member_row_with_a_short_serial(self, reported, reverse):
+        """No position names a member of a serial without an identity, so its subtree is unattributed in any order."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE
         from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -362,20 +372,16 @@ class TestRecognizedStack:
         owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first), "reported")
 
         owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
-        if reported:
-            assert (owner[191], owner[193]) == ((first, "position"), (first, "parent-context"))
-            assert (owner[192], owner[194]) == ((second, "position"), (second, "parent-context"))
-        else:
-            assert {owner[index] for index in (191, 192, 193, 194)} == {(None, UNATTRIBUTED_SOURCE)}
+        assert {owner[index] for index in (191, 192, 193, 194)} == {(None, UNATTRIBUTED_SOURCE)}
 
     @pytest.mark.parametrize(
-        ("serials", "second"),
-        [(("100042", "NEW123"), None), (("100042", "AB-12"), None), (("100041", ""), "position")],
+        "serials",
+        [("100042", "NEW123"), ("100042", "AB-12"), ("100041", "")],
         ids=["unowned-identity-serial", "short-serial", "blank-serial"],
     )
     @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
-    def test_a_row_order_position_attributes_only_a_member_row_with_a_blank_serial(self, serials, second, reverse):
-        """Switch 1 owns its member by serial; row order names a member only for a Switch 2 that reports no serial."""
+    def test_a_row_order_position_attributes_no_member_row_without_a_member_serial(self, serials, reverse):
+        """Switch 1 owns its member by serial; row order names no member for Switch 2, whatever it reports."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE, VCNumberingError
         from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -404,20 +410,12 @@ class TestRecognizedStack:
 
         owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
         assert (owner[201], owner[203]) == ((owner_of[serials[0]], "serial"), (owner_of[serials[0]], "ancestor-serial"))
-        if second is None:
-            assert {owner[index] for index in (202, 204, 205)} == {(None, UNATTRIBUTED_SOURCE)}
-        else:
-            # A blank serial keeps the row-order position, as before.
-            assert owner[202] == (last, "position")
-            # The stack names its member rows, so the card's "12" names no member.
-            assert (owner[204], owner[205]) == ((last, "parent-context"), (last, "parent-context"))
+        assert {owner[index] for index in (202, 204, 205)} == {(None, UNATTRIBUTED_SOURCE)}
 
-    @pytest.mark.parametrize(
-        ("serial", "position"), [("NEW123", 3), ("", 3), ("100052", 3)], ids=["new", "blank", "owned"]
-    )
-    def test_a_member_row_that_names_no_netbox_member_refuses_the_inventory(self, serial, position):
-        """Member 3 is new to NetBox, so the inventory gives neither it nor its card to the page device."""
-        from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError
+    @pytest.mark.parametrize("serial", ["NEW123", "", "100052"], ids=["new", "blank", "owned"])
+    def test_a_member_row_that_names_no_netbox_member_gives_its_card_to_no_member(self, serial):
+        """Member 3 is new to NetBox, so neither it nor its card goes to a member; member 2's serial there refuses."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE, VCNumberingError
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         first, second = _vc_members(["100051", "100052"])
@@ -425,13 +423,21 @@ class TestRecognizedStack:
             _row(210, "stack", 0),
             _row(211, "chassis", 210, position=1, entPhysicalSerialNum="100051"),
             _row(212, "chassis", 210, position=2, entPhysicalSerialNum="CD-34"),
-            _row(213, "chassis", 210, position=position, entPhysicalSerialNum=serial),
+            _row(213, "chassis", 210, position=3, entPhysicalSerialNum=serial),
             _row(214, "powerSupply", 211, entPhysicalModelName="PSU-1"),
             _row(215, "module", 213, entPhysicalModelName="CARD", entPhysicalSerialNum="CARD123"),
         ]
+        context = SerialRules.load().for_device(first)
 
-        with pytest.raises(VCNumberingError):
-            attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first), "reported")
+        if serial == "100052":
+            with pytest.raises(VCNumberingError):
+                attribute_inventory(inventory, [first, second], context, "reported")
+            return
+        owners = attribute_inventory(inventory, [first, second], context, "reported")
+
+        owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
+        assert (owner[211], owner[214]) == ((first, "serial"), (first, "ancestor-serial"))
+        assert {owner[index] for index in (212, 213, 215)} == {(None, UNATTRIBUTED_SOURCE)}
 
     @pytest.mark.parametrize(
         ("first_serial", "second_serial", "positions", "withheld"),
@@ -447,7 +453,7 @@ class TestRecognizedStack:
         self, first_serial, second_serial, positions, withheld
     ):
         """Switch 1 reports member 2's serial, so position 2 can not give Switch 2 that member too."""
-        from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError
+        from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE, VCNumberingError
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         first, second = _vc_members(["100061", "100062"])
@@ -469,12 +475,12 @@ class TestRecognizedStack:
 
         owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
         assert owner[221] == (first, "serial")
-        assert (owner[222], owner[223]) == ((second, "position"), (second, "parent-context"))
+        assert (owner[222], owner[223]) == ((None, UNATTRIBUTED_SOURCE), (None, UNATTRIBUTED_SOURCE))
 
     @pytest.mark.parametrize(("fpc_serial", "inherits"), [("12", False), ("ZZZ999", True)], ids=["short", "identity"])
     def test_a_row_inherits_no_member_across_a_junos_fpc_with_a_short_serial(self, fpc_serial, inherits):
         """FPC 1 reports "12", which turns off the stack shape, so the inventory refuses and no row inherits a member."""
-        from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError
+        from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE, VCNumberingError
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         master, member = make_junos_vc_members(f"junos-short-fpc-{fpc_serial}")
@@ -493,7 +499,8 @@ class TestRecognizedStack:
 
         owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
         assert owner[120] == (master, "serial")
-        assert (owner[121][0], owner[1210][0]) == (member, member)
+        # "ZZZ999" keeps the stack, but it names no member, so FPC 1 and its PIC go to no member.
+        assert (owner[121], owner[1210]) == ((None, UNATTRIBUTED_SOURCE), (None, UNATTRIBUTED_SOURCE))
 
     @pytest.mark.parametrize(("fpc_serial", "linked"), [("12", False), ("12350", True)], ids=["short", "unchanged"])
     def test_a_junos_row_that_names_an_fpc_with_a_short_serial_is_unattributed(self, fpc_serial, linked):
@@ -758,8 +765,8 @@ class TestRecognizedStack:
         first, second = _vc_members(["100071", "100072"])
         inventory = [
             _row(230, "stack", 0),
-            _row(231, "chassis", 230, position=1, entPhysicalSerialNum="SW-ONE-1"),
-            _row(232, "chassis", 230, position=2, entPhysicalSerialNum="SW-TWO-2"),
+            _row(231, "chassis", 230, position=1, entPhysicalSerialNum="100071"),
+            _row(232, "chassis", 230, position=2, entPhysicalSerialNum="100072"),
             _row(233, "module", 231, entPhysicalModelName="CARRIER", entPhysicalSerialNum=serial),
             _row(234, "module", 233, entPhysicalModelName="CARD", entPhysicalSerialNum="CARD123"),
         ]
@@ -767,8 +774,8 @@ class TestRecognizedStack:
         owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first), "reported")
 
         owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
-        assert owner[231] == (first, "position")
-        assert (owner[233], owner[234]) == ((first, "parent-context"), (first, "parent-context"))
+        assert owner[231] == (first, "serial")
+        assert (owner[233], owner[234]) == ((first, "ancestor-serial"), (first, "ancestor-serial"))
 
     @pytest.mark.parametrize("stored", [("", ""), ("SN-AAA", "SN-BBB")], ids=["blank", "fpc-serials"])
     def test_junos_fpcs_sharing_a_slot_follow_only_their_serials(self, stored):
@@ -852,10 +859,10 @@ def test_a_masterless_chassis_gives_no_ignore_contexts():
 
 
 def test_a_member_serial_names_its_owner_only_under_its_own_rules():
-    """Only the page maker strips "TAG ", so "TAG ABC" names no member that stores "ABC", and the position decides."""
+    """Only the page maker strips "TAG ", so "TAG ABC" names no member that stores "ABC", and no position names one."""
     from dcim.models import Device, DeviceType, Manufacturer
 
-    from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError
+    from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE, VCNumberingError
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -880,8 +887,7 @@ def test_a_member_serial_names_its_owner_only_under_its_own_rules():
         inventory, [page, member], rules.for_device(page), "reported", member_context=rules.for_module_target
     )
 
-    assert [found or page for found, _source in owners][1:] == [page, member]
-    assert owners[1][1] == "position"
+    assert owners[1:] == [(None, UNATTRIBUTED_SOURCE)] * 2
     # Under the page rules for every member, the row at position 1 names the member at 2.
     with pytest.raises(VCNumberingError):
         attribute_inventory(inventory, [page, member], rules.for_device(page), "reported")
