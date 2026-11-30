@@ -2467,6 +2467,9 @@ rules:
           - pattern: $D.setdefault($X.get($FIELD, ...), ...)
           - pattern: $D.pop($X.get($FIELD, ...), ...)
           - pattern: $S.add($X.get($FIELD, ...))
+          - pattern: $S.add($X[$FIELD])
+          - pattern: $D.setdefault($X[$FIELD], ...)
+          - pattern: $D.pop($X[$FIELD], ...)
           - pattern: $X.get($FIELD, ...) in $D
           - pattern: $X.get($FIELD, ...) not in $D
           - pattern: $X[$FIELD] in $D
