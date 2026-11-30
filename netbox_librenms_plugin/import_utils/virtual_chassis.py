@@ -233,7 +233,8 @@ def select_vc_parent_index(root_rows: list) -> int | None:
     for wanted in ("stack", "chassis"):
         for row in root_rows:
             if isinstance(row, dict) and row.get("entPhysicalClass") == wanted:
-                index = entity_number(row.get("entPhysicalIndex"))
+                # A parent index 0 means no parent, so a root at index 0 holds no member.
+                index = entity_index(row.get("entPhysicalIndex"))
                 if index is not None:
                     return index
     return None
@@ -1048,10 +1049,15 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_
     return vc_data
 
 
+def entity_index(value) -> int | None:
+    """Return *value* as an ENTITY-MIB or IF-MIB index (1 or more), or None; the one index rule."""
+    number = entity_number(value)
+    return number if number is not None and number >= 1 else None
+
+
 def is_entity_index(value) -> bool:
     """Return whether *value* is an ENTITY-MIB index: 1 or more."""
-    number = entity_number(value)
-    return number is not None and number >= 1
+    return entity_index(value) is not None
 
 
 def inventory_parents(rows) -> dict:
