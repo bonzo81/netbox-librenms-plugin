@@ -2110,7 +2110,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        view._enrich_inventory_port_identity(inventory)
+        view._enrich_inventory_port_identity(inventory, transceivers_ambiguous=False)
 
         assert inventory[0]["_librenms_port_id"] == 56284
         assert inventory[0]["_librenms_ifname"] == "TenGigabitEthernet1/1/1"
@@ -2135,7 +2135,7 @@ class TestMergeTransceiverDataPortIdentity:
 
         inventory = [{"entPhysicalClass": "port", "entPhysicalName": "Te1/1/1"}]
 
-        view._enrich_inventory_port_identity(inventory)
+        view._enrich_inventory_port_identity(inventory, transceivers_ambiguous=False)
 
         assert "_librenms_port_id" not in inventory[0]
 
@@ -2178,6 +2178,7 @@ class TestMergeTransceiverDataPortIdentity:
                     }
                 ]
             },
+            transceivers_ambiguous=False,
         )
 
         assert inventory[0]["_librenms_port_id"] == 56284
