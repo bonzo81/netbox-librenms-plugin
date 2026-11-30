@@ -22,12 +22,8 @@ from utilities.exceptions import AbortRequest
 
 from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import type_change_refusal
-from netbox_librenms_plugin.import_utils.virtual_chassis import (
-    entity_number,
-    inventory_parents,
-    inventory_row_key,
-    is_entity_index,
-)
+from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents, inventory_row_key
+from netbox_librenms_plugin.inventory_tree import entity_number, is_entity_index
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy
 from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
 from netbox_librenms_plugin.module_grants import (

@@ -3692,6 +3692,55 @@ def test_two_records_of_one_port_id_that_disagree_name_no_port(ui, vc_grants, re
     assert {index for index in (700, 800) if _rows_with_serial(content, index, "SN-OPTIC-9")} == linked_rows
 
 
+@pytest.mark.parametrize("names", [("EthA", "EthB"), ("EthB", "EthA")], ids=["a-first", "b-first"])
+def test_an_optic_whose_port_records_disagree_links_no_row(ui, vc_grants, names):
+    """Both records of port 9 say ifIndex 601 but name two interfaces; the optic must not fall back to row 509."""
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(509, 2, 777, "Port A")],
+        transceivers=[{"entity_physical_index": 509, "model": "GR-OPTIC", "serial": "SN-OPTIC-509", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": name, "ifDescr": name, "ifIndex": 601} for name in names],
+    )
+
+    assert not _rows_with_serial(render(ui, page), 509, "SN-OPTIC-509")
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["a-first", "b-first"])
+def test_a_serial_that_two_transceiver_records_report_links_no_row(ui, vc_grants, reverse):
+    """Two records report SN-SAME for empty ports of two members, so neither port takes it, in either order."""
+    optics = [{"entity_physical_index": index, "model": "GR-OPTIC", "serial": "SN-SAME"} for index in (700, 800)]
+    page, _member = vc_grants(
+        rows=[
+            *_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")),
+            _empty_port(700, 2, None, "Port A"),
+            _empty_port(800, 3, None, "Port B"),
+        ],
+        transceivers=optics[::-1] if reverse else optics,
+    )
+    content = render(ui, page)
+
+    assert not [index for index in (700, 800) if _rows_with_serial(content, index, "SN-SAME")]
+
+
+def test_two_parent_rows_at_one_large_index_refuse_the_tab(ui, vc_grants):
+    """Two cards under two members report index 2**63; the duplicate check reads indexes by the same rule as the map."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    def card(parent):
+        return {
+            "entPhysicalIndex": 2**63,
+            "entPhysicalContainedIn": parent,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Card Slot",
+            "entPhysicalDescr": "Card Slot",
+            "entPhysicalSerialNum": f"SN-BIG-{parent}",
+            "entPhysicalModelName": "GR-CARD",
+        }
+
+    page, _member = vc_grants(rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), card(2), card(3)])
+
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+
+
 def test_a_port_without_a_label_still_gives_its_ifindex_to_the_link_check(ui, vc_grants):
     """Port 9 has no ifName or ifDescr; its ifIndex 509 still disagrees with the ifIndex 777 of the row at 509."""
     page, _member = vc_grants(

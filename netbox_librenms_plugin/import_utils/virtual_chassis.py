@@ -17,7 +17,7 @@ from ..constants import (
     JUNOS_FPC_MEMBER_DESCR_RE,
     JUNOS_VC_ROOT_DESCR_MARKER,
 )
-from ..inventory_tree import TRANSCEIVER_API_ROW_KEY
+from ..inventory_tree import TRANSCEIVER_API_ROW_KEY, entity_index, entity_number, is_entity_index
 from ..librenms_api import LibreNMSAPI
 from ..models import RuleConfigurationError
 from ..module_grants import duplicate_inventory_indices
@@ -570,14 +570,23 @@ def extract_vc_members(rows: list, contexts) -> list[dict]:
     return extract_vc_stack(rows, contexts).members
 
 
+def _stack_roots(rows: list) -> list:
+    """Return the root rows at the index that :func:`select_vc_parent_index` selects; more than one is a repeat."""
+    roots = [row for row in rows if isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0]
+    parent_index = select_vc_parent_index(roots)
+    if parent_index is None:
+        return []
+    return [row for row in roots if entity_number(row.get("entPhysicalIndex")) == parent_index]
+
+
 def _stack_shape_rows(rows: list) -> tuple:
     """Return ``(root, children, shape, candidate member rows)`` of a stack shape, before its serial checks."""
     rows = [row for row in rows if isinstance(row, dict)]
-    roots = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == 0]
-    parent_index = select_vc_parent_index(roots)
-    if parent_index is None:
+    stack_roots = _stack_roots(rows)
+    if not stack_roots:
         return None, [], None, []
-    root = next(row for row in roots if entity_number(row.get("entPhysicalIndex")) == parent_index)
+    root = stack_roots[0]
+    parent_index = entity_number(root.get("entPhysicalIndex"))
     children = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == parent_index]
     chassis = [row for row in children if row.get("entPhysicalClass") == "chassis"]
     if len(chassis) >= 2:
@@ -588,7 +597,10 @@ def _stack_shape_rows(rows: list) -> tuple:
 
 
 def stack_member_rows_repeat(rows: list) -> bool:
-    """Return whether a stack shape's root and member rows repeat an ENTITY index, or a member row has none."""
+    """Return whether the stack root rows and member rows repeat an ENTITY index, or a member row has none."""
+    # Two roots at the selected index decide the shape by response order, so they are a repeat with any children.
+    if len(_stack_roots(rows)) > 1:
+        return True
     root, _children, _shape, candidates = _stack_shape_rows(rows)
     if root is None or not candidates:
         return False
@@ -1107,17 +1119,6 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_
     return vc_data
 
 
-def entity_index(value) -> int | None:
-    """Return *value* as an ENTITY-MIB or IF-MIB index (1 or more), or None; the one index rule."""
-    number = entity_number(value)
-    return number if number is not None and number >= 1 else None
-
-
-def is_entity_index(value) -> bool:
-    """Return whether *value* is an ENTITY-MIB index: 1 or more."""
-    return entity_index(value) is not None
-
-
 class InventoryParents(dict):
     """
     ``{index: row}`` of the inventory rows that can hold another row; ``children`` lists the rows below each one.
@@ -1161,17 +1162,6 @@ def inventory_row_key(row) -> tuple:
 def presentation_copy(row, **fields) -> dict:
     """Return a copy of *row* with *fields*; the copy keeps the row key of *row*."""
     return {**row, **fields, _ROW_KEY_FIELD: inventory_row_key(row)}
-
-
-def entity_number(value) -> int | None:
-    """Return an ENTITY-MIB number (position, index, containment) as an int, or None; the one coercion of them."""
-    # int() truncates 1.5 to 1, which would name another slot or parent.
-    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _member_positions(raw_positions: list) -> list[int]:

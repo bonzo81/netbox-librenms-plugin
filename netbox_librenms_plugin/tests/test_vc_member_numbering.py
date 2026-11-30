@@ -952,6 +952,44 @@ def test_a_forced_search_refresh_that_finds_a_repeated_fpc_drops_the_cached_non_
     assert cache.get(key) is None
 
 
+@pytest.mark.parametrize("module_first", [True, False], ids=["module-first", "chassis-first"])
+def test_two_roots_at_the_stack_index_refuse_the_import(live_librenms, module_first):
+    """A top-level module and the Junos root both report index 1; the response order must not decide the stack."""
+    from dcim.models import Device
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording()
+    device_id = recording["device_id"]
+    roots_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"
+    (root,) = recording["responses"][roots_key]["inventory"]
+    module = {**root, "entPhysicalClass": "module", "entPhysicalDescr": "Routing Engine", "entPhysicalSerialNum": ""}
+    roots = [module, root] if module_first else [root, module]
+    recording["responses"][roots_key] = {"status": "ok", "inventory": roots}
+    row = _serve(live_librenms.server, recording, f"junos-two-roots-{module_first}", generic_type.model)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
+def test_the_details_dialog_shows_the_detection_refusal(client, live_librenms):
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    row = _serve(live_librenms.server, _junos_fpc_recording(repeat_fpc=True), "junos-details", generic_type.model)
+    client.force_login(make_superuser("vc-numbering-details"))
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": row["device_id"]}),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    assert VC_NUMBERING_UNRECOGNIZED in response.content.decode()
+
+
 def _module_refresh(device):
     """POST a Modules refresh for *device* through the real view; return the rendered module context."""
     from netbox_librenms_plugin.tests.test_inventory_class_admission import _refresh

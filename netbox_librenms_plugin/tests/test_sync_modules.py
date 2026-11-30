@@ -5168,6 +5168,20 @@ def _entity(index, parent, name, *, entity_class="module", model="", serial="", 
     return row if index is None else {"entPhysicalIndex": index, **row}
 
 
+@pytest.mark.parametrize("names", [("EthA", "EthB"), ("EthB", "EthA")], ids=["a-first", "b-first"])
+def test_a_port_whose_records_disagree_gives_no_interface_name(names):
+    """Port 9 has two records that name two interfaces, so the order of the records names no interface."""
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    item = {"entPhysicalIndex": 40, "entPhysicalClass": "port", "entPhysicalName": "Cage 9", "_librenms_port_id": 9}
+    ports = {"ports": [{"port_id": 9, "ifName": name, "ifDescr": name, "ifIndex": 601} for name in names]}
+
+    DeviceModuleTableView()._enrich_inventory_port_identity([item], ports)
+
+    assert "_librenms_ifname" not in item
+    assert "_librenms_ifdescr" not in item
+
+
 @pytest.mark.django_db
 def test_a_child_at_index_0_that_repeats_its_trays_serial_offers_no_conflict(settings):
     """The fan repeats the tray's serial, so it is part of the tray; it is no second part that NetBox holds elsewhere."""

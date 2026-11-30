@@ -1052,6 +1052,8 @@
           {% for issue in validation.issues %}
             <li><small>{{ issue }}</small></li>
           {% endfor %}
+          {# The issue names only the failed detection; this is its reason. #}
+          {% if validation.virtual_chassis.detection_failed and validation.virtual_chassis.detection_error %}<li><small>{{ validation.virtual_chassis.detection_error }}</small></li>{% endif %}
         </ul>
       </div>
     </div>
