@@ -3620,8 +3620,16 @@ _ABSENT = object()
         (None, True, (False, False)),
         (None, False, (True, False)),
         (_ABSENT, True, (False, True)),
+        (777, True, (False, True)),
     ],
-    ids=["ifindex-0", "same-ifindex", "no-ifindex-and-b-claims-it", "no-ifindex-and-no-claim", "no-row-at-the-index"],
+    ids=[
+        "ifindex-0",
+        "same-ifindex",
+        "no-ifindex-and-b-claims-it",
+        "no-ifindex-and-no-claim",
+        "no-row-at-the-index",
+        "another-valid-ifindex",
+    ],
 )
 def test_an_optic_links_only_to_the_one_row_that_its_evidence_names(ui, vc_grants, row_a_if_index, with_b, expected):
     """Junos reports the port ifIndex 509 as the optic's index; member A's row 509 and member B's ifIndex 509 differ.
@@ -3647,6 +3655,20 @@ def test_an_optic_links_only_to_the_one_row_that_its_evidence_names(ui, vc_grant
     on_a = bool(_rows_with_serial(content, 509, "SN-OPTIC-509"))
     on_b = bool(_rows_with_serial(content, 600, "SN-OPTIC-509"))
     assert (on_a, on_b) == expected
+
+
+def test_an_optic_serial_that_a_row_carries_is_copied_onto_no_other_row(ui, vc_grants):
+    """Rows 509 and 600 both report ifIndex 509; row 600 already carries the optic's serial, so row 509 gets nothing."""
+    holder = {**_empty_port(600, 3, 509, "Port B"), "entPhysicalSerialNum": "SN-OPTIC-509"}
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(509, 2, 509, "Port A"), holder],
+        transceivers=[{"entity_physical_index": 509, "model": "GR-OPTIC", "serial": "SN-OPTIC-509", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509}],
+    )
+    content = render(ui, page)
+
+    assert not _rows_with_serial(content, 509, "SN-OPTIC-509")
+    assert _rows_with_serial(content, 600, "SN-OPTIC-509")
 
 
 def test_a_port_without_a_label_still_gives_its_ifindex_to_the_link_check(ui, vc_grants):

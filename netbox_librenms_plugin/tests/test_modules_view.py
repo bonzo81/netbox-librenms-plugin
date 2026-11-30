@@ -3107,6 +3107,61 @@ class TestPostInventoryRefresh:
             "serial_context": SerialRules.load().for_device(device).fingerprint,
         }
 
+    def test_a_main_row_never_takes_a_controller_row_as_its_parent(self, librenms_server, server_keys):
+        """The card names missing parent 1002; the controller's "Slot 2" at 2 must not land on that index."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.tests.conftest import make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change, oob_change
+        from netbox_librenms_plugin.tests.view_test_helpers import make_request, post
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+        server_key, _ = server_keys
+        device = _mapped_device("module-refresh-split-sources", server_key)
+        make_module_bay(device, "Slot 2")
+        make_module_type("HOST-CARD", manufacturer=device.device_type.manufacturer)
+        apply_mapping_change(device, oob_change(device, server_key, 999, oob_type="idrac9"))
+        device.save(update_fields=["custom_field_data"])
+        card = {
+            "entPhysicalIndex": 5,
+            "entPhysicalName": "Host card",
+            "entPhysicalClass": "module",
+            "entPhysicalModelName": "HOST-CARD",
+            "entPhysicalSerialNum": "SN-HOST-CARD",
+            "entPhysicalContainedIn": 1002,
+        }
+        self._register_successful_refresh(librenms_server, inventory=[card])
+        librenms_server.register(
+            "/api/v0/inventory/999/all",
+            {
+                "status": "ok",
+                "inventory": [
+                    {
+                        "entPhysicalIndex": 2,
+                        "entPhysicalName": "Slot 2",
+                        "entPhysicalClass": "container",
+                        "entPhysicalContainedIn": 0,
+                    },
+                ],
+            },
+            method="GET",
+        )
+        view = DeviceModuleTableView()
+
+        response = post(view, make_request("post", {"server_key": server_key}), pk=device.pk)
+
+        assert response.status_code == 200
+        snapshot = cache.get(view.get_cache_key(device, "inventory", server_key=server_key))
+        controller_indexes = {row["entPhysicalIndex"] for row in snapshot["inventory"] if row.get("_source") == "oob"}
+        assert controller_indexes
+        assert 1002 not in controller_indexes
+        # The controller's "Slot 2" names no bay of the host card.
+        request = make_request("get", {"server_key": server_key})
+        view = DeviceModuleTableView()
+        view.setup(request)
+        rows = list(view.get_context_data(request, device, server_key=server_key)["table"].data)
+        assert next(row for row in rows if row["name"] == "Host card")["module_bay"] == "-"
+
     def test_post_treats_non_int_main_index_as_fetch_failure(self, librenms_server, server_keys):
         """A main inventory row with a string index fails closed before the OOB offset."""
         from django.core.cache import cache
@@ -3372,7 +3427,8 @@ def _build_linecard_device(*, with_cvr6=False):
     linecard_bays = ["X2 Port 2", "X2 Port 4"] + (["X2 Port 6"] if with_cvr6 else [])
     dev = make_device_with_module_bays("lc-dev", ["Slot 3"])
     install_module(dev, "Slot 3", "WS-X4908", serial="S_LINECARD", child_bays=linecard_bays)
-    install_module(dev, "X2 Port 2", "CVR-X2-SFP", serial="FDO_CVR2", child_bays=["SFP 1", "SFP 2"])
+    # A CVR-X2-SFP has one SFP cage, as the inventory reports it; the position match needs as many bays as cages.
+    install_module(dev, "X2 Port 2", "CVR-X2-SFP", serial="FDO_CVR2", child_bays=["SFP 1"])
     install_module(dev, "SFP 1", "GLC-TE", serial="MTC213403BB")
     make_module_type_with_bays("GLC-T")  # exists for matching the uninstalled converter's child
     if with_cvr6:
@@ -3731,6 +3787,18 @@ class TestProdShapeWS4908Matching:
             "-",
         ]
 
+    def test_an_omitted_cage_gives_the_remaining_optic_no_position(self):
+        """LibreNMS leaves out the first cage and its optic; one cage against SFP 1 and SFP 2 proves no rank."""
+        from netbox_librenms_plugin.tests.conftest import load_contrib_bay_mappings
+
+        load_contrib_bay_mappings()
+        device = _build_prod_ws4908_device()
+        inventory = [row for row in _prod_inventory_ws_x4908() if row["entPhysicalIndex"] not in (3028, 3044)]
+
+        row = self._row(_run_build_context_real(_make_view(), inventory, device), "GigabitEthernet3/12")
+
+        assert row["module_bay"] == "-"
+
     def test_ge_no_bay_when_cvr_not_installed_in_netbox(self):
         """Verify a matched bay without an installed converter leaves its child transceiver with no bay."""
         rows = self._build_rows(cvr_installed=False)
@@ -3833,7 +3901,7 @@ class TestGuessedBayMustFitTheModule:
     OPTIC_MODEL = "MODEL-933e72"
     CAGE_NAME = "entity-2a75ab"
 
-    def _optic_row(self, device_name, bays, optic_bay_types=()):
+    def _optic_row(self, device_name, bays, optic_bay_types=(), extra_bays=()):
         from netbox_librenms_plugin.data_shapes.recordings_store import load_recording
         from netbox_librenms_plugin.tests.conftest import (
             make_device,
@@ -3845,7 +3913,7 @@ class TestGuessedBayMustFitTheModule:
         recording = load_recording("iosxe-subinterfaces")
         inventory = recording["responses"][f"GET /api/v0/inventory/{recording['device_id']}/all"]["inventory"]
         device = make_device(device_name)
-        for name, position, bay_types in bays:
+        for name, position, bay_types in [*bays, *extra_bays]:
             make_module_bay(device, name, position=position, bay_types=bay_types)
         module_type = make_module_type_with_bays(self.OPTIC_MODEL)
         if optic_bay_types:
@@ -3864,11 +3932,17 @@ class TestGuessedBayMustFitTheModule:
 
         assert row["module_bay"] == "-"
 
+    # The subslot reports four cages, so a position names a bay only among four fitting bays with a position.
+    OTHER_CAGES = [(f"Optic {position}", str(position), ("sfp-plus",)) for position in (2, 3, 4)]
+
     @_requires_module_bay_types
     def test_shared_bay_types_outrank_a_reserved_bay_name(self):
         """A module-class fan tray may report the class "module"; explicit bay types decide then."""
         row = self._optic_row(
-            "fit-types-outrank-name", [("Fan Tray 1", "1", ("sfp-plus",))], optic_bay_types=("sfp-plus",)
+            "fit-types-outrank-name",
+            [("Fan Tray 1", "1", ("sfp-plus",))],
+            optic_bay_types=("sfp-plus",),
+            extra_bays=self.OTHER_CAGES,
         )
 
         assert row["module_bay"] == "Fan Tray 1"
@@ -3909,13 +3983,13 @@ class TestGuessedBayMustFitTheModule:
     def test_bay_types_pick_the_fitting_bay_among_bays_at_one_position(self):
         bays = [("Module 1", "1", ("psu",)), ("Optic 1", "1", ("sfp-plus",))]
 
-        row = self._optic_row("fit-type-picks", bays, optic_bay_types=("sfp-plus",))
+        row = self._optic_row("fit-type-picks", bays, optic_bay_types=("sfp-plus",), extra_bays=self.OTHER_CAGES)
 
         assert row["module_bay"] == "Optic 1"
 
     @_requires_module_bay_types
     def test_a_module_type_without_bay_types_fits_a_typed_bay(self):
-        row = self._optic_row("fit-type-unconstrained", [("Module 1", "1", ("psu",))])
+        row = self._optic_row("fit-type-unconstrained", [("Module 1", "1", ("psu",))], extra_bays=self.OTHER_CAGES)
 
         assert row["module_bay"] == "Module 1"
 
