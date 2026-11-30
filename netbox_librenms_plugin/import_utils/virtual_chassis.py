@@ -233,7 +233,7 @@ def select_vc_parent_index(root_rows: list) -> int | None:
     for wanted in ("stack", "chassis"):
         for row in root_rows:
             if isinstance(row, dict) and row.get("entPhysicalClass") == wanted:
-                index = _as_int(row.get("entPhysicalIndex"))
+                index = entity_number(row.get("entPhysicalIndex"))
                 if index is not None:
                     return index
     return None
@@ -244,7 +244,7 @@ def _is_junos_vc_root(row: dict) -> bool:
     descr = row.get("entPhysicalDescr")
     return (
         row.get("entPhysicalClass") == "chassis"
-        and _as_int(row.get("entPhysicalContainedIn")) == 0
+        and entity_number(row.get("entPhysicalContainedIn")) == 0
         and isinstance(descr, str)
         and JUNOS_VC_ROOT_DESCR_MARKER.casefold() in descr.casefold()
     )
@@ -559,12 +559,12 @@ def extract_vc_members(rows: list, contexts) -> list[dict]:
 def extract_vc_stack(rows: list, contexts) -> VcStack:
     """Return the stack that :func:`extract_vc_members` reads, with the member shape that matched."""
     rows = [row for row in rows if isinstance(row, dict)]
-    roots = [row for row in rows if _as_int(row.get("entPhysicalContainedIn")) == 0]
+    roots = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == 0]
     parent_index = select_vc_parent_index(roots)
     if parent_index is None:
         return VcStack(None, [], [], None)
-    root = next(row for row in roots if _as_int(row.get("entPhysicalIndex")) == parent_index)
-    children = [row for row in rows if _as_int(row.get("entPhysicalContainedIn")) == parent_index]
+    root = next(row for row in roots if entity_number(row.get("entPhysicalIndex")) == parent_index)
+    children = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == parent_index]
 
     chassis = [row for row in children if row.get("entPhysicalClass") == "chassis"]
     if len(chassis) >= 2:
@@ -616,7 +616,7 @@ def _stack_rows(rows, contexts, numbering_mode) -> _StackRows:
         return _StackRows(None, {}, {})
     fpc_slots = {}
     if stack.shape == VC_MEMBER_SHAPE_JUNOS_FPC:
-        slots = [_as_int(row.get("entPhysicalParentRelPos")) for row in stack.member_rows]
+        slots = [entity_number(row.get("entPhysicalParentRelPos")) for row in stack.member_rows]
         fpc_slots = {
             slot: row.get("entPhysicalIndex")
             for row, slot in zip(stack.member_rows, slots, strict=True)
@@ -655,7 +655,7 @@ class _Attribution:
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
         # A row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
         # of the root rows, so a row at index 0 or at another index that is no number makes the parents unknown.
-        unindexed = any((index := _as_int(row.get("entPhysicalIndex"))) is None or index < 1 for row in rows)
+        unindexed = any((index := entity_number(row.get("entPhysicalIndex"))) is None or index < 1 for row in rows)
         if not self.stack.positions or unindexed:
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
         for index, position in self.stack.positions.items():
@@ -1050,7 +1050,7 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_
 
 def is_entity_index(value) -> bool:
     """Return whether *value* is an ENTITY-MIB index: 1 or more."""
-    number = _as_int(value)
+    number = entity_number(value)
     return number is not None and number >= 1
 
 
@@ -1069,14 +1069,25 @@ def inventory_parents(rows) -> dict:
     }
 
 
+# A presentation copy of a row keeps the key of the row it copies in this field.
+_ROW_KEY_FIELD = "_row_key"
+
+
 def inventory_row_key(row) -> tuple:
     """Return the key of one inventory row: its ENTITY index when that is valid, else the row object."""
+    if (key := row.get(_ROW_KEY_FIELD)) is not None:
+        return key
     index = row.get("entPhysicalIndex")
     return ("index", index) if is_entity_index(index) else ("object", id(row))
 
 
-def _as_int(value) -> int | None:
-    """Return an ENTITY-MIB number (position, index, containment) as an int, or None."""
+def presentation_copy(row, **fields) -> dict:
+    """Return a copy of *row* with *fields*; the copy keeps the row key of *row*."""
+    return {**row, **fields, _ROW_KEY_FIELD: inventory_row_key(row)}
+
+
+def entity_number(value) -> int | None:
+    """Return an ENTITY-MIB number (position, index, containment) as an int, or None; the one coercion of them."""
     # int() truncates 1.5 to 1, which would name another slot or parent.
     if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
         return None
@@ -1088,7 +1099,7 @@ def _as_int(value) -> int | None:
 
 def _member_positions(raw_positions: list) -> list[int]:
     """Return the reported member positions, or row order from 1 when any is missing, negative or shared."""
-    parsed = [_as_int(raw) for raw in raw_positions]
+    parsed = [entity_number(raw) for raw in raw_positions]
     if all(is_vc_position(position) for position in parsed) and len(set(parsed)) == len(parsed):
         return parsed
     # Repairing one member at a time could reuse a slot that another member reports.

@@ -5139,6 +5139,108 @@ def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_
     assert ("data-ent-index" in html) is (not in_chassis)
 
 
+def _module_tab_rows(device, rows, tag):
+    """Cache *rows* for *device*, build its Modules tab context as a page load does, and return the table rows."""
+    from netbox_librenms_plugin.tests.view_test_helpers import make_request
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    cache.set(
+        DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default"),
+        trusted_module_inventory_payload(device, rows),
+        300,
+    )
+    view = DeviceModuleTableView()
+    request = make_request("get", {"server_key": "default"}, user=make_superuser(f"{tag}-user"))
+    view.setup(request)
+    return list(view.get_context_data(request, device, server_key="default")["table"].data)
+
+
+def _entity(index, parent, name, *, entity_class="module", model="", serial="", **fields):
+    row = {
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": entity_class,
+        "entPhysicalName": name,
+        "entPhysicalDescr": name,
+        "entPhysicalModelName": model,
+        "entPhysicalSerialNum": serial,
+        **fields,
+    }
+    return row if index is None else {"entPhysicalIndex": index, **row}
+
+
+@pytest.mark.django_db
+def test_a_child_at_index_0_that_repeats_its_trays_serial_offers_no_conflict(settings):
+    """The fan repeats the tray's serial, so it is part of the tray; it is no second part that NetBox holds elsewhere."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("tray-fan-serial", ["Tray Slot", "Other Slot"])
+    holder = install_module(device, "Other Slot", "TRAY-FAN-TRAY", serial="SN-TRAY-FAN")
+    rows = [
+        _entity(1, 0, "Chassis", entity_class="chassis"),
+        _entity(10, 1, "Tray Slot", model="TRAY-FAN-TRAY", serial="SN-TRAY-FAN"),
+        _entity(0, 10, "Fan Slot", model="TRAY-FAN-FAN", serial="SN-TRAY-FAN"),
+    ]
+
+    shown = {row["name"]: row for row in _module_tab_rows(device, rows, "tray-fan-serial")}
+
+    # The tray itself is the part that NetBox holds in another bay.
+    assert shown["Tray Slot"].get("serial_conflict_module") == holder
+    assert not shown["Fan Slot"].get("serial_conflict_module")
+
+
+@pytest.mark.django_db
+def test_an_indexless_controller_row_that_a_rule_names_by_description_renders(settings):
+    """The include rule copies the row to mark it; the copy keeps the row's key, so its context is found."""
+    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("controller-description", ["Slot 1"])
+    InventoryIgnoreRule.objects.create(
+        name="Controller boards by description",
+        match_type=InventoryIgnoreRule.MATCH_CLASS_IS,
+        pattern="other",
+        action=InventoryIgnoreRule.ACTION_INCLUDE,
+        require_serial_match_parent=False,
+        prefer_description=True,
+    )
+    board = _entity(None, 0, "board", entity_class="other", model="CTRL-BOARD", _source=OOB_INVENTORY_SOURCE)
+    board["entPhysicalDescr"] = "Controller management board"
+    rows = [_entity(1, 0, "Chassis", entity_class="chassis"), board]
+
+    shown = _module_tab_rows(device, rows, "controller-description")
+
+    assert "Controller management board" in [row["name"] for row in shown]
+
+
+@pytest.mark.django_db
+def test_every_child_of_a_carrier_renders_without_a_valid_index_of_its_own(settings):
+    """Two children report index 0 and one reports no index; each is its own row below the carrier."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("carrier-children", ["Carrier Slot"])
+    rows = [
+        _entity(1, 0, "Chassis", entity_class="chassis"),
+        _entity(10, 1, "Carrier Slot", model="CARRIER-CHILDREN-CARRIER", serial="SN-CARRIER-CHILDREN"),
+        _entity(0, 10, "Child A", model="CARRIER-CHILD", serial="SN-CHILD-A"),
+        _entity(0, 10, "Child B", model="CARRIER-CHILD", serial="SN-CHILD-B"),
+        _entity(None, 10, "Child C", model="CARRIER-CHILD", serial="SN-CHILD-C"),
+    ]
+
+    shown = [row["name"] for row in _module_tab_rows(device, rows, "carrier-children")]
+
+    assert {"Child A", "Child B", "Child C"} <= set(shown)
+
+
 @pytest.mark.django_db
 def test_a_module_write_for_an_inventory_that_is_not_a_stack_is_refused(client, settings):
     """The tab signs no action for such an inventory, so a form from an earlier stack render writes nothing."""

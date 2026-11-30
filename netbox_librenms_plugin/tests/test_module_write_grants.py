@@ -3517,6 +3517,59 @@ def test_a_card_whose_missing_parent_index_a_nested_optic_takes_is_offered_on_no
     assert_unattributed_module_row(content, CARD + 5)
 
 
+def _mda(index, parent):
+    return {
+        "entPhysicalIndex": index,
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "MDA 1/1",
+        "entPhysicalDescr": "MDA 1/1",
+        "entPhysicalSerialNum": f"SN-MDA-{index}",
+        "entPhysicalModelName": "GR-MDA",
+    }
+
+
+@pytest.mark.parametrize("members_with_the_mda", [1, 2], ids=["one-mda", "an-mda-on-each-member"])
+def test_a_transceiver_named_after_an_mda_that_two_members_report_is_nested_nowhere(
+    ui, vc_grants, members_with_the_mda
+):
+    """Two switches of one model both report "MDA 1/1", so the name "1/1/c1" names no parent of the optic."""
+    mdas = [_mda(40, 3)] + ([_mda(41, 2)] if members_with_the_mda == 2 else [])
+    page, member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), *mdas],
+        transceivers=[{"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-SYNTH-60", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "1/1/c1", "ifDescr": "1/1/c1", "ifIndex": 60}],
+    )
+    content = render(ui, page)
+
+    if members_with_the_mda == 2:
+        assert_unattributed_module_row(content, 60)
+        return
+    (optic,) = re.findall(r'<tr[^>]*data-ent-index="60".*?</tr>', content, flags=re.S)
+    assert f'<option value="{member.pk}" selected>' in optic
+
+
+@pytest.mark.parametrize("reported_index", [40.5, 40], ids=["fractional", "exact"])
+def test_a_fractional_transceiver_index_names_no_inventory_row(ui, vc_grants, reported_index):
+    """The optic reports index 40.5; int() made it port 40 of member B, which then took the optic's serial."""
+    port = {
+        "entPhysicalIndex": 40,
+        "entPhysicalContainedIn": 3,
+        "entPhysicalClass": "port",
+        "entPhysicalName": "Port 40",
+        "entPhysicalDescr": "Port 40",
+        "entPhysicalSerialNum": "",
+        "entPhysicalModelName": "",
+    }
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), port],
+        transceivers=[{"entity_physical_index": reported_index, "model": "GR-OPTIC", "serial": "SN-OPTIC-40"}],
+    )
+    content = render(ui, page)
+
+    assert ("SN-OPTIC-40" in content) is (reported_index == 40)
+
+
 def test_two_rows_at_entity_index_0_keep_their_own_members(ui, vc_grants):
     """Index 0 is no ENTITY index, so the root-level card does not take member B from the other row at 0."""
 

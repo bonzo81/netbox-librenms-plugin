@@ -22,7 +22,12 @@ from utilities.exceptions import AbortRequest
 
 from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import type_change_refusal
-from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents, inventory_row_key
+from netbox_librenms_plugin.import_utils.virtual_chassis import (
+    entity_number,
+    inventory_parents,
+    inventory_row_key,
+    is_entity_index,
+)
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy
 from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
 from netbox_librenms_plugin.module_grants import (
@@ -1123,8 +1128,8 @@ def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces)
 
 
 def _inventory_index_map(inventory):
-    """Return the inventory rows keyed by physical index, as every install writer reads them."""
-    return {idx: item for item in inventory if (idx := item.get("entPhysicalIndex")) is not None}
+    """Return the inventory rows keyed by a valid ENTITY index, as every install writer reads them."""
+    return {idx: item for item in inventory if is_entity_index(idx := item.get("entPhysicalIndex"))}
 
 
 def _should_attempt_bind_for_result(result):
@@ -1400,9 +1405,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             messages.error(request, PARENT_INDEX_MISSING)
             return _modules_action_response(request, page_device, server_key)
 
-        try:
-            parent_index = int(parent_index)
-        except ValueError:
+        parent_index = entity_number(parent_index)
+        if parent_index is None:
             messages.error(request, PARENT_INDEX_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
@@ -2838,8 +2842,10 @@ class ModuleMismatchPreviewView(
 
         try:
             module_id = int(request.GET.get("module_id"))
-            ent_index_int = int(request.GET.get("ent_index"))
         except (TypeError, ValueError):
+            module_id = None
+        ent_index_int = entity_number(request.GET.get("ent_index"))
+        if module_id is None or ent_index_int is None:
             return HttpResponse("Missing or invalid module_id/ent_index.", status=400)
 
         installed_module = self.restrict_object_or_404(
