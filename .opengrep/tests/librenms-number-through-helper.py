@@ -39,6 +39,16 @@ def is_member_row(positions, row):
     return row.get("entPhysicalIndex") in positions
 
 
+def is_member_row_by_subscript(positions, row):
+    # ruleid: librenms-number-through-helper
+    return row["entPhysicalIndex"] in positions
+
+
+def is_foreign_by_subscript(foreign, row):
+    # ruleid: librenms-number-through-helper
+    return row["entPhysicalContainedIn"] not in foreign
+
+
 def collect(visited, child):
     # ruleid: librenms-number-through-helper
     visited.add(child.get("entPhysicalIndex"))
@@ -60,7 +70,9 @@ def checked(index_map, positions, ports, row, port):
     slot = entity_number(row.get("entPhysicalParentRelPos")) or 0
     # ok: librenms-number-through-helper
     name = index_map.get(row.get("entPhysicalName"))
-    return parent, member, port_id, slot, name, ports
+    # ok: librenms-number-through-helper
+    named = row["entPhysicalName"] in positions
+    return parent, member, port_id, slot, name, named, ports
 
 
 def other_numbers(request):

@@ -2469,6 +2469,8 @@ rules:
           - pattern: $S.add($X.get($FIELD, ...))
           - pattern: $X.get($FIELD, ...) in $D
           - pattern: $X.get($FIELD, ...) not in $D
+          - pattern: $X[$FIELD] in $D
+          - pattern: $X[$FIELD] not in $D
       - metavariable-regex:
           metavariable: $FIELD
           regex: ^["'](entPhysicalIndex|entPhysicalContainedIn|entPhysicalParentRelPos|entity_physical_index|ifIndex|port_id)["']$
