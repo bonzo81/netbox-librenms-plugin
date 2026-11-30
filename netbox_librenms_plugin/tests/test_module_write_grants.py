@@ -4027,6 +4027,106 @@ def test_a_shared_transceiver_serial_blocks_only_its_own_records(ui, vc_grants):
     assert _AMBIGUOUS_NOTE not in content
 
 
+def _snapshot_rows(device):
+    from django.core.cache import cache
+
+    payload = cache.get(cache_key(device))
+    return payload["transceivers_ambiguous"], {row["entPhysicalIndex"]: row for row in payload["inventory"]}
+
+
+def test_a_serial_holder_that_reports_another_ifindex_links_no_port(ui, vc_grants):
+    """Row 50 carries SN-OPTIC-A with ifIndex 600, but port 9 of the optic reports ifIndex 509."""
+    holder = {
+        **_empty_port(50, 2, 600, "Port A"),
+        "entPhysicalSerialNum": "SN-OPTIC-A",
+        "entPhysicalModelName": "GR-OPTIC",
+    }
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), holder],
+        transceivers=[{"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-A", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509}],
+    )
+    content = render(ui, page)
+    ambiguous, rows = _snapshot_rows(page)
+
+    assert ambiguous is True
+    assert "_librenms_port_id" not in rows[50]
+    assert _AMBIGUOUS_NOTE in content
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
+def test_two_optics_with_two_serials_on_one_port_link_no_row(ui, vc_grants, reverse):
+    """Optics at 50 and 60 report port 9 with two serials; one port holds one optic, so neither row takes port 9."""
+    optics = [
+        {"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-A", "port_id": 9},
+        {"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-OPTIC-B", "port_id": 9},
+    ]
+    page, _member = vc_grants(
+        rows=[
+            *_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")),
+            _empty_port(50, 2, None, "Port A"),
+            _empty_port(60, 3, None, "Port B"),
+        ],
+        transceivers=optics[::-1] if reverse else optics,
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509}],
+    )
+    content = render(ui, page)
+    ambiguous, rows = _snapshot_rows(page)
+
+    assert ambiguous is True
+    assert [index for index in (50, 60) if "_librenms_port_id" in rows[index]] == []
+    assert "SN-OPTIC-A" not in content
+    assert "SN-OPTIC-B" not in content
+
+
+def test_two_records_of_one_serial_on_one_port_are_one_optic(ui, vc_grants):
+    """Two records report SN-SAME on port 9; one optic is no conflict on its port, so the other optic still links."""
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(60, 2, 505, "Port E")],
+        transceivers=[
+            {"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-SAME", "port_id": 9},
+            {"entity_physical_index": 78, "model": "GR-OPTIC", "serial": "SN-SAME", "port_id": 9},
+            {"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-OPTIC-5", "port_id": 5},
+        ],
+        ports=[
+            {"port_id": 9, "ifName": "Eth9", "ifDescr": "", "ifIndex": 509},
+            {"port_id": 5, "ifName": "Eth5", "ifDescr": "", "ifIndex": 505},
+        ],
+    )
+    content = render(ui, page)
+    ambiguous, _rows = _snapshot_rows(page)
+
+    assert ambiguous is False
+    assert _rows_with_serial(content, 60, "SN-OPTIC-5")
+    assert "SN-SAME" not in content
+
+
+def test_a_breakout_optic_on_four_ports_leaves_the_other_optics_merged(ui, vc_grants):
+    """One optic reports SN-BRK on channel ports 1 to 4; it links nothing, and the optic on port 5 links row 60."""
+    channels = [
+        {"entity_physical_index": 70 + port_id, "model": "GR-OPTIC", "serial": "SN-BRK", "port_id": port_id}
+        for port_id in (1, 2, 3, 4)
+    ]
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(60, 2, 505, "Port E")],
+        transceivers=[
+            *channels,
+            {"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-OPTIC-5", "port_id": 5},
+        ],
+        ports=[
+            {"port_id": port_id, "ifName": f"xe-0/0/0:{port_id}", "ifDescr": "", "ifIndex": 500 + port_id}
+            for port_id in (1, 2, 3, 4, 5)
+        ],
+    )
+    content = render(ui, page)
+    ambiguous, rows = _snapshot_rows(page)
+
+    assert ambiguous is False
+    assert rows[60]["_librenms_port_id"] == 5
+    assert _rows_with_serial(content, 60, "SN-OPTIC-5")
+    assert "SN-BRK" not in content
+
+
 def _standalone(settings, recording_server, bays, rows, transceivers=(), ports=()):
     """Map a standalone device with *bays* to a recording server that reports *rows* under a chassis at index 1."""
     from netbox_librenms_plugin.tests.conftest import (

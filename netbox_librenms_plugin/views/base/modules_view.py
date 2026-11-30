@@ -3115,8 +3115,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
           neither model nor serial.
         - For transceivers NOT in inventory: create synthetic inventory items
           so they appear in the modules table
-        - When the evidence of one record is ambiguous (two candidate rows, a target that another record
-          names, a contradicted port, or a repeated own index), merge nothing. A serial that two records
+        - When the evidence of one record is ambiguous (two candidate rows, a serial holder that reports
+          another ifIndex than the port, a target that another record names, a port that records of two
+          serial identities report, a contradicted port, or a repeated own index), merge nothing. A serial that two records
           report links neither record.
 
         Returns:
@@ -3155,6 +3156,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Each record names its target before any write. Ambiguous evidence of one record stops the whole merge.
         plans = []
+        records_by_port = {}
         for txr in transceivers:
             ent_idx = entity_index(txr.get("entity_physical_index"))
             model = _clean_librenms_value(txr.get("model"))
@@ -3165,6 +3167,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 continue
 
             port_id = normalize_librenms_port_id(txr.get("port_id"))
+            if port_id is not None:
+                records_by_port.setdefault(port_id, []).append(txr)
             port_meta = port_name_map.get(port_id, {}) if port_id else {}
             # Its port records disagree, or another port reports its ifIndex; or two rows report its index.
             if isinstance(port_meta, ContradictedPort) or ent_idx in inv_by_index.repeated:
@@ -3181,6 +3185,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if len(holders) > 1:
                 return inventory_data, None, True
             if holders and (holders[0] is at_index or any(row is holders[0] for row in at_ifindex)):
+                # A holder that reports another valid ifIndex than the port contradicts the port.
+                holder_ifindex = entity_index(holders[0].get("ifIndex"))
+                if port_ifindex is not None and holder_ifindex is not None and holder_ifindex != port_ifindex:
+                    return inventory_data, None, True
                 candidates = [holders[0]]
             else:
                 # Each row that the evidence names and that can be the optic is a candidate.
@@ -3222,6 +3230,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             )
             plans.append((target, writes, (existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr)))
 
+        # One port holds one optic: records of one port id must all report one serial identity.
+        for records in records_by_port.values():
+            groups = group_serials(records, serial_context, serial=lambda txr: txr.get("serial"))
+            if len(records) > 1 and (len(groups) != 1 or groups.absent):
+                return inventory_data, None, True
         # A row, or a new index, that two records name makes the merge ambiguous, whatever the order of the records.
         if any(count > 1 for count in Counter(target for target, _writes, _plan in plans).values()):
             return inventory_data, None, True
