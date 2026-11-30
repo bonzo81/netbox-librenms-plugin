@@ -9,7 +9,7 @@ from utilities.permissions import get_permission_for_model
 from utilities.views import ViewTab, register_model_view
 
 from netbox_librenms_plugin.constants import PERM_VIEW_PLUGIN, is_supported_interface_name_field
-from netbox_librenms_plugin.import_utils.virtual_chassis import entity_index
+from netbox_librenms_plugin.inventory_tree import entity_index
 from netbox_librenms_plugin.interface_rules import interface_rules_for_request
 from netbox_librenms_plugin.interface_relationships import (
     build_candidate_relationship_context,

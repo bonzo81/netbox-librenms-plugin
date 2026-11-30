@@ -11,6 +11,28 @@ REPORTED_PARENT_KEY = "_reported_parent"
 TRANSCEIVER_API_ROW_KEY = "_from_transceiver_api"
 
 
+def entity_number(value) -> int | None:
+    """Return an ENTITY-MIB number (position, index, containment) as an int, or None; the one coercion of them."""
+    # int() truncates 1.5 to 1, which would name another slot or parent.
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def entity_index(value) -> int | None:
+    """Return *value* as an ENTITY-MIB or IF-MIB index (1 or more), or None; the one index rule."""
+    number = entity_number(value)
+    return number if number is not None and number >= 1 else None
+
+
+def is_entity_index(value) -> bool:
+    """Return whether *value* is an ENTITY-MIB index: 1 or more."""
+    return entity_index(value) is not None
+
+
 def _locator(pattern, row):
     descr = row.get("entPhysicalDescr")
     return pattern.fullmatch(descr.strip()) if isinstance(descr, str) else None

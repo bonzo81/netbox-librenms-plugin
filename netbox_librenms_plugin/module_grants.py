@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from django.core import signing
 
+from netbox_librenms_plugin.inventory_tree import entity_index
 from netbox_librenms_plugin.utils import coerce_positive_int
 
 _SALT = "netbox_librenms_plugin.module_write_grant"
@@ -119,9 +120,7 @@ def module_inventory_snapshot_digest(inventory) -> str:
 
 def duplicate_inventory_indices(inventory) -> frozenset:
     """Return each positive entPhysicalIndex that more than one inventory row reports."""
-    counts = Counter(
-        index for item in inventory if (index := coerce_positive_int(item.get("entPhysicalIndex"))) is not None
-    )
+    counts = Counter(index for item in inventory if (index := entity_index(item.get("entPhysicalIndex"))) is not None)
     return frozenset(index for index, count in counts.items() if count > 1)
 
 

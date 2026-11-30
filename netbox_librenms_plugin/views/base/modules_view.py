@@ -23,8 +23,6 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     VC_NUMBERING_UNRECOGNIZED,
     VCNumberingError,
     attribute_inventory,
-    entity_index,
-    entity_number,
     inventory_parents,
     inventory_row_key,
     presentation_copy,
@@ -32,6 +30,8 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy, read_inventory_policy
 from netbox_librenms_plugin.inventory_tree import (
     DANGLING_PARENT_KEY,
+    entity_index,
+    entity_number,
     REPORTED_PARENT_KEY,
     TRANSCEIVER_API_ROW_KEY,
     repair_dangling_parents,
@@ -658,6 +658,34 @@ _SHARED_POSITION = BayDecision(shared="position")
 def _scope_maps(scope) -> list:
     """Return the name maps of a bay *scope*: each map of a ChainMap, else the one map."""
     return scope.maps if hasattr(scope, "maps") else [scope]
+
+
+# The record of a port id whose LibreNMS port records disagree: contradicted evidence, not missing evidence.
+CONTRADICTED_PORT = "contradicted"
+
+
+def librenms_port_records(ports_data) -> dict | None:
+    """
+    Return ``{port id: {"ifName", "ifDescr", "ifIndex"} | CONTRADICTED_PORT}`` of a LibreNMS ports payload.
+
+    A record of neither a label nor a valid ifIndex tells nothing. Two records of one port id that
+    disagree make the port contradicted, whatever their order. None when the payload is unreadable.
+    """
+    ports = ports_data.get("ports") if isinstance(ports_data, dict) else None
+    if not isinstance(ports, list):
+        return None
+    records = {}
+    for port in ports:
+        if not isinstance(port, dict) or (port_id := normalize_librenms_port_id(port.get("port_id"))) is None:
+            continue
+        ifname = (port.get("ifName") or "").strip()
+        ifdescr = (port.get("ifDescr") or "").strip()
+        entry = {"ifName": ifname, "ifDescr": ifdescr, "ifIndex": entity_index(port.get("ifIndex"))}
+        if not ifname and not ifdescr and entry["ifIndex"] is None:
+            continue
+        if records.setdefault(port_id, entry) != entry:
+            records[port_id] = CONTRADICTED_PORT
+    return records
 
 
 def _bays_named(scope, name):
@@ -3087,16 +3115,26 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Build port_id → interface label lookup for better synthetic item naming
         port_name_map = self._build_port_name_map(transceivers, ports_data=ports_data)
+        # A serial that two transceiver records report names neither optic, whatever the order of the records.
+        contested = {
+            id(txr)
+            for txrs in group_serials(transceivers, serial_context, serial=lambda txr: txr.get("serial"))
+            if len(txrs) > 1
+            for txr in txrs
+        }
 
         # Types that are containers, not real transceiver modules
 
         for txr in transceivers:
             ent_idx = entity_index(txr.get("entity_physical_index"))
-            if ent_idx is None:
+            if ent_idx is None or id(txr) in contested:
                 continue
 
             port_id = normalize_librenms_port_id(txr.get("port_id"))
             port_meta = port_name_map.get(port_id, {}) if port_id else {}
+            # Its port records disagree, so the optic links nothing, also not the row at its index.
+            if port_meta == CONTRADICTED_PORT:
+                continue
             ifname = (port_meta.get("ifName") or "").strip() or None
             ifdescr = (port_meta.get("ifDescr") or "").strip() or None
             port_ifindex = entity_index(port_meta.get("ifIndex"))
@@ -3267,31 +3305,20 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """Backfill `_librenms_port_id` / labels for port-class inventory rows from LibreNMS ports data."""
         if ports_data is None:
             success, ports_data = self.librenms_api.get_ports(self.librenms_id, with_vlans=False)
-            if not success or not isinstance(ports_data, dict):
+            if not success:
                 return
-        elif not isinstance(ports_data, dict):
-            return
-
-        ports = ports_data.get("ports")
-        if not isinstance(ports, list):
+        port_meta_by_id = librenms_port_records(ports_data)
+        if port_meta_by_id is None:
             return
 
         label_to_port_id = {}
         ambiguous_labels = set()
-        port_meta_by_id = {}
 
-        for port in ports:
-            if not isinstance(port, dict):
+        for port_id, record in port_meta_by_id.items():
+            # A contradicted port gives no label, so no label names it.
+            if record == CONTRADICTED_PORT:
                 continue
-            port_id = normalize_librenms_port_id(port.get("port_id"))
-            if port_id is None:
-                continue
-
-            ifname = (port.get("ifName") or "").strip()
-            ifdescr = (port.get("ifDescr") or "").strip()
-            port_meta_by_id[port_id] = {"ifName": ifname, "ifDescr": ifdescr}
-
-            for label in [ifname, ifdescr]:
+            for label in [record["ifName"], record["ifDescr"]]:
                 if not label:
                     continue
                 existing = label_to_port_id.get(label)
@@ -3320,7 +3347,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 item["_librenms_port_id"] = port_id
 
             meta = port_meta_by_id.get(port_id)
-            if not meta:
+            if not meta or meta == CONTRADICTED_PORT:
                 continue
             if meta.get("ifName") and not item.get("_librenms_ifname"):
                 item["_librenms_ifname"] = meta["ifName"]
@@ -3352,33 +3379,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         if ports_data is None:
             success, ports_data = self.librenms_api.get_ports(self.librenms_id, with_vlans=False)
-            if not success or not isinstance(ports_data, dict):
+            if not success:
                 return {}
-        elif not isinstance(ports_data, dict):
-            return {}
-
-        ports = ports_data.get("ports")
-        if not isinstance(ports, list):
-            return {}
-
-        port_map = {}
-        conflicting = set()
-        for port in ports:
-            if not isinstance(port, dict):
-                continue
-            port_id = normalize_librenms_port_id(port.get("port_id"))
-            if port_id not in normalized_port_ids:
-                continue
-            ifname = (port.get("ifName") or "").strip()
-            ifdescr = (port.get("ifDescr") or "").strip()
-            entry = {"ifName": ifname, "ifDescr": ifdescr, "ifIndex": entity_index(port.get("ifIndex"))}
-            # A port without a label still gives its ifIndex to the link check; a record of neither tells nothing.
-            if not ifname and not ifdescr and entry["ifIndex"] is None:
-                continue
-            # Two records of one port id that disagree name no port, whatever their order.
-            if port_map.setdefault(port_id, entry) != entry:
-                conflicting.add(port_id)
-        return {port_id: entry for port_id, entry in port_map.items() if port_id not in conflicting}
+        records = librenms_port_records(ports_data) or {}
+        return {port_id: record for port_id, record in records.items() if port_id in normalized_port_ids}
 
     @staticmethod
     def _interface_name_candidates(item):
