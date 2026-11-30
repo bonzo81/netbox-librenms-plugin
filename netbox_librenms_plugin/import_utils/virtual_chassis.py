@@ -19,6 +19,7 @@ from ..constants import (
 )
 from ..librenms_api import LibreNMSAPI
 from ..models import RuleConfigurationError
+from ..module_grants import duplicate_inventory_indices
 from ..serial_identity import (
     UNAVAILABLE_MASTER_LINK,
     Comparison,
@@ -647,7 +648,10 @@ class _Attribution:
             self._check_numbering(rows)
 
     def _check_numbering(self, rows):
-        """Refuse an inventory without member rows, or whose member row serial names a member at another position."""
+        """Refuse an inventory whose indexes prove no stack, or whose member row serial names another position."""
+        # One index on two rows hides one of them from every lookup by index.
+        if duplicate_inventory_indices(rows):
+            raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
         # A row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
         # of the root rows, so a row at index 0 or at another index that is no number makes the parents unknown.
@@ -716,8 +720,9 @@ class _Attribution:
         visited = set()
         # The stack shape names its member rows, so a short serial on another row names no member.
         while isinstance(current, dict) and current.get("entPhysicalIndex") != self.stack.root_index:
+            # A parent loop proves no member.
             if id(current) in visited:
-                break
+                return None, UNATTRIBUTED_SOURCE
             visited.add(id(current))
             if current is not row and (member := self.serial_owner(current)) is not None:
                 return member, "ancestor-serial"
@@ -735,7 +740,11 @@ class _Attribution:
                 if member is None:
                     return None, UNATTRIBUTED_SOURCE
                 return member, "junos-member" if current is row else "parent-context"
-            current = self.by_index.get(current.get("entPhysicalContainedIn"))
+            parent = current.get("entPhysicalContainedIn")
+            current = self.by_index.get(parent)
+            # A parent that the inventory leaves out can be a member row, so the chain proves no member.
+            if current is None and _is_entity_index(parent):
+                return None, UNATTRIBUTED_SOURCE
         return None, "default"
 
 
@@ -746,7 +755,8 @@ def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, m
     This is all of module sync's member attribution. A row's own serial decides first, then the
     nearest ancestor serial. A member row of the stack that :func:`extract_vc_members` recognizes
     names a member only by its own serial; its position never names one. A member row whose serial
-    names no member, and the rows below it, are unattributed. The stack root and the other rows
+    names no member, and the rows below it, are unattributed, as is a row whose parent chain
+    names a row that the inventory leaves out or loops. The stack root and the other rows
     directly under it own no member. A Junos PSU or fan tray named "FPC <n> ..." follows the member
     that the serial of the FPC reporting slot n names. A row that no rule attributes has the source "default", or
     :data:`UNATTRIBUTED_SOURCE` when it or an ancestor below the stack root reports a serial that
@@ -764,9 +774,9 @@ def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, m
         source :data:`UNATTRIBUTED_SOURCE`, where the row needs an explicit member selection.
 
     Raises:
-        VCNumberingError: The members have rows, and the inventory describes no stack or has a row without an
-            index of 1 or more, or a member row's serial names a member at another position than the row's
-            projected position.
+        VCNumberingError: The members have rows, and the inventory describes no stack, two rows
+            report one index, a row has no index of 1 or more, or a member row's serial names a member
+            at another position than the row's projected position.
 
     """
     attribution = _Attribution(rows, vc_members, context, numbering_mode, member_context)
