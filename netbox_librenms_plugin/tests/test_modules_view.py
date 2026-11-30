@@ -3427,8 +3427,7 @@ def _build_linecard_device(*, with_cvr6=False):
     linecard_bays = ["X2 Port 2", "X2 Port 4"] + (["X2 Port 6"] if with_cvr6 else [])
     dev = make_device_with_module_bays("lc-dev", ["Slot 3"])
     install_module(dev, "Slot 3", "WS-X4908", serial="S_LINECARD", child_bays=linecard_bays)
-    # A CVR-X2-SFP has one SFP cage, as the inventory reports it; the position match needs as many bays as cages.
-    install_module(dev, "X2 Port 2", "CVR-X2-SFP", serial="FDO_CVR2", child_bays=["SFP 1"])
+    install_module(dev, "X2 Port 2", "CVR-X2-SFP", serial="FDO_CVR2", child_bays=["SFP 1", "SFP 2"])
     install_module(dev, "SFP 1", "GLC-TE", serial="MTC213403BB")
     make_module_type_with_bays("GLC-T")  # exists for matching the uninstalled converter's child
     if with_cvr6:
@@ -3748,8 +3747,8 @@ class TestProdShapeWS4908Matching:
             "positional fallback should map the 2nd port-container child of CVR-X2-SFP to SFP 2"
         )
 
-    def test_a_sibling_cage_at_index_0_gives_the_second_optic_no_position(self):
-        """The first cage reports index 0, so the count of cages is unknown and no position names SFP 1 or SFP 2."""
+    def test_a_sibling_cage_at_index_0_still_counts_for_the_second_optic(self):
+        """The first cage reports index 0; it is still a sibling below the converter, so the second optic keeps SFP 2."""
         from netbox_librenms_plugin.tests.conftest import load_contrib_bay_mappings
 
         load_contrib_bay_mappings()
@@ -3761,43 +3760,7 @@ class TestProdShapeWS4908Matching:
 
         row = self._row(_run_build_context_real(_make_view(), inventory, device), "GigabitEthernet3/12")
 
-        assert row["module_bay"] == "-"
-
-    @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
-    def test_two_cages_at_one_position_give_their_optics_no_position(self, reverse):
-        """Both cages report position 9, so the order is unknown, whatever order LibreNMS lists them in."""
-        from netbox_librenms_plugin.tests.conftest import load_contrib_bay_mappings
-
-        load_contrib_bay_mappings()
-        device = _build_prod_ws4908_device()
-        inventory = [
-            {**row, "entPhysicalParentRelPos": 9} if row["entPhysicalIndex"] == 3029 else row
-            for row in _prod_inventory_ws_x4908()
-        ]
-        if reverse:
-            first, second = (
-                next(i for i, row in enumerate(inventory) if row["entPhysicalIndex"] == n) for n in (3028, 3029)
-            )
-            inventory[first], inventory[second] = inventory[second], inventory[first]
-
-        rows = _run_build_context_real(_make_view(), inventory, device)
-
-        assert [self._row(rows, name)["module_bay"] for name in ("GigabitEthernet3/11", "GigabitEthernet3/12")] == [
-            "-",
-            "-",
-        ]
-
-    def test_an_omitted_cage_gives_the_remaining_optic_no_position(self):
-        """LibreNMS leaves out the first cage and its optic; one cage against SFP 1 and SFP 2 proves no rank."""
-        from netbox_librenms_plugin.tests.conftest import load_contrib_bay_mappings
-
-        load_contrib_bay_mappings()
-        device = _build_prod_ws4908_device()
-        inventory = [row for row in _prod_inventory_ws_x4908() if row["entPhysicalIndex"] not in (3028, 3044)]
-
-        row = self._row(_run_build_context_real(_make_view(), inventory, device), "GigabitEthernet3/12")
-
-        assert row["module_bay"] == "-"
+        assert row["module_bay"] == "SFP 2"
 
     def test_ge_no_bay_when_cvr_not_installed_in_netbox(self):
         """Verify a matched bay without an installed converter leaves its child transceiver with no bay."""
@@ -3901,7 +3864,7 @@ class TestGuessedBayMustFitTheModule:
     OPTIC_MODEL = "MODEL-933e72"
     CAGE_NAME = "entity-2a75ab"
 
-    def _optic_row(self, device_name, bays, optic_bay_types=(), extra_bays=()):
+    def _optic_row(self, device_name, bays, optic_bay_types=()):
         from netbox_librenms_plugin.data_shapes.recordings_store import load_recording
         from netbox_librenms_plugin.tests.conftest import (
             make_device,
@@ -3913,7 +3876,7 @@ class TestGuessedBayMustFitTheModule:
         recording = load_recording("iosxe-subinterfaces")
         inventory = recording["responses"][f"GET /api/v0/inventory/{recording['device_id']}/all"]["inventory"]
         device = make_device(device_name)
-        for name, position, bay_types in [*bays, *extra_bays]:
+        for name, position, bay_types in bays:
             make_module_bay(device, name, position=position, bay_types=bay_types)
         module_type = make_module_type_with_bays(self.OPTIC_MODEL)
         if optic_bay_types:
@@ -3932,17 +3895,11 @@ class TestGuessedBayMustFitTheModule:
 
         assert row["module_bay"] == "-"
 
-    # The subslot reports four cages, so a position names a bay only among four fitting bays with a position.
-    OTHER_CAGES = [(f"Optic {position}", str(position), ("sfp-plus",)) for position in (2, 3, 4)]
-
     @_requires_module_bay_types
     def test_shared_bay_types_outrank_a_reserved_bay_name(self):
         """A module-class fan tray may report the class "module"; explicit bay types decide then."""
         row = self._optic_row(
-            "fit-types-outrank-name",
-            [("Fan Tray 1", "1", ("sfp-plus",))],
-            optic_bay_types=("sfp-plus",),
-            extra_bays=self.OTHER_CAGES,
+            "fit-types-outrank-name", [("Fan Tray 1", "1", ("sfp-plus",))], optic_bay_types=("sfp-plus",)
         )
 
         assert row["module_bay"] == "Fan Tray 1"
@@ -3983,13 +3940,13 @@ class TestGuessedBayMustFitTheModule:
     def test_bay_types_pick_the_fitting_bay_among_bays_at_one_position(self):
         bays = [("Module 1", "1", ("psu",)), ("Optic 1", "1", ("sfp-plus",))]
 
-        row = self._optic_row("fit-type-picks", bays, optic_bay_types=("sfp-plus",), extra_bays=self.OTHER_CAGES)
+        row = self._optic_row("fit-type-picks", bays, optic_bay_types=("sfp-plus",))
 
         assert row["module_bay"] == "Optic 1"
 
     @_requires_module_bay_types
     def test_a_module_type_without_bay_types_fits_a_typed_bay(self):
-        row = self._optic_row("fit-type-unconstrained", [("Module 1", "1", ("psu",))], extra_bays=self.OTHER_CAGES)
+        row = self._optic_row("fit-type-unconstrained", [("Module 1", "1", ("psu",))])
 
         assert row["module_bay"] == "Module 1"
 

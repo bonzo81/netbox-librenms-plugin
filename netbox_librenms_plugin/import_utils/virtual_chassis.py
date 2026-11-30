@@ -561,20 +561,48 @@ def extract_vc_members(rows: list, contexts) -> list[dict]:
     return extract_vc_stack(rows, contexts).members
 
 
-def extract_vc_stack(rows: list, contexts) -> VcStack:
-    """Return the stack that :func:`extract_vc_members` reads, with the member shape that matched."""
+def _stack_shape_rows(rows: list) -> tuple:
+    """Return ``(root, children, shape, candidate member rows)`` of a stack shape, before its serial checks."""
     rows = [row for row in rows if isinstance(row, dict)]
     roots = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == 0]
     parent_index = select_vc_parent_index(roots)
     if parent_index is None:
-        return VcStack(None, [], [], None)
+        return None, [], None, []
     root = next(row for row in roots if entity_number(row.get("entPhysicalIndex")) == parent_index)
     children = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == parent_index]
-
     chassis = [row for row in children if row.get("entPhysicalClass") == "chassis"]
     if len(chassis) >= 2:
-        members = _member_entries(chassis, model_field="entPhysicalModelName")
-        return VcStack(root, chassis, members, VC_MEMBER_SHAPE_CHASSIS)
+        return root, children, VC_MEMBER_SHAPE_CHASSIS, chassis
+    if _is_junos_vc_root(root):
+        return root, children, VC_MEMBER_SHAPE_JUNOS_FPC, [row for row in children if _is_junos_fpc(row)]
+    return root, children, None, []
+
+
+def stack_member_rows_repeat(rows: list) -> bool:
+    """
+    Return whether the member rows of a stack shape repeat an ENTITY index, or a Junos FPC serial; no stack is known.
+
+    The Junos FPC shape needs a serial for each FPC, so a repeated FPC serial would read as no stack.
+    A repeated chassis serial keeps the chassis shape and leaves the master unknown, which import shows.
+    """
+    _root, _children, shape, candidates = _stack_shape_rows(rows)
+    indexes = [index for row in candidates if (index := entity_index(row.get("entPhysicalIndex"))) is not None]
+    if len(set(indexes)) != len(indexes):
+        return True
+    if shape != VC_MEMBER_SHAPE_JUNOS_FPC:
+        return False
+    serials = [text for row in candidates if (text := display(row.get("entPhysicalSerialNum")))]
+    return len(set(serials)) != len(serials)
+
+
+def extract_vc_stack(rows: list, contexts) -> VcStack:
+    """Return the stack that :func:`extract_vc_members` reads, with the member shape that matched."""
+    root, children, shape, candidates = _stack_shape_rows(rows)
+    if shape == VC_MEMBER_SHAPE_CHASSIS:
+        members = _member_entries(candidates, model_field="entPhysicalModelName")
+        return VcStack(root, candidates, members, VC_MEMBER_SHAPE_CHASSIS)
+    if shape is None:
+        return VcStack(None, [], [], None)
     fpcs = _junos_fpc_rows(root, children, contexts)
     if fpcs:
         # The master decision checks the FPC serials again under the context of the imported DeviceType.
@@ -845,7 +873,11 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
         # The DeviceType is not known yet, so every candidate context may explain the stack.
         # They are read lazily: only a Junos FPC shape compares serials, so a broken rule refuses only that decision.
         serial_rules = serial_rules or SerialRules.load()
-        members = extract_vc_members([*root_items, *(child_items or [])], serial_rules.iter_candidates())
+        rows = [*root_items, *(child_items or [])]
+        # A repeated member row is no proof of a non-stack: refuse it, and cache nothing.
+        if stack_member_rows_repeat(rows):
+            return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
+        members = extract_vc_members(rows, serial_rules.iter_candidates())
         if not members:
             return None
 
