@@ -705,36 +705,31 @@ class TestCachedValidations:
         assert _positions(repaired) == [1, 2, 3]
 
 
-def test_a_detection_cached_by_the_previous_cache_version_is_not_used(live_librenms):
-    """Version v6 truncated a fractional member number to an integer; a v6 entry must not decide the members."""
-    from django.core.cache import cache
-
-    from netbox_librenms_plugin.import_utils.virtual_chassis import (
-        _VC_CACHE_VERSION,
-        _vc_cache_key,
-        detect_virtual_chassis_from_inventory,
-        get_virtual_chassis_data,
-    )
-    from netbox_librenms_plugin.serial_identity import SerialRules
-
-    recording = _cisco_recording(positions=[0, 1.5, 9])
-    _serve(live_librenms.server, recording, "cache-version", CISCO_MODEL)
+def test_a_lone_chassis_at_entity_index_0_is_no_stack_in_the_import_preview(caching_librenms):
+    """A root at index 0 holds no row, so its containment 0 is no second read that counts the chassis twice."""
+    recording = copy.deepcopy(load_recording(CISCO))
     device_id = recording["device_id"]
-    live_librenms.api.cache_timeout = 300
-    rules = SerialRules.load()
-    fresh = detect_virtual_chassis_from_inventory(live_librenms.api, device_id, serial_rules=rules)
-    # A fractional number makes the numbers row order.
-    assert [member["inventory_position"] for member in fresh["members"]] == [1, 2, 3]
-    stale = copy.deepcopy(fresh)
-    for member, truncated in zip(stale["members"], (0, 1, 9), strict=True):
-        member["inventory_position"] = member["position"] = truncated
-    current_key = _vc_cache_key(live_librenms.api, device_id, rules)
-    cache.delete(current_key)
-    cache.set(current_key.replace(f"_{_VC_CACHE_VERSION}_", "_v6_"), stale, 300)
+    chassis = {
+        "entPhysicalIndex": 0,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "chassis",
+        "entPhysicalName": "Chassis",
+        "entPhysicalDescr": "Chassis",
+        "entPhysicalModelName": CISCO_MODEL,
+        "entPhysicalSerialNum": _reported_device(recording)["serial"],
+        "entPhysicalParentRelPos": -1,
+    }
+    responses = recording["responses"]
+    for key in [key for key in responses if "/inventory/" in key]:
+        del responses[key]
+    responses[f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"] = {"status": "ok", "inventory": [chassis]}
+    responses[f"GET /api/v0/inventory/{device_id}/all"] = {"status": "ok", "inventory": [chassis]}
+    row = _serve(caching_librenms.server, recording, "lone-chassis-zero", CISCO_MODEL)
 
-    detected = get_virtual_chassis_data(live_librenms.api, device_id, serial_rules=rules)
+    validation = _search(caching_librenms, row)
 
-    assert [member["inventory_position"] for member in detected["members"]] == [1, 2, 3]
+    assert not validation["virtual_chassis"].get("is_stack")
+    assert not validation["virtual_chassis"].get("members")
 
 
 def _module_refresh(device):

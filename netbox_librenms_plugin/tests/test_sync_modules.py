@@ -5220,6 +5220,32 @@ def test_an_indexless_controller_row_that_a_rule_names_by_description_renders(se
 
 
 @pytest.mark.django_db
+def test_an_indexless_installed_module_gives_its_bays_to_no_sibling(settings):
+    """The sibling after an indexless card has no integrating row, so its daughter looks in the carrier's bays."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("indexless-sibling", ["Carrier Slot"])
+    carrier = install_module(device, "Carrier Slot", "SIBLING-CARRIER", child_bays=("Sub A", "Sub B"))
+    install_module(device, "Sub A", "SIBLING-SUBCARD", child_bays=("Daughter Bay",), parent_module=carrier)
+    rows = [
+        _entity(1, 0, "Chassis", entity_class="chassis"),
+        _entity(10, 1, "Carrier Slot", model="SIBLING-CARRIER", serial="SN-SIBLING-CARRIER"),
+        _entity(None, 10, "Sub A", model="SIBLING-SUBCARD", serial="SN-SIBLING-SUB"),
+        _entity(30, 10, "Holder X", model="SIBLING-OTHER", serial="SN-SIBLING-OTHER"),
+        _entity(31, 30, "Daughter Bay", model="SIBLING-DAUGHTER", serial="SN-SIBLING-DAUGHTER"),
+    ]
+
+    shown = {row["name"]: row for row in _module_tab_rows(device, rows, "indexless-sibling")}
+
+    # The indexless card matches its bay, so its own module's bays are real; they are no scope of Holder X.
+    assert shown["Sub A"]["module_bay"] == "Sub A"
+    assert shown["Daughter Bay"]["module_bay"] == "-"
+
+
+@pytest.mark.django_db
 def test_every_child_of_a_carrier_renders_without_a_valid_index_of_its_own(settings):
     """Two children report index 0 and one reports no index; each is its own row below the carrier."""
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays

@@ -3072,9 +3072,10 @@ def test_a_position_attributes_no_stack_member_with_a_short_serial(ui, vc_grants
 
 @pytest.mark.parametrize("index_twice", [False, True], ids=["indexes-unique", "index-twice"])
 def test_an_unattributed_row_asks_for_a_member_only_when_the_member_check_can_run(ui, vc_grants, index_twice):
-    """An index that two rows report disables the member check, so the row asks for a refresh, not for a member."""
+    """An index that two rows report refuses the stack table; otherwise an unattributed row asks for a member."""
     from django.utils.html import escape
 
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
     from netbox_librenms_plugin.tables.modules import UNATTRIBUTED_ROW_INDEX_AMBIGUOUS, UNATTRIBUTED_ROW_REASON
 
     rows = _stack_rows((-1, -1))
@@ -3082,12 +3083,15 @@ def test_an_unattributed_row_asks_for_a_member_only_when_the_member_check_can_ru
         fan = {"entPhysicalIndex": 99, "entPhysicalContainedIn": 1, "entPhysicalClass": "fan"}
         rows += [{**fan, "entPhysicalName": "Fan 1"}, {**fan, "entPhysicalName": "Fan 2"}]
     page, _member = vc_grants(rows=rows)
+    content = render(ui, page)
+    if index_twice:
+        _assert_numbering_refused(content, VC_NUMBERING_UNRECOGNIZED)
+        return
 
-    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', render(ui, page), flags=re.S)
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
 
-    shown, hidden = (UNATTRIBUTED_ROW_INDEX_AMBIGUOUS, UNATTRIBUTED_ROW_REASON)[:: 1 if index_twice else -1]
-    assert escape(shown) in row
-    assert escape(hidden) not in row
+    assert escape(UNATTRIBUTED_ROW_REASON) in row
+    assert escape(UNATTRIBUTED_ROW_INDEX_AMBIGUOUS) not in row
 
 
 def _assert_numbering_refused(content, message):
@@ -3422,7 +3426,7 @@ def test_a_member_row_serial_gives_its_card_to_its_member_at_any_position(
 
 @pytest.mark.parametrize("zero", ["member-row", "module-row"])
 def test_a_row_at_entity_index_0_gives_no_member_to_a_root_level_row(ui, vc_grants, zero):
-    """A parent index of 0 means no parent, so a root-level card never follows a row at index 0, nor the page."""
+    """A parent index of 0 means no parent, so any row at index 0 makes the parents unknown and the tab refuses."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
 
     rows = _stack_rows((1, 2), serials=("", ""))
@@ -3434,13 +3438,9 @@ def test_a_row_at_entity_index_0_gives_no_member_to_a_root_level_row(ui, vc_gran
         rows = [{**row, "entPhysicalContainedIn": 0} if row["entPhysicalContainedIn"] == 3 else row for row in rows]
     else:
         rows.append({**card, "entPhysicalIndex": 0, "entPhysicalModelName": "GR-OTHER", "entPhysicalSerialNum": ""})
-    page, member = vc_grants(rows=[*rows, loose])
-    content = render(ui, page)
-    if zero == "member-row":
-        _assert_numbering_refused(content, VC_NUMBERING_UNRECOGNIZED)
-        return
+    page, _member = vc_grants(rows=[*rows, loose])
 
-    assert_unattributed_module_row(content, CARD + 5)
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
 
 
 @pytest.mark.parametrize(
@@ -3529,12 +3529,17 @@ def _mda(index, parent):
     }
 
 
-@pytest.mark.parametrize("members_with_the_mda", [1, 2], ids=["one-mda", "an-mda-on-each-member"])
-def test_a_transceiver_named_after_an_mda_that_two_members_report_is_nested_nowhere(
-    ui, vc_grants, members_with_the_mda
-):
-    """Two switches of one model both report "MDA 1/1", so the name "1/1/c1" names no parent of the optic."""
-    mdas = [_mda(40, 3)] + ([_mda(41, 2)] if members_with_the_mda == 2 else [])
+@pytest.mark.parametrize(
+    "second_mda", [None, 41, 0], ids=["one-mda", "an-mda-on-each-member", "a-second-mda-without-an-index"]
+)
+def test_a_transceiver_named_after_an_mda_that_two_members_report_is_nested_nowhere(ui, vc_grants, second_mda):
+    """Two switches of one model both report "MDA 1/1", so the name "1/1/c1" names no parent of the optic.
+
+    A second MDA at index 0 makes the parents of the inventory unknown, so the tab refuses.
+    """
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    mdas = [_mda(40, 3)] + ([_mda(second_mda, 2)] if second_mda is not None else [])
     page, member = vc_grants(
         rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), *mdas],
         transceivers=[{"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-SYNTH-60", "port_id": 9}],
@@ -3542,11 +3547,46 @@ def test_a_transceiver_named_after_an_mda_that_two_members_report_is_nested_nowh
     )
     content = render(ui, page)
 
-    if members_with_the_mda == 2:
+    if second_mda == 0:
+        _assert_numbering_refused(content, VC_NUMBERING_UNRECOGNIZED)
+        return
+    if second_mda is not None:
         assert_unattributed_module_row(content, 60)
         return
     (optic,) = re.findall(r'<tr[^>]*data-ent-index="60".*?</tr>', content, flags=re.S)
     assert f'<option value="{member.pk}" selected>' in optic
+
+
+@pytest.mark.parametrize(
+    ("port_id", "if_index", "linked"),
+    [(9, 509, True), (9.5, 509, False), (True, 509, False), (9, 0, False)],
+    ids=["port-id", "fractional-port-id", "bool-port-id", "ifindex-0"],
+)
+def test_a_transceiver_links_to_a_port_row_only_by_a_valid_port_id_and_ifindex(
+    ui, vc_grants, port_id, if_index, linked
+):
+    """The optic's index names no row, so only its port's ifIndex can link it to member B's empty port row."""
+    port = {
+        "entPhysicalIndex": 40,
+        "entPhysicalContainedIn": 3,
+        "entPhysicalClass": "port",
+        "entPhysicalName": "Port 9",
+        "entPhysicalDescr": "Port 9",
+        "entPhysicalSerialNum": "",
+        "entPhysicalModelName": "",
+        "ifIndex": if_index,
+    }
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), port],
+        transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-9", "port_id": port_id}],
+        # int(True) is 1, so the bool case serves port 1.
+        ports=[{"port_id": 1 if port_id is True else 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": if_index}],
+    )
+    content = render(ui, page)
+
+    # An empty port row is a holder, so it shows as a row only when the optic's serial reached it.
+    rows = re.findall(r'<tr[^>]*data-ent-index="40".*?</tr>', content, flags=re.S)
+    assert any("SN-OPTIC-9" in row for row in rows) is linked
 
 
 @pytest.mark.parametrize("reported_index", [40.5, 40], ids=["fractional", "exact"])
@@ -3570,8 +3610,9 @@ def test_a_fractional_transceiver_index_names_no_inventory_row(ui, vc_grants, re
     assert ("SN-OPTIC-40" in content) is (reported_index == 40)
 
 
-def test_two_rows_at_entity_index_0_keep_their_own_members(ui, vc_grants):
-    """Index 0 is no ENTITY index, so the root-level card does not take member B from the other row at 0."""
+def test_two_rows_at_entity_index_0_refuse_the_stack_table(ui, vc_grants):
+    """Index 0 is no ENTITY index, so two cards at index 0 make the parents unknown and the tab refuses."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
 
     def card(name, parent):
         return {
@@ -3586,15 +3627,9 @@ def test_two_rows_at_entity_index_0_keep_their_own_members(ui, vc_grants):
 
     # Loose B sits below Switch 3, member B; Loose A sits at the top level beside the stack.
     rows = [*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), card("Loose A", 0), card("Loose B", 3)]
-    page, member = vc_grants(rows=rows)
-    content = render(ui, page)
+    page, _member = vc_grants(rows=rows)
 
-    zero_rows = re.findall(r'<tr[^>]*data-ent-index="0".*?</tr>', content, flags=re.S)
-    (loose_a,) = [row for row in zero_rows if "Loose A" in row]
-    (loose_b,) = [row for row in zero_rows if "Loose B" in row]
-    assert "data-member-unattributed" in loose_a
-    assert module_tab_forms(loose_a).forms == []
-    assert f'<option value="{member.pk}" selected>' in loose_b
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
 
 
 def test_a_card_directly_under_the_stack_root_is_offered_on_the_page_device(ui, vc_grants):
