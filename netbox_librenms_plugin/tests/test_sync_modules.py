@@ -5182,6 +5182,24 @@ def test_a_port_whose_records_disagree_gives_no_interface_name(names):
     assert "_librenms_ifdescr" not in item
 
 
+@pytest.mark.parametrize("order", ["contradicted-first", "port-10-first"])
+def test_a_label_of_a_contradicted_port_names_no_other_port(order):
+    """Port 9 reports EthA and EthB, and port 10 reports EthA; EthA is not unique, so the EthA row gets no port id."""
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    item = {"entPhysicalIndex": 40, "entPhysicalClass": "port", "entPhysicalName": "EthA", "entPhysicalDescr": "EthA"}
+    contradicted = [
+        {"port_id": 9, "ifName": "EthA", "ifDescr": "EthA", "ifIndex": 509},
+        {"port_id": 9, "ifName": "EthB", "ifDescr": "EthB", "ifIndex": 509},
+    ]
+    port_10 = [{"port_id": 10, "ifName": "EthA", "ifDescr": "EthA", "ifIndex": 510}]
+    ports = contradicted + port_10 if order == "contradicted-first" else port_10 + contradicted
+
+    DeviceModuleTableView()._enrich_inventory_port_identity([item], {"ports": ports})
+
+    assert "_librenms_port_id" not in item
+
+
 @pytest.mark.django_db
 def test_a_child_at_index_0_that_repeats_its_trays_serial_offers_no_conflict(settings):
     """The fan repeats the tray's serial, so it is part of the tray; it is no second part that NetBox holds elsewhere."""

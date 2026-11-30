@@ -3741,6 +3741,23 @@ def test_two_parent_rows_at_one_large_index_refuse_the_tab(ui, vc_grants):
     _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["a-first", "b-first"])
+def test_two_transceiver_records_that_name_one_row_link_neither(ui, vc_grants, reverse):
+    """Two optics with their own serials both report index 50; the order of the records must not pick one."""
+    optics = [
+        {"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-A"},
+        {"entity_physical_index": 50, "model": "GR-OTHER", "serial": "SN-OPTIC-B"},
+    ]
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(50, 2, None, "Port A")],
+        transceivers=optics[::-1] if reverse else optics,
+    )
+    content = render(ui, page)
+
+    assert not _rows_with_serial(content, 50, "SN-OPTIC-A")
+    assert not _rows_with_serial(content, 50, "SN-OPTIC-B")
+
+
 def test_a_port_without_a_label_still_gives_its_ifindex_to_the_link_check(ui, vc_grants):
     """Port 9 has no ifName or ifDescr; its ifIndex 509 still disagrees with the ifIndex 777 of the row at 509."""
     page, _member = vc_grants(
