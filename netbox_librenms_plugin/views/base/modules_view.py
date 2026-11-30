@@ -3137,17 +3137,21 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Types that are containers, not real transceiver modules
 
         # Each record first names its one row, or a new index; the writes come after every record is read.
+        # Every record that names a target claims it, also a record that a reason blocks, so no skip hides a claim.
         plans = []
         for txr in transceivers:
             ent_idx = entity_index(txr.get("entity_physical_index"))
-            if ent_idx is None or id(txr) in contested:
+            if ent_idx is None:
                 continue
+            # Another record reports this serial, so this record links nothing and makes no row.
+            blocked = id(txr) in contested
 
             port_id = normalize_librenms_port_id(txr.get("port_id"))
             port_meta = port_name_map.get(port_id, {}) if port_id else {}
             # Its port records disagree, so the optic links nothing, also not the row at its index.
             if isinstance(port_meta, ContradictedPort):
-                continue
+                blocked = True
+                port_meta = {}
             ifname = (port_meta.get("ifName") or "").strip() or None
             ifdescr = (port_meta.get("ifDescr") or "").strip() or None
             port_ifindex = entity_index(port_meta.get("ifIndex"))
@@ -3185,12 +3189,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row_ifindex = existing.get("ifIndex")
                 if entity_index(row_ifindex) != port_ifindex and (row_ifindex is not None or claimed):
                     existing = None
+            # The row that the evidence names, before any reason blocks the write: it is what the record claims.
+            named = existing
             # A serial that a row already carries is never copied onto another row: link that row, or nothing.
             if existing is not None and (holders := inv_serials.find(txr.get("serial"))) and holders != (existing,):
                 existing = None
-            if existing is None and index_taken:
-                # A synthetic row would duplicate the unrelated entity's index.
-                continue
+            # Without a link, a row at the index leaves nothing to write: a new row would repeat its index. An ifIndex
+            # that two rows report is contradicted evidence, so a new row would place the optic elsewhere.
+            if existing is None and (index_taken or shared_ifindex):
+                blocked = True
 
             model = _clean_librenms_value(txr.get("model"))
             serial = display(txr.get("serial"))
@@ -3198,17 +3205,25 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
             # Skip containers and entries with no useful data
             if txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial:
-                continue
+                blocked = True
             # Skip if serial already exists in ENTITY-MIB data (avoid duplicates)
             if existing is None and inv_serials.contains(serial):
+                blocked = True
+            # A record names the row its evidence names, or a new row at a free index; else it names nothing.
+            if named is not None:
+                target = id(named)
+            elif not index_taken:
+                target = ("new", ent_idx)
+            else:
                 continue
-            plans.append((existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr))
+            plans.append((target, blocked, (existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr)))
 
         # A row, or a new index, that two records name gets neither record, whatever the order of the records.
-        claims = Counter(id(plan[0]) if plan[0] is not None else ("new", plan[1]) for plan in plans)
-        for existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr in plans:
-            if claims[id(existing) if existing is not None else ("new", ent_idx)] > 1:
+        claims = Counter(target for target, _blocked, _plan in plans)
+        for target, blocked, plan in plans:
+            if blocked or claims[target] > 1:
                 continue
+            existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr = plan
             # Use transceiver type as model fallback (e.g., "CFP2/QSFP28")
             display_model = model or (txr_type if txr_type not in _SKIP_TRANSCEIVER_TYPES else "")
 
