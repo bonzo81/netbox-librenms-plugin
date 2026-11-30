@@ -1237,7 +1237,7 @@ class TestMergeTransceiverDataPortIdentity:
         assert item["_librenms_port_id"] == 7
 
     def test_shared_entity_ifindex_links_the_transceiver_to_neither_entity(self, settings, librenms_server):
-        """Two entities with the port's ifIndex leave the transceiver as its own synthetic row."""
+        """Two entities report the port's ifIndex, which is contradicted evidence, so the merge adds no row either."""
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         view = _real_api_view(settings, librenms_server, librenms_id=104)
@@ -1264,8 +1264,7 @@ class TestMergeTransceiverDataPortIdentity:
         )
 
         assert error is None
-        assert inventory[:2] == inventory_seed
-        assert [(item["entPhysicalIndex"], item["_librenms_port_id"]) for item in inventory[2:]] == [(50, 8)]
+        assert inventory == inventory_seed
 
     def test_entity_index_of_an_unrelated_entity_adds_no_row(self, settings, librenms_server):
         """A transceiver whose entity index names another port's entity adds no row with that index."""

@@ -3758,6 +3758,40 @@ def test_two_transceiver_records_that_name_one_row_link_neither(ui, vc_grants, r
     assert not _rows_with_serial(content, 50, "SN-OPTIC-B")
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
+def test_a_record_with_a_contested_serial_still_claims_its_row(ui, vc_grants, reverse):
+    """SN-AAA comes twice, and one SN-AAA record names row 50 with SN-BBB; row 50 must not take SN-BBB."""
+    optics = [
+        {"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-AAA"},
+        {"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-AAA"},
+        {"entity_physical_index": 50, "model": "GR-OTHER", "serial": "SN-BBB"},
+    ]
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(50, 2, None, "Port A")],
+        transceivers=optics[::-1] if reverse else optics,
+    )
+    content = render(ui, page)
+
+    assert "SN-AAA" not in content
+    assert "SN-BBB" not in content
+
+
+def test_an_optic_on_a_shared_ifindex_makes_no_new_row(ui, vc_grants):
+    """Two members' ports report ifIndex 509, so the optic links nothing, and no new row nests it under an MDA."""
+    page, _member = vc_grants(
+        rows=[
+            *_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")),
+            _mda(40, 3),
+            _empty_port(700, 2, 509, "Port A"),
+            _empty_port(800, 3, 509, "Port B"),
+        ],
+        transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-77", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "1/1/c1", "ifDescr": "1/1/c1", "ifIndex": 509}],
+    )
+
+    assert "SN-OPTIC-77" not in render(ui, page)
+
+
 def test_a_port_without_a_label_still_gives_its_ifindex_to_the_link_check(ui, vc_grants):
     """Port 9 has no ifName or ifDescr; its ifIndex 509 still disagrees with the ifIndex 777 of the row at 509."""
     page, _member = vc_grants(
