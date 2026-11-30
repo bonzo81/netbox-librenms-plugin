@@ -678,7 +678,7 @@ def librenms_port_records(ports_data) -> dict | None:
 
     A record of neither a label nor a valid ifIndex tells nothing. Two records of one port id that
     disagree make the port contradicted, whatever their order. An ifIndex that two port ids report
-    gives neither of them an ifIndex. None when the payload is unreadable.
+    makes both ports contradicted. None when the payload is unreadable.
     """
     ports = ports_data.get("ports") if isinstance(ports_data, dict) else None
     if not isinstance(ports, list):
@@ -701,11 +701,11 @@ def librenms_port_records(ports_data) -> dict | None:
             records[port_id] = ContradictedPort(prior.labels | _record_labels(entry))
         elif prior != entry:
             records[port_id] = ContradictedPort(_record_labels(prior) | _record_labels(entry))
-    # An ifIndex that two port ids report names neither port, over the whole response.
+    # An ifIndex that two port ids report contradicts both ports, over the whole response.
     for port_ids in port_ids_by_ifindex.values():
         for port_id in port_ids if len(port_ids) > 1 else ():
             if isinstance(record := records[port_id], dict):
-                records[port_id] = {**record, "ifIndex": None}
+                records[port_id] = ContradictedPort(_record_labels(record))
     return records
 
 
@@ -3123,11 +3123,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300); entity_number reads both, and no fraction.
 
         # Build lookup of existing inventory items by index and serial
-        # An index that two rows report names no row, as an ifIndex that two rows report names none.
-        inv_by_index = {}
-        for item in inventory_data:
-            if (idx := entity_index(item.get("entPhysicalIndex"))) is not None:
-                inv_by_index[idx] = None if idx in inv_by_index else item
+        # An index that two rows report names no row, but no new row takes it either.
+        inv_by_index = inventory_parents(inventory_data)
         inv_serials = group_serials(
             inventory_data, serial_context, serial=lambda item: item.get("entPhysicalSerialNum")
         )
@@ -3170,23 +3167,22 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
             # Junos reports the port's ifIndex as entity_physical_index, which can name an unrelated entity.
             at_index = inv_by_index.get(ent_idx)
-            index_taken = ent_idx in inv_by_index
+            index_taken = ent_idx in inv_by_index or ent_idx in inv_by_index.repeated
             claimed = port_ifindex is not None and port_ifindex in inv_by_ifindex
             by_ifindex = inv_by_ifindex.get(port_ifindex) if claimed else None
-            # An ifIndex that two or more rows report is no evidence, so no row links, also not the row at the index.
+            # An ifIndex that two or more rows report is contradicted evidence, so no row links, also not the row at
+            # the index. It removes no claim.
             shared_ifindex = claimed and by_ifindex is None
+            if shared_ifindex:
+                blocked = True
             # Each row that the evidence names and that can be the optic is a candidate; two candidates link nothing.
             # A row at the index that reports another valid ifIndex contradicts the port, so it is no candidate.
             at_index_ifindex = entity_index(at_index.get("ifIndex")) if at_index is not None else None
             candidates = []
-            if (
-                not shared_ifindex
-                and at_index is not None
-                and not (
-                    _never_an_optic(at_index)
-                    or _serials_not_one_part(at_index, txr, serial_context)
-                    or (port_ifindex is not None and at_index_ifindex is not None and at_index_ifindex != port_ifindex)
-                )
+            if at_index is not None and not (
+                _never_an_optic(at_index)
+                or _serials_not_one_part(at_index, txr, serial_context)
+                or (port_ifindex is not None and at_index_ifindex is not None and at_index_ifindex != port_ifindex)
             ):
                 candidates.append(at_index)
             if (
@@ -3204,8 +3200,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row_ifindex = existing.get("ifIndex")
                 if entity_index(row_ifindex) != port_ifindex and (row_ifindex is not None or claimed):
                     existing = None
-            # The row that the evidence names, before any reason blocks the write: it is what the record claims.
-            named = existing
             # A serial that a row already carries is never copied onto another row: link that row, or nothing.
             if existing is not None and (holders := inv_serials.find(txr.get("serial"))) and holders != (existing,):
                 existing = None
@@ -3226,10 +3220,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # A record without identifying data is no evidence for any row, so it claims nothing.
             if not identifying:
                 continue
-            # A record names the rows its evidence names, or a new row at a free index; else it names nothing.
-            if named is not None:
-                targets = [id(named)]
-            elif len(candidates) > 1:
+            # A record claims every candidate row, whatever check later stops the link, or a new row at a free index.
+            if candidates:
                 targets = [id(candidate) for candidate in candidates]
             elif not index_taken:
                 targets = [("new", ent_idx)]

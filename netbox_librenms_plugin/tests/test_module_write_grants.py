@@ -3854,11 +3854,41 @@ def test_an_ifindex_that_two_port_ids_report_links_no_row(ui, vc_grants, reverse
     assert not _rows_with_serial(render(ui, page), 700, "SN-OPTIC-9")
 
 
-@pytest.mark.parametrize("reverse", [False, True], ids=["cage-a-first", "cage-b-first"])
-def test_an_entity_index_that_two_rows_report_names_no_row_on_a_standalone_device(
-    ui, settings, recording_server, reverse
-):
-    """Cages A and B both report index 50, so the optic at 50 enriches neither, and no row offers Move."""
+def test_a_port_whose_ifindex_another_port_reports_links_no_contradicting_row(ui, vc_grants):
+    """Ports 9 and 10 both report ifIndex 509; the row at 509 reports ifIndex 777 and must not take the optic."""
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(509, 2, 777, "Port A")],
+        transceivers=[{"entity_physical_index": 509, "model": "GR-OPTIC", "serial": "SN-OPTIC-509", "port_id": 9}],
+        ports=[{"port_id": port_id, "ifName": f"Eth{port_id}", "ifDescr": "", "ifIndex": 509} for port_id in (9, 10)],
+    )
+
+    assert not _rows_with_serial(render(ui, page), 509, "SN-OPTIC-509")
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
+def test_a_shared_row_ifindex_keeps_the_direct_claim_of_an_optic(ui, vc_grants, reverse):
+    """Cages 60 and 70 share ifIndex 509; the optic at 50 on port 9 still claims cage 50 from the optic at 50."""
+    optics = [
+        {"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-A", "port_id": 9},
+        {"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-B"},
+    ]
+    page, _member = vc_grants(
+        rows=[
+            *_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")),
+            _empty_port(50, 2, None, "Port A"),
+            _empty_port(60, 2, 509, "Port B"),
+            _empty_port(70, 3, 509, "Port C"),
+        ],
+        transceivers=optics[::-1] if reverse else optics,
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509}],
+    )
+    content = render(ui, page)
+
+    assert not [serial for serial in ("SN-OPTIC-A", "SN-OPTIC-B") if _rows_with_serial(content, 50, serial)]
+
+
+def _standalone(settings, recording_server, bays, rows, transceivers=(), ports=()):
+    """Map a standalone device with *bays* to a recording server that reports *rows* under a chassis at index 1."""
     from netbox_librenms_plugin.tests.conftest import (
         configure_librenms_servers,
         make_device_with_module_bays,
@@ -3866,9 +3896,8 @@ def test_an_entity_index_that_two_rows_report_names_no_row_on_a_standalone_devic
         map_device_to_librenms,
     )
 
-    device = make_device_with_module_bays("standalone-cages", ["Cage A", "Cage B"], serial="SA-0001")
+    device = make_device_with_module_bays("standalone-grants", bays, serial="SA-0001")
     make_module_type_with_bays("GR-OPTIC")
-    install_module(device, "Cage A", "GR-OPTIC", "SN-OPTIC-50")
     chassis = {
         "entPhysicalIndex": 1,
         "entPhysicalContainedIn": 0,
@@ -3878,19 +3907,12 @@ def test_an_entity_index_that_two_rows_report_names_no_row_on_a_standalone_devic
         "entPhysicalSerialNum": "SA-0001",
         "entPhysicalModelName": "",
     }
-    cages = [_empty_port(50, 1, None, "Cage A"), _empty_port(50, 1, None, "Cage B")]
     recording = {
         "device_id": VC_LIBRENMS_ID,
         "responses": {
-            f"GET /api/v0/inventory/{VC_LIBRENMS_ID}/all": {
-                "status": "ok",
-                "inventory": [chassis, *(cages[::-1] if reverse else cages)],
-            },
-            f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": []},
-            f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {
-                "status": "ok",
-                "transceivers": [{"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-50"}],
-            },
+            f"GET /api/v0/inventory/{VC_LIBRENMS_ID}/all": {"status": "ok", "inventory": [chassis, *rows]},
+            f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": list(ports)},
+            f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {"status": "ok", "transceivers": list(transceivers)},
         },
     }
     server, _api = recording_server(recording, server_key=SERVER_KEY)
@@ -3898,10 +3920,59 @@ def test_an_entity_index_that_two_rows_report_names_no_row_on_a_standalone_devic
         settings, {SERVER_KEY: {"librenms_url": server.url, "api_token": "grants-token", "verify_ssl": False}}
     )
     map_device_to_librenms(device, VC_LIBRENMS_ID, server_key=SERVER_KEY)
+    return device
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["cage-a-first", "cage-b-first"])
+def test_an_entity_index_that_two_rows_report_names_no_row_on_a_standalone_device(
+    ui, settings, recording_server, reverse
+):
+    """Cages A and B both report index 50, so the optic at 50 enriches neither, and no row offers Move."""
+    cages = [_empty_port(50, 1, None, "Cage A"), _empty_port(50, 1, None, "Cage B")]
+    device = _standalone(
+        settings,
+        recording_server,
+        ["Cage A", "Cage B"],
+        cages[::-1] if reverse else cages,
+        transceivers=[{"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-50"}],
+    )
+    install_module(device, "Cage A", "GR-OPTIC", "SN-OPTIC-50")
     content = render(ui, device)
 
     assert not _rows_with_serial(content, 50, "SN-OPTIC-50")
     assert [form for form in module_tab_forms(content).forms if "move-module" in form["action"]] == []
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["mda-1-1-first", "mda-1-2-first"])
+def test_a_parent_index_that_two_rows_report_holds_no_new_optic_row(ui, settings, recording_server, reverse):
+    """MDA 1/1 and MDA 1/2 both report index 40, so the new row of optic 1/1/c1 gets no parent in either order."""
+    from django.core.cache import cache
+
+    def mda(name):
+        return {
+            "entPhysicalIndex": 40,
+            "entPhysicalContainedIn": 1,
+            "entPhysicalClass": "module",
+            "entPhysicalName": name,
+            "entPhysicalDescr": name,
+            "entPhysicalSerialNum": f"SN-{name}",
+            "entPhysicalModelName": "GR-MDA",
+        }
+
+    mdas = [mda("MDA 1/1"), mda("MDA 1/2")]
+    device = _standalone(
+        settings,
+        recording_server,
+        [],
+        mdas[::-1] if reverse else mdas,
+        transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-77", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "1/1/c1", "ifDescr": "1/1/c1", "ifIndex": 509}],
+    )
+    content = render(ui, device)
+
+    (optic,) = [row for row in cache.get(cache_key(device))["inventory"] if row.get("entPhysicalIndex") == 77]
+    assert optic["entPhysicalContainedIn"] == 0
+    assert re.search(r'<tr data-ent-index="77"[^>]*data-depth="0"', content)
 
 
 @pytest.mark.parametrize("order", ["bool-first", "int-first"])
