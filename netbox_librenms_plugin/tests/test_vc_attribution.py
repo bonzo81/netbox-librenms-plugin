@@ -777,27 +777,48 @@ class TestRecognizedStack:
         assert owner[231] == (first, "serial")
         assert (owner[233], owner[234]) == ((first, "ancestor-serial"), (first, "ancestor-serial"))
 
-    @pytest.mark.parametrize("chain", ["missing-parent", "parent-loop", "root-level"])
-    def test_a_row_whose_parent_chain_proves_no_member_is_unattributed(self, chain):
-        """A parent that the inventory leaves out, or a parent loop, proves no member; a root-level row stays."""
+    @pytest.mark.parametrize(
+        "chain",
+        ["missing-parent", "parent-loop", "root-level", "no-containment", "null-containment", "fractional-parent"],
+    )
+    def test_a_row_whose_walk_misses_the_stack_root_is_unattributed(self, chain):
+        """Only a walk up to the stack root gives the open page device; any other end of the walk proves no member."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         first, second = _vc_members(["100091", "100092"])
-        parent = {"missing-parent": 299, "parent-loop": 251, "root-level": 0}[chain]
+        parent = {"missing-parent": 299, "parent-loop": 251, "root-level": 0, "fractional-parent": 240.5}.get(chain)
+        card = _row(250, "module", parent, entPhysicalModelName="CARD")
+        if chain == "no-containment":
+            del card["entPhysicalContainedIn"]
         inventory = [
             _row(240, "stack", 0),
             _row(241, "chassis", 240, position=1, entPhysicalSerialNum="100091"),
             _row(242, "chassis", 240, position=2, entPhysicalSerialNum="100092"),
-            _row(250, "module", parent, entPhysicalModelName="CARD"),
+            card,
             _row(251, "module", 250, entPhysicalModelName="SUBCARD"),
         ]
 
         owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first), "reported")
 
         owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
-        expected = (None, "default") if chain == "root-level" else (None, UNATTRIBUTED_SOURCE)
-        assert (owner[250], owner[251]) == (expected, expected)
+        assert (owner[250], owner[251]) == ((None, UNATTRIBUTED_SOURCE), (None, UNATTRIBUTED_SOURCE))
+
+    def test_a_row_whose_walk_reaches_the_stack_root_belongs_to_the_page_device(self):
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        first, second = _vc_members(["100093", "100094"])
+        inventory = [
+            _row(240, "stack", 0),
+            _row(241, "chassis", 240, position=1, entPhysicalSerialNum="100093"),
+            _row(242, "chassis", 240, position=2, entPhysicalSerialNum="100094"),
+            _row(250, "module", 240, entPhysicalModelName="CARD"),
+            _row(251, "module", 250, entPhysicalModelName="SUBCARD"),
+        ]
+
+        owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first), "reported")
+
+        assert owners[0] == owners[3] == owners[4] == (None, "default")
 
     @pytest.mark.parametrize("stored", [("", ""), ("SN-AAA", "SN-BBB")], ids=["blank", "fpc-serials"])
     def test_junos_fpcs_sharing_a_slot_follow_only_their_serials(self, stored):

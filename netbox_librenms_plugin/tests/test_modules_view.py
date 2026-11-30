@@ -9561,8 +9561,8 @@ def test_vc_descendants_use_their_own_member_context():
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("parent_class", ["module", "fan", "chassis", "container"])
-def test_vc_default_hardware_parent_keeps_child_on_page_device(client, settings, parent_class):
-    """A local child slot must not change its hardware parent's default member."""
+def test_vc_hardware_parent_outside_the_stack_gives_its_child_no_member(client, settings, parent_class):
+    """A hardware parent outside the stack proves no member, and its child's slot number names none either."""
     from django.core.cache import cache
     from django.urls import reverse
 
@@ -9591,7 +9591,7 @@ def test_vc_default_hardware_parent_keeps_child_on_page_device(client, settings,
             "entPhysicalContainedIn": 120,
         },
     ]
-    # The stack is a second root, so the hardware parent and its child sit outside every member row.
+    # The stack is a second root, so the hardware parent and its child sit outside the stack.
     inventory = [*stack_inventory([], [page, _member]), *inventory]
     payload = trusted_module_inventory_payload(page, inventory, librenms_id=9302)
     cache.set(DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"), payload, 300)
@@ -9606,8 +9606,7 @@ def test_vc_default_hardware_parent_keeps_child_on_page_device(client, settings,
     assert response.status_code == 200
     rows = list(response.context["module_sync"]["table"].data)
     child = next(row for row in rows if row["ent_physical_index"] == 121)
-    assert child["selected_device_id"] == page.pk
-    assert child["member_resolution_source"] == "default"
+    assert (child["member_unattributed"], child["member_resolution_source"]) == (True, "unattributed")
 
 
 @pytest.mark.django_db

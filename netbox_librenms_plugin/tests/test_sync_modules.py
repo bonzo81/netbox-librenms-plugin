@@ -1083,7 +1083,13 @@ class TestInstallAndUpdateViews:
         device = make_device("view-install-carrier", librenms_cf={"default": 60})
         bay = make_module_bay(device, "Carrier Install Bay")
         module_type = make_module_type("CARRIER-INSTALL-CARD")
-        request = _post_request({"module_bay_id": bay.pk, "module_type_id": module_type.pk, "server_key": "default"})
+        request = _post_request(
+            {
+                "module_bay_id": bay.pk,
+                "module_type_id": module_type.pk,
+                "server_key": "default",
+            }
+        )
 
         response = view_post(_view(InstallModuleView, request, live_librenms), request, pk=device.pk)
 

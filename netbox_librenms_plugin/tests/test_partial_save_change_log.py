@@ -41,6 +41,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     make_request,
     render_module_tab,
     rendered_module_form,
+    STACK_ROOT_INDEX,
     stack_inventory,
     trusted_module_inventory_payload,
 )
@@ -140,7 +141,8 @@ def _inventory_row(module_type, bay_name, **extra):
 
 def _seed_inventory(device, row, librenms_id, members=()):
     """Put *row* in the module tab snapshot of *device*, as a refresh of the tab does; *members* adds their stack."""
-    rows = stack_inventory([row], members) if members else [row]
+    # Directly under the stack root, the row belongs to the open page device.
+    rows = stack_inventory([{**row, "entPhysicalContainedIn": STACK_ROOT_INDEX}], members) if members else [row]
     payload = trusted_module_inventory_payload(device, rows, server_key=SERVER_KEY, librenms_id=librenms_id)
     cache.set(DeviceModuleTableView().get_cache_key(device, "inventory", server_key=SERVER_KEY), payload, 300)
 
