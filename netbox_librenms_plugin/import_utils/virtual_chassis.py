@@ -343,8 +343,8 @@ VC_NUMBERING_MISMATCH = (
     "member numbering rules. Restore a matching rule or correct the members, then refresh Modules."
 )
 VC_NUMBERING_UNRECOGNIZED = (
-    "The LibreNMS inventory of this virtual chassis does not describe its stack members, so no row can be given "
-    "to a member. Refresh Modules when LibreNMS reports the stack."
+    "The LibreNMS inventory of this virtual chassis does not describe its stack members. "
+    "Try again when LibreNMS reports the stack."
 )
 VC_NUMBERING_NO_MASTER = (
     "This virtual chassis has no master among its members, so its member numbering rule is unknown. "

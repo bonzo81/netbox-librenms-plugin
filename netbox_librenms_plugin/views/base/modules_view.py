@@ -660,6 +660,22 @@ def _scope_maps(scope) -> list:
     return scope.maps if hasattr(scope, "maps") else [scope]
 
 
+def _unique_bays(scope):
+    """Yield each bay of *scope* once; a ChainMap scope can list one bay in two maps."""
+    seen = set()
+    for scope_map in _scope_maps(scope):
+        for bay in scope_map.values():
+            if id(bay) not in seen:
+                seen.add(id(bay))
+                yield bay
+
+
+def _bays_of_pattern(scope, prefix):
+    """Return how many bays of *scope* are named *prefix* and a number, as "SFP 1" is for "SFP "."""
+    pattern = re.compile(re.escape(prefix) + r"\d+")
+    return sum(1 for bay in _unique_bays(scope) if pattern.fullmatch(bay.name or ""))
+
+
 def _bays_named(scope, name):
     """Return every bay of *scope* named *name*; a ChainMap scope keeps the bays of each map, duplicates included."""
     return [scope_map[name] for scope_map in _scope_maps(scope) if name in scope_map]
@@ -1544,12 +1560,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # entPhysicalIndex/entPhysicalContainedIn: a numeric string would crash the offset
             # loop below (TypeError on "5" + offset), so fail closed to a host-only snapshot.
             if oob_success and all(_inventory_item_offsettable(item) for item in oob_inventory):
+                # The offset clears every main index and every main parent index, so a parent
+                # lookup of a main row never reaches a controller row, and the reverse.
                 main_max_idx = max(
-                    (idx for item in inventory_data if (idx := item.get("entPhysicalIndex")) is not None),
+                    (
+                        value
+                        for item in inventory_data
+                        for value in (item.get("entPhysicalIndex"), item.get("entPhysicalContainedIn"))
+                        if value is not None
+                    ),
                     default=0,
                 )
-                # Round up to the next 1000-boundary for a clean namespace. Both ranges are
-                # non-negative, so the offset clears every main index.
+                # Round up to the next 1000-boundary for a clean namespace. Both ranges are non-negative.
                 _OOB_OFFSET = ((main_max_idx // 1000) + 1) * 1000
                 repair_dangling_parents(oob_inventory)
                 for item in oob_inventory:
@@ -3101,9 +3123,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             claimed = port_ifindex is not None and port_ifindex in inv_by_ifindex
             by_ifindex = inv_by_ifindex.get(port_ifindex) if claimed else None
             # Each row that the evidence names and that can be the optic is a candidate; two candidates link nothing.
+            # A row at the index that reports another valid ifIndex contradicts the port, so it is no candidate.
+            at_index_ifindex = entity_index(at_index.get("ifIndex")) if at_index is not None else None
             candidates = []
             if at_index is not None and not (
-                _never_an_optic(at_index) or _serials_not_one_part(at_index, txr, serial_context)
+                _never_an_optic(at_index)
+                or _serials_not_one_part(at_index, txr, serial_context)
+                or (port_ifindex is not None and at_index_ifindex is not None and at_index_ifindex != port_ifindex)
             ):
                 candidates.append(at_index)
             if (
@@ -3118,6 +3144,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row_ifindex = existing.get("ifIndex")
                 if entity_index(row_ifindex) != port_ifindex and (row_ifindex is not None or claimed):
                     existing = None
+            # A serial that a row already carries is never copied onto another row: link that row, or nothing.
+            if existing is not None and (holders := inv_serials.find(txr.get("serial"))) and holders != (existing,):
+                existing = None
             if existing is None and index_taken:
                 # A synthetic row would duplicate the unrelated entity's index.
                 continue
@@ -4192,23 +4221,32 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # surface "No Bay" and let the user fix the model rather than guess.
         phys_class = _normalize_librenms_text(item.get("entPhysicalClass")).lower()
         if phys_class in _CLASS_BAY_PREFIXES:
-            patterns = [f"{prefix}{slot_num}" for prefix in _CLASS_BAY_PREFIXES[phys_class]]
+            prefixes = _CLASS_BAY_PREFIXES[phys_class]
         elif phys_class in {"module", "port", "iomodule", "cpmmodule", "mdamodule", "fabricmodule", "xiomodule"}:
-            patterns = [f"SFP {slot_num}", f"Slot {slot_num}", f"Bay {slot_num}", f"Port {slot_num}"]
+            prefixes = ("SFP ", "Slot ", "Bay ", "Port ")
         else:
             return _NO_BAY
 
+        # LibreNMS can omit a row, which moves each later rank: a rank names a bay only when the counted
+        # siblings and the bays of its pattern are as many.
+        patterns = [f"{prefix}{slot_num}" for prefix in prefixes if _bays_of_pattern(scope, prefix) == len(ordered)]
         decision = BaseModuleTableView._decide_bay_by_names(
             patterns, scope, accepted_bay_types
-        ) or BaseModuleTableView._decide_bay_by_position_value(scope, slot_num, phys_class, accepted_bay_types)
+        ) or BaseModuleTableView._decide_bay_by_position_value(
+            scope, slot_num, phys_class, accepted_bay_types, sibling_count=len(ordered)
+        )
         if decision is None and phys_class == "port":
             # Final fallback for interface-like children: infer bay index from labels such as Te1/1/1.
             decision = BaseModuleTableView._decide_bay_by_interface_label(item, scope, accepted_bay_types)
         return decision or _NO_BAY
 
     @staticmethod
-    def _decide_bay_by_position_value(scope, slot_num, phys_class, accepted_bay_types):
-        """Decide the bay by its NetBox ``position`` field when the name is inconsistent; None when no bay matches."""
+    def _decide_bay_by_position_value(scope, slot_num, phys_class, accepted_bay_types, *, sibling_count):
+        """
+        Decide the bay by its NetBox ``position`` field when the name is inconsistent; None when no bay matches.
+
+        The rank names a bay only when the fitting bays with a position are as many as the counted siblings.
+        """
         if not isinstance(slot_num, int) or slot_num < 1:
             return None
 
@@ -4216,26 +4254,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if slot_num <= 26:
             expected_positions.add(chr(ord("A") + slot_num - 1))
 
-        maps = scope.maps if hasattr(scope, "maps") else [scope]
-        matches = []
-        seen = set()
-        for scope_map in maps:
-            for bay in scope_map.values():
-                marker = id(bay)
-                if marker in seen:
-                    continue
-                seen.add(marker)
-
-                position = str(getattr(bay, "position", "") or "").strip().upper()
-                if position not in expected_positions:
-                    continue
-                type_fit = module_bay_type_fit(bay, accepted_bay_types)
-                # Shared bay types decide. Without them, a bay named for another hardware class only shares the number.
-                if type_fit or (type_fit is None and _reserved_bay_class(bay.name) in (None, phys_class)):
-                    matches.append(bay)
-
+        positioned = []
+        for bay in _unique_bays(scope):
+            position = str(getattr(bay, "position", "") or "").strip().upper()
+            type_fit = module_bay_type_fit(bay, accepted_bay_types)
+            # Shared bay types decide. Without them, a bay named for another hardware class only shares the number.
+            if position and (type_fit or (type_fit is None and _reserved_bay_class(bay.name) in (None, phys_class))):
+                positioned.append((position, bay))
+        matches = [bay for position, bay in positioned if position in expected_positions]
         if len(matches) > 1:
             return _SHARED_POSITION
+        if len(positioned) != sibling_count:
+            return None
         return BayDecision(matches[0]) if matches else None
 
     def _row_serial_context(self, manufacturer=None) -> SerialContext:
