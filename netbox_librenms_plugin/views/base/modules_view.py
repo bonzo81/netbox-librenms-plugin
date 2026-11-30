@@ -1563,7 +1563,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             item.setdefault("_source", MAIN_INVENTORY_SOURCE)
         # Enrich port rows with stable LibreNMS port_id using ports data so
         # interface matching works even when transceiver metadata is absent.
-        self._enrich_inventory_port_identity(inventory_data, ports_data=ports_data)
+        self._enrich_inventory_port_identity(
+            inventory_data, ports_data=ports_data, transceivers_ambiguous=txr_ambiguous
+        )
 
         # If an OOB controller is linked, fetch its inventory and merge.
         # Offset OOB entPhysicalIndex values by a dynamic amount to prevent
@@ -3146,6 +3148,23 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if (if_index := entity_index(item.get("ifIndex"))) is not None:
                 rows_by_ifindex.setdefault(if_index, []).append(item)
         port_name_map = self._build_port_name_map(transceivers, ports_data=ports_data)
+        # Records that agree on serial identity, port id and index are one optic.
+        identity = {
+            id(txr): group
+            for group, txrs in enumerate(
+                group_serials(transceivers, serial_context, serial=lambda txr: txr.get("serial"))
+            )
+            for txr in txrs
+        }
+        agreeing = {}
+        for txr in transceivers:
+            key = (
+                identity.get(id(txr)),
+                normalize_librenms_port_id(txr.get("port_id")),
+                entity_index(txr.get("entity_physical_index")),
+            )
+            agreeing.setdefault(key if key[0] is not None else id(txr), txr)
+        transceivers = list(agreeing.values())
         # A serial that two records report links neither record, but each one still claims its target.
         contested = {
             id(txr)
@@ -3184,12 +3203,29 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             holders = inv_serials.find(txr.get("serial"))
             if len(holders) > 1:
                 return inventory_data, None, True
+            holder_ifindex = entity_index(holders[0].get("ifIndex")) if holders else None
+            # A holder that reports another valid ifIndex than the port contradicts the port, named or not. A breakout
+            # channel shares its serial with the other channels, so the shared-serial block stops it instead.
+            if (
+                id(txr) not in contested
+                and port_ifindex is not None
+                and holder_ifindex is not None
+                and holder_ifindex != port_ifindex
+            ):
+                return inventory_data, None, True
             if holders and (holders[0] is at_index or any(row is holders[0] for row in at_ifindex)):
-                # A holder that reports another valid ifIndex than the port contradicts the port.
-                holder_ifindex = entity_index(holders[0].get("ifIndex"))
-                if port_ifindex is not None and holder_ifindex is not None and holder_ifindex != port_ifindex:
-                    return inventory_data, None, True
-                candidates = [holders[0]]
+                # Another row at the port ifIndex is a second candidate, unless it is the holder's port or holder.
+                holder = holders[0]
+                candidates = [
+                    holder,
+                    *(
+                        row
+                        for row in at_ifindex
+                        if row is not holder
+                        and inv_by_index.get(entity_index(row.get("entPhysicalContainedIn"))) is not holder
+                        and inv_by_index.get(entity_index(holder.get("entPhysicalContainedIn"))) is not row
+                    ),
+                ]
             else:
                 # Each row that the evidence names and that can be the optic is a candidate.
                 # A row at the index that reports another valid ifIndex contradicts the port, so it is no candidate.
@@ -3349,8 +3385,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     it["entPhysicalContainedIn"] = parents[id(matches[0])]
                 break
 
-    def _enrich_inventory_port_identity(self, inventory_data, ports_data=None):  # noqa: C901
+    def _enrich_inventory_port_identity(self, inventory_data, ports_data=None, *, transceivers_ambiguous):  # noqa: C901
         """Backfill `_librenms_port_id` / labels for port-class inventory rows from LibreNMS ports data."""
+        # The merge found the port evidence of the device ambiguous, so no row takes a port from it.
+        if transceivers_ambiguous:
+            return
         if ports_data is None:
             success, ports_data = self.librenms_api.get_ports(self.librenms_id, with_vlans=False)
             if not success:

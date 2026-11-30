@@ -5180,7 +5180,7 @@ def test_a_port_whose_records_disagree_gives_no_interface_name(names):
     item = {"entPhysicalIndex": 40, "entPhysicalClass": "port", "entPhysicalName": "Cage 9", "_librenms_port_id": 9}
     ports = {"ports": [{"port_id": 9, "ifName": name, "ifDescr": name, "ifIndex": 601} for name in names]}
 
-    DeviceModuleTableView()._enrich_inventory_port_identity([item], ports)
+    DeviceModuleTableView()._enrich_inventory_port_identity([item], ports, transceivers_ambiguous=False)
 
     assert "_librenms_ifname" not in item
     assert "_librenms_ifdescr" not in item
@@ -5199,7 +5199,7 @@ def test_a_label_of_a_contradicted_port_names_no_other_port(order):
     port_10 = [{"port_id": 10, "ifName": "EthA", "ifDescr": "EthA", "ifIndex": 510}]
     ports = contradicted + port_10 if order == "contradicted-first" else port_10 + contradicted
 
-    DeviceModuleTableView()._enrich_inventory_port_identity([item], {"ports": ports})
+    DeviceModuleTableView()._enrich_inventory_port_identity([item], {"ports": ports}, transceivers_ambiguous=False)
 
     assert "_librenms_port_id" not in item
 
