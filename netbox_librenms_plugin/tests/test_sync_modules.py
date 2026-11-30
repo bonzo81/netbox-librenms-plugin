@@ -294,11 +294,15 @@ class TestInventoryCacheContract:
             ([], None),
             ({"inventory": "bad"}, None),
             ({"inventory": ["bad"]}, None),
+            ({"inventory": [], "transceivers_ambiguous": None}, None),
+            ({"inventory": [], "transceivers_ambiguous": 1}, None),
         ],
     )
     def test_inventory_container_validation(self, payload, expected):
         from netbox_librenms_plugin.sync_cache import cached_module_inventory
 
+        if isinstance(payload, dict) and "transceivers_ambiguous" not in payload:
+            payload = {"transceivers_ambiguous": False, **payload}
         assert cached_module_inventory(payload) == expected
 
     def test_current_fingerprint_returns_the_real_cached_rows(self, live_librenms):

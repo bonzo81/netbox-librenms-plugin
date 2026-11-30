@@ -57,7 +57,9 @@ def seed_inventory(view, device, inventory, *, librenms_id, server_key="default"
     key = view.get_cache_key(device, "inventory", server_key=server_key)
     # Read the chassis from the database, as the production writer does, not from cached relations.
     serial_context = module_snapshot_serial_context(load_inventory_policy(device.pk), device)
-    payload = module_inventory_cache_payload(inventory, librenms_id, None, serial_context=serial_context)
+    payload = module_inventory_cache_payload(
+        inventory, librenms_id, None, serial_context=serial_context, transceivers_ambiguous=False
+    )
     cache.set(key, payload, timeout=300)
     return key
 
