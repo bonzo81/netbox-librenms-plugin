@@ -111,14 +111,19 @@ def test_an_incomplete_fpc_shape_is_not_a_stack(recording_server, index, change)
     assert _detect(recording_server, recording) is None
 
 
-def test_two_fpcs_that_share_a_serial_are_not_a_stack(recording_server):
+def test_two_fpcs_that_share_a_serial_refuse_detection(recording_server):
+    """A repeated FPC serial is no proof of a non-stack, so detection refuses and caches no non-stack."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
     recording = copy.deepcopy(load_recording(_RECORDING))
     master_serial = next(row for row in _rows(recording, _CHILDREN_KEY) if row["entPhysicalIndex"] == 120)[
         "entPhysicalSerialNum"
     ]
     _edit_rows(recording, 121, lambda row: row.update(entPhysicalSerialNum=master_serial))
 
-    assert _detect(recording_server, recording) is None
+    detected = _detect(recording_server, recording)
+
+    assert (detected["detection_failed"], detected["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
 
 
 # "FPC 1" and more text names FPC 1, whatever blanks separate the words; a bare "FPC 1" is an FPC.

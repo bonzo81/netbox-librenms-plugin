@@ -759,10 +759,10 @@ def test_a_lone_chassis_at_entity_index_0_is_no_stack_in_the_import_preview(cach
 
 
 def test_an_import_refuses_a_stack_whose_member_rows_repeat_an_index(live_librenms):
-    """LibreNMS returns Switch 2 twice at index 200, so the stack is not known and import writes nothing for it."""
+    """LibreNMS returns Switch 2 twice at index 200, so detection refuses the stack and import writes nothing for it."""
     from dcim.models import Device, VirtualChassis
 
-    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
 
     _rule(manufacturer=_cisco_type().manufacturer)
     recording = copy.deepcopy(load_recording(CISCO))
@@ -778,7 +778,7 @@ def test_an_import_refuses_a_stack_whose_member_rows_repeat_an_index(live_libren
     result = _bulk_import([row])
 
     assert result["virtual_chassis_created"] == 0
-    assert [VC_NUMBERING_UNRECOGNIZED in entry["error"] for entry in result["failed"]] == [True]
+    assert [entry["error"] for entry in result["failed"]] == [STACK_DETECTION_FAILED_MESSAGE]
     assert Device.objects.count() == devices_before
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
 
@@ -809,6 +809,67 @@ def test_an_import_refuses_a_stack_whose_member_row_has_no_index(live_librenms):
     assert [VC_NUMBERING_UNRECOGNIZED in entry["error"] for entry in result["failed"]] == [True]
     assert Device.objects.count() == devices_before
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+
+
+def _junos_fpc_recording(*, repeat_fpc):
+    """Return the Juniper recording as a Junos FPC stack; *repeat_fpc* lists FPC 1 twice, verbatim."""
+    recording = copy.deepcopy(load_recording(JUNIPER))
+    device_id = recording["device_id"]
+    serial = _reported_device(recording)["serial"]
+    root = {
+        "entPhysicalIndex": 1,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "chassis",
+        "entPhysicalName": "Virtual Chassis",
+        "entPhysicalDescr": "Juniper Virtual Chassis Switch",
+        "entPhysicalModelName": "",
+        "entPhysicalSerialNum": serial,
+    }
+
+    def fpc(index, slot, fpc_serial):
+        return {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": 1,
+            "entPhysicalClass": "container",
+            "entPhysicalName": "EX4400-24X",
+            "entPhysicalDescr": f"FPC: EX4400-24X @ {slot}/*/*",
+            "entPhysicalModelName": "",
+            "entPhysicalSerialNum": fpc_serial,
+            "entPhysicalParentRelPos": slot,
+        }
+
+    fpcs = [fpc(120, 0, serial), fpc(121, 1, "SN-FPC-ONE")]
+    if repeat_fpc:
+        fpcs.append(dict(fpcs[1]))
+    responses = recording["responses"]
+    for key in [key for key in responses if "/inventory/" in key]:
+        del responses[key]
+    responses[f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"] = {"status": "ok", "inventory": [root]}
+    responses[f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"] = {"status": "ok", "inventory": fpcs}
+    responses[f"GET /api/v0/inventory/{device_id}/all"] = {"status": "ok", "inventory": [root, *fpcs]}
+    return recording
+
+
+@pytest.mark.parametrize("repeat_fpc", [False, True], ids=["stack", "repeated-fpc"])
+def test_a_repeated_junos_fpc_row_refuses_the_import_instead_of_a_standalone_device(live_librenms, repeat_fpc):
+    """LibreNMS lists FPC 1 twice; that is no proof of a non-stack, so import creates no standalone device."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording(repeat_fpc=repeat_fpc)
+    row = _serve(live_librenms.server, recording, f"junos-fpc-{repeat_fpc}", generic_type.model)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    if not repeat_fpc:
+        assert (result["failed"], result["virtual_chassis_created"]) == ([], 1)
+        return
+    assert [entry["error"] for entry in result["failed"]] == [STACK_DETECTION_FAILED_MESSAGE]
+    assert Device.objects.count() == devices_before
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{recording['device_id']}").exists()
 
 
 def _module_refresh(device):

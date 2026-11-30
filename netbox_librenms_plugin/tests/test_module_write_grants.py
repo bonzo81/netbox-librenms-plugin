@@ -3616,7 +3616,7 @@ _ABSENT = object()
     ("row_a_if_index", "with_b", "expected"),
     [
         (0, True, (False, False)),
-        (509, True, (True, False)),
+        (509, True, (False, False)),
         (None, True, (False, False)),
         (None, False, (True, False)),
         (_ABSENT, True, (False, True)),
@@ -3634,7 +3634,7 @@ _ABSENT = object()
 def test_an_optic_links_only_to_the_one_row_that_its_evidence_names(ui, vc_grants, row_a_if_index, with_b, expected):
     """Junos reports the port ifIndex 509 as the optic's index; member A's row 509 and member B's ifIndex 509 differ.
 
-    Two rows that can be the optic link nothing. A row without an ifIndex, as an optic row of most vendors is, links
+    Two rows that can be the optic link nothing, and an ifIndex that two rows report is no evidence. A row without an ifIndex, as an optic row of most vendors is, links
     by its index only when no row claims the port ifIndex.
     """
     rows = list(_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")))
