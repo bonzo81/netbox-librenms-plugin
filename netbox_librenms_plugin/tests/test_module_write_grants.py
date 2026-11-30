@@ -3438,6 +3438,76 @@ def test_a_row_at_entity_index_0_gives_no_member_to_a_root_level_row(ui, vc_gran
     assert {form["fields"]["selected_device_id"] for form in installs} == {str(page.pk)}
 
 
+@pytest.mark.parametrize("parent", [4, 0], ids=["missing-switch", "root-level"])
+def test_a_card_whose_parent_row_is_missing_is_offered_on_no_member(ui, vc_grants, parent):
+    """Index 4 can be a switch that the inventory leaves out, so its card gets no member; a root-level card stays."""
+    lost = {
+        "entPhysicalIndex": CARD + 5,
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Card Slot",
+        "entPhysicalDescr": "Card Slot",
+        "entPhysicalSerialNum": "SN-CARD-LOST",
+        "entPhysicalModelName": "GR-CARD",
+    }
+    page, _member = vc_grants(rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), lost])
+    content = render(ui, page)
+
+    if parent:
+        assert_unattributed_module_row(content, CARD + 5)
+        return
+    installs = [
+        form for form in _row_forms(module_tab_forms(content), CARD + 5) if "/install-module/" in form["action"]
+    ]
+    assert {form["fields"]["selected_device_id"] for form in installs} == {str(page.pk)}
+
+
+def test_a_junos_stack_root_at_entity_index_0_refuses_the_tab(ui, vc_grants):
+    """A parent index of 0 means no parent, so a root at index 0 holds no row, and "FPC 2 Card 0" must not stay."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    def row(index, entity_class, descr, serial, **fields):
+        return {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalClass": entity_class,
+            "entPhysicalName": descr,
+            "entPhysicalDescr": descr,
+            "entPhysicalSerialNum": serial,
+            **fields,
+        }
+
+    rows = [
+        row(0, "chassis", "Juniper Virtual Chassis Switch", "VCA-0001"),
+        row(120, "container", "FPC: EX4400-24X @ 1/*/*", "VCA-0001", entPhysicalParentRelPos=1),
+        row(121, "container", "FPC: EX4400-24X @ 2/*/*", "VCB-0001", entPhysicalParentRelPos=2),
+        {
+            **row(CARD, "module", "FPC 2 Card 0", "SN-CARD-1", entPhysicalModelName="GR-CARD"),
+            "entPhysicalName": "Card Slot",
+        },
+    ]
+    page, _member = vc_grants(rows=rows)
+
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.parametrize("shared", ["member-rows", "cards"])
+def test_an_entity_index_that_two_rows_report_refuses_the_tab(ui, vc_grants, shared):
+    """Switch 2 reports the member's serial at 1 and shares index 2 with the correct Switch 3; no lookup sees both."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    rows = _stack_rows((1, 2), serials=("VCB-0001", "VCB-0001"))
+    if shared == "member-rows":
+        rows = [{**row, "entPhysicalIndex": 2} if row["entPhysicalIndex"] == 3 else row for row in rows]
+        rows = [{**row, "entPhysicalContainedIn": 2} if row["entPhysicalContainedIn"] == 3 else row for row in rows]
+    else:
+        rows = _stack_rows((1, 2), serials=("VCA-0001", "VCB-0001"))
+        rows = [{**row, "entPhysicalIndex": CARD} if row["entPhysicalIndex"] == CARD + 1 else row for row in rows]
+    page, _member = vc_grants(rows=rows)
+
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+
+
 def test_a_broken_numbering_rule_keeps_the_rows_of_a_device_outside_a_virtual_chassis(ui, c8300):
     """Only a virtual chassis numbers members, so the rule cannot hide the table of a standalone device."""
     from netbox_librenms_plugin.models import VCMemberNumberingRule
