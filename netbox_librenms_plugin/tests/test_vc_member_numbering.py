@@ -785,9 +785,7 @@ def test_an_import_refuses_a_stack_whose_member_rows_repeat_an_index(live_libren
 
 def test_an_import_refuses_a_stack_whose_member_row_has_no_index(live_librenms):
     """Switch 2 comes back twice at index 0, so no index tells the copies apart, and import writes nothing for it."""
-    from dcim.models import Device, VirtualChassis
-
-    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from dcim.models import Device
 
     _rule(manufacturer=_cisco_type().manufacturer)
     recording = copy.deepcopy(load_recording(CISCO))
@@ -805,14 +803,14 @@ def test_an_import_refuses_a_stack_whose_member_row_has_no_index(live_librenms):
 
     result = _bulk_import([row])
 
-    assert result["virtual_chassis_created"] == 0
-    assert [VC_NUMBERING_UNRECOGNIZED in entry["error"] for entry in result["failed"]] == [True]
-    assert Device.objects.count() == devices_before
-    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
 
 
-def _junos_fpc_recording(*, repeat_fpc):
-    """Return the Juniper recording as a Junos FPC stack; *repeat_fpc* lists FPC 1 twice, verbatim."""
+def _junos_fpc_recording(*, repeat_fpc=False, more_fpc_serials=()):
+    """Return the Juniper recording as a Junos FPC stack; *repeat_fpc* lists FPC 1 twice, verbatim.
+
+    *more_fpc_serials* adds an FPC at slots 2, 3, ... for each serial.
+    """
     recording = copy.deepcopy(load_recording(JUNIPER))
     device_id = recording["device_id"]
     serial = _reported_device(recording)["serial"]
@@ -841,6 +839,7 @@ def _junos_fpc_recording(*, repeat_fpc):
     fpcs = [fpc(120, 0, serial), fpc(121, 1, "SN-FPC-ONE")]
     if repeat_fpc:
         fpcs.append(dict(fpcs[1]))
+    fpcs += [fpc(122 + number, 2 + number, extra) for number, extra in enumerate(more_fpc_serials)]
     responses = recording["responses"]
     for key in [key for key in responses if "/inventory/" in key]:
         del responses[key]
@@ -870,6 +869,87 @@ def test_a_repeated_junos_fpc_row_refuses_the_import_instead_of_a_standalone_dev
     assert [entry["error"] for entry in result["failed"]] == [STACK_DETECTION_FAILED_MESSAGE]
     assert Device.objects.count() == devices_before
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{recording['device_id']}").exists()
+
+
+def _assert_refused_and_nothing_written(result, device_id, devices_before):
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+
+    assert [entry["error"] for entry in result["failed"]] == [STACK_DETECTION_FAILED_MESSAGE]
+    assert Device.objects.count() == devices_before
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+
+
+def test_two_fpc_serials_of_one_identity_refuse_the_import(live_librenms):
+    """A rule strips "S/N ", so "ABC123" and "S/N ABC123" are one FPC that LibreNMS reported twice."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    NormalizationRule.objects.get_or_create(
+        scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+    )
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording(more_fpc_serials=("S/N SN-FPC-ONE",))
+    row = _serve(live_librenms.server, recording, "junos-fpc-one-identity", generic_type.model)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, recording["device_id"], devices_before)
+
+
+def test_a_member_row_at_the_stack_roots_index_refuses_the_import(live_librenms):
+    """Switch 2 reports index 1, the index of the stack root, so its row is no second member row."""
+    from dcim.models import Device
+
+    _rule(manufacturer=_cisco_type().manufacturer)
+    recording = copy.deepcopy(load_recording(CISCO))
+    device_id = recording["device_id"]
+    children_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"
+    children = unwrap_response(recording["responses"][children_key])[1]["inventory"]
+    recording["responses"][children_key] = {
+        "status": "ok",
+        "inventory": [{**row, "entPhysicalIndex": 1} if row["entPhysicalIndex"] == 200 else row for row in children],
+    }
+    row = _serve(live_librenms.server, recording, "member-at-root-index", CISCO_MODEL)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
+def test_a_forced_search_refresh_that_finds_a_repeated_fpc_drops_the_cached_non_stack(live_librenms):
+    """The cache holds a non-stack from before; the refresh refuses the repeated FPC, so no import reads the old result."""
+    from dcim.models import Device
+    from django.core.cache import cache
+
+    from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+    from netbox_librenms_plugin.import_utils.virtual_chassis import _vc_cache_key, empty_virtual_chassis_data
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording(repeat_fpc=True)
+    row = _serve(live_librenms.server, recording, "junos-fpc-warm", generic_type.model)
+    live_librenms.api.cache_timeout = 300
+    key = _vc_cache_key(live_librenms.api, recording["device_id"], SerialRules.load())
+    cache.set(key, empty_virtual_chassis_data(), 300)
+    live_librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]}, method="GET")
+    devices_before = Device.objects.count()
+
+    process_device_filters(
+        live_librenms.api,
+        {"hostname": row["hostname"]},
+        vc_detection_enabled=True,
+        clear_cache=True,
+        show_disabled=True,
+    )
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, recording["device_id"], devices_before)
+    assert cache.get(key) is None
 
 
 def _module_refresh(device):

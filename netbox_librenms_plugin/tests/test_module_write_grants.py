@@ -3658,8 +3658,8 @@ def test_an_optic_links_only_to_the_one_row_that_its_evidence_names(ui, vc_grant
 
 
 def test_an_optic_serial_that_a_row_carries_is_copied_onto_no_other_row(ui, vc_grants):
-    """Rows 509 and 600 both report ifIndex 509; row 600 already carries the optic's serial, so row 509 gets nothing."""
-    holder = {**_empty_port(600, 3, 509, "Port B"), "entPhysicalSerialNum": "SN-OPTIC-509"}
+    """Row 509 alone reports ifIndex 509, but row 600 already carries the optic's serial, so row 509 gets nothing."""
+    holder = {**_empty_port(600, 3, 777, "Port B"), "entPhysicalSerialNum": "SN-OPTIC-509"}
     page, _member = vc_grants(
         rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(509, 2, 509, "Port A"), holder],
         transceivers=[{"entity_physical_index": 509, "model": "GR-OPTIC", "serial": "SN-OPTIC-509", "port_id": 9}],
@@ -3669,6 +3669,27 @@ def test_an_optic_serial_that_a_row_carries_is_copied_onto_no_other_row(ui, vc_g
 
     assert not _rows_with_serial(content, 509, "SN-OPTIC-509")
     assert _rows_with_serial(content, 600, "SN-OPTIC-509")
+
+
+@pytest.mark.parametrize(
+    ("records", "linked_rows"),
+    [((509, 601), set()), ((601, 509), set()), ((509, 509), {700})],
+    ids=["509-first", "601-first", "same-record"],
+)
+def test_two_records_of_one_port_id_that_disagree_name_no_port(ui, vc_grants, records, linked_rows):
+    """Port 9 comes twice, with ifIndex 509 and 601 on two members; the order of the records decides nothing."""
+    page, _member = vc_grants(
+        rows=[
+            *_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")),
+            _empty_port(700, 2, 509, "Port A"),
+            _empty_port(800, 3, 601, "Port B"),
+        ],
+        transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-9", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": if_index} for if_index in records],
+    )
+    content = render(ui, page)
+
+    assert {index for index in (700, 800) if _rows_with_serial(content, index, "SN-OPTIC-9")} == linked_rows
 
 
 def test_a_port_without_a_label_still_gives_its_ifindex_to_the_link_check(ui, vc_grants):

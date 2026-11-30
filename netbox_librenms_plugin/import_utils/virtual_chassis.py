@@ -280,13 +280,23 @@ def _is_junos_fpc(row: dict) -> bool:
     )
 
 
+def _indexes_repeat(indexes: list) -> bool:
+    """Return whether *indexes* hold a missing or invalid ENTITY index, or one index twice: no rows are known then."""
+    return None in indexes or len(set(indexes)) != len(indexes)
+
+
+def _fpc_serials_repeat(groups) -> bool:
+    """Return whether two FPCs share one serial identity in *groups*, the FPC serials grouped under one context."""
+    return any(len(fpcs) > 1 for fpcs in groups)
+
+
 def _junos_fpc_serials_hold(root_serial, fpc_serials: list, context) -> bool:
     """Return whether two or more FPCs each have their own real serial and the root serial matches exactly one."""
     groups = group(fpc_serials, context)
     return (
         len(fpc_serials) >= 2
         and not groups.absent
-        and all(len(fpcs) == 1 for fpcs in groups)
+        and not _fpc_serials_repeat(groups)
         and len(groups.find(root_serial)) == 1
     )
 
@@ -409,8 +419,7 @@ def project_vc_members(members: list, mode: str) -> list[dict]:
     from ..models import VCMemberNumberingRule
 
     # A member is known by its ENTITY index; a member without one, or two at one index, is no known stack.
-    indexes = [entity_index(member.get("index")) for member in members]
-    if None in indexes or len(set(indexes)) != len(indexes):
+    if _indexes_repeat([entity_index(member.get("index")) for member in members]):
         raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
     sources = [member.get("inventory_position") for member in members]
     if not sources or not all(is_vc_position(source) for source in sources) or len(set(sources)) != len(sources):
@@ -579,20 +588,27 @@ def _stack_shape_rows(rows: list) -> tuple:
 
 
 def stack_member_rows_repeat(rows: list) -> bool:
-    """
-    Return whether the member rows of a stack shape repeat an ENTITY index, or a Junos FPC serial; no stack is known.
+    """Return whether a stack shape's root and member rows repeat an ENTITY index, or a member row has none."""
+    root, _children, _shape, candidates = _stack_shape_rows(rows)
+    if root is None or not candidates:
+        return False
+    return _indexes_repeat([entity_index(row.get("entPhysicalIndex")) for row in (root, *candidates)])
 
-    The Junos FPC shape needs a serial for each FPC, so a repeated FPC serial would read as no stack.
-    A repeated chassis serial keeps the chassis shape and leaves the master unknown, which import shows.
+
+def junos_fpc_serials_repeat(rows: list, contexts) -> bool:
+    """
+    Return whether the FPCs of a Junos root share one serial identity under one of *contexts*.
+
+    The Junos FPC shape needs a serial for each FPC, so such FPCs read as no stack, while they are a stack
+    that LibreNMS reported twice. A repeated chassis serial keeps the chassis shape and leaves the master
+    unknown, which import shows.
     """
     _root, _children, shape, candidates = _stack_shape_rows(rows)
-    indexes = [index for row in candidates if (index := entity_index(row.get("entPhysicalIndex"))) is not None]
-    if len(set(indexes)) != len(indexes):
-        return True
-    if shape != VC_MEMBER_SHAPE_JUNOS_FPC:
+    # Fewer than two FPCs is no stack shape, so no serial context needs to be read.
+    if shape != VC_MEMBER_SHAPE_JUNOS_FPC or len(candidates) < 2:
         return False
-    serials = [text for row in candidates if (text := display(row.get("entPhysicalSerialNum")))]
-    return len(set(serials)) != len(serials)
+    serials = [row.get("entPhysicalSerialNum") for row in candidates]
+    return any(_fpc_serials_repeat(group(serials, context)) for context in contexts)
 
 
 def extract_vc_stack(rows: list, contexts) -> VcStack:
@@ -879,6 +895,8 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
             return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
         members = extract_vc_members(rows, serial_rules.iter_candidates())
         if not members:
+            if junos_fpc_serials_repeat(rows, serial_rules.iter_candidates()):
+                return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
             return None
 
         result = {

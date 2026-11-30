@@ -3362,6 +3362,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return {}
 
         port_map = {}
+        conflicting = set()
         for port in ports:
             if not isinstance(port, dict):
                 continue
@@ -3370,15 +3371,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 continue
             ifname = (port.get("ifName") or "").strip()
             ifdescr = (port.get("ifDescr") or "").strip()
-            # A port without a label still gives its ifIndex to the link check.
-            if not ifname and not ifdescr and entity_index(port.get("ifIndex")) is None:
+            entry = {"ifName": ifname, "ifDescr": ifdescr, "ifIndex": entity_index(port.get("ifIndex"))}
+            # A port without a label still gives its ifIndex to the link check; a record of neither tells nothing.
+            if not ifname and not ifdescr and entry["ifIndex"] is None:
                 continue
-            port_map[port_id] = {
-                "ifName": ifname,
-                "ifDescr": ifdescr,
-                "ifIndex": port.get("ifIndex"),
-            }
-        return port_map
+            # Two records of one port id that disagree name no port, whatever their order.
+            if port_map.setdefault(port_id, entry) != entry:
+                conflicting.add(port_id)
+        return {port_id: entry for port_id, entry in port_map.items() if port_id not in conflicting}
 
     @staticmethod
     def _interface_name_candidates(item):
