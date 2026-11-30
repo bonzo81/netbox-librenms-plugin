@@ -17,6 +17,7 @@ from ..constants import (
     JUNOS_FPC_MEMBER_DESCR_RE,
     JUNOS_VC_ROOT_DESCR_MARKER,
 )
+from ..inventory_tree import TRANSCEIVER_API_ROW_KEY
 from ..librenms_api import LibreNMSAPI
 from ..models import RuleConfigurationError
 from ..module_grants import duplicate_inventory_indices
@@ -637,8 +638,7 @@ class _Attribution:
         self.vc_members = vc_members
         # Without members every row stays on the page, and context and numbering_mode can be None.
         self.by_serial = MemberSerials(vc_members, member_context or (lambda _member: context))
-        # ENTITY-MIB indexes start at 1: a parent index 0 means no parent, so no row is found under index 0.
-        self.by_index = {index: row for row in rows if _is_entity_index(index := row.get("entPhysicalIndex"))}
+        self.by_index = inventory_parents(rows)
         # The stack holds when the rules of any member explain it, as by_serial admits each row.
         self.stack = (
             _stack_rows(rows, self.by_serial.contexts(), numbering_mode) if vc_members else _StackRows(None, {}, {})
@@ -721,7 +721,7 @@ class _Attribution:
         # The stack shape names its member rows, so a short serial on another row names no member.
         while current.get("entPhysicalIndex") != self.stack.root_index:
             # Only a walk that reaches the stack root gives the open page device; any other end proves no member.
-            if id(current) in visited or not _is_entity_index(current.get("entPhysicalIndex")):
+            if id(current) in visited:
                 return None, UNATTRIBUTED_SOURCE
             visited.add(id(current))
             if current is not row and (member := self.serial_owner(current)) is not None:
@@ -741,10 +741,11 @@ class _Attribution:
                     return None, UNATTRIBUTED_SOURCE
                 return member, "junos-member" if current is row else "parent-context"
             parent = current.get("entPhysicalContainedIn")
-            current = self.by_index.get(parent) if _is_entity_index(parent) else None
+            current = self.by_index.get(parent) if is_entity_index(parent) else None
             if current is None:
                 return None, UNATTRIBUTED_SOURCE
-        return None, "default"
+        # A row without a valid index of its own is no row that the stack root holds.
+        return (None, "default") if is_entity_index(row.get("entPhysicalIndex")) else (None, UNATTRIBUTED_SOURCE)
 
 
 def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, member_context=None) -> list[tuple]:
@@ -1047,10 +1048,31 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_
     return vc_data
 
 
-def _is_entity_index(value) -> bool:
+def is_entity_index(value) -> bool:
     """Return whether *value* is an ENTITY-MIB index: 1 or more."""
     number = _as_int(value)
     return number is not None and number >= 1
+
+
+def inventory_parents(rows) -> dict:
+    """
+    Return ``{index: row}`` of the inventory rows that can hold another row.
+
+    ENTITY-MIB indexes start at 1, so a parent index 0 means no parent. A transceiver API row holds
+    no row: its index comes from the transceiver API, so an ENTITY-MIB row that names it names
+    another, missing row.
+    """
+    return {
+        index: row
+        for row in rows
+        if is_entity_index(index := row.get("entPhysicalIndex")) and not row.get(TRANSCEIVER_API_ROW_KEY)
+    }
+
+
+def inventory_row_key(row) -> tuple:
+    """Return the key of one inventory row: its ENTITY index when that is valid, else the row object."""
+    index = row.get("entPhysicalIndex")
+    return ("index", index) if is_entity_index(index) else ("object", id(row))
 
 
 def _as_int(value) -> int | None:

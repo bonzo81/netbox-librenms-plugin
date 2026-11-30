@@ -281,7 +281,11 @@ class TestAModuleActionShowsNetBoxsMessageOnlyToASuperuser:
 
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:add_bay_template", kwargs={"pk": device.pk}),
-            {"target_kind": "device_type", "target_pk": str(device.device_type.pk), "name": "Slot 9"},
+            {
+                "target_kind": "device_type",
+                "target_pk": str(device.device_type.pk),
+                "name": "Slot 9",
+            },
         )
 
         _assert_shown(

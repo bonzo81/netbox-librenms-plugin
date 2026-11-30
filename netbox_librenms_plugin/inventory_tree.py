@@ -7,6 +7,8 @@ from netbox_librenms_plugin.constants import JUNOS_FPC_LOCATOR_RE, JUNOS_PIC_LOC
 # Row keys the repair sets; the modules table reads them.
 DANGLING_PARENT_KEY = "_dangling_parent"
 REPORTED_PARENT_KEY = "_reported_parent"
+# The key that marks a row the transceiver merge adds; its index comes from the transceiver API, not ENTITY-MIB.
+TRANSCEIVER_API_ROW_KEY = "_from_transceiver_api"
 
 
 def _locator(pattern, row):

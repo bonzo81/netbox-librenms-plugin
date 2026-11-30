@@ -2407,7 +2407,11 @@ class TestAddBayTemplatePostValidation:
         with failing_statement(lambda sql, params: sql.startswith('INSERT INTO "dcim_modulebay"'), "40P01") as failed:
             response = client.post(
                 url,
-                {"target_kind": "module_type", "target_pk": str(module.module_type.pk), "name": "Sub 1"},
+                {
+                    "target_kind": "module_type",
+                    "target_pk": str(module.module_type.pk),
+                    "name": "Sub 1",
+                },
                 HTTP_REFERER=f"http://testserver{reverse('dcim:device', kwargs={'pk': device.pk})}",
             )
 
@@ -2731,7 +2735,11 @@ def test_existing_bay_mapping_reuses_pattern_proposal_without_creating_bays(clie
     device = make_device_with_module_bays("existing-bay-mapping", ["RE0", "RE1"])
     client.force_login(make_superuser("existing-bay-mapping-user"))
     url = reverse("plugins:netbox_librenms_plugin:add_bay_template", kwargs={"pk": device.pk})
-    inputs = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "librenms_class": "other"}
+    inputs = {
+        "mode": "map_existing",
+        "librenms_name": "Routing Engine 0",
+        "librenms_class": "other",
+    }
     response = client.get(url, inputs)
     assert response.status_code == 200
     assert response.context["available_bay_names"] == ["RE0", "RE1"]
@@ -2835,7 +2843,11 @@ def _map_existing_modal(client, device, **params):
     """GET the map-existing modal for *device*, returning the response."""
     from django.urls import reverse
 
-    query = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "librenms_class": "other"}
+    query = {
+        "mode": "map_existing",
+        "librenms_name": "Routing Engine 0",
+        "librenms_class": "other",
+    }
     query.update(params)
     return client.get(reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[device.pk]), query)
 
@@ -3022,7 +3034,11 @@ def test_the_map_existing_bay_button_needs_the_modals_view_permissions(client, s
     device_info_key = "librenms_device_info_prod_9203"
     page_url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk])
     modal_url = reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[device.pk])
-    modal_inputs = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "librenms_class": "other"}
+    modal_inputs = {
+        "mode": "map_existing",
+        "librenms_name": "Routing Engine 0",
+        "librenms_class": "other",
+    }
 
     try:
         cache.set(snapshot_key, payload, 300)
@@ -3069,7 +3085,12 @@ def test_existing_bay_mapping_requires_mapping_permission_but_not_template_creat
     user = make_user_with_perms("mapping-permissions-user", [("view", Device), ("view", ModuleBay)])
     client.force_login(user)
     url = reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[device.pk])
-    inputs = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "name": "RE0", "mapping_kind": "regex"}
+    inputs = {
+        "mode": "map_existing",
+        "librenms_name": "Routing Engine 0",
+        "name": "RE0",
+        "mapping_kind": "regex",
+    }
     from django.contrib.messages import get_messages
 
     for response in (client.get(url, inputs), client.post(url, inputs)):
@@ -5084,6 +5105,38 @@ def test_the_modules_tab_refuses_only_a_chassis_inventory_that_is_not_a_stack(cl
     _action, fields = rendered_module_form(content, "install-module", 2)
     assert fields["selected_device_id"] == str(owner.pk)
     assert 'id="module-vc-numbering-error"' not in content
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("in_chassis", [True, False], ids=["virtual-chassis", "standalone"])
+def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_tab(settings, in_chassis):
+    """The linked controller reports one index twice; on a virtual chassis that hides the member of a row too."""
+    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    tag = f"oob-duplicate-{'vc' if in_chassis else 'standalone'}"
+    page, member, row = _chassis_card_tab(settings, tag, in_chassis=in_chassis)
+    controller = {
+        "entPhysicalIndex": 900_001,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Controller card",
+        "entPhysicalModelName": "CONTROLLER-CARD",
+        "_source": OOB_INVENTORY_SOURCE,
+    }
+    rows = stack_inventory([row], [page, member], on_member={2: 1}) if in_chassis else [row]
+    rows += [{**controller, "entPhysicalSerialNum": "CTRL-A"}, {**controller, "entPhysicalSerialNum": "CTRL-B"}]
+    cache.set(
+        DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"),
+        trusted_module_inventory_payload(page, rows),
+        300,
+    )
+
+    html = render_module_tab(page, user=make_superuser(f"{tag}-user"))
+
+    assert (VC_NUMBERING_UNRECOGNIZED in html) is in_chassis
+    assert ("data-ent-index" in html) is (not in_chassis)
 
 
 @pytest.mark.django_db
