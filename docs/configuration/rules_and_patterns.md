@@ -243,7 +243,7 @@ A rule has:
 
 Without a matching rule, the import keeps the numbers that LibreNMS reports. When several rules match, the rule with a manufacturer and a pattern wins, then a rule with a pattern only, then a rule with a manufacturer only, then a rule without either. When two rules of one group match, the rule with the lowest ID wins. The list shows the ID. Two rules cannot have the same manufacturer and pattern. A stored pattern that does not compile stops the import of every stack of that manufacturer, also when another rule would match.
 
-The migration adds a **Number from 1** rule for each manufacturer with the slug `cisco` or `cisco-systems`. A rule change does not renumber existing members. The Modules tab of a virtual chassis whose members do not agree with the current rule shows no rows; see [Module Sync](../device_sync/module_sync.md#virtual-chassis-support).
+The migration adds a **Number from 1** rule for each manufacturer with the slug `cisco` or `cisco-systems`. A rule change does not renumber existing members. The Modules tab gives a row to a member only by the member serials, and uses the rule only as a check: when a member row's serial names a member at another position than the current rule gives, the tab shows no rows; see [Module Sync](../device_sync/module_sync.md#virtual-chassis-support).
 
 ```yaml
 - manufacturer: Cisco

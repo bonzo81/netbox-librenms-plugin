@@ -343,11 +343,6 @@ VC_NUMBERING_UNRECOGNIZED = (
     "The LibreNMS inventory of this virtual chassis does not describe its stack members, so no row can be given "
     "to a member. Refresh Modules when LibreNMS reports the stack."
 )
-VC_NUMBERING_AMBIGUOUS = (
-    "The LibreNMS inventory of this virtual chassis reports no member 0, and no member row reports the serial of a "
-    'member, so the "Number from 1" rule cannot tell which members its rows describe. Refresh Modules when '
-    "LibreNMS reports every member."
-)
 VC_NUMBERING_NO_MASTER = (
     "This virtual chassis has no master among its members, so its member numbering rule is unknown. "
     "Set the master, then refresh Modules."
@@ -595,17 +590,14 @@ class _StackRows(NamedTuple):
     """The inventory rows that :func:`extract_vc_members` reads as a stack, keyed by raw index."""
 
     root_index: object
-    # {member row index: NetBox position under the stack's numbering mode}.
+    # {member row index: NetBox position under the stack's numbering mode}; only a cross-check, it names no member.
     positions: dict
-    # False when the positions come from row order; see _Attribution._row_order_names_no_member.
-    positions_reported: bool
     # Junos only: {reported FPC slot: FPC row index} for slots that exactly one FPC reports.
     fpc_slots: dict
-    # True when each position can also be one higher: a zero-based stack without member 0 under "Number from 1".
-    shift_in_doubt: bool = False
 
     def fpc_named_by(self, row: dict):
-        """Return ``(names_a_slot, FPC index)`` of a Junos "FPC <n> ..." row directly under the root.
+        """
+        Return ``(names_a_slot, FPC index)`` of a Junos "FPC <n> ..." row directly under the root.
 
         The index is None unless exactly one FPC reports slot n.
         """
@@ -619,7 +611,7 @@ def _stack_rows(rows, contexts, numbering_mode) -> _StackRows:
     """Return the stack root, the member rows' projected positions and the Junos FPC slots of an inventory."""
     stack = extract_vc_stack(rows, contexts)
     if stack.root is None:
-        return _StackRows(None, {}, False, {})
+        return _StackRows(None, {}, {})
     fpc_slots = {}
     if stack.shape == VC_MEMBER_SHAPE_JUNOS_FPC:
         slots = [_as_int(row.get("entPhysicalParentRelPos")) for row in stack.member_rows]
@@ -628,22 +620,12 @@ def _stack_rows(rows, contexts, numbering_mode) -> _StackRows:
             for row, slot in zip(stack.member_rows, slots, strict=True)
             if is_vc_position(slot) and slots.count(slot) == 1
         }
-    from ..models import VCMemberNumberingRule
-
-    reported = [_as_int(row.get("entPhysicalParentRelPos")) for row in stack.member_rows]
-    positions_reported = _member_positions(reported) == reported
     projected = project_vc_members(stack.members, numbering_mode)
     positions = {member["index"]: member["position"] for member in projected}
-    # "Number from 1" adds 1 only when member 0 is in the inventory, so a stack without it can lack member 0.
-    shift_in_doubt = (
-        positions_reported
-        and numbering_mode == VCMemberNumberingRule.MODE_ONE_BASED
-        and all(member["position"] == member["inventory_position"] for member in projected)
-    )
-    return _StackRows(stack.root.get("entPhysicalIndex"), positions, positions_reported, fpc_slots, shift_in_doubt)
+    return _StackRows(stack.root.get("entPhysicalIndex"), positions, fpc_slots)
 
 
-# The source of a row that no rule attributes while it or an ancestor reports a serial without an identity.
+# The source of a row that needs a member selection: its member row has no member serial, or a serial has no identity.
 UNATTRIBUTED_SOURCE = "unattributed"
 
 
@@ -658,69 +640,33 @@ class _Attribution:
         self.by_index = {index: row for row in rows if _is_entity_index(index := row.get("entPhysicalIndex"))}
         # The stack holds when the rules of any member explain it, as by_serial admits each row.
         self.stack = (
-            _stack_rows(rows, self.by_serial.contexts(), numbering_mode)
-            if vc_members
-            else _StackRows(None, {}, False, {})
+            _stack_rows(rows, self.by_serial.contexts(), numbering_mode) if vc_members else _StackRows(None, {}, {})
         )
-        # The members that a member row owns by its serial; a position gives none of them to another member row.
-        claims = [
-            member.pk
-            for index in self.stack.positions
-            if (member := self.serial_owner(self.by_index.get(index, {}))) is not None
-        ]
-        self.serial_owned = set(claims)
-        # A member that two member rows claim by serial goes to neither of them.
-        self.contested = {pk for pk in self.serial_owned if claims.count(pk) > 1}
         self.results = {}
         if vc_members and rows:
             self._check_numbering(rows)
 
     def _check_numbering(self, rows):
-        """Refuse an inventory whose member rows do not name the stored members by the current numbering."""
+        """Refuse an inventory without member rows, or whose member row serial names a member at another position."""
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
         # A row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
         # of the root rows, so a row at index 0 or at another index that is no number makes the parents unknown.
         unindexed = any((index := _as_int(row.get("entPhysicalIndex"))) is None or index < 1 for row in rows)
         if not self.stack.positions or unindexed:
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
-        if not self._names_stored_members(self.stack.positions):
-            raise VCNumberingError(VC_NUMBERING_MISMATCH)
-        # Only a member row serial rules out the shifted numbers: NetBox can lack a member that import skipped.
-        if self.stack.shift_in_doubt and not any(
-            self.serial_owner(self.by_index[index]) is not None for index in self.stack.positions
-        ):
-            raise VCNumberingError(VC_NUMBERING_AMBIGUOUS)
-
-    def _names_stored_members(self, positions):
-        """Return whether every member row position names a stored member that no member row serial contradicts."""
-        stored = {member.vc_position for member in self.vc_members}
-        for index, position in positions.items():
+        for index, position in self.stack.positions.items():
             owner = self.serial_owner(self.by_index[index])
-            if position not in stored or (owner is not None and owner.vc_position != position):
-                return False
-        return True
-
-    def member_at(self, position):
-        """Return the member at *position*, or None."""
-        position = _as_int(position)
-        if not is_vc_position(position):
-            return None
-        return next((member for member in self.vc_members if member.vc_position == position), None)
+            if owner is not None and owner.vc_position != position:
+                raise VCNumberingError(VC_NUMBERING_MISMATCH)
 
     def serial_owner(self, row):
         """Return the member whose serial the row carries, or None; a serial that two members share names neither."""
         members = self.by_serial.find(row.get("entPhysicalSerialNum"))
         return members[0] if len(members) == 1 else None
 
-    def _serial_claim(self, row):
-        """Return the serial owner of a row; no row names a member that two member rows claim by serial."""
-        member = self.serial_owner(row)
-        return None if member is not None and member.pk in self.contested else member
-
     def _serial_names_no_one_member(self, row):
-        """Return whether the row's serial names two members, or a member that two member rows claim."""
-        members = self.by_serial.find(row.get("entPhysicalSerialNum"))
-        return len(members) > 1 or any(member.pk in self.contested for member in members)
+        """Return whether the row's serial names two members."""
+        return len(self.by_serial.find(row.get("entPhysicalSerialNum"))) > 1
 
     def resolve(self, row):
         """Return ``(member | None, source)`` for one row."""
@@ -728,7 +674,7 @@ class _Attribution:
             return self.results[id(row)]
         if not self.vc_members:
             result = (None, "default")
-        elif (member := self._serial_claim(row)) is not None:
+        elif (member := self.serial_owner(row)) is not None:
             result = (member, "serial")
         elif row.get("entPhysicalIndex") == self.stack.root_index and self._serial_names_no_one_member(row):
             # The walk of _in_stack starts below the root, so the root's own contradicting serial is read here.
@@ -763,32 +709,6 @@ class _Attribution:
         serial = row.get("entPhysicalSerialNum")
         return bool(display(serial)) and not self.by_serial.admits(serial)
 
-    def _member_row_owner(self, row):
-        """Return the member a member row resolves to: its serial first, then its detected position."""
-        if (member := self.serial_owner(row)) is not None:
-            return None if member.pk in self.contested else member
-        if self._row_order_names_no_member(row):
-            return None
-        member = self.member_at(self.stack.positions.get(row.get("entPhysicalIndex")))
-        # A serial of two other members contradicts the position, so the position names none.
-        holders = self.by_serial.find(row.get("entPhysicalSerialNum"))
-        if member is not None and len(holders) > 1 and member not in holders:
-            return None
-        return None if member is not None and member.pk in self.serial_owned else member
-
-    def _row_order_names_no_member(self, row):
-        """
-        Return whether a member row without a member serial takes its position from row order, and it names no member.
-
-        Row order names a member only for a member row without a serial, and only when the member rows cover every
-        stored member: a member that the inventory leaves out moves each later row to the wrong member.
-        """
-        if self.stack.positions_reported:
-            return False
-        if display(row.get("entPhysicalSerialNum")):
-            return True
-        return set(self.stack.positions.values()) != {member.vc_position for member in self.vc_members}
-
     def _in_stack(self, row):
         """Attribute a row of a recognized stack to the member row it is or sits under."""
         # Walk up to the stack root, which owns no member: a nearer serial wins over a member row.
@@ -799,23 +719,19 @@ class _Attribution:
             if id(current) in visited:
                 break
             visited.add(id(current))
-            if current is not row and (member := self._serial_claim(current)) is not None:
+            if current is not row and (member := self.serial_owner(current)) is not None:
                 return member, "ancestor-serial"
-            # A serial of two members, or of a contested member, names none, so the row takes no member below it.
-            in_positions = current.get("entPhysicalIndex") in self.stack.positions
-            if not in_positions and self._serial_names_no_one_member(current):
+            # A serial that two members hold names none, so the row takes no member below it.
+            if self._serial_names_no_one_member(current):
                 return None, UNATTRIBUTED_SOURCE
+            # Only its own serial names the member of a member row, and the check above found none.
             if current.get("entPhysicalIndex") in self.stack.positions:
-                member = self._member_row_owner(current)
-                # A member row that names no NetBox member belongs to a member that NetBox does not hold.
-                if member is None:
-                    return None, UNATTRIBUTED_SOURCE
-                return member, "position" if current is row else "parent-context"
+                return None, UNATTRIBUTED_SOURCE
             # A Junos PSU or fan tray under the root names its FPC as "FPC <n> ..." and follows only that FPC.
             names_a_slot, fpc_index = self.stack.fpc_named_by(current)
             if names_a_slot and _is_junos_vc_root(self.by_index.get(self.stack.root_index, {})):
                 fpc = self.by_index.get(fpc_index)
-                member = self._member_row_owner(fpc) if fpc is not None else None
+                member = self.serial_owner(fpc) if fpc is not None else None
                 if member is None:
                     return None, UNATTRIBUTED_SOURCE
                 return member, "junos-member" if current is row else "parent-context"
@@ -827,14 +743,12 @@ def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, m
     """
     Return the Virtual Chassis member that owns each inventory row, in row order.
 
-    This is all of module sync's member attribution. A row's own serial decides first. Only a
-    member row of the stack that :func:`extract_vc_members` recognizes gives a member, by its
-    position under *numbering_mode* (a position from row order gives none to a member row that
-    reports a serial no member owns, and no position gives a member that another member row owns
-    by serial; such a member row, and the rows below it, are unattributed); its descendants inherit
-    it unless a nearer serial names another member, and the stack root and the other rows directly
-    under it own no member. A Junos PSU or fan tray named "FPC <n> ..." follows the FPC that
-    reports slot n. A row that no rule attributes has the source "default", or
+    This is all of module sync's member attribution. A row's own serial decides first, then the
+    nearest ancestor serial. A member row of the stack that :func:`extract_vc_members` recognizes
+    names a member only by its own serial; its position never names one. A member row whose serial
+    names no member, and the rows below it, are unattributed. The stack root and the other rows
+    directly under it own no member. A Junos PSU or fan tray named "FPC <n> ..." follows the member
+    that the serial of the FPC reporting slot n names. A row that no rule attributes has the source "default", or
     :data:`UNATTRIBUTED_SOURCE` when it or an ancestor below the stack root reports a serial that
     has no identity, because such a serial names no member.
 
@@ -851,8 +765,8 @@ def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, m
 
     Raises:
         VCNumberingError: The members have rows, and the inventory describes no stack or has a row without an
-            index of 1 or more, or a member row's projected position is no stored member or disagrees with the
-            member its serial names.
+            index of 1 or more, or a member row's serial names a member at another position than the row's
+            projected position.
 
     """
     attribution = _Attribution(rows, vc_members, context, numbering_mode, member_context)
