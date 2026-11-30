@@ -9,6 +9,7 @@ from utilities.permissions import get_permission_for_model
 from utilities.views import ViewTab, register_model_view
 
 from netbox_librenms_plugin.constants import PERM_VIEW_PLUGIN, is_supported_interface_name_field
+from netbox_librenms_plugin.import_utils.virtual_chassis import entity_number
 from netbox_librenms_plugin.interface_rules import interface_rules_for_request
 from netbox_librenms_plugin.interface_relationships import (
     build_candidate_relationship_context,
@@ -489,9 +490,8 @@ class SingleModuleVerifyView(
             return JsonResponse({"status": "error", "message": "No page device ID provided"}, status=400)
         if ent_physical_index in (None, ""):
             return JsonResponse({"status": "error", "message": "No entPhysicalIndex provided"}, status=400)
-        try:
-            ent_physical_index = int(ent_physical_index)
-        except (TypeError, ValueError):
+        ent_physical_index = entity_number(ent_physical_index)
+        if ent_physical_index is None:
             return JsonResponse({"status": "error", "message": "Invalid entPhysicalIndex"}, status=400)
         try:
             row_depth = int(data.get("depth", 0))
