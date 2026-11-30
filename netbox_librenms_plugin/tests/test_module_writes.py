@@ -461,7 +461,12 @@ def test_bay_templates_and_module_creation_serialize_type_membership(target_kind
     requests = {
         "template": (
             reverse("plugins:netbox_librenms_plugin:add_bay_template", kwargs={"pk": first.pk}),
-            {"server_key": "default", "target_kind": target_kind, "target_pk": target_pk, "name": bay_name},
+            {
+                "server_key": "default",
+                "target_kind": target_kind,
+                "target_pk": target_pk,
+                "name": bay_name,
+            },
         ),
         "creation": (
             reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": second.pk}),
@@ -626,7 +631,12 @@ def test_template_rechecks_instances_after_its_save_before_materialization(
             client.force_login(user)
             response = client.post(
                 reverse("plugins:netbox_librenms_plugin:add_bay_template", kwargs={"pk": device.pk}),
-                {"server_key": "default", "target_kind": target_kind, "target_pk": target_pk, "name": bay_name},
+                {
+                    "server_key": "default",
+                    "target_kind": target_kind,
+                    "target_pk": target_pk,
+                    "name": bay_name,
+                },
             )
             return response.status_code, [str(message) for message in get_messages(response.wsgi_request)]
         finally:

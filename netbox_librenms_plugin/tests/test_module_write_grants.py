@@ -2638,7 +2638,7 @@ def vc_grants(settings, recording_server):
         map_device_to_librenms,
     )
 
-    def build(*, optic_1_on_member=False, card=None, extra_rows=(), rows=None, transceivers=()):
+    def build(*, optic_1_on_member=False, card=None, extra_rows=(), rows=None, transceivers=(), ports=()):
         member_vendor = Manufacturer.objects.create(name="Grants Member Vendor", slug="grants-member-vendor")
         bays = ["Carrier Slot", "Cage 1", "Cage 2", "Card Slot"]
         page = make_device_with_module_bays("vc-grants-page", bays, serial="VCA-0001")
@@ -2655,7 +2655,7 @@ def vc_grants(settings, recording_server):
             "device_id": VC_LIBRENMS_ID,
             "responses": {
                 f"GET /api/v0/inventory/{VC_LIBRENMS_ID}/all": {"status": "ok", "inventory": rows},
-                f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": []},
+                f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": list(ports)},
                 f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {
                     "status": "ok",
                     "transceivers": list(transceivers),
@@ -3479,6 +3479,69 @@ def test_a_card_whose_walk_misses_the_stack_root_is_offered_on_no_member(ui, vc_
     assert_unattributed_module_row(content, CARD + 5)
     if transceivers:
         assert_unattributed_module_row(content, 4)
+
+
+def test_a_card_whose_missing_parent_index_a_nested_optic_takes_is_offered_on_no_member(ui, vc_grants):
+    """The transceiver API names port 1/1/c1 at index 4; the merge nests the optic under member B's MDA 1/1.
+
+    The card names index 4 as its parent, but an ENTITY-MIB row never sits below a transceiver API row.
+    """
+    mda = {
+        "entPhysicalIndex": 40,
+        "entPhysicalContainedIn": 3,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "MDA 1/1",
+        "entPhysicalDescr": "MDA 1/1",
+        "entPhysicalSerialNum": "SN-MDA-B",
+        "entPhysicalModelName": "GR-MDA",
+    }
+    lost = {
+        "entPhysicalIndex": CARD + 5,
+        "entPhysicalContainedIn": 4,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Card Slot",
+        "entPhysicalDescr": "Card Slot",
+        "entPhysicalSerialNum": "SN-CARD-LOST",
+        "entPhysicalModelName": "GR-CARD",
+    }
+    page, member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), mda, lost],
+        transceivers=[{"entity_physical_index": 4, "model": "GR-OPTIC", "serial": "SN-SYNTH-4", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "1/1/c1", "ifDescr": "1/1/c1", "ifIndex": 4}],
+    )
+    content = render(ui, page)
+
+    # The optic follows the MDA to member B, so the merge did nest it.
+    (optic,) = re.findall(r'<tr[^>]*data-ent-index="4".*?</tr>', content, flags=re.S)
+    assert f'<option value="{member.pk}" selected>' in optic
+    assert_unattributed_module_row(content, CARD + 5)
+
+
+def test_two_rows_at_entity_index_0_keep_their_own_members(ui, vc_grants):
+    """Index 0 is no ENTITY index, so the root-level card does not take member B from the other row at 0."""
+
+    def card(name, parent):
+        return {
+            "entPhysicalIndex": 0,
+            "entPhysicalContainedIn": parent,
+            "entPhysicalClass": "module",
+            "entPhysicalName": name,
+            "entPhysicalDescr": name,
+            "entPhysicalSerialNum": f"SN-{name.upper().replace(' ', '-')}",
+            "entPhysicalModelName": "GR-CARD",
+        }
+
+    # Loose B sits below Switch 3, member B; Loose A sits at the top level beside the stack.
+    rows = [*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), card("Loose A", 0), card("Loose B", 3)]
+    page, member = vc_grants(rows=rows)
+    content = render(ui, page)
+
+    zero_rows = re.findall(r'<tr[^>]*data-ent-index="0".*?</tr>', content, flags=re.S)
+    (loose_a,) = [row for row in zero_rows if "Loose A" in row]
+    (loose_b,) = [row for row in zero_rows if "Loose B" in row]
+    assert "data-member-unattributed" in loose_a
+    assert module_tab_forms(loose_a).forms == []
+    assert f'<option value="{member.pk}" selected>' in loose_b
 
 
 def test_a_card_directly_under_the_stack_root_is_offered_on_the_page_device(ui, vc_grants):

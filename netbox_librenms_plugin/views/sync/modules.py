@@ -22,6 +22,7 @@ from utilities.exceptions import AbortRequest
 
 from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import type_change_refusal
+from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents, inventory_row_key
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy
 from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
 from netbox_librenms_plugin.module_grants import (
@@ -123,7 +124,6 @@ from netbox_librenms_plugin.views.base.modules_view import (
     DeviceIdentity,
     ModuleDisplay,
     _get_item_port_identity,
-    _inventory_item_key,
     _is_holder,
     _normalize_librenms_text,
     _unlinked_optic_refusal,
@@ -407,6 +407,8 @@ class _GrantedInventory:
     inventory: list
     index_map: dict
     policy: object
+    # The rows that can hold another row, as the table's parent walks read them.
+    parents: dict
 
     def row(self, index):
         """Return the cached main-inventory row of a granted index."""
@@ -536,7 +538,7 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     # The grant signs the rows and the policy; the merge of those rows must have used the policy's context.
     if snapshot["serial_context"] != serial_context.fingerprint:
         raise GrantRefused(GrantRefusal.SNAPSHOT)
-    return _GrantedInventory(grant, inventory, _inventory_index_map(inventory), policy)
+    return _GrantedInventory(grant, inventory, _inventory_index_map(inventory), policy, inventory_parents(inventory))
 
 
 # The refusals of Replace; the mismatch dialog shows the same text in place of the Replace button.
@@ -1154,13 +1156,13 @@ def _record_bind_outcome(bind_result, result, skipped):
     return _module_bind_result_changed(bind_result)
 
 
-def _inventory_depth(index_map, index):
-    """Return how many ancestors the row *index* has in *index_map*; a containment loop ends the walk."""
+def _inventory_depth(granted, index):
+    """Return how many ancestors the row *index* has among the parent rows; a containment loop ends the walk."""
     seen = {index}
-    parent = index_map.get(index, {}).get("entPhysicalContainedIn")
-    while parent in index_map and parent not in seen:
+    parent = granted.index_map.get(index, {}).get("entPhysicalContainedIn")
+    while parent in granted.parents and parent not in seen:
         seen.add(parent)
-        parent = index_map[parent].get("entPhysicalContainedIn")
+        parent = granted.parents[parent].get("entPhysicalContainedIn")
     return len(seen) - 1
 
 
@@ -1517,7 +1519,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         write_scope=scope,
                         placement=placements[index],
                         installed_for=installed_for,
-                        naming_map=granted.index_map,
+                        naming_map=granted.parents,
                         ancestry_map=member_index_maps[target_device.pk],
                         exact_mappings=policy["exact_mappings"],
                         regex_mappings=policy["regex_mappings"],
@@ -1582,8 +1584,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         return {
             device_id: {
                 idx: item
-                for idx, item in granted.index_map.items()
-                if contexts[_inventory_item_key(item)]["selected_device"].pk == device_id
+                for idx, item in granted.parents.items()
+                if contexts[inventory_row_key(item)]["selected_device"].pk == device_id
             }
             for device_id in target_ids
         }
@@ -2006,7 +2008,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         write_scope=scope,
                         placement=row.placement,
                         installed_for=installed_for,
-                        naming_map=granted.index_map,
+                        naming_map=granted.parents,
                         ancestry_map=(pinned_maps if row.pinned else manifest_maps)[target_device.pk],
                         exact_mappings=exact_mappings,
                         regex_mappings=regex_mappings,
@@ -2097,7 +2099,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 placement = Placement.from_target(override.action_target)
             plan.append((index, target_id, pinned, placement))
         # A parent install creates the bays of its children, so a row runs after every selected ancestor.
-        plan.sort(key=lambda entry: _inventory_depth(granted.index_map, entry[0]))
+        plan.sort(key=lambda entry: _inventory_depth(granted, entry[0]))
         if refused:
             names = [str(granted.index_map.get(index, {}).get("entPhysicalName") or index) for index in refused]
             raise _ModuleActionRefused(SELECTED_ROWS_REFUSED_MESSAGE.format(rows=", ".join(names)))
@@ -4281,13 +4283,13 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         grant.require(action_target={"device_type_id": device_type.pk})
         item = granted.row(grant.ent_index)
         ancestry = InstallBranchView._ancestry_maps(granted, {member.pk})[member.pk]
-        has_bay = self._matches_a_bay(member, item, granted.index_map, granted.index_map.keys() - ancestry.keys())
+        has_bay = self._matches_a_bay(member, item, granted.parents, granted.parents.keys() - ancestry.keys())
         identity = DeviceIdentity.of(
             member,
             granted.policy.device_serial_context(member),
             granted.policy.serial_identity_rules.for_module_target(member),
         )
-        candidate = built_in_candidate(item, granted.index_map, identity, has_bay=has_bay)
+        candidate = built_in_candidate(item, granted.parents, identity, has_bay=has_bay)
         if candidate is None:
             raise GrantRefused(GrantRefusal.STALE)
         if candidate.records_part_number and (device_type.part_number or "").strip():
