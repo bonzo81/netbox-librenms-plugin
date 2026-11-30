@@ -3609,17 +3609,36 @@ def _rows_with_serial(content, index, serial):
     ]
 
 
-@pytest.mark.parametrize("row_if_index", [0, 509, None], ids=["ifindex-0", "same-ifindex", "no-ifindex"])
-def test_an_optic_links_to_the_row_at_its_index_only_when_their_ifindexes_agree(ui, vc_grants, row_if_index):
-    """Junos reports the port ifIndex 509 as the optic's index; member A's row 509 reports another ifIndex.
+_ABSENT = object()
 
-    A row without an ifIndex, as an optic row of most vendors is, still links by its index.
+
+@pytest.mark.parametrize(
+    ("row_a_if_index", "with_b", "expected"),
+    [
+        (0, True, (False, False)),
+        (509, True, (True, False)),
+        (None, True, (False, False)),
+        (None, False, (True, False)),
+        (_ABSENT, True, (False, True)),
+    ],
+    ids=["ifindex-0", "same-ifindex", "no-ifindex-and-b-claims-it", "no-ifindex-and-no-claim", "no-row-at-the-index"],
+)
+def test_an_optic_links_only_to_the_one_row_that_its_evidence_names(ui, vc_grants, row_a_if_index, with_b, expected):
+    """Junos reports the port ifIndex 509 as the optic's index; member A's row 509 and member B's ifIndex 509 differ.
+
+    Two rows that can be the optic link nothing. A row without an ifIndex, as an optic row of most vendors is, links
+    by its index only when no row claims the port ifIndex.
     """
-    row_a = _empty_port(509, 2, row_if_index, "Port A")
-    if row_if_index is None:
-        del row_a["ifIndex"]
+    rows = list(_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")))
+    if row_a_if_index is not _ABSENT:
+        row_a = _empty_port(509, 2, row_a_if_index, "Port A")
+        if row_a_if_index is None:
+            del row_a["ifIndex"]
+        rows.append(row_a)
+    if with_b:
+        rows.append(_empty_port(600, 3, 509, "Port B"))
     page, _member = vc_grants(
-        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), row_a, _empty_port(600, 3, 509, "Port B")],
+        rows=rows,
         transceivers=[{"entity_physical_index": 509, "model": "GR-OPTIC", "serial": "SN-OPTIC-509", "port_id": 9}],
         ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509}],
     )
@@ -3627,7 +3646,18 @@ def test_an_optic_links_to_the_row_at_its_index_only_when_their_ifindexes_agree(
 
     on_a = bool(_rows_with_serial(content, 509, "SN-OPTIC-509"))
     on_b = bool(_rows_with_serial(content, 600, "SN-OPTIC-509"))
-    assert (on_a, on_b) == ((False, True) if row_if_index == 0 else (True, False))
+    assert (on_a, on_b) == expected
+
+
+def test_a_port_without_a_label_still_gives_its_ifindex_to_the_link_check(ui, vc_grants):
+    """Port 9 has no ifName or ifDescr; its ifIndex 509 still disagrees with the ifIndex 777 of the row at 509."""
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(509, 2, 777, "Port A")],
+        transceivers=[{"entity_physical_index": 509, "model": "GR-OPTIC", "serial": "SN-OPTIC-509", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "", "ifDescr": "", "ifIndex": 509}],
+    )
+
+    assert not _rows_with_serial(render(ui, page), 509, "SN-OPTIC-509")
 
 
 @pytest.mark.parametrize("order", ["bool-first", "int-first"])
@@ -3662,7 +3692,7 @@ def _verify_body(content, page, member, index, ent_physical_index):
     )
 
 
-@pytest.mark.parametrize("ent_physical_index", [30.5, True], ids=["fraction", "bool"])
+@pytest.mark.parametrize("ent_physical_index", [30.5, True, 0, -1], ids=["fraction", "bool", "zero", "negative"])
 def test_verify_refuses_an_index_that_is_no_entity_index(ui, vc_grants, ent_physical_index):
     """int() made 30.5 row 30 and true row 1; neither is an ENTITY index."""
     page, member = vc_grants()

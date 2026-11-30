@@ -577,7 +577,11 @@ def prepared_stack(master, members, *, master_index=0):
     detected = {
         "is_stack": True,
         "member_count": len(members),
-        "members": [{**member, "inventory_position": member.get("position")} for member in members],
+        # Detection gives each member the ENTITY index of its row.
+        "members": [
+            {"index": 1000 + number, **member, "inventory_position": member.get("position")}
+            for number, member in enumerate(members, start=1)
+        ],
     }
     prepared = prepare_virtual_chassis(
         detected,

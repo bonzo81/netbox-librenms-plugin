@@ -3707,6 +3707,30 @@ class TestProdShapeWS4908Matching:
 
         assert row["module_bay"] == "-"
 
+    @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
+    def test_two_cages_at_one_position_give_their_optics_no_position(self, reverse):
+        """Both cages report position 9, so the order is unknown, whatever order LibreNMS lists them in."""
+        from netbox_librenms_plugin.tests.conftest import load_contrib_bay_mappings
+
+        load_contrib_bay_mappings()
+        device = _build_prod_ws4908_device()
+        inventory = [
+            {**row, "entPhysicalParentRelPos": 9} if row["entPhysicalIndex"] == 3029 else row
+            for row in _prod_inventory_ws_x4908()
+        ]
+        if reverse:
+            first, second = (
+                next(i for i, row in enumerate(inventory) if row["entPhysicalIndex"] == n) for n in (3028, 3029)
+            )
+            inventory[first], inventory[second] = inventory[second], inventory[first]
+
+        rows = _run_build_context_real(_make_view(), inventory, device)
+
+        assert [self._row(rows, name)["module_bay"] for name in ("GigabitEthernet3/11", "GigabitEthernet3/12")] == [
+            "-",
+            "-",
+        ]
+
     def test_ge_no_bay_when_cvr_not_installed_in_netbox(self):
         """Verify a matched bay without an installed converter leaves its child transceiver with no bay."""
         rows = self._build_rows(cvr_installed=False)
