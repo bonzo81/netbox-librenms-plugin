@@ -1877,12 +1877,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # The rows that can hold another row, keyed by index: the one parent lookup of every walk in this table.
         index_map = inventory_parents(inventory_data)
 
-        # Precompute parent→children map once so _get_sub_components runs in O(n) total.
-        children_by_parent: dict = {}
-        for item in inventory_data:
-            p = item.get("entPhysicalContainedIn")
-            if p in index_map:
-                children_by_parent.setdefault(p, []).append(item)
+        # The rows below each parent, so _get_sub_components runs in O(n) total.
+        children_by_parent = index_map.children
 
         # Preload all ModuleBayMapping rows once to avoid N+1 queries in _match_module_bay.
         from netbox_librenms_plugin.utils import load_bay_mappings, preload_normalization_rules
@@ -3102,10 +3098,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # Junos reports the port's ifIndex as entity_physical_index, which can name an unrelated entity.
             existing = inv_by_index.get(ent_idx)
             index_taken = existing is not None
+            # With a port ifIndex, a row that reports an ifIndex must report that one: 0 or garbage is no agreement.
             if existing is not None and (
                 _never_an_optic(existing)
                 or _serials_not_one_part(existing, txr, serial_context)
-                or (port_ifindex is not None and entity_index(existing.get("ifIndex")) not in {None, port_ifindex})
+                or (
+                    port_ifindex is not None
+                    and existing.get("ifIndex") is not None
+                    and entity_index(existing.get("ifIndex")) != port_ifindex
+                )
             ):
                 existing = None
             if existing is None and port_ifindex is not None:
@@ -3318,8 +3319,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             dict: Interface labels keyed by normalized port ID.
 
         """
-        port_ids = {txr.get("port_id") for txr in transceivers if txr.get("port_id")}
-        if not port_ids:
+        # Normalize first: a set of raw ids keeps True and drops 1, which True equals.
+        normalized_port_ids = {
+            port_id for txr in transceivers if (port_id := normalize_librenms_port_id(txr.get("port_id"))) is not None
+        }
+        if not normalized_port_ids:
             return {}
 
         if ports_data is None:
@@ -3332,11 +3336,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         ports = ports_data.get("ports")
         if not isinstance(ports, list):
             return {}
-
-        normalized_port_ids = set()
-        for raw_port_id in port_ids:
-            if (port_id := normalize_librenms_port_id(raw_port_id)) is not None:
-                normalized_port_ids.add(port_id)
 
         port_map = {}
         for port in ports:
@@ -4150,22 +4149,29 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return _NO_BAY
         parent_with_model_idx, container_idx = anchor
 
-        # Determine position: count siblings under the parent, filtering out
-        # non-hardware items (sensors, LEDs) that would shift the bay index.
-        siblings = sorted(
-            [
-                i
-                for i in index_map.values()
-                if i.get("entPhysicalContainedIn") == parent_with_model_idx
-                and _normalize_librenms_text(i.get("entPhysicalClass")) not in _POSITION_UNCOUNTED_CLASSES
-            ],
-            key=lambda x: entity_number(x.get("entPhysicalParentRelPos")) or 0,
+        # Determine position: count the ENTITY-MIB siblings under the parent, filtering out
+        # non-hardware items (sensors, LEDs) that would shift the bay index. A transceiver API row has no position.
+        siblings = [
+            row
+            for row in index_map.children.get(parent_with_model_idx, [])
+            if not row.get(TRANSCEIVER_API_ROW_KEY)
+            and _normalize_librenms_text(row.get("entPhysicalClass")) not in _POSITION_UNCOUNTED_CLASSES
+        ]
+        positions = [entity_number(row.get("entPhysicalParentRelPos")) for row in siblings]
+        # A sibling without an index or a position makes the count unknown, so no position names a bay.
+        if any(entity_index(row.get("entPhysicalIndex")) is None for row in siblings) or any(
+            position is None or position < 0 for position in positions
+        ):
+            return _NO_BAY
+        ordered = [row for _position, row in sorted(zip(positions, siblings, strict=True), key=lambda pair: pair[0])]
+        slot_num = next(
+            (
+                number
+                for number, row in enumerate(ordered, start=1)
+                if entity_index(row.get("entPhysicalIndex")) == container_idx
+            ),
+            None,
         )
-        slot_num = None
-        for i, sib in enumerate(siblings):
-            if sib["entPhysicalIndex"] == container_idx:
-                slot_num = i + 1
-                break
 
         if slot_num is None:
             return _NO_BAY

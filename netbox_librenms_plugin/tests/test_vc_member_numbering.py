@@ -732,6 +732,31 @@ def test_a_lone_chassis_at_entity_index_0_is_no_stack_in_the_import_preview(cach
     assert not validation["virtual_chassis"].get("members")
 
 
+def test_an_import_refuses_a_stack_whose_member_rows_repeat_an_index(live_librenms):
+    """LibreNMS returns Switch 2 twice at index 200, so the stack is not known and import writes nothing for it."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    _rule(manufacturer=_cisco_type().manufacturer)
+    recording = copy.deepcopy(load_recording(CISCO))
+    device_id = recording["device_id"]
+    children_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"
+    children = unwrap_response(recording["responses"][children_key])[1]["inventory"]
+    second = next(row for row in children if row["entPhysicalIndex"] == 200)
+    repeated = [*children, {**second, "entPhysicalSerialNum": ""}]
+    recording["responses"][children_key] = {"status": "ok", "inventory": repeated}
+    row = _serve(live_librenms.server, recording, "repeated-member", CISCO_MODEL)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    assert result["virtual_chassis_created"] == 0
+    assert [VC_NUMBERING_UNRECOGNIZED in entry["error"] for entry in result["failed"]] == [True]
+    assert Device.objects.count() == devices_before
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+
+
 def _module_refresh(device):
     """POST a Modules refresh for *device* through the real view; return the rendered module context."""
     from netbox_librenms_plugin.tests.test_inventory_class_admission import _refresh

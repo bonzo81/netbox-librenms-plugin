@@ -470,6 +470,9 @@ class SingleModuleVerifyView(
         )
         if (rule_error := context.get("inventory_rule_error")) is not None:
             return JsonResponse({"status": "error", "message": rule_error.public_message}, status=409)
+        # The snapshot exists, but the stack refuses it: the refusal is the answer, not a cache miss.
+        if numbering_error := context.get("vc_numbering_error"):
+            return JsonResponse({"status": "error", "message": numbering_error}, status=409)
         if context.get("table") is None:
             return JsonResponse({"status": "error", "message": "No cached inventory data"}, status=404)
         if context.get("inventory_index_ambiguous"):

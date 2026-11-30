@@ -63,9 +63,12 @@ def _match_bay(item, index_map, module_bays, *, exact=(), regex=(), module_type=
     from netbox_librenms_plugin.utils import module_type_bay_type_ids
     from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
+    from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
+
     return BaseModuleTableView.decide_bay(
         item,
-        index_map,
+        # The table passes the parent map with the rows below each parent; build it from the same rows.
+        inventory_parents(index_map.values()),
         module_bays,
         exact_mappings=list(exact),
         regex_mappings=list(regex),
