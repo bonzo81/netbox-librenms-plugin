@@ -660,13 +660,21 @@ def _scope_maps(scope) -> list:
     return scope.maps if hasattr(scope, "maps") else [scope]
 
 
-# The record of a port id whose LibreNMS port records disagree: contradicted evidence, not missing evidence.
-CONTRADICTED_PORT = "contradicted"
+@dataclass(frozen=True)
+class ContradictedPort:
+    """A port id whose LibreNMS port records disagree: contradicted evidence, not missing evidence."""
+
+    # Every label that one of its records carries; such a label names no port.
+    labels: frozenset
+
+
+def _record_labels(record) -> frozenset:
+    return frozenset(label for label in (record["ifName"], record["ifDescr"]) if label)
 
 
 def librenms_port_records(ports_data) -> dict | None:
     """
-    Return ``{port id: {"ifName", "ifDescr", "ifIndex"} | CONTRADICTED_PORT}`` of a LibreNMS ports payload.
+    Return ``{port id: {"ifName", "ifDescr", "ifIndex"} | ContradictedPort}`` of a LibreNMS ports payload.
 
     A record of neither a label nor a valid ifIndex tells nothing. Two records of one port id that
     disagree make the port contradicted, whatever their order. None when the payload is unreadable.
@@ -683,8 +691,11 @@ def librenms_port_records(ports_data) -> dict | None:
         entry = {"ifName": ifname, "ifDescr": ifdescr, "ifIndex": entity_index(port.get("ifIndex"))}
         if not ifname and not ifdescr and entry["ifIndex"] is None:
             continue
-        if records.setdefault(port_id, entry) != entry:
-            records[port_id] = CONTRADICTED_PORT
+        prior = records.setdefault(port_id, entry)
+        if isinstance(prior, ContradictedPort):
+            records[port_id] = ContradictedPort(prior.labels | _record_labels(entry))
+        elif prior != entry:
+            records[port_id] = ContradictedPort(_record_labels(prior) | _record_labels(entry))
     return records
 
 
@@ -3125,6 +3136,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Types that are containers, not real transceiver modules
 
+        # Each record first names its one row, or a new index; the writes come after every record is read.
+        plans = []
         for txr in transceivers:
             ent_idx = entity_index(txr.get("entity_physical_index"))
             if ent_idx is None or id(txr) in contested:
@@ -3133,7 +3146,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             port_id = normalize_librenms_port_id(txr.get("port_id"))
             port_meta = port_name_map.get(port_id, {}) if port_id else {}
             # Its port records disagree, so the optic links nothing, also not the row at its index.
-            if port_meta == CONTRADICTED_PORT:
+            if isinstance(port_meta, ContradictedPort):
                 continue
             ifname = (port_meta.get("ifName") or "").strip() or None
             ifdescr = (port_meta.get("ifDescr") or "").strip() or None
@@ -3186,7 +3199,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # Skip containers and entries with no useful data
             if txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial:
                 continue
+            # Skip if serial already exists in ENTITY-MIB data (avoid duplicates)
+            if existing is None and inv_serials.contains(serial):
+                continue
+            plans.append((existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr))
 
+        # A row, or a new index, that two records name gets neither record, whatever the order of the records.
+        claims = Counter(id(plan[0]) if plan[0] is not None else ("new", plan[1]) for plan in plans)
+        for existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr in plans:
+            if claims[id(existing) if existing is not None else ("new", ent_idx)] > 1:
+                continue
             # Use transceiver type as model fallback (e.g., "CFP2/QSFP28")
             display_model = model or (txr_type if txr_type not in _SKIP_TRANSCEIVER_TYPES else "")
 
@@ -3207,9 +3229,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 if ifdescr:
                     existing["_librenms_ifdescr"] = ifdescr
             else:
-                # Skip if serial already exists in ENTITY-MIB data (avoid duplicates)
-                if inv_serials.contains(serial):
-                    continue
                 # Create synthetic inventory item for SFPs not in entity inventory
                 if ifname:
                     name = ifname
@@ -3234,9 +3253,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     "_librenms_ifdescr": ifdescr,
                 }
                 inventory_data.append(synthetic)
-                # Update dedupe maps so subsequent iterations skip this entry
-                inv_by_index[ent_idx] = synthetic
-                inv_serials.add(serial, synthetic)
 
         # Nest synthetic transceivers under their parent inventory item by
         # matching the leading slash-separated path components of the synthetic
@@ -3315,8 +3331,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         ambiguous_labels = set()
 
         for port_id, record in port_meta_by_id.items():
-            # A contradicted port gives no label, so no label names it.
-            if record == CONTRADICTED_PORT:
+            # A label of a contradicted port is not unique, so it names no port, also not another one.
+            if isinstance(record, ContradictedPort):
+                ambiguous_labels |= record.labels
                 continue
             for label in [record["ifName"], record["ifDescr"]]:
                 if not label:
@@ -3347,7 +3364,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 item["_librenms_port_id"] = port_id
 
             meta = port_meta_by_id.get(port_id)
-            if not meta or meta == CONTRADICTED_PORT:
+            if not meta or isinstance(meta, ContradictedPort):
                 continue
             if meta.get("ifName") and not item.get("_librenms_ifname"):
                 item["_librenms_ifname"] = meta["ifName"]
