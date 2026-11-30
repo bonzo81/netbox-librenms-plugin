@@ -1529,7 +1529,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # that context stops it; the table names any other rule that does not work.
             policy = read_inventory_policy(obj.pk)
             serial_context = module_snapshot_serial_context(policy, sync_device)
-            inventory_data, txr_error = self._merge_transceiver_data(
+            inventory_data, txr_error, txr_ambiguous = self._merge_transceiver_data(
                 inventory_data, ports_data=ports_data, serial_context=serial_context
             )
         except Device.DoesNotExist as exc:
@@ -1639,7 +1639,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         elif not refresh_incomplete:
             cache.set(
                 self.get_cache_key(sync_device, "inventory", server_key=server_key),
-                module_inventory_cache_payload(inventory_data, self.librenms_id, oob_id, serial_context=serial_context),
+                module_inventory_cache_payload(
+                    inventory_data,
+                    self.librenms_id,
+                    oob_id,
+                    serial_context=serial_context,
+                    transceivers_ambiguous=txr_ambiguous,
+                ),
                 timeout=self.librenms_api.cache_timeout,
             )
 
@@ -1649,9 +1655,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # A retry does not fix the rule, so the tab names it beside the retry message.
                 context["inventory_rule_error"] = policy.rule_error.shown_to(request.user)
         else:
-            context = self._build_context(
-                request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
-            )
+            context = {
+                **self._build_context(
+                    request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
+                ),
+                "transceivers_ambiguous": txr_ambiguous,
+            }
         # A stack or rule refusal comes after a complete read: the snapshot and the ready state stay, and each render
         # refuses again.
         refused = bool(context.get("vc_numbering_error") or context.get("inventory_rule_error"))
@@ -1758,7 +1767,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return self._empty_context(request, obj, empty)
         # Pass the resolved server explicitly (like post() does) so _active_server_key keys on it
         # rather than falling back to self.librenms_api.server_key.
-        return self._build_context(
+        context = self._build_context(
             request,
             obj,
             payload["inventory"],
@@ -1766,6 +1775,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sync_device=sync_device,
             snapshot_serial_context=payload["serial_context"],
         )
+        return {**context, "transceivers_ambiguous": payload["transceivers_ambiguous"]}
 
     @staticmethod
     def _empty_context(request, obj, empty):
@@ -3105,37 +3115,37 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
           neither model nor serial.
         - For transceivers NOT in inventory: create synthetic inventory items
           so they appear in the modules table
+        - When the evidence of one record is ambiguous (two candidate rows, a target that another record
+          names, a contradicted port, or a repeated own index), merge nothing. A serial that two records
+          report links neither record.
 
         Returns:
-            (inventory_data, error_message) — error_message is None on success
-            or a string when the transceiver API call failed.
+            (inventory_data, error_message, ambiguous) — error_message is None on success
+            or a string when the transceiver API call failed; ambiguous is True when nothing was merged
+            because the evidence is ambiguous.
 
         """
         success, transceivers = self.librenms_api.get_device_transceivers(self.librenms_id)
         if not success:
-            return inventory_data, str(transceivers) if transceivers else "unknown error"
+            return inventory_data, str(transceivers) if transceivers else "unknown error", False
         # get_device_transceivers only reports success for a list of dicts, so the payload shape
         # is already settled here (see its Returns contract).
         if not transceivers:
-            return inventory_data, None
+            return inventory_data, None, False
 
         # LibreNMS may return SNMP entity indices as ints on one endpoint and numeric strings on
         # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300); entity_number reads both, and no fraction.
 
-        # Build lookup of existing inventory items by index and serial
-        # An index that two rows report names no row, but no new row takes it either.
         inv_by_index = inventory_parents(inventory_data)
         inv_serials = group_serials(
             inventory_data, serial_context, serial=lambda item: item.get("entPhysicalSerialNum")
         )
-        inv_by_ifindex = {}
+        rows_by_ifindex = {}
         for item in inventory_data:
             if (if_index := entity_index(item.get("ifIndex"))) is not None:
-                inv_by_ifindex[if_index] = None if if_index in inv_by_ifindex else item
-
-        # Build port_id → interface label lookup for better synthetic item naming
+                rows_by_ifindex.setdefault(if_index, []).append(item)
         port_name_map = self._build_port_name_map(transceivers, ports_data=ports_data)
-        # A serial that two transceiver records report names neither optic, whatever the order of the records.
+        # A serial that two records report links neither record, but each one still claims its target.
         contested = {
             id(txr)
             for txrs in group_serials(transceivers, serial_context, serial=lambda txr: txr.get("serial"))
@@ -3143,96 +3153,80 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             for txr in txrs
         }
 
-        # Types that are containers, not real transceiver modules
-
-        # Each record first names its one row, or a new index; the writes come after every record is read.
-        # Every record that names a target claims it, also a record that a reason blocks, so no skip hides a claim.
+        # Each record names its target before any write. Ambiguous evidence of one record stops the whole merge.
         plans = []
         for txr in transceivers:
             ent_idx = entity_index(txr.get("entity_physical_index"))
-            if ent_idx is None:
+            model = _clean_librenms_value(txr.get("model"))
+            serial = display(txr.get("serial"))
+            txr_type = _clean_librenms_value(txr.get("type"))
+            # A record without an index or identifying data (a container) is no evidence for any row.
+            if ent_idx is None or (txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial):
                 continue
-            # Another record reports this serial, so this record links nothing and makes no row.
-            blocked = id(txr) in contested
 
             port_id = normalize_librenms_port_id(txr.get("port_id"))
             port_meta = port_name_map.get(port_id, {}) if port_id else {}
-            # Its port records disagree, so the optic links nothing, also not the row at its index.
-            if isinstance(port_meta, ContradictedPort):
-                blocked = True
-                port_meta = {}
+            # Its port records disagree, or another port reports its ifIndex; or two rows report its index.
+            if isinstance(port_meta, ContradictedPort) or ent_idx in inv_by_index.repeated:
+                return inventory_data, None, True
             ifname = (port_meta.get("ifName") or "").strip() or None
             ifdescr = (port_meta.get("ifDescr") or "").strip() or None
             port_ifindex = entity_index(port_meta.get("ifIndex"))
 
             # Junos reports the port's ifIndex as entity_physical_index, which can name an unrelated entity.
             at_index = inv_by_index.get(ent_idx)
-            index_taken = ent_idx in inv_by_index or ent_idx in inv_by_index.repeated
-            claimed = port_ifindex is not None and port_ifindex in inv_by_ifindex
-            by_ifindex = inv_by_ifindex.get(port_ifindex) if claimed else None
-            # An ifIndex that two or more rows report is contradicted evidence, so no row links, also not the row at
-            # the index. It removes no claim.
-            shared_ifindex = claimed and by_ifindex is None
-            if shared_ifindex:
-                blocked = True
-            # Each row that the evidence names and that can be the optic is a candidate; two candidates link nothing.
-            # A row at the index that reports another valid ifIndex contradicts the port, so it is no candidate.
-            at_index_ifindex = entity_index(at_index.get("ifIndex")) if at_index is not None else None
-            candidates = []
-            if at_index is not None and not (
-                _never_an_optic(at_index)
-                or _serials_not_one_part(at_index, txr, serial_context)
-                or (port_ifindex is not None and at_index_ifindex is not None and at_index_ifindex != port_ifindex)
-            ):
-                candidates.append(at_index)
-            if (
-                by_ifindex is not None
-                and by_ifindex is not at_index
-                and _ifindex_entity_is_the_optic(by_ifindex, txr, serial_context)
-            ):
-                candidates.append(by_ifindex)
-            existing = candidates[0] if len(candidates) == 1 else None
-            # Two candidates: the record claims both rows, and writes to neither.
+            at_ifindex = rows_by_ifindex.get(port_ifindex, [])
+            # A row that already carries the record's serial identity decides, when the index or the ifIndex names it.
+            holders = inv_serials.find(txr.get("serial"))
+            if len(holders) > 1:
+                return inventory_data, None, True
+            if holders and (holders[0] is at_index or any(row is holders[0] for row in at_ifindex)):
+                candidates = [holders[0]]
+            else:
+                # Each row that the evidence names and that can be the optic is a candidate.
+                # A row at the index that reports another valid ifIndex contradicts the port, so it is no candidate.
+                at_index_ifindex = entity_index(at_index.get("ifIndex")) if at_index is not None else None
+                candidates = []
+                if at_index is not None and not (
+                    _never_an_optic(at_index)
+                    or _serials_not_one_part(at_index, txr, serial_context)
+                    or (port_ifindex is not None and at_index_ifindex is not None and at_index_ifindex != port_ifindex)
+                ):
+                    candidates.append(at_index)
+                candidates += [
+                    row
+                    for row in at_ifindex
+                    if row is not at_index and _ifindex_entity_is_the_optic(row, txr, serial_context)
+                ]
             if len(candidates) > 1:
-                blocked = True
-            if existing is not None and existing is at_index and port_ifindex is not None:
+                return inventory_data, None, True
+            existing = candidates[0] if candidates else None
+            if existing is not None and not holders and existing is at_index and port_ifindex is not None:
                 # A row at the index agrees by reporting the port ifIndex, or by no ifIndex when no row claims it.
                 row_ifindex = existing.get("ifIndex")
-                if entity_index(row_ifindex) != port_ifindex and (row_ifindex is not None or claimed):
+                if entity_index(row_ifindex) != port_ifindex and (row_ifindex is not None or at_ifindex):
                     existing = None
-            # A serial that a row already carries is never copied onto another row: link that row, or nothing.
-            if existing is not None and (holders := inv_serials.find(txr.get("serial"))) and holders != (existing,):
+            # A serial that another row carries is never copied onto this row: link that row, or nothing.
+            if existing is not None and holders and holders != (existing,):
                 existing = None
-            # Without a link, a row at the index leaves nothing to write: a new row would repeat its index. An ifIndex
-            # that two rows report is contradicted evidence, so a new row would place the optic elsewhere.
-            if existing is None and (index_taken or shared_ifindex):
-                blocked = True
-
-            model = _clean_librenms_value(txr.get("model"))
-            serial = display(txr.get("serial"))
-            txr_type = _clean_librenms_value(txr.get("type"))
-
-            # Skip containers and entries with no useful data
-            identifying = not (txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial)
-            # Skip if serial already exists in ENTITY-MIB data (avoid duplicates)
-            if existing is None and inv_serials.contains(serial):
-                blocked = True
-            # A record without identifying data is no evidence for any row, so it claims nothing.
-            if not identifying:
-                continue
-            # A record claims every candidate row, whatever check later stops the link, or a new row at a free index.
+            # A record claims its candidate, also when a check stops the link, or a new row at a free index.
             if candidates:
-                targets = [id(candidate) for candidate in candidates]
-            elif not index_taken:
-                targets = [("new", ent_idx)]
+                target = id(candidates[0])
+            elif at_index is None:
+                target = ("new", ent_idx)
             else:
                 continue
-            plans.append((targets, blocked, (existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr)))
+            # A new row is made only for an optic whose serial no row carries.
+            writes = id(txr) not in contested and (
+                existing is not None or (not candidates and not inv_serials.contains(serial))
+            )
+            plans.append((target, writes, (existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr)))
 
-        # A row, or a new index, that two records name gets neither record, whatever the order of the records.
-        claims = Counter(target for targets, _blocked, _plan in plans for target in targets)
-        for targets, blocked, plan in plans:
-            if blocked or any(claims[target] > 1 for target in targets):
+        # A row, or a new index, that two records name makes the merge ambiguous, whatever the order of the records.
+        if any(count > 1 for count in Counter(target for target, _writes, _plan in plans).values()):
+            return inventory_data, None, True
+        for _target, writes, plan in plans:
+            if not writes:
                 continue
             existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr = plan
             # Use transceiver type as model fallback (e.g., "CFP2/QSFP28")
@@ -3247,7 +3241,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 existing_serial = display(existing.get("entPhysicalSerialNum"))
                 if not existing_serial and serial:
                     existing["entPhysicalSerialNum"] = serial
-                    inv_serials.add(serial, existing)
                 if port_id:
                     existing["_librenms_port_id"] = port_id
                 if ifname:
@@ -3289,7 +3282,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # orphan transceivers at the top of the modules table.
         self._nest_synthetic_transceivers(inventory_data)
 
-        return inventory_data, None
+        return inventory_data, None, False
 
     @staticmethod
     def _nest_synthetic_transceivers(inventory_data):

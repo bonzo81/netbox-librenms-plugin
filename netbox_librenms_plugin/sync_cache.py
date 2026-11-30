@@ -51,7 +51,9 @@ def module_snapshot_serial_context(policy, sync_device):
     return policy.chassis_serial_context()
 
 
-def module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, *, serial_context) -> dict:
+def module_inventory_cache_payload(
+    inventory, librenms_id, oob_librenms_id, *, serial_context, transceivers_ambiguous
+) -> dict:
     """
     Return the cached module inventory payload, stamped with its serial context.
 
@@ -60,6 +62,7 @@ def module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, *, s
         librenms_id (int): The LibreNMS device ID the rows came from.
         oob_librenms_id (int | None): The linked OOB controller ID, or None.
         serial_context (SerialContext): The chassis context that the transceiver merge grouped serials under.
+        transceivers_ambiguous (bool): Whether the transceiver merge merged nothing because its evidence is ambiguous.
 
     Returns:
         dict: The payload to cache.
@@ -70,6 +73,7 @@ def module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, *, s
         "librenms_id": librenms_id,
         "oob_librenms_id": oob_librenms_id,
         "serial_context": serial_context.fingerprint,
+        "transceivers_ambiguous": transceivers_ambiguous,
     }
 
 
@@ -91,6 +95,9 @@ def cached_module_inventory(payload):
         return None
     inventory = payload.get("inventory")
     if not isinstance(inventory, list) or any(not isinstance(item, dict) for item in inventory):
+        return None
+    # The tab names a transceiver merge that merged nothing, so a payload must say whether it did.
+    if type(payload.get("transceivers_ambiguous")) is not bool:
         return None
     return inventory
 
