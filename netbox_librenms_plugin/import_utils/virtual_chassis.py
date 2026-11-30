@@ -604,7 +604,10 @@ class _StackRows(NamedTuple):
 
         The index is None unless exactly one FPC reports slot n.
         """
-        if row.get("entPhysicalContainedIn") != self.root_index or row.get("entPhysicalIndex") in self.positions:
+        if (
+            entity_index(row.get("entPhysicalContainedIn")) != self.root_index
+            or entity_index(row.get("entPhysicalIndex")) in self.positions
+        ):
             return False, None
         slot = _junos_fpc_named_slot(row)
         return slot is not None, self.fpc_slots.get(slot)
@@ -619,13 +622,14 @@ def _stack_rows(rows, contexts, numbering_mode) -> _StackRows:
     if stack.shape == VC_MEMBER_SHAPE_JUNOS_FPC:
         slots = [entity_number(row.get("entPhysicalParentRelPos")) for row in stack.member_rows]
         fpc_slots = {
-            slot: row.get("entPhysicalIndex")
+            slot: entity_index(row.get("entPhysicalIndex"))
             for row, slot in zip(stack.member_rows, slots, strict=True)
             if is_vc_position(slot) and slots.count(slot) == 1
         }
     projected = project_vc_members(stack.members, numbering_mode)
-    positions = {member["index"]: member["position"] for member in projected}
-    return _StackRows(stack.root.get("entPhysicalIndex"), positions, fpc_slots)
+    # An invalid member row index is the key None, which the numbering check refuses.
+    positions = {entity_index(member["index"]): member["position"] for member in projected}
+    return _StackRows(entity_index(stack.root.get("entPhysicalIndex")), positions, fpc_slots)
 
 
 # The source of a row that needs a member selection: its member row has no member serial, or a serial has no identity.
@@ -706,7 +710,7 @@ class _Attribution:
                 return False
             if self._has_serial_without_identity(current):
                 return True
-            current = self.by_index.get(current.get("entPhysicalContainedIn"))
+            current = self.by_index.get(entity_index(current.get("entPhysicalContainedIn")))
         return False
 
     def _has_serial_without_identity(self, row):
@@ -720,7 +724,7 @@ class _Attribution:
         current = row
         visited = set()
         # The stack shape names its member rows, so a short serial on another row names no member.
-        while current.get("entPhysicalIndex") != self.stack.root_index:
+        while entity_index(current.get("entPhysicalIndex")) != self.stack.root_index:
             # Only a walk that reaches the stack root gives the open page device; any other end proves no member.
             if id(current) in visited:
                 return None, UNATTRIBUTED_SOURCE
@@ -731,7 +735,7 @@ class _Attribution:
             if self._serial_names_no_one_member(current):
                 return None, UNATTRIBUTED_SOURCE
             # Only its own serial names the member of a member row, and the check above found none.
-            if current.get("entPhysicalIndex") in self.stack.positions:
+            if entity_index(current.get("entPhysicalIndex")) in self.stack.positions:
                 return None, UNATTRIBUTED_SOURCE
             # A Junos PSU or fan tray under the root names its FPC as "FPC <n> ..." and follows only that FPC.
             names_a_slot, fpc_index = self.stack.fpc_named_by(current)
@@ -742,7 +746,7 @@ class _Attribution:
                     return None, UNATTRIBUTED_SOURCE
                 return member, "junos-member" if current is row else "parent-context"
             parent = current.get("entPhysicalContainedIn")
-            current = self.by_index.get(parent) if is_entity_index(parent) else None
+            current = self.by_index.get(entity_index(parent))
             if current is None:
                 return None, UNATTRIBUTED_SOURCE
         # A row without a valid index of its own is no row that the stack root holds.
@@ -1071,7 +1075,7 @@ def inventory_parents(rows) -> dict:
     return {
         index: row
         for row in rows
-        if is_entity_index(index := row.get("entPhysicalIndex")) and not row.get(TRANSCEIVER_API_ROW_KEY)
+        if (index := entity_index(row.get("entPhysicalIndex"))) is not None and not row.get(TRANSCEIVER_API_ROW_KEY)
     }
 
 
