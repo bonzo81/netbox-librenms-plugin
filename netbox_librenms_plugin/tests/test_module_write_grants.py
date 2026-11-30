@@ -3589,6 +3589,109 @@ def test_a_transceiver_links_to_a_port_row_only_by_a_valid_port_id_and_ifindex(
     assert any("SN-OPTIC-9" in row for row in rows) is linked
 
 
+def _empty_port(index, parent, if_index, name):
+    return {
+        "entPhysicalIndex": index,
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": "port",
+        "entPhysicalName": name,
+        "entPhysicalDescr": name,
+        "entPhysicalSerialNum": "",
+        "entPhysicalModelName": "",
+        "ifIndex": if_index,
+    }
+
+
+def _rows_with_serial(content, index, serial):
+    # An empty port row is a holder, so it shows as a row only when the optic's serial reached it.
+    return [
+        row for row in re.findall(rf'<tr[^>]*data-ent-index="{index}".*?</tr>', content, flags=re.S) if serial in row
+    ]
+
+
+@pytest.mark.parametrize("row_if_index", [0, 509, None], ids=["ifindex-0", "same-ifindex", "no-ifindex"])
+def test_an_optic_links_to_the_row_at_its_index_only_when_their_ifindexes_agree(ui, vc_grants, row_if_index):
+    """Junos reports the port ifIndex 509 as the optic's index; member A's row 509 reports another ifIndex.
+
+    A row without an ifIndex, as an optic row of most vendors is, still links by its index.
+    """
+    row_a = _empty_port(509, 2, row_if_index, "Port A")
+    if row_if_index is None:
+        del row_a["ifIndex"]
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), row_a, _empty_port(600, 3, 509, "Port B")],
+        transceivers=[{"entity_physical_index": 509, "model": "GR-OPTIC", "serial": "SN-OPTIC-509", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509}],
+    )
+    content = render(ui, page)
+
+    on_a = bool(_rows_with_serial(content, 509, "SN-OPTIC-509"))
+    on_b = bool(_rows_with_serial(content, 600, "SN-OPTIC-509"))
+    assert (on_a, on_b) == ((False, True) if row_if_index == 0 else (True, False))
+
+
+@pytest.mark.parametrize("order", ["bool-first", "int-first"])
+def test_a_bool_port_id_drops_no_valid_port_id_of_another_optic(ui, vc_grants, order):
+    """A set of raw ids keeps True and drops the 1 it equals; port 1 must still name its port."""
+    optics = [
+        {"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-BOOL", "port_id": True},
+        {"entity_physical_index": 78, "model": "GR-OPTIC", "serial": "SN-OPTIC-ONE", "port_id": 1},
+    ]
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(40, 3, 501, "Port 1")],
+        transceivers=optics if order == "bool-first" else optics[::-1],
+        ports=[{"port_id": 1, "ifName": "Eth1", "ifDescr": "Eth1", "ifIndex": 501}],
+    )
+
+    assert _rows_with_serial(render(ui, page), 40, "SN-OPTIC-ONE")
+
+
+def _verify_body(content, page, member, index, ent_physical_index):
+    from django.urls import reverse
+
+    (select,) = [attrs for attrs in module_tab_forms(content).selects if attrs.get("data-module") == str(index)]
+    return reverse("plugins:netbox_librenms_plugin:verify_module"), json.dumps(
+        {
+            "device_id": member.pk,
+            "page_device_id": page.pk,
+            "ent_physical_index": ent_physical_index,
+            "depth": 0,
+            "server_key": SERVER_KEY,
+            "verify_binding": select.get("data-verify-binding"),
+        }
+    )
+
+
+@pytest.mark.parametrize("ent_physical_index", [30.5, True], ids=["fraction", "bool"])
+def test_verify_refuses_an_index_that_is_no_entity_index(ui, vc_grants, ent_physical_index):
+    """int() made 30.5 row 30 and true row 1; neither is an ENTITY index."""
+    page, member = vc_grants()
+    url, body = _verify_body(render(ui, page), page, member, CARD, ent_physical_index)
+
+    response = ui.post(url, data=body, content_type="application/json")
+
+    assert (response.status_code, response.json()["message"]) == (400, "Invalid entPhysicalIndex")
+
+
+def test_verify_returns_the_numbering_refusal_of_a_snapshot_with_a_repeated_index(ui, vc_grants):
+    """The snapshot exists, but a refresh cached two rows at one index; Verify names that refusal, not a cache miss."""
+    from django.core.cache import cache
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    page, member = vc_grants()
+    content = render(ui, page)
+    payload = cache.get(cache_key(page))
+    card = next(row for row in payload["inventory"] if row["entPhysicalIndex"] == CARD)
+    payload["inventory"].append({**card, "entPhysicalName": "Repeated card"})
+    cache.set(cache_key(page), payload, 300)
+    url, body = _verify_body(content, page, member, CARD, CARD)
+
+    response = ui.post(url, data=body, content_type="application/json")
+
+    assert (response.status_code, response.json()["message"]) == (409, VC_NUMBERING_UNRECOGNIZED)
+
+
 @pytest.mark.parametrize("reported_index", [40.5, 40], ids=["fractional", "exact"])
 def test_a_fractional_transceiver_index_names_no_inventory_row(ui, vc_grants, reported_index):
     """The optic reports index 40.5; int() made it port 40 of member B, which then took the optic's serial."""

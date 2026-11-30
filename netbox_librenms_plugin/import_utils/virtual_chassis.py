@@ -402,12 +402,16 @@ def project_vc_members(members: list, mode: str) -> list[dict]:
     projection gives the same result. ``one_based`` adds 1 when the stack is numbered from 0.
 
     Raises:
-        VCNumberingError: The reported numbers are no unique positions, *mode* is no mode, or a
-            number is outside the range of ``Device.vc_position``.
+        VCNumberingError: Two members report one ENTITY index, the reported numbers are no unique
+            positions, *mode* is no mode, or a number is outside the range of ``Device.vc_position``.
 
     """
     from ..models import VCMemberNumberingRule
 
+    # Two member rows at one ENTITY index are one row that LibreNMS repeated, so the stack is not known.
+    indexes = [index for member in members if (index := entity_index(member.get("index"))) is not None]
+    if len(set(indexes)) != len(indexes):
+        raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
     sources = [member.get("inventory_position") for member in members]
     if not sources or not all(is_vc_position(source) for source in sources) or len(set(sources)) != len(sources):
         raise VCNumberingError(VC_NUMBERING_INVALID)
@@ -1064,19 +1068,32 @@ def is_entity_index(value) -> bool:
     return entity_index(value) is not None
 
 
-def inventory_parents(rows) -> dict:
+class InventoryParents(dict):
     """
-    Return ``{index: row}`` of the inventory rows that can hold another row.
+    ``{index: row}`` of the inventory rows that can hold another row; ``children`` lists the rows below each one.
 
     ENTITY-MIB indexes start at 1, so a parent index 0 means no parent. A transceiver API row holds
     no row: its index comes from the transceiver API, so an ENTITY-MIB row that names it names
-    another, missing row.
+    another, missing row. ``children`` keeps every row that names a parent of the map, also a row
+    without a valid index of its own.
     """
-    return {
-        index: row
-        for row in rows
-        if (index := entity_index(row.get("entPhysicalIndex"))) is not None and not row.get(TRANSCEIVER_API_ROW_KEY)
-    }
+
+    def __init__(self, rows):
+        rows = list(rows)
+        super().__init__(
+            (index, row)
+            for row in rows
+            if (index := entity_index(row.get("entPhysicalIndex"))) is not None and not row.get(TRANSCEIVER_API_ROW_KEY)
+        )
+        self.children = {}
+        for row in rows:
+            if (parent := entity_index(row.get("entPhysicalContainedIn"))) in self:
+                self.children.setdefault(parent, []).append(row)
+
+
+def inventory_parents(rows) -> InventoryParents:
+    """Return the :class:`InventoryParents` of *rows*: the one parent lookup of every inventory walk."""
+    return InventoryParents(rows)
 
 
 # A presentation copy of a row keeps the key of the row it copies in this field.

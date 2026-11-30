@@ -800,6 +800,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
         """The first container below the card gives "Port 1" of FPC 0, which a row of FPC 2 does not take."""
         from dcim.models import Module, ModuleBay
 
+        from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
         from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
@@ -831,7 +832,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
 
         decision = BaseModuleTableView.decide_bay(
             rows[2],
-            {row["entPhysicalIndex"]: row for row in rows},
+            inventory_parents(rows),
             {bay.name: bay},
             exact_mappings=[],
             regex_mappings=[],
@@ -3691,6 +3692,21 @@ class TestProdShapeWS4908Matching:
             "positional fallback should map the 2nd port-container child of CVR-X2-SFP to SFP 2"
         )
 
+    def test_a_sibling_cage_at_index_0_gives_the_second_optic_no_position(self):
+        """The first cage reports index 0, so the count of cages is unknown and no position names SFP 1 or SFP 2."""
+        from netbox_librenms_plugin.tests.conftest import load_contrib_bay_mappings
+
+        load_contrib_bay_mappings()
+        device = _build_prod_ws4908_device()
+        inventory = [
+            {**row, "entPhysicalIndex": 0} if row["entPhysicalIndex"] == 3028 else row
+            for row in _prod_inventory_ws_x4908()
+        ]
+
+        row = self._row(_run_build_context_real(_make_view(), inventory, device), "GigabitEthernet3/12")
+
+        assert row["module_bay"] == "-"
+
     def test_ge_no_bay_when_cvr_not_installed_in_netbox(self):
         """Verify a matched bay without an installed converter leaves its child transceiver with no bay."""
         rows = self._build_rows(cvr_installed=False)
@@ -6005,8 +6021,9 @@ class TestPositionalMatchClassAware:
             "entPhysicalParentRelPos": 0,
         }
         inventory.append(item)
-        index_map = {i["entPhysicalIndex"]: i for i in inventory}
-        return BaseModuleTableView._decide_bay_by_position(item, index_map, bays, frozenset()).bay
+        from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
+
+        return BaseModuleTableView._decide_bay_by_position(item, inventory_parents(inventory), bays, frozenset()).bay
 
     @staticmethod
     def _bay(name, position=None):
@@ -6049,8 +6066,9 @@ class TestPositionalMatchClassAware:
             "_librenms_ifdescr": ifdescr,
         }
         inventory.append(item)
-        index_map = {i["entPhysicalIndex"]: i for i in inventory}
-        return BaseModuleTableView._decide_bay_by_position(item, index_map, bays, frozenset()).bay
+        from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
+
+        return BaseModuleTableView._decide_bay_by_position(item, inventory_parents(inventory), bays, frozenset()).bay
 
     def test_fan_does_not_match_slot_bay(self):
         """A fan (class=fan) must not land in a 'Slot 1' bay even when positional says slot 1."""
