@@ -49,6 +49,17 @@ def is_foreign_by_subscript(foreign, row):
     return row["entPhysicalContainedIn"] not in foreign
 
 
+def collect_by_subscript(seen, groups, pending, txr):
+    # ruleid: librenms-number-through-helper
+    seen.add(txr["port_id"])
+    # ruleid: librenms-number-through-helper
+    groups.setdefault(txr["entPhysicalContainedIn"], []).append(txr)
+    # ruleid: librenms-number-through-helper
+    pending.pop(txr["entPhysicalIndex"], None)
+    # ok: librenms-number-through-helper
+    seen.add(txr["entPhysicalName"])
+
+
 def collect(visited, child):
     # ruleid: librenms-number-through-helper
     visited.add(child.get("entPhysicalIndex"))
