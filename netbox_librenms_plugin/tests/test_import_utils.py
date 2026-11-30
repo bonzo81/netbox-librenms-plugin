@@ -1300,7 +1300,7 @@ class TestVCPositionHandling:
         settings_row.vc_member_name_pattern = "-M{position}"
         settings_row.save()
         members = [
-            {"serial": f"SERIAL-{index}", "inventory_position": position, "position": position}
+            {"index": 1000 + index, "serial": f"SERIAL-{index}", "inventory_position": position, "position": position}
             for index, position in enumerate(positions, start=1)
         ]
 

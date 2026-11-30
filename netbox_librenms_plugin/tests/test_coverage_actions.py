@@ -779,8 +779,8 @@ class TestBulkImportConfirmView:
         from netbox_librenms_plugin.tests.conftest import _shared_infra
 
         members = [
-            {"position": 1, "inventory_position": 1, "serial": "SN-1001"},
-            {"position": 2, "inventory_position": 2, "serial": "SN-1002"},
+            {"index": 1001, "position": 1, "inventory_position": 1, "serial": "SN-1001"},
+            {"index": 1002, "position": 2, "inventory_position": 2, "serial": "SN-1002"},
         ]
         html = render_to_string(
             "netbox_librenms_plugin/htmx/bulk_import_confirm.html",

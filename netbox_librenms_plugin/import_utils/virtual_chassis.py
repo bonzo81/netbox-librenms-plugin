@@ -402,15 +402,15 @@ def project_vc_members(members: list, mode: str) -> list[dict]:
     projection gives the same result. ``one_based`` adds 1 when the stack is numbered from 0.
 
     Raises:
-        VCNumberingError: Two members report one ENTITY index, the reported numbers are no unique
-            positions, *mode* is no mode, or a number is outside the range of ``Device.vc_position``.
+        VCNumberingError: A member reports no valid ENTITY index, two report one, the reported
+            numbers are no unique positions, *mode* is no mode, or a number is outside the range of ``Device.vc_position``.
 
     """
     from ..models import VCMemberNumberingRule
 
-    # Two member rows at one ENTITY index are one row that LibreNMS repeated, so the stack is not known.
-    indexes = [index for member in members if (index := entity_index(member.get("index"))) is not None]
-    if len(set(indexes)) != len(indexes):
+    # A member is known by its ENTITY index; a member without one, or two at one index, is no known stack.
+    indexes = [entity_index(member.get("index")) for member in members]
+    if None in indexes or len(set(indexes)) != len(indexes):
         raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
     sources = [member.get("inventory_position") for member in members]
     if not sources or not all(is_vc_position(source) for source in sources) or len(set(sources)) != len(sources):

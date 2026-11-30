@@ -3096,23 +3096,28 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             port_ifindex = entity_index(port_meta.get("ifIndex"))
 
             # Junos reports the port's ifIndex as entity_physical_index, which can name an unrelated entity.
-            existing = inv_by_index.get(ent_idx)
-            index_taken = existing is not None
-            # With a port ifIndex, a row that reports an ifIndex must report that one: 0 or garbage is no agreement.
-            if existing is not None and (
-                _never_an_optic(existing)
-                or _serials_not_one_part(existing, txr, serial_context)
-                or (
-                    port_ifindex is not None
-                    and existing.get("ifIndex") is not None
-                    and entity_index(existing.get("ifIndex")) != port_ifindex
-                )
+            at_index = inv_by_index.get(ent_idx)
+            index_taken = at_index is not None
+            claimed = port_ifindex is not None and port_ifindex in inv_by_ifindex
+            by_ifindex = inv_by_ifindex.get(port_ifindex) if claimed else None
+            # Each row that the evidence names and that can be the optic is a candidate; two candidates link nothing.
+            candidates = []
+            if at_index is not None and not (
+                _never_an_optic(at_index) or _serials_not_one_part(at_index, txr, serial_context)
             ):
-                existing = None
-            if existing is None and port_ifindex is not None:
-                by_ifindex = inv_by_ifindex.get(port_ifindex)
-                if by_ifindex is not None and _ifindex_entity_is_the_optic(by_ifindex, txr, serial_context):
-                    existing = by_ifindex
+                candidates.append(at_index)
+            if (
+                by_ifindex is not None
+                and by_ifindex is not at_index
+                and _ifindex_entity_is_the_optic(by_ifindex, txr, serial_context)
+            ):
+                candidates.append(by_ifindex)
+            existing = candidates[0] if len(candidates) == 1 else None
+            if existing is not None and existing is at_index and port_ifindex is not None:
+                # A row at the index agrees by reporting the port ifIndex, or by no ifIndex when no row claims it.
+                row_ifindex = existing.get("ifIndex")
+                if entity_index(row_ifindex) != port_ifindex and (row_ifindex is not None or claimed):
+                    existing = None
             if existing is None and index_taken:
                 # A synthetic row would duplicate the unrelated entity's index.
                 continue
@@ -3346,7 +3351,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 continue
             ifname = (port.get("ifName") or "").strip()
             ifdescr = (port.get("ifDescr") or "").strip()
-            if not ifname and not ifdescr:
+            # A port without a label still gives its ifIndex to the link check.
+            if not ifname and not ifdescr and entity_index(port.get("ifIndex")) is None:
                 continue
             port_map[port_id] = {
                 "ifName": ifname,
@@ -4158,9 +4164,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             and _normalize_librenms_text(row.get("entPhysicalClass")) not in _POSITION_UNCOUNTED_CLASSES
         ]
         positions = [entity_number(row.get("entPhysicalParentRelPos")) for row in siblings]
-        # A sibling without an index or a position makes the count unknown, so no position names a bay.
-        if any(entity_index(row.get("entPhysicalIndex")) is None for row in siblings) or any(
-            position is None or position < 0 for position in positions
+        # A sibling without an index or a position, or two at one position, makes the order unknown.
+        if (
+            any(entity_index(row.get("entPhysicalIndex")) is None for row in siblings)
+            or any(position is None or position < 0 for position in positions)
+            or len(set(positions)) != len(positions)
         ):
             return _NO_BAY
         ordered = [row for _position, row in sorted(zip(positions, siblings, strict=True), key=lambda pair: pair[0])]

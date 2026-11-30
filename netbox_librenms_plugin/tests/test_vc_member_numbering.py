@@ -7,6 +7,7 @@ loopback server; everything else is the real ORM, views and cache.
 """
 
 import copy
+import re
 
 import pytest
 from django.urls import reverse
@@ -301,7 +302,8 @@ class TestProjection:
         from netbox_librenms_plugin.import_utils.virtual_chassis import project_vc_members
 
         members = [
-            {"inventory_position": position, "position": position, "serial": f"S{position}"} for position in (0, 1, 2)
+            {"index": 100 + position, "inventory_position": position, "position": position, "serial": f"S{position}"}
+            for position in (0, 1, 2)
         ]
 
         once = project_vc_members(members, "one_based")
@@ -317,16 +319,40 @@ class TestProjection:
         ids=["shared", "missing", "negative", "bool", "text"],
     )
     def test_a_malformed_source_vector_is_refused(self, positions):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError, project_vc_members
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            VC_NUMBERING_INVALID,
+            VCNumberingError,
+            project_vc_members,
+        )
 
-        with pytest.raises(VCNumberingError):
-            project_vc_members([{"inventory_position": position} for position in positions], "reported")
+        members = [{"index": number, "inventory_position": position} for number, position in enumerate(positions, 1)]
+        with pytest.raises(VCNumberingError, match=re.escape(VC_NUMBERING_INVALID)):
+            project_vc_members(members, "reported")
+
+    @pytest.mark.parametrize("indexes", [(100, 100), (100, None), (100, 0)], ids=["shared", "missing", "zero"])
+    def test_a_member_without_its_own_entity_index_is_refused(self, indexes):
+        """A member is known by its ENTITY index, so a missing or shared one is no known stack."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            VC_NUMBERING_UNRECOGNIZED,
+            VCNumberingError,
+            project_vc_members,
+        )
+
+        members = [{"index": index, "inventory_position": position} for position, index in enumerate(indexes)]
+        with pytest.raises(VCNumberingError, match=re.escape(VC_NUMBERING_UNRECOGNIZED)):
+            project_vc_members(members, "reported")
 
     def test_a_stored_mode_that_is_no_choice_is_refused(self):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError, project_vc_members
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            VC_NUMBERING_RULE_INVALID,
+            VCNumberingError,
+            project_vc_members,
+        )
 
-        with pytest.raises(VCNumberingError):
-            project_vc_members([{"inventory_position": 0}, {"inventory_position": 1}], "zero_based")
+        with pytest.raises(VCNumberingError, match=re.escape(VC_NUMBERING_RULE_INVALID)):
+            project_vc_members(
+                [{"index": 1, "inventory_position": 0}, {"index": 2, "inventory_position": 1}], "zero_based"
+            )
 
 
 def _validation(api, row, **options):
@@ -747,6 +773,34 @@ def test_an_import_refuses_a_stack_whose_member_rows_repeat_an_index(live_libren
     repeated = [*children, {**second, "entPhysicalSerialNum": ""}]
     recording["responses"][children_key] = {"status": "ok", "inventory": repeated}
     row = _serve(live_librenms.server, recording, "repeated-member", CISCO_MODEL)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    assert result["virtual_chassis_created"] == 0
+    assert [VC_NUMBERING_UNRECOGNIZED in entry["error"] for entry in result["failed"]] == [True]
+    assert Device.objects.count() == devices_before
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+
+
+def test_an_import_refuses_a_stack_whose_member_row_has_no_index(live_librenms):
+    """Switch 2 comes back twice at index 0, so no index tells the copies apart, and import writes nothing for it."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    _rule(manufacturer=_cisco_type().manufacturer)
+    recording = copy.deepcopy(load_recording(CISCO))
+    device_id = recording["device_id"]
+    children_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"
+    children = unwrap_response(recording["responses"][children_key])[1]["inventory"]
+    second = next(row for row in children if row["entPhysicalIndex"] == 200)
+    copy_at_0 = {**second, "entPhysicalIndex": 0, "entPhysicalSerialNum": ""}
+    recording["responses"][children_key] = {
+        "status": "ok",
+        "inventory": [row for row in children if row["entPhysicalIndex"] != 200] + [copy_at_0, dict(copy_at_0)],
+    }
+    row = _serve(live_librenms.server, recording, "indexless-member", CISCO_MODEL)
     devices_before = Device.objects.count()
 
     result = _bulk_import([row])
