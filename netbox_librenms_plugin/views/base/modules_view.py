@@ -391,7 +391,7 @@ def _own_ignore_action(item, index_map, ignore_contexts, default_rules, default_
     )
     if not rules:
         return None
-    parent = index_map.get(item.get("entPhysicalContainedIn")) if index_map else None
+    parent = index_map.get(entity_index(item.get("entPhysicalContainedIn"))) if index_map else None
     return _check_ignore_rules(item, parent, rules, index_map, identity)
 
 
@@ -868,7 +868,7 @@ def _sits_at_chassis_level(item: dict, parent_item: dict | None, index_map: dict
         if index_map is None or index in seen:
             return False
         seen.add(index)
-        current = index_map.get(current.get("entPhysicalContainedIn"))
+        current = index_map.get(entity_index(current.get("entPhysicalContainedIn")))
     if current is None:
         # Only a top-level item may skip the chassis; a chain of passed ancestors must end at one.
         return not seen
@@ -949,7 +949,7 @@ def built_in_candidate(item: dict, index_map: dict, device_identity: DeviceIdent
     if _normalize_librenms_text(item.get("entPhysicalClass")) not in _BUILT_IN_CANDIDATE_CLASSES:
         return None
     model = _clean_librenms_value(item.get("entPhysicalModelName"))
-    parent = index_map.get(item.get("entPhysicalContainedIn"))
+    parent = index_map.get(entity_index(item.get("entPhysicalContainedIn")))
     records_part_number = model.casefold() not in device_identity.type_models
     # Below a built-in unit the device type already names the chassis, so another model is no chassis part number.
     passes = _passes_through_slot_containers if records_part_number else _passes_to_the_chassis(device_identity)
@@ -2360,7 +2360,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     if (key := inventory_row_key(item)) in ignore_cache
                     else _check_ignore_rules(
                         item,
-                        index_map.get(item.get("entPhysicalContainedIn")),
+                        index_map.get(entity_index(item.get("entPhysicalContainedIn"))),
                         item_rules,
                         index_map,
                         item_device_identity,
@@ -2388,7 +2388,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 if (key := inventory_row_key(item)) in ignore_cache
                 else _check_ignore_rules(
                     item,
-                    index_map.get(item.get("entPhysicalContainedIn")),
+                    index_map.get(entity_index(item.get("entPhysicalContainedIn"))),
                     item_rules,
                     index_map,
                     item_device_identity,

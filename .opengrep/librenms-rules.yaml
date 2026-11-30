@@ -2431,3 +2431,62 @@ rules:
       - metavariable-regex:
           metavariable: $KEY
           regex: (?i).*serial
+
+  - id: librenms-number-through-helper
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This code reads a LibreNMS number (entPhysicalIndex, entPhysicalContainedIn,
+      entPhysicalParentRelPos, entity_physical_index, ifIndex or port_id) with int(), or uses the raw
+      value as a dict or set key. int() truncates 1.5 to 1 and reads True as 1, and a raw 0 or None
+      is a key that two rows can share. Read an ENTITY or IF-MIB number with entity_number() or
+      entity_index(), a row key with inventory_row_key(), and a LibreNMS id with
+      normalize_librenms_port_id() or coerce_positive_int(). Limits: a raw value first copied into
+      a local variable and used as a key later, a comprehension key, and a coercion in another
+      helper function are not followed.
+    metadata:
+      category: correctness
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/migrations/**"
+    patterns:
+      - pattern-either:
+          - pattern: int($X.get($FIELD, ...))
+          - pattern: int($X.get($FIELD, ...) or $DEFAULT)
+          - pattern: int($X[$FIELD])
+          - patterns:
+              - pattern-inside: |
+                  $V = $X.get($FIELD, ...)
+                  ...
+              - pattern: int($V)
+          - pattern: $D[$X.get($FIELD, ...)]
+          - pattern: $D[$X[$FIELD]]
+          - pattern: $D.get($X.get($FIELD, ...), ...)
+          - pattern: $D.get($X[$FIELD], ...)
+          - pattern: $D.setdefault($X.get($FIELD, ...), ...)
+          - pattern: $D.pop($X.get($FIELD, ...), ...)
+          - pattern: $S.add($X.get($FIELD, ...))
+          - pattern: $X.get($FIELD, ...) in $D
+          - pattern: $X.get($FIELD, ...) not in $D
+      - metavariable-regex:
+          metavariable: $FIELD
+          regex: ^["'](entPhysicalIndex|entPhysicalContainedIn|entPhysicalParentRelPos|entity_physical_index|ifIndex|port_id)["']$
+      - pattern-not-inside: |
+          def entity_number(...):
+              ...
+      - pattern-not-inside: |
+          def entity_index(...):
+              ...
+      - pattern-not-inside: |
+          def inventory_row_key(...):
+              ...
+      - pattern-not-inside: |
+          def inventory_parents(...):
+              ...
+      - pattern-not-inside: |
+          def coerce_librenms_id(...):
+              ...
+      - pattern-not-inside: |
+          def normalize_librenms_port_id(...):
+              ...
