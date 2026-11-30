@@ -3803,6 +3803,107 @@ def test_a_port_without_a_label_still_gives_its_ifindex_to_the_link_check(ui, vc
     assert not _rows_with_serial(render(ui, page), 509, "SN-OPTIC-509")
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
+def test_a_record_with_two_candidate_rows_claims_both(ui, vc_grants, reverse):
+    """The optic at 50 names row 50 by index and row 60 by ifIndex 509, so row 60 takes neither serial."""
+    optics = [
+        {"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-A", "port_id": 9},
+        {"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-OPTIC-B", "port_id": 9},
+    ]
+    page, _member = vc_grants(
+        rows=[
+            *_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")),
+            _empty_port(50, 2, None, "Port A"),
+            _empty_port(60, 2, 509, "Port B"),
+        ],
+        transceivers=optics[::-1] if reverse else optics,
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509}],
+    )
+    content = render(ui, page)
+
+    assert not [serial for serial in ("SN-OPTIC-A", "SN-OPTIC-B") if _rows_with_serial(content, 60, serial)]
+    assert not _rows_with_serial(content, 50, "SN-OPTIC-A")
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
+def test_a_port_container_record_claims_no_row(ui, vc_grants, reverse):
+    """A Port Container record on port 9 has no model or serial, so the optic at 60 keeps row 60."""
+    optics = [
+        {"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-OPTIC-60", "port_id": 9},
+        {"entity_physical_index": 70, "type": "Port Container", "model": "", "serial": "", "port_id": 9},
+    ]
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(60, 2, 509, "Port A")],
+        transceivers=optics[::-1] if reverse else optics,
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509}],
+    )
+
+    assert _rows_with_serial(render(ui, page), 60, "SN-OPTIC-60")
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["port-9-first", "port-10-first"])
+def test_an_ifindex_that_two_port_ids_report_links_no_row(ui, vc_grants, reverse):
+    """Ports 9 and 10 both report ifIndex 509; the row of ifIndex 509 must not take the optic of port 9."""
+    ports = [{"port_id": port_id, "ifName": f"Eth{port_id}", "ifDescr": "", "ifIndex": 509} for port_id in (9, 10)]
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(700, 2, 509, "Port B")],
+        transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-9", "port_id": 9}],
+        ports=ports[::-1] if reverse else ports,
+    )
+
+    assert not _rows_with_serial(render(ui, page), 700, "SN-OPTIC-9")
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["cage-a-first", "cage-b-first"])
+def test_an_entity_index_that_two_rows_report_names_no_row_on_a_standalone_device(
+    ui, settings, recording_server, reverse
+):
+    """Cages A and B both report index 50, so the optic at 50 enriches neither, and no row offers Move."""
+    from netbox_librenms_plugin.tests.conftest import (
+        configure_librenms_servers,
+        make_device_with_module_bays,
+        make_module_type_with_bays,
+        map_device_to_librenms,
+    )
+
+    device = make_device_with_module_bays("standalone-cages", ["Cage A", "Cage B"], serial="SA-0001")
+    make_module_type_with_bays("GR-OPTIC")
+    install_module(device, "Cage A", "GR-OPTIC", "SN-OPTIC-50")
+    chassis = {
+        "entPhysicalIndex": 1,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "chassis",
+        "entPhysicalName": "Chassis",
+        "entPhysicalDescr": "Chassis",
+        "entPhysicalSerialNum": "SA-0001",
+        "entPhysicalModelName": "",
+    }
+    cages = [_empty_port(50, 1, None, "Cage A"), _empty_port(50, 1, None, "Cage B")]
+    recording = {
+        "device_id": VC_LIBRENMS_ID,
+        "responses": {
+            f"GET /api/v0/inventory/{VC_LIBRENMS_ID}/all": {
+                "status": "ok",
+                "inventory": [chassis, *(cages[::-1] if reverse else cages)],
+            },
+            f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": []},
+            f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {
+                "status": "ok",
+                "transceivers": [{"entity_physical_index": 50, "model": "GR-OPTIC", "serial": "SN-OPTIC-50"}],
+            },
+        },
+    }
+    server, _api = recording_server(recording, server_key=SERVER_KEY)
+    configure_librenms_servers(
+        settings, {SERVER_KEY: {"librenms_url": server.url, "api_token": "grants-token", "verify_ssl": False}}
+    )
+    map_device_to_librenms(device, VC_LIBRENMS_ID, server_key=SERVER_KEY)
+    content = render(ui, device)
+
+    assert not _rows_with_serial(content, 50, "SN-OPTIC-50")
+    assert [form for form in module_tab_forms(content).forms if "move-module" in form["action"]] == []
+
+
 @pytest.mark.parametrize("order", ["bool-first", "int-first"])
 def test_a_bool_port_id_drops_no_valid_port_id_of_another_optic(ui, vc_grants, order):
     """A set of raw ids keeps True and drops the 1 it equals; port 1 must still name its port."""

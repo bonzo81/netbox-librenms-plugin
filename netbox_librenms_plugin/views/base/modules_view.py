@@ -677,25 +677,35 @@ def librenms_port_records(ports_data) -> dict | None:
     Return ``{port id: {"ifName", "ifDescr", "ifIndex"} | ContradictedPort}`` of a LibreNMS ports payload.
 
     A record of neither a label nor a valid ifIndex tells nothing. Two records of one port id that
-    disagree make the port contradicted, whatever their order. None when the payload is unreadable.
+    disagree make the port contradicted, whatever their order. An ifIndex that two port ids report
+    gives neither of them an ifIndex. None when the payload is unreadable.
     """
     ports = ports_data.get("ports") if isinstance(ports_data, dict) else None
     if not isinstance(ports, list):
         return None
     records = {}
+    port_ids_by_ifindex = {}
     for port in ports:
         if not isinstance(port, dict) or (port_id := normalize_librenms_port_id(port.get("port_id"))) is None:
             continue
         ifname = (port.get("ifName") or "").strip()
         ifdescr = (port.get("ifDescr") or "").strip()
-        entry = {"ifName": ifname, "ifDescr": ifdescr, "ifIndex": entity_index(port.get("ifIndex"))}
-        if not ifname and not ifdescr and entry["ifIndex"] is None:
+        if_index = entity_index(port.get("ifIndex"))
+        if not ifname and not ifdescr and if_index is None:
             continue
+        entry = {"ifName": ifname, "ifDescr": ifdescr, "ifIndex": if_index}
+        if if_index is not None:
+            port_ids_by_ifindex.setdefault(if_index, set()).add(port_id)
         prior = records.setdefault(port_id, entry)
         if isinstance(prior, ContradictedPort):
             records[port_id] = ContradictedPort(prior.labels | _record_labels(entry))
         elif prior != entry:
             records[port_id] = ContradictedPort(_record_labels(prior) | _record_labels(entry))
+    # An ifIndex that two port ids report names neither port, over the whole response.
+    for port_ids in port_ids_by_ifindex.values():
+        for port_id in port_ids if len(port_ids) > 1 else ():
+            if isinstance(record := records[port_id], dict):
+                records[port_id] = {**record, "ifIndex": None}
     return records
 
 
@@ -3113,9 +3123,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300); entity_number reads both, and no fraction.
 
         # Build lookup of existing inventory items by index and serial
-        inv_by_index = {
-            idx: item for item in inventory_data if (idx := entity_index(item.get("entPhysicalIndex"))) is not None
-        }
+        # An index that two rows report names no row, as an ifIndex that two rows report names none.
+        inv_by_index = {}
+        for item in inventory_data:
+            if (idx := entity_index(item.get("entPhysicalIndex"))) is not None:
+                inv_by_index[idx] = None if idx in inv_by_index else item
         inv_serials = group_serials(
             inventory_data, serial_context, serial=lambda item: item.get("entPhysicalSerialNum")
         )
@@ -3158,7 +3170,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
             # Junos reports the port's ifIndex as entity_physical_index, which can name an unrelated entity.
             at_index = inv_by_index.get(ent_idx)
-            index_taken = at_index is not None
+            index_taken = ent_idx in inv_by_index
             claimed = port_ifindex is not None and port_ifindex in inv_by_ifindex
             by_ifindex = inv_by_ifindex.get(port_ifindex) if claimed else None
             # An ifIndex that two or more rows report is no evidence, so no row links, also not the row at the index.
@@ -3184,6 +3196,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             ):
                 candidates.append(by_ifindex)
             existing = candidates[0] if len(candidates) == 1 else None
+            # Two candidates: the record claims both rows, and writes to neither.
+            if len(candidates) > 1:
+                blocked = True
             if existing is not None and existing is at_index and port_ifindex is not None:
                 # A row at the index agrees by reporting the port ifIndex, or by no ifIndex when no row claims it.
                 row_ifindex = existing.get("ifIndex")
@@ -3204,24 +3219,28 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             txr_type = _clean_librenms_value(txr.get("type"))
 
             # Skip containers and entries with no useful data
-            if txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial:
-                blocked = True
+            identifying = not (txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial)
             # Skip if serial already exists in ENTITY-MIB data (avoid duplicates)
             if existing is None and inv_serials.contains(serial):
                 blocked = True
-            # A record names the row its evidence names, or a new row at a free index; else it names nothing.
+            # A record without identifying data is no evidence for any row, so it claims nothing.
+            if not identifying:
+                continue
+            # A record names the rows its evidence names, or a new row at a free index; else it names nothing.
             if named is not None:
-                target = id(named)
+                targets = [id(named)]
+            elif len(candidates) > 1:
+                targets = [id(candidate) for candidate in candidates]
             elif not index_taken:
-                target = ("new", ent_idx)
+                targets = [("new", ent_idx)]
             else:
                 continue
-            plans.append((target, blocked, (existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr)))
+            plans.append((targets, blocked, (existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr)))
 
         # A row, or a new index, that two records name gets neither record, whatever the order of the records.
-        claims = Counter(target for target, _blocked, _plan in plans)
-        for target, blocked, plan in plans:
-            if blocked or claims[target] > 1:
+        claims = Counter(target for targets, _blocked, _plan in plans for target in targets)
+        for targets, blocked, plan in plans:
+            if blocked or any(claims[target] > 1 for target in targets):
                 continue
             existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr = plan
             # Use transceiver type as model fallback (e.g., "CFP2/QSFP28")
