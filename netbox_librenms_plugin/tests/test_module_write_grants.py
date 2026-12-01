@@ -2115,6 +2115,70 @@ def test_an_update_message_names_the_bay_only_in_the_view_scope(client, c8300, w
     assert (bay.name in message) is bay_view, message
 
 
+@pytest.mark.parametrize("writer", ["serial", "interface", "replace", "move"])
+@pytest.mark.parametrize("type_view", [True, False], ids=["type-view", "type-view-lost"])
+def test_a_write_message_names_a_module_type_only_in_the_view_scope(client, c8300, writer, type_view):
+    """A user who lost the view of the written types after the render still writes, and the messages name none."""
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+
+    if writer == "move" and not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    name = f"message-type-scope-{writer}-{type_view}"
+    client.force_login(_module_writer(name))
+    if writer == "move":
+        holder, _installed, child = _remote_holder_with_child(device, entities, "holder")
+        child.delete()
+        form = _previewed_move_form(client, device)
+        # The message names the moved holder and the occupant that the move removes.
+        written = [holder.module_type.model, entities[SERVICE_MODULE]["entPhysicalModelName"]]
+    else:
+        form = WRITERS[writer](client, device, entities)
+        written = [entities[SERVICE_MODULE if writer == "replace" else REAL_NIM]["entPhysicalModelName"]]
+    if not type_view:
+        # Replace installs the NIM type, which the user must still view.
+        ObjectPermission.objects.filter(name__startswith=f"{name}-view-moduletype").update(
+            constraints={"model": _nim(entities)[0] if writer == "replace" else "NOT-A-WRITTEN-TYPE"}
+        )
+    before = written_state(device)
+
+    response = post(client, *form)
+
+    text = " ".join(messages_of(response))
+    assert written_state(device) != before, text
+    for model in written:
+        assert (model in text) is type_view, text
+
+
+@pytest.mark.parametrize("type_view", [True, False], ids=["type-view", "type-view-lost"])
+def test_a_replace_message_names_the_removed_serial_holder_type_only_in_the_view_scope(client, c8300, type_view):
+    """Replace removes a second holder of the incoming serial; the message names its type only to a viewer of the type."""
+    from dcim.models import Module, ModuleType
+    from users.models import ObjectPermission
+
+    device, entities = c8300
+    name = f"message-holder-type-scope-{type_view}"
+    client.force_login(_module_writer(name))
+    holder = _tagged_holder(device, entities, owns_destination=False)
+    holder_type = ModuleType.objects.create(manufacturer=holder.module_type.manufacturer, model="HOLDER-ONLY-CARD")
+    Module.objects.filter(pk=holder.pk).update(module_type=holder_type)
+    action, fields = _replace_form(client, device, entities)
+    assert fields["conflict_module_id"] == str(holder.pk)
+    if not type_view:
+        # Replace installs the NIM type, which the user must still view.
+        ObjectPermission.objects.filter(name__startswith=f"{name}-view-moduletype").update(
+            constraints={"model": _nim(entities)[0]}
+        )
+
+    response = post(client, action, fields)
+
+    text = " ".join(messages_of(response))
+    assert not Module.objects.filter(pk=holder.pk).exists(), text
+    assert (holder_type.model in text) is type_view, text
+
+
 @pytest.mark.parametrize(
     "withheld", [None, "Module", "ModuleBay"], ids=["every-permission", "no-module-view", "no-bay-view"]
 )
