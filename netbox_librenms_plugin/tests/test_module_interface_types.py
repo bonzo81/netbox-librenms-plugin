@@ -289,6 +289,33 @@ class TestModuleInterfaceTypeTab:
         opened = response.status_code == 200 and not response.has_header("HX-Redirect")
         assert (button is not None, opened) == (missing_view is None, missing_view is None)
 
+    @pytest.mark.parametrize("type_visible", [True, False], ids=["type-in-view-scope", "type-outside-view-scope"])
+    def test_the_preview_names_the_module_type_only_in_the_view_scope(self, client, settings, type_visible):
+        """The preview loads the module through the Module scope; its type needs the ModuleType scope to be named."""
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+        from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        configure_default_librenms_server(settings)
+        device, module = _module_with_templates(f"type-scope-{type_visible}", [("Ethernet1", "10gbase-x-sfpp")])
+        Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
+        user = make_user_with_perms(
+            f"type-scope-{type_visible}",
+            [("view", Device), ("view", Module), ("view", Interface), ("view", ModuleBay), ("change", Interface)],
+        )
+        user = grant(user, "view", ModuleType, constraints=None if type_visible else {"model": "NOT-THIS-TYPE"})
+        preview_url = reverse("plugins:netbox_librenms_plugin:module_interface_type_preview", kwargs={"pk": device.pk})
+        preview_url += f"?module_id={module.pk}&server_key=default&selected_device_id={device.pk}"
+        client.force_login(user)
+
+        response = client.get(preview_url, HTTP_HX_REQUEST="true")
+
+        assert response.status_code == 200
+        content = response.content.decode()
+        assert "Ethernet1" in content
+        assert (module.module_type.model in content) is type_visible
+
     @pytest.mark.parametrize("template_type", ["", "1000base-t"], ids=["untyped-template", "matching-type"])
     def test_real_tab_omits_action_when_no_template_type_differs(self, settings, template_type):
         from dcim.models import Interface
