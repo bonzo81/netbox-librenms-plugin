@@ -616,6 +616,11 @@ def _is_root(row) -> bool:
     return isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0
 
 
+def _is_stack_root(row) -> bool:
+    """Return whether *row* is a root that marks a stack: a ``stack`` root or a Junos Virtual Chassis root."""
+    return _is_root(row) and (row.get("entPhysicalClass") == "stack" or _is_junos_vc_root(row))
+
+
 def _stack_roots(rows: list) -> list:
     """Return the root rows at the index that :func:`select_vc_parent_index` selects; more than one is a repeat."""
     roots = [row for row in rows if _is_root(row)]
@@ -651,10 +656,7 @@ def _stack_member_rows_repeat(rows: list) -> bool:
     if len(_stack_roots(rows)) > 1:
         return True
     # The root selection skips a stack root without an index, so it would read the stack as a standalone device.
-    if any(
-        _is_root(row) and row.get("entPhysicalClass") == "stack" and not is_entity_index(row.get("entPhysicalIndex"))
-        for row in rows
-    ):
+    if any(_is_stack_root(row) and not is_entity_index(row.get("entPhysicalIndex")) for row in rows):
         return True
     root, _children, _shape, candidates = _stack_shape_rows(rows)
     if root is None or not candidates:
