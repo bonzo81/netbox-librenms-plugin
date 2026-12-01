@@ -926,6 +926,28 @@ def test_an_import_refuses_a_stack_whose_member_row_has_no_index(live_librenms):
     _assert_refused_and_nothing_written(result, device_id, devices_before)
 
 
+@pytest.mark.parametrize("root_index", ["missing", 0], ids=["missing", "zero"])
+def test_an_import_refuses_a_stack_root_without_an_index(live_librenms, root_index):
+    """The only root row is the stack with no valid index, so detection proves no standalone device."""
+    from dcim.models import Device
+
+    _rule(manufacturer=_cisco_type().manufacturer)
+    recording = copy.deepcopy(load_recording(CISCO))
+    device_id = recording["device_id"]
+    root_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"
+    (root,) = unwrap_response(recording["responses"][root_key])[1]["inventory"]
+    del root["entPhysicalIndex"]
+    if root_index != "missing":
+        root["entPhysicalIndex"] = root_index
+    recording["responses"][root_key] = {"status": "ok", "inventory": [root]}
+    row = _serve(live_librenms.server, recording, f"indexless-root-{root_index}", CISCO_MODEL)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
 def _junos_fpc_recording(*, repeat_fpc=False, more_fpc_serials=()):
     """Return the Juniper recording as a Junos FPC stack; *repeat_fpc* lists FPC 1 twice, verbatim.
 
