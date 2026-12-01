@@ -890,6 +890,9 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
             return _failed_virtual_chassis_data("LibreNMS root inventory request failed")
 
         root_items = root_items or []
+        # A repeated root row is no proof of a non-stack: refuse it before the root selection, and cache nothing.
+        if duplicate_inventory_indices(root_items):
+            return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
         parent_index = select_vc_parent_index(root_items)
         if parent_index is None:
             return None
