@@ -294,15 +294,11 @@ class TestInventoryCacheContract:
             ([], None),
             ({"inventory": "bad"}, None),
             ({"inventory": ["bad"]}, None),
-            ({"inventory": [], "transceivers_ambiguous": None}, None),
-            ({"inventory": [], "transceivers_ambiguous": 1}, None),
         ],
     )
     def test_inventory_container_validation(self, payload, expected):
         from netbox_librenms_plugin.sync_cache import cached_module_inventory
 
-        if isinstance(payload, dict) and "transceivers_ambiguous" not in payload:
-            payload = {"transceivers_ambiguous": False, **payload}
         assert cached_module_inventory(payload) == expected
 
     def test_current_fingerprint_returns_the_real_cached_rows(self, live_librenms):
@@ -5170,38 +5166,6 @@ def _entity(index, parent, name, *, entity_class="module", model="", serial="", 
         **fields,
     }
     return row if index is None else {"entPhysicalIndex": index, **row}
-
-
-@pytest.mark.parametrize("names", [("EthA", "EthB"), ("EthB", "EthA")], ids=["a-first", "b-first"])
-def test_a_port_whose_records_disagree_gives_no_interface_name(names):
-    """Port 9 has two records that name two interfaces, so the order of the records names no interface."""
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
-
-    item = {"entPhysicalIndex": 40, "entPhysicalClass": "port", "entPhysicalName": "Cage 9", "_librenms_port_id": 9}
-    ports = {"ports": [{"port_id": 9, "ifName": name, "ifDescr": name, "ifIndex": 601} for name in names]}
-
-    DeviceModuleTableView()._enrich_inventory_port_identity([item], ports, transceivers_ambiguous=False)
-
-    assert "_librenms_ifname" not in item
-    assert "_librenms_ifdescr" not in item
-
-
-@pytest.mark.parametrize("order", ["contradicted-first", "port-10-first"])
-def test_a_label_of_a_contradicted_port_names_no_other_port(order):
-    """Port 9 reports EthA and EthB, and port 10 reports EthA; EthA is not unique, so the EthA row gets no port id."""
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
-
-    item = {"entPhysicalIndex": 40, "entPhysicalClass": "port", "entPhysicalName": "EthA", "entPhysicalDescr": "EthA"}
-    contradicted = [
-        {"port_id": 9, "ifName": "EthA", "ifDescr": "EthA", "ifIndex": 509},
-        {"port_id": 9, "ifName": "EthB", "ifDescr": "EthB", "ifIndex": 509},
-    ]
-    port_10 = [{"port_id": 10, "ifName": "EthA", "ifDescr": "EthA", "ifIndex": 510}]
-    ports = contradicted + port_10 if order == "contradicted-first" else port_10 + contradicted
-
-    DeviceModuleTableView()._enrich_inventory_port_identity([item], {"ports": ports}, transceivers_ambiguous=False)
-
-    assert "_librenms_port_id" not in item
 
 
 @pytest.mark.django_db

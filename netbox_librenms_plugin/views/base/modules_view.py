@@ -660,55 +660,6 @@ def _scope_maps(scope) -> list:
     return scope.maps if hasattr(scope, "maps") else [scope]
 
 
-@dataclass(frozen=True)
-class ContradictedPort:
-    """A port id whose LibreNMS port records disagree: contradicted evidence, not missing evidence."""
-
-    # Every label that one of its records carries; such a label names no port.
-    labels: frozenset
-
-
-def _record_labels(record) -> frozenset:
-    return frozenset(label for label in (record["ifName"], record["ifDescr"]) if label)
-
-
-def librenms_port_records(ports_data) -> dict | None:
-    """
-    Return ``{port id: {"ifName", "ifDescr", "ifIndex"} | ContradictedPort}`` of a LibreNMS ports payload.
-
-    A record of neither a label nor a valid ifIndex tells nothing. Two records of one port id that
-    disagree make the port contradicted, whatever their order. An ifIndex that two port ids report
-    makes both ports contradicted. None when the payload is unreadable.
-    """
-    ports = ports_data.get("ports") if isinstance(ports_data, dict) else None
-    if not isinstance(ports, list):
-        return None
-    records = {}
-    port_ids_by_ifindex = {}
-    for port in ports:
-        if not isinstance(port, dict) or (port_id := normalize_librenms_port_id(port.get("port_id"))) is None:
-            continue
-        ifname = (port.get("ifName") or "").strip()
-        ifdescr = (port.get("ifDescr") or "").strip()
-        if_index = entity_index(port.get("ifIndex"))
-        if not ifname and not ifdescr and if_index is None:
-            continue
-        entry = {"ifName": ifname, "ifDescr": ifdescr, "ifIndex": if_index}
-        if if_index is not None:
-            port_ids_by_ifindex.setdefault(if_index, set()).add(port_id)
-        prior = records.setdefault(port_id, entry)
-        if isinstance(prior, ContradictedPort):
-            records[port_id] = ContradictedPort(prior.labels | _record_labels(entry))
-        elif prior != entry:
-            records[port_id] = ContradictedPort(_record_labels(prior) | _record_labels(entry))
-    # An ifIndex that two port ids report contradicts both ports, over the whole response.
-    for port_ids in port_ids_by_ifindex.values():
-        for port_id in port_ids if len(port_ids) > 1 else ():
-            if isinstance(record := records[port_id], dict):
-                records[port_id] = ContradictedPort(_record_labels(record))
-    return records
-
-
 def _bays_named(scope, name):
     """Return every bay of *scope* named *name*; a ChainMap scope keeps the bays of each map, duplicates included."""
     return [scope_map[name] for scope_map in _scope_maps(scope) if name in scope_map]
@@ -1529,7 +1480,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # that context stops it; the table names any other rule that does not work.
             policy = read_inventory_policy(obj.pk)
             serial_context = module_snapshot_serial_context(policy, sync_device)
-            inventory_data, txr_error, txr_ambiguous = self._merge_transceiver_data(
+            inventory_data, txr_error = self._merge_transceiver_data(
                 inventory_data, ports_data=ports_data, serial_context=serial_context
             )
         except Device.DoesNotExist as exc:
@@ -1563,9 +1514,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             item.setdefault("_source", MAIN_INVENTORY_SOURCE)
         # Enrich port rows with stable LibreNMS port_id using ports data so
         # interface matching works even when transceiver metadata is absent.
-        self._enrich_inventory_port_identity(
-            inventory_data, ports_data=ports_data, transceivers_ambiguous=txr_ambiguous
-        )
+        self._enrich_inventory_port_identity(inventory_data, ports_data=ports_data)
 
         # If an OOB controller is linked, fetch its inventory and merge.
         # Offset OOB entPhysicalIndex values by a dynamic amount to prevent
@@ -1641,13 +1590,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         elif not refresh_incomplete:
             cache.set(
                 self.get_cache_key(sync_device, "inventory", server_key=server_key),
-                module_inventory_cache_payload(
-                    inventory_data,
-                    self.librenms_id,
-                    oob_id,
-                    serial_context=serial_context,
-                    transceivers_ambiguous=txr_ambiguous,
-                ),
+                module_inventory_cache_payload(inventory_data, self.librenms_id, oob_id, serial_context=serial_context),
                 timeout=self.librenms_api.cache_timeout,
             )
 
@@ -1657,12 +1600,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # A retry does not fix the rule, so the tab names it beside the retry message.
                 context["inventory_rule_error"] = policy.rule_error.shown_to(request.user)
         else:
-            context = {
-                **self._build_context(
-                    request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
-                ),
-                "transceivers_ambiguous": txr_ambiguous,
-            }
+            context = self._build_context(
+                request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
+            )
         # A stack or rule refusal comes after a complete read: the snapshot and the ready state stay, and each render
         # refuses again.
         refused = bool(context.get("vc_numbering_error") or context.get("inventory_rule_error"))
@@ -1769,7 +1709,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return self._empty_context(request, obj, empty)
         # Pass the resolved server explicitly (like post() does) so _active_server_key keys on it
         # rather than falling back to self.librenms_api.server_key.
-        context = self._build_context(
+        return self._build_context(
             request,
             obj,
             payload["inventory"],
@@ -1777,7 +1717,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sync_device=sync_device,
             snapshot_serial_context=payload["serial_context"],
         )
-        return {**context, "transceivers_ambiguous": payload["transceivers_ambiguous"]}
 
     @staticmethod
     def _empty_context(request, obj, empty):
@@ -3117,167 +3056,76 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
           neither model nor serial.
         - For transceivers NOT in inventory: create synthetic inventory items
           so they appear in the modules table
-        - When the evidence of one record is ambiguous (two candidate rows, a serial holder that reports
-          another ifIndex than the port, a target that another record names, a port that records of two
-          serial identities report, a contradicted port, or a repeated own index), merge nothing. A serial that two records
-          report links neither record.
 
         Returns:
-            (inventory_data, error_message, ambiguous) — error_message is None on success
-            or a string when the transceiver API call failed; ambiguous is True when nothing was merged
-            because the evidence is ambiguous.
+            (inventory_data, error_message) — error_message is None on success
+            or a string when the transceiver API call failed.
 
         """
         success, transceivers = self.librenms_api.get_device_transceivers(self.librenms_id)
         if not success:
-            return inventory_data, str(transceivers) if transceivers else "unknown error", False
+            return inventory_data, str(transceivers) if transceivers else "unknown error"
         # get_device_transceivers only reports success for a list of dicts, so the payload shape
         # is already settled here (see its Returns contract).
         if not transceivers:
-            return inventory_data, None, False
+            return inventory_data, None
 
         # LibreNMS may return SNMP entity indices as ints on one endpoint and numeric strings on
-        # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300); entity_number reads both, and no fraction.
+        # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300); entity_index reads both.
 
-        inv_by_index = inventory_parents(inventory_data)
+        # Build lookup of existing inventory items by index and serial
+        inv_by_index = {
+            idx: item for item in inventory_data if (idx := entity_index(item.get("entPhysicalIndex"))) is not None
+        }
         inv_serials = group_serials(
             inventory_data, serial_context, serial=lambda item: item.get("entPhysicalSerialNum")
         )
-        rows_by_ifindex = {}
+        inv_by_ifindex = {}
         for item in inventory_data:
             if (if_index := entity_index(item.get("ifIndex"))) is not None:
-                rows_by_ifindex.setdefault(if_index, []).append(item)
-        port_name_map = self._build_port_name_map(transceivers, ports_data=ports_data)
-        # Records that agree on serial identity, port id and index are one optic.
-        identity = {
-            id(txr): group
-            for group, txrs in enumerate(
-                group_serials(transceivers, serial_context, serial=lambda txr: txr.get("serial"))
-            )
-            for txr in txrs
-        }
-        agreeing = {}
-        for txr in transceivers:
-            key = (
-                identity.get(id(txr)),
-                normalize_librenms_port_id(txr.get("port_id")),
-                entity_index(txr.get("entity_physical_index")),
-            )
-            agreeing.setdefault(key if key[0] is not None else id(txr), txr)
-        transceivers = list(agreeing.values())
-        # A serial that two records report links neither record, but each one still claims its target.
-        contested = {
-            id(txr)
-            for txrs in group_serials(transceivers, serial_context, serial=lambda txr: txr.get("serial"))
-            if len(txrs) > 1
-            for txr in txrs
-        }
+                inv_by_ifindex[if_index] = None if if_index in inv_by_ifindex else item
 
-        # Each record names its target before any write. Ambiguous evidence of one record stops the whole merge.
-        plans = []
-        records_by_port = {}
+        # Build port_id → interface label lookup for better synthetic item naming
+        port_name_map = self._build_port_name_map(transceivers, ports_data=ports_data)
+
+        # Types that are containers, not real transceiver modules
+
         for txr in transceivers:
             ent_idx = entity_index(txr.get("entity_physical_index"))
-            model = _clean_librenms_value(txr.get("model"))
-            serial = display(txr.get("serial"))
-            txr_type = _clean_librenms_value(txr.get("type"))
-            # A record without an index or identifying data (a container) is no evidence for any row.
-            if ent_idx is None or (txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial):
+            if ent_idx is None:
                 continue
 
             port_id = normalize_librenms_port_id(txr.get("port_id"))
-            if port_id is not None:
-                records_by_port.setdefault(port_id, []).append(txr)
             port_meta = port_name_map.get(port_id, {}) if port_id else {}
-            # Its port records disagree, or another port reports its ifIndex; or two rows report its index.
-            if isinstance(port_meta, ContradictedPort) or ent_idx in inv_by_index.repeated:
-                return inventory_data, None, True
             ifname = (port_meta.get("ifName") or "").strip() or None
             ifdescr = (port_meta.get("ifDescr") or "").strip() or None
             port_ifindex = entity_index(port_meta.get("ifIndex"))
 
             # Junos reports the port's ifIndex as entity_physical_index, which can name an unrelated entity.
-            at_index = inv_by_index.get(ent_idx)
-            at_ifindex = rows_by_ifindex.get(port_ifindex, [])
-            # A row that already carries the record's serial identity decides, when the index or the ifIndex names it.
-            holders = inv_serials.find(txr.get("serial"))
-            if len(holders) > 1:
-                return inventory_data, None, True
-            holder_ifindex = entity_index(holders[0].get("ifIndex")) if holders else None
-            # A holder that reports another valid ifIndex than the port contradicts the port, named or not. A breakout
-            # channel shares its serial with the other channels, so the shared-serial block stops it instead.
-            if (
-                id(txr) not in contested
-                and port_ifindex is not None
-                and holder_ifindex is not None
-                and holder_ifindex != port_ifindex
+            existing = inv_by_index.get(ent_idx)
+            index_taken = existing is not None
+            if existing is not None and (
+                _never_an_optic(existing)
+                or _serials_not_one_part(existing, txr, serial_context)
+                or (port_ifindex is not None and entity_index(existing.get("ifIndex")) not in {None, port_ifindex})
             ):
-                return inventory_data, None, True
-            if holders and (holders[0] is at_index or any(row is holders[0] for row in at_ifindex)):
-                # Another row at the port ifIndex is a second candidate, unless it is the holder's port or holder.
-                holder = holders[0]
-                candidates = [
-                    holder,
-                    *(
-                        row
-                        for row in at_ifindex
-                        if row is not holder
-                        and inv_by_index.get(entity_index(row.get("entPhysicalContainedIn"))) is not holder
-                        and inv_by_index.get(entity_index(holder.get("entPhysicalContainedIn"))) is not row
-                    ),
-                ]
-            else:
-                # Each row that the evidence names and that can be the optic is a candidate.
-                # A row at the index that reports another valid ifIndex contradicts the port, so it is no candidate.
-                at_index_ifindex = entity_index(at_index.get("ifIndex")) if at_index is not None else None
-                candidates = []
-                if at_index is not None and not (
-                    _never_an_optic(at_index)
-                    or _serials_not_one_part(at_index, txr, serial_context)
-                    or (port_ifindex is not None and at_index_ifindex is not None and at_index_ifindex != port_ifindex)
-                ):
-                    candidates.append(at_index)
-                candidates += [
-                    row
-                    for row in at_ifindex
-                    if row is not at_index and _ifindex_entity_is_the_optic(row, txr, serial_context)
-                ]
-            if len(candidates) > 1:
-                return inventory_data, None, True
-            existing = candidates[0] if candidates else None
-            if existing is not None and not holders and existing is at_index and port_ifindex is not None:
-                # A row at the index agrees by reporting the port ifIndex, or by no ifIndex when no row claims it.
-                row_ifindex = existing.get("ifIndex")
-                if entity_index(row_ifindex) != port_ifindex and (row_ifindex is not None or at_ifindex):
-                    existing = None
-            # A serial that another row carries is never copied onto this row: link that row, or nothing.
-            if existing is not None and holders and holders != (existing,):
                 existing = None
-            # A record claims its candidate, also when a check stops the link, or a new row at a free index.
-            if candidates:
-                target = id(candidates[0])
-            elif at_index is None:
-                target = ("new", ent_idx)
-            else:
+            if existing is None and port_ifindex is not None:
+                by_ifindex = inv_by_ifindex.get(port_ifindex)
+                if by_ifindex is not None and _ifindex_entity_is_the_optic(by_ifindex, txr, serial_context):
+                    existing = by_ifindex
+            if existing is None and index_taken:
+                # A synthetic row would duplicate the unrelated entity's index.
                 continue
-            # A new row is made only for an optic whose serial no row carries.
-            writes = id(txr) not in contested and (
-                existing is not None or (not candidates and not inv_serials.contains(serial))
-            )
-            plans.append((target, writes, (existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr)))
 
-        # One port holds one optic: records of one port id must all report one serial identity.
-        for records in records_by_port.values():
-            groups = group_serials(records, serial_context, serial=lambda txr: txr.get("serial"))
-            if len(records) > 1 and (len(groups) != 1 or groups.absent):
-                return inventory_data, None, True
-        # A row, or a new index, that two records name makes the merge ambiguous, whatever the order of the records.
-        if any(count > 1 for count in Counter(target for target, _writes, _plan in plans).values()):
-            return inventory_data, None, True
-        for _target, writes, plan in plans:
-            if not writes:
+            model = _clean_librenms_value(txr.get("model"))
+            serial = display(txr.get("serial"))
+            txr_type = _clean_librenms_value(txr.get("type"))
+
+            # Skip containers and entries with no useful data
+            if txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial:
                 continue
-            existing, ent_idx, txr_type, model, serial, port_id, ifname, ifdescr = plan
+
             # Use transceiver type as model fallback (e.g., "CFP2/QSFP28")
             display_model = model or (txr_type if txr_type not in _SKIP_TRANSCEIVER_TYPES else "")
 
@@ -3290,6 +3138,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 existing_serial = display(existing.get("entPhysicalSerialNum"))
                 if not existing_serial and serial:
                     existing["entPhysicalSerialNum"] = serial
+                    inv_serials.add(serial, existing)
                 if port_id:
                     existing["_librenms_port_id"] = port_id
                 if ifname:
@@ -3297,6 +3146,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 if ifdescr:
                     existing["_librenms_ifdescr"] = ifdescr
             else:
+                # Skip if serial already exists in ENTITY-MIB data (avoid duplicates)
+                if inv_serials.contains(serial):
+                    continue
                 # Create synthetic inventory item for SFPs not in entity inventory
                 if ifname:
                     name = ifname
@@ -3321,6 +3173,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     "_librenms_ifdescr": ifdescr,
                 }
                 inventory_data.append(synthetic)
+                # Update dedupe maps so subsequent iterations skip this entry
+                inv_by_index[ent_idx] = synthetic
+                inv_serials.add(serial, synthetic)
 
         # Nest synthetic transceivers under their parent inventory item by
         # matching the leading slash-separated path components of the synthetic
@@ -3331,7 +3186,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # orphan transceivers at the top of the modules table.
         self._nest_synthetic_transceivers(inventory_data)
 
-        return inventory_data, None, False
+        return inventory_data, None
 
     @staticmethod
     def _nest_synthetic_transceivers(inventory_data):
@@ -3385,28 +3240,35 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     it["entPhysicalContainedIn"] = parents[id(matches[0])]
                 break
 
-    def _enrich_inventory_port_identity(self, inventory_data, ports_data=None, *, transceivers_ambiguous):  # noqa: C901
+    def _enrich_inventory_port_identity(self, inventory_data, ports_data=None):  # noqa: C901
         """Backfill `_librenms_port_id` / labels for port-class inventory rows from LibreNMS ports data."""
-        # The merge found the port evidence of the device ambiguous, so no row takes a port from it.
-        if transceivers_ambiguous:
-            return
         if ports_data is None:
             success, ports_data = self.librenms_api.get_ports(self.librenms_id, with_vlans=False)
-            if not success:
+            if not success or not isinstance(ports_data, dict):
                 return
-        port_meta_by_id = librenms_port_records(ports_data)
-        if port_meta_by_id is None:
+        elif not isinstance(ports_data, dict):
+            return
+
+        ports = ports_data.get("ports")
+        if not isinstance(ports, list):
             return
 
         label_to_port_id = {}
         ambiguous_labels = set()
+        port_meta_by_id = {}
 
-        for port_id, record in port_meta_by_id.items():
-            # A label of a contradicted port is not unique, so it names no port, also not another one.
-            if isinstance(record, ContradictedPort):
-                ambiguous_labels |= record.labels
+        for port in ports:
+            if not isinstance(port, dict):
                 continue
-            for label in [record["ifName"], record["ifDescr"]]:
+            port_id = normalize_librenms_port_id(port.get("port_id"))
+            if port_id is None:
+                continue
+
+            ifname = (port.get("ifName") or "").strip()
+            ifdescr = (port.get("ifDescr") or "").strip()
+            port_meta_by_id[port_id] = {"ifName": ifname, "ifDescr": ifdescr}
+
+            for label in [ifname, ifdescr]:
                 if not label:
                     continue
                 existing = label_to_port_id.get(label)
@@ -3435,7 +3297,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 item["_librenms_port_id"] = port_id
 
             meta = port_meta_by_id.get(port_id)
-            if not meta or isinstance(meta, ContradictedPort):
+            if not meta:
                 continue
             if meta.get("ifName") and not item.get("_librenms_ifname"):
                 item["_librenms_ifname"] = meta["ifName"]
@@ -3467,10 +3329,32 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         if ports_data is None:
             success, ports_data = self.librenms_api.get_ports(self.librenms_id, with_vlans=False)
-            if not success:
+            if not success or not isinstance(ports_data, dict):
                 return {}
-        records = librenms_port_records(ports_data) or {}
-        return {port_id: record for port_id, record in records.items() if port_id in normalized_port_ids}
+        elif not isinstance(ports_data, dict):
+            return {}
+
+        ports = ports_data.get("ports")
+        if not isinstance(ports, list):
+            return {}
+
+        port_map = {}
+        for port in ports:
+            if not isinstance(port, dict):
+                continue
+            port_id = normalize_librenms_port_id(port.get("port_id"))
+            if port_id not in normalized_port_ids:
+                continue
+            ifname = (port.get("ifName") or "").strip()
+            ifdescr = (port.get("ifDescr") or "").strip()
+            if not ifname and not ifdescr:
+                continue
+            port_map[port_id] = {
+                "ifName": ifname,
+                "ifDescr": ifdescr,
+                "ifIndex": port.get("ifIndex"),
+            }
+        return port_map
 
     @staticmethod
     def _interface_name_candidates(item):

@@ -577,9 +577,7 @@ def trusted_module_inventory_payload(device, inventory, *, server_key="default",
     device.__dict__.pop("cf", None)
     # Read the chassis from the database, as the production writer does, not from cached relations.
     serial_context = module_snapshot_serial_context(load_inventory_policy(device.pk), device)
-    return module_inventory_cache_payload(
-        inventory, librenms_id, oob_librenms_id, serial_context=serial_context, transceivers_ambiguous=False
-    )
+    return module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, serial_context=serial_context)
 
 
 # The root of a stack inventory: module sync gives a row a member only below a member row of a stack.

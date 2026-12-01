@@ -658,9 +658,7 @@ class TestMarkBuiltIn:
         )
         from netbox_librenms_plugin.serial_identity import SerialRules
 
-        merged, error, _ambiguous = view._merge_transceiver_data(
-            inventory, serial_context=SerialRules.load().context(None)
-        )
+        merged, error = view._merge_transceiver_data(inventory, serial_context=SerialRules.load().context(None))
         assert error is None
 
         seed_snapshot(device, merged)
