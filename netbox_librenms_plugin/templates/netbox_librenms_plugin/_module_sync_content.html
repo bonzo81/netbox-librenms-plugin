@@ -37,15 +37,6 @@
     </div>
 </div>
 {% endif %}
-{% if module_sync.transceivers_ambiguous %}
-<div class="alert alert-warning" role="alert" id="module-transceivers-ambiguous">
-    <i class="mdi mdi-alert me-2"></i>
-    <div>
-        The transceiver data from LibreNMS is ambiguous, so it is not merged. The table shows the inventory as
-        ENTITY-MIB reports it.
-    </div>
-</div>
-{% endif %}
 {# Migrated donors must not install: drop the whole form (not just the button) so install_selected isn't a live POST target / wired JS handler in migrated mode — matching the other sync-content templates. #}
 {% if has_write_permission and not migrated_to_marker %}
 {# Separate form for Install Selected — uses JS to collect checked rows before submit #}

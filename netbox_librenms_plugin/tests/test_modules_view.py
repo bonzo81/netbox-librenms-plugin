@@ -943,9 +943,7 @@ class TestMergeTransceiverDataPortIdentity:
                 body,
                 method="GET",
             )
-            inventory, error, _ambiguous = view._merge_transceiver_data(
-                candidate, serial_context=SerialRules.load().context(None)
-            )
+            inventory, error = view._merge_transceiver_data(candidate, serial_context=SerialRules.load().context(None))
             assert inventory == seed
             assert error == expected_error
 
@@ -989,7 +987,7 @@ class TestMergeTransceiverDataPortIdentity:
             method="GET",
         )
 
-        inventory, error, _ambiguous = view._merge_transceiver_data([], serial_context=SerialRules.load().context(None))
+        inventory, error = view._merge_transceiver_data([], serial_context=SerialRules.load().context(None))
 
         assert error is None
         assert len(inventory) == 1
@@ -1038,9 +1036,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
-            inventory_seed, serial_context=SerialRules.load().context(None)
-        )
+        inventory, error = view._merge_transceiver_data(inventory_seed, serial_context=SerialRules.load().context(None))
 
         assert error is None
         assert len(inventory) == 1
@@ -1075,7 +1071,7 @@ class TestMergeTransceiverDataPortIdentity:
             method="GET",
         )
 
-        inventory, error, _ambiguous = view._merge_transceiver_data([], serial_context=SerialRules.load().context(None))
+        inventory, error = view._merge_transceiver_data([], serial_context=SerialRules.load().context(None))
 
         assert error is None
         assert len(inventory) == 1
@@ -1108,7 +1104,7 @@ class TestMergeTransceiverDataPortIdentity:
             method="GET",
         )
 
-        inventory, error, _ambiguous = view._merge_transceiver_data([], serial_context=SerialRules.load().context(None))
+        inventory, error = view._merge_transceiver_data([], serial_context=SerialRules.load().context(None))
 
         assert error is None
         assert len(inventory) == 1
@@ -1141,7 +1137,7 @@ class TestMergeTransceiverDataPortIdentity:
             method="GET",
         )
 
-        inventory, error, _ambiguous = view._merge_transceiver_data([], serial_context=SerialRules.load().context(None))
+        inventory, error = view._merge_transceiver_data([], serial_context=SerialRules.load().context(None))
 
         assert error is None
         assert len(inventory) == 1
@@ -1185,9 +1181,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
-            inventory_seed, serial_context=SerialRules.load().context(None)
-        )
+        inventory, error = view._merge_transceiver_data(inventory_seed, serial_context=SerialRules.load().context(None))
 
         assert error is None
         assert len(inventory) == 1
@@ -1234,9 +1228,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
-            inventory_seed, serial_context=SerialRules.load().context(None)
-        )
+        inventory, error = view._merge_transceiver_data(inventory_seed, serial_context=SerialRules.load().context(None))
 
         assert error is None
         assert len(inventory) == 1  # supplemented in place, NOT duplicated
@@ -1245,7 +1237,7 @@ class TestMergeTransceiverDataPortIdentity:
         assert item["_librenms_port_id"] == 7
 
     def test_shared_entity_ifindex_links_the_transceiver_to_neither_entity(self, settings, librenms_server):
-        """Two entities report the port's ifIndex, which is contradicted evidence, so the merge adds no row either."""
+        """Two entities with the port's ifIndex leave the transceiver as its own synthetic row."""
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         view = _real_api_view(settings, librenms_server, librenms_id=104)
@@ -1267,12 +1259,13 @@ class TestMergeTransceiverDataPortIdentity:
             for index in (10, 11)
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
         assert error is None
-        assert inventory == inventory_seed
+        assert inventory[:2] == inventory_seed
+        assert [(item["entPhysicalIndex"], item["_librenms_port_id"]) for item in inventory[2:]] == [(50, 8)]
 
     def test_entity_index_of_an_unrelated_entity_adds_no_row(self, settings, librenms_server):
         """A transceiver whose entity index names another port's entity adds no row with that index."""
@@ -1294,7 +1287,7 @@ class TestMergeTransceiverDataPortIdentity:
         )
         inventory_seed = [{"entPhysicalIndex": 640, "entPhysicalName": "Optic 0/5/0", "ifIndex": 600}]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
@@ -1335,7 +1328,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
@@ -1426,7 +1419,7 @@ class TestMergeTransceiverDataPortIdentity:
             {"entPhysicalIndex": 12, "entPhysicalName": "Fan 1", "entPhysicalClass": "fan", "ifIndex": 51},
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
@@ -1467,7 +1460,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
@@ -1515,7 +1508,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
@@ -1546,7 +1539,7 @@ class TestMergeTransceiverDataPortIdentity:
             {"entPhysicalIndex": 300, "entPhysicalClass": "port", "entPhysicalSerialNum": "AB-12", "ifIndex": 9}
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
@@ -1580,7 +1573,7 @@ class TestMergeTransceiverDataPortIdentity:
             {"entPhysicalIndex": 10, "entPhysicalClass": "port", "entPhysicalSerialNum": port_serial, "ifIndex": 9},
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
@@ -1619,7 +1612,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(
+        inventory, error = view._merge_transceiver_data(
             deepcopy(inventory_seed), serial_context=SerialRules.load().context(None)
         )
 
@@ -1663,7 +1656,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        inventory, error, _ambiguous = view._merge_transceiver_data(deepcopy(inventory_seed), serial_context=context)
+        inventory, error = view._merge_transceiver_data(deepcopy(inventory_seed), serial_context=context)
 
         assert error is None
         assert sorted(
@@ -2070,7 +2063,7 @@ class TestMergeTransceiverDataPortIdentity:
             view = _real_api_view(settings, librenms_server, librenms_id=device_id)
             inventory = recording["responses"][f"GET /api/v0/inventory/{device_id}/all"]["inventory"]
             serial_context = SerialRules.load().context(None)
-            result, error, _ambiguous = view._merge_transceiver_data(deepcopy(inventory), serial_context=serial_context)
+            result, error = view._merge_transceiver_data(deepcopy(inventory), serial_context=serial_context)
             assert error is None
             return [
                 (
@@ -2110,7 +2103,7 @@ class TestMergeTransceiverDataPortIdentity:
             }
         ]
 
-        view._enrich_inventory_port_identity(inventory, transceivers_ambiguous=False)
+        view._enrich_inventory_port_identity(inventory)
 
         assert inventory[0]["_librenms_port_id"] == 56284
         assert inventory[0]["_librenms_ifname"] == "TenGigabitEthernet1/1/1"
@@ -2135,7 +2128,7 @@ class TestMergeTransceiverDataPortIdentity:
 
         inventory = [{"entPhysicalClass": "port", "entPhysicalName": "Te1/1/1"}]
 
-        view._enrich_inventory_port_identity(inventory, transceivers_ambiguous=False)
+        view._enrich_inventory_port_identity(inventory)
 
         assert "_librenms_port_id" not in inventory[0]
 
@@ -2178,7 +2171,6 @@ class TestMergeTransceiverDataPortIdentity:
                     }
                 ]
             },
-            transceivers_ambiguous=False,
         )
 
         assert inventory[0]["_librenms_port_id"] == 56284
@@ -2481,9 +2473,7 @@ class TestPostInventoryRefresh:
         assert response.status_code == 200
         snapshot = cache.get(view.get_cache_key(device, "inventory", server_key=server_key))
         assert [item["entPhysicalIndex"] for item in snapshot["inventory"]] == list(entity_indexes)
-        # 32 rows carry the identity of OPTIC-7, so the merge is ambiguous; each record looks its serial up once.
-        assert snapshot["transceivers_ambiguous"] is True
-        assert find_calls <= len(port_ids)
+        assert find_calls == 0
 
     @pytest.mark.parametrize("existing_entity", [False, True], ids=["synthetic", "existing-entity"])
     def test_post_keeps_both_optics_when_the_serial_rules_remove_their_identities(
@@ -2807,9 +2797,7 @@ class TestPostInventoryRefresh:
         # only reason the snapshot is rejected.
         cache.set(
             cache_key,
-            module_inventory_cache_payload(
-                [None], 1, None, serial_context=SerialRules.load().for_device(device), transceivers_ambiguous=False
-            ),
+            module_inventory_cache_payload([None], 1, None, serial_context=SerialRules.load().for_device(device)),
         )
         request = make_request("get", {"server_key": server_key})
 
@@ -3072,10 +3060,7 @@ class TestPostInventoryRefresh:
         view = DeviceModuleTableView()
         cache_key = view.get_cache_key(device, "inventory", server_key=server_key)
         cache.set(
-            cache_key,
-            module_inventory_cache_payload(
-                [], 1, None, serial_context=SerialRules.load().for_device(device), transceivers_ambiguous=False
-            ),
+            cache_key, module_inventory_cache_payload([], 1, None, serial_context=SerialRules.load().for_device(device))
         )
         inventory_requests = []
 
@@ -3118,7 +3103,6 @@ class TestPostInventoryRefresh:
             "librenms_id": 777,
             "oob_librenms_id": None,
             "serial_context": SerialRules.load().for_device(device).fingerprint,
-            "transceivers_ambiguous": False,
         }
 
     def test_a_main_row_never_takes_a_controller_row_as_its_parent(self, librenms_server, server_keys):
@@ -8582,10 +8566,7 @@ class TestGetContextDataOOBCacheFingerprint:
         view = DeviceModuleTableView()
         cache_key = view.get_cache_key(device, "inventory", server_key=server_key)
         cache.set(
-            cache_key,
-            module_inventory_cache_payload(
-                [], 1, None, serial_context=SerialRules.load().for_device(device), transceivers_ambiguous=False
-            ),
+            cache_key, module_inventory_cache_payload([], 1, None, serial_context=SerialRules.load().for_device(device))
         )
         request = make_request("get", {"server_key": server_key})
 
