@@ -3630,6 +3630,72 @@ def test_a_marker_field_in_the_inventory_response_changes_no_member(ui, vc_grant
         assert f'<option value="{owner.pk}" selected>' in select
 
 
+def _inventory_markers():
+    """Return every field that the plugin writes on an inventory row and reads back."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import _ROW_KEY_FIELD
+    from netbox_librenms_plugin.inventory_tree import DANGLING_PARENT_KEY, REPORTED_PARENT_KEY, TRANSCEIVER_API_ROW_KEY
+    from netbox_librenms_plugin.views.base.modules_view import _PREFER_DESCRIPTION, _TRANSCEIVER_API_MATCH
+
+    return [
+        _ROW_KEY_FIELD,
+        DANGLING_PARENT_KEY,
+        REPORTED_PARENT_KEY,
+        TRANSCEIVER_API_ROW_KEY,
+        _PREFER_DESCRIPTION,
+        _TRANSCEIVER_API_MATCH,
+        "_librenms_port_id",
+        "_librenms_ifname",
+        "_librenms_ifdescr",
+        "_source",
+    ]
+
+
+def test_the_inventory_api_strips_every_marker_that_the_plugin_reads_back():
+    from netbox_librenms_plugin.librenms_api import librenms_inventory_rows
+
+    reported = {"entPhysicalIndex": 5, "entPhysicalName": "Card", "ifIndex": 7}
+
+    assert librenms_inventory_rows([{**reported, **dict.fromkeys(_inventory_markers(), "x")}]) == [reported]
+
+
+# The inventory row variables of each module whose code writes markers; a table row is no inventory row.
+_INVENTORY_ROW_NAMES = {
+    "inventory_tree": {"row", "item"},
+    "import_utils.virtual_chassis": {"row", "item"},
+    "views.base.modules_view": {"item", "it", "existing", "synthetic"},
+}
+
+
+def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_librenms_field():
+    """Limits: only `name[key] = ...` and `name.setdefault(key, ...)` on the names above; no dict literal or copy."""
+    import ast
+    import importlib
+    import inspect
+
+    stray = []
+    for module_name, names in _INVENTORY_ROW_NAMES.items():
+        module = importlib.import_module(f"netbox_librenms_plugin.{module_name}")
+        for node in ast.walk(ast.parse(inspect.getsource(module))):
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+                target, key = node.value, node.slice
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "setdefault"
+                and node.args
+            ):
+                target, key = node.func.value, node.args[0]
+            else:
+                continue
+            if not (isinstance(target, ast.Name) and target.id in names):
+                continue
+            field = key.value if isinstance(key, ast.Constant) else getattr(module, getattr(key, "id", ""), None)
+            if not (isinstance(field, str) and (field.startswith(("_", "entPhysical")) or field == "ifIndex")):
+                stray.append(f"{module_name}:{node.lineno} {ast.unparse(node)[:60]}")
+
+    assert stray == []
+
+
 def test_two_parent_rows_at_one_large_index_refuse_the_tab(ui, vc_grants):
     """Two cards under two members report index 2**63; the duplicate check reads indexes by the same rule as the map."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
