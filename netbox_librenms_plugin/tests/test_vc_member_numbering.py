@@ -1013,6 +1013,47 @@ def test_a_repeated_junos_fpc_row_refuses_the_import_instead_of_a_standalone_dev
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{recording['device_id']}").exists()
 
 
+@pytest.mark.parametrize("root_index", ["missing", 0], ids=["missing", "zero"])
+def test_an_import_refuses_a_junos_virtual_chassis_root_without_an_index(live_librenms, root_index):
+    """The only root row is the Junos Virtual Chassis root with no valid index, so detection proves no standalone device."""
+    from dcim.models import Device
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording()
+    device_id = recording["device_id"]
+    root_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"
+    (root,) = recording["responses"][root_key]["inventory"]
+    del root["entPhysicalIndex"]
+    if root_index != "missing":
+        root["entPhysicalIndex"] = root_index
+    row = _serve(live_librenms.server, recording, f"junos-indexless-root-{root_index}", generic_type.model)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
+def test_an_import_keeps_a_plain_chassis_root_without_an_index_a_standalone_device(live_librenms):
+    """A chassis root without the Virtual Chassis marker and without an index stays a standalone device."""
+    from dcim.models import Device, VirtualChassis
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording()
+    device_id = recording["device_id"]
+    (root,) = recording["responses"][f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"]["inventory"]
+    del root["entPhysicalIndex"]
+    root["entPhysicalDescr"] = "Juniper EX4400-24X Switch"
+    row = _serve(live_librenms.server, recording, "junos-indexless-plain-root", generic_type.model)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    assert (result["failed"], result["virtual_chassis_created"]) == ([], 0)
+    assert Device.objects.count() == devices_before + 1
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+
+
 @pytest.mark.parametrize("root_index", [0, 1])
 def test_a_root_response_that_repeats_an_index_refuses_the_import(live_librenms, root_index):
     """Two FPC rows at the top level both report index 121, so no root selection proves a standalone device."""
