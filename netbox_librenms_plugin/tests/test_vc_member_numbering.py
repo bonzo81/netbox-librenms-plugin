@@ -102,6 +102,28 @@ def _cisco_recording(positions=None):
     return recording
 
 
+def test_the_all_inventory_fallback_reads_containment_by_the_number_rule(live_librenms):
+    """The filtered child request returns nothing, and /all reports the switches below "01"; that is root 1."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import detect_virtual_chassis_from_inventory
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    recording = _cisco_recording()
+    device_id = recording["device_id"]
+    responses = recording["responses"]
+    children_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"
+    children = unwrap_response(responses[children_key])[1]["inventory"]
+    responses[children_key] = {"status": "ok", "inventory": []}
+    roots = unwrap_response(responses[f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"])[1]["inventory"]
+    padded = [{**row, "entPhysicalContainedIn": "01"} for row in children]
+    responses[f"GET /api/v0/inventory/{device_id}/all"] = {"status": "ok", "inventory": [*roots, *padded]}
+    _serve(live_librenms.server, recording, "contained-in-padded", CISCO_MODEL)
+
+    detected = detect_virtual_chassis_from_inventory(live_librenms.api, device_id, serial_rules=SerialRules.load())
+
+    assert detected["is_stack"] is True
+    assert detected["member_count"] == len([row for row in children if row["entPhysicalClass"] == "chassis"])
+
+
 class TestImport:
     """A1, A2, A4: the import writes the numbers that the DeviceType's rule gives."""
 
@@ -964,6 +986,43 @@ def test_a_member_row_at_the_stack_roots_index_refuses_the_import(live_librenms)
         "inventory": [{**row, "entPhysicalIndex": 1} if row["entPhysicalIndex"] == 200 else row for row in children],
     }
     row = _serve(live_librenms.server, recording, "member-at-root-index", CISCO_MODEL)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
+def test_a_refused_refresh_under_other_serial_rules_drops_the_cached_non_stack(live_librenms):
+    """A non-stack is cached, a rule is added, a refresh refuses a repeated FPC, and the rule is deleted again."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+    from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    lone = _junos_fpc_recording()
+    device_id = lone["device_id"]
+    children_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"
+    lone["responses"][children_key]["inventory"] = lone["responses"][children_key]["inventory"][:1]
+    _serve(live_librenms.server, lone, "junos-rules-sequence", generic_type.model)
+    live_librenms.api.cache_timeout = 300
+    assert not get_virtual_chassis_data(live_librenms.api, device_id, serial_rules=SerialRules.load())["is_stack"]
+    rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^TAG-(.+)$", replacement=r"\1")
+    row = _serve(
+        live_librenms.server, _junos_fpc_recording(repeat_fpc=True), "junos-rules-sequence", generic_type.model
+    )
+    live_librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]}, method="GET")
+    process_device_filters(
+        live_librenms.api,
+        {"hostname": row["hostname"]},
+        vc_detection_enabled=True,
+        clear_cache=True,
+        show_disabled=True,
+    )
+    rule.delete()
     devices_before = Device.objects.count()
 
     result = _bulk_import([row])

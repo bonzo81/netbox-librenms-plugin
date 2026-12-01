@@ -70,6 +70,18 @@ def raw_key(index_map, item):
     return index_map[item["entPhysicalContainedIn"]]
 
 
+def filter_children(rows, parent, index):
+    # ruleid: librenms-number-through-helper
+    children = [row for row in rows if str(row.get("entPhysicalContainedIn")) == str(parent)]
+    # ruleid: librenms-number-through-helper
+    others = [row for row in rows if str(row["entPhysicalIndex"]) != index]
+    # ok: librenms-number-through-helper
+    named = [row for row in rows if str(row.get("entPhysicalName")) == index]
+    # ok: librenms-number-through-helper
+    padded = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == entity_number(parent)]
+    return children, others, named, padded
+
+
 def checked(index_map, positions, ports, row, port):
     # ok: librenms-number-through-helper
     parent = index_map.get(entity_index(row.get("entPhysicalContainedIn")))

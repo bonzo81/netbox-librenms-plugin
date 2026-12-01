@@ -35,6 +35,7 @@ from netbox_librenms_plugin.data_shapes.ports import (
     port_names,
 )
 from netbox_librenms_plugin.data_shapes.recordings_store import recording_meta
+from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 
 _SUB_RE = re.compile(r"\.\d+$")
 
@@ -128,7 +129,8 @@ def _build_name_indexes(dict_ports):
             if not isinstance(name, str) or not name:
                 continue
             candidates = by_name.setdefault(name, [])
-            if all(str(candidate.get("port_id")) != str(port.get("port_id")) for candidate in candidates):
+            port_id = normalize_librenms_port_id(port.get("port_id"))
+            if all(normalize_librenms_port_id(candidate.get("port_id")) != port_id for candidate in candidates):
                 candidates.append(port)
     return indexes
 

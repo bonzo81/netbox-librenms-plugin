@@ -2437,9 +2437,9 @@ rules:
     severity: ERROR
     message: >-
       This code reads a LibreNMS number (entPhysicalIndex, entPhysicalContainedIn,
-      entPhysicalParentRelPos, entity_physical_index, ifIndex or port_id) with int(), or uses the raw
-      value as a dict or set key. int() truncates 1.5 to 1 and reads True as 1, and a raw 0 or None
-      is a key that two rows can share. Read an ENTITY or IF-MIB number with entity_number() or
+      entPhysicalParentRelPos, entity_physical_index, ifIndex or port_id) with int(), compares it as
+      str(), or uses the raw value as a dict or set key. int() truncates 1.5 to 1 and reads True as 1,
+      str() reads "01" and 1 as two numbers, and a raw 0 or None is a key that two rows can share. Read an ENTITY or IF-MIB number with entity_number() or
       entity_index(), a row key with inventory_row_key(), and a LibreNMS id with
       normalize_librenms_port_id() or coerce_positive_int(). Limits: a raw value first copied into
       a local variable and used as a key later, a comprehension key, and a coercion in another
@@ -2474,6 +2474,10 @@ rules:
           - pattern: $X.get($FIELD, ...) not in $D
           - pattern: $X[$FIELD] in $D
           - pattern: $X[$FIELD] not in $D
+          - pattern: str($X.get($FIELD, ...)) == $Y
+          - pattern: str($X.get($FIELD, ...)) != $Y
+          - pattern: str($X[$FIELD]) == $Y
+          - pattern: str($X[$FIELD]) != $Y
       - metavariable-regex:
           metavariable: $FIELD
           regex: ^["'](entPhysicalIndex|entPhysicalContainedIn|entPhysicalParentRelPos|entity_physical_index|ifIndex|port_id)["']$
