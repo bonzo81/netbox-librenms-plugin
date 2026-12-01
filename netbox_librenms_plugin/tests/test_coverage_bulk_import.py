@@ -1336,8 +1336,13 @@ def test_a_bulk_stack_import_takes_no_identity_lock_of_a_malformed_member_serial
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("field", ["entPhysicalModelName", "entPhysicalName"], ids=["model", "name"])
-def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate(client, live_librenms, field):
-    """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the dialog shows a replacement character.
+@pytest.mark.parametrize(
+    ("reported", "shown"),
+    [("C9300\ud800-48P", "C9300\ufffd-48P"), ("Builtin", "Builtin")],
+    ids=["unpaired-surrogate", "serial-placeholder-text"],
+)
+def test_the_vc_details_dialog_renders_the_member_model_and_name_text(client, live_librenms, field, reported, shown):
+    """UTF-8 cannot encode an unpaired surrogate, and a model or name is no serial, so a placeholder text stays.
 
     No DeviceType matches, so the member has no suggested name and the dialog shows its LibreNMS name.
     """
@@ -1349,10 +1354,10 @@ def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate
     live_librenms.server.device_info_response(device_id=device_id, hostname=f"sw-{device_id}", serial="SN-SURR-A")
     members = [
         _chassis(100, "SN-SURR-A", position=1),
-        {**_chassis(101, "SN-SURR-B", position=2), field: "C9300\ud800-48P"},
+        {**_chassis(101, "SN-SURR-B", position=2), field: reported},
     ]
     live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
-    client.force_login(make_superuser("vc-details-surrogate-user"))
+    client.force_login(make_superuser("vc-details-text-user"))
 
     response = client.get(
         reverse("plugins:netbox_librenms_plugin:device_vc_details", kwargs={"device_id": device_id}),
@@ -1361,7 +1366,7 @@ def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate
     )
 
     assert response.status_code == 200
-    assert "C9300\ufffd-48P" in response.content.decode()
+    assert shown in response.content.decode()
 
 
 @pytest.mark.parametrize(
