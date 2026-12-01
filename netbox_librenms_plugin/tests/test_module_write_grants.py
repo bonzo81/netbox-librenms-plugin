@@ -2062,8 +2062,8 @@ def test_the_install_selected_manifest_names_no_bay_outside_the_view_scope(clien
 
     row = _signed_manifest_rows(render(client, device))[REAL_NIM]
 
-    assert (bay.pk in row) is bay_view
-    assert row[2] is bay_view
+    # The row is [index, target, selectable, bay, provider, parent]; the matched bay needs no provider row.
+    assert row == [REAL_NIM, device.pk, bay_view, bay.pk if bay_view else None, None, None]
 
 
 @pytest.mark.parametrize("writer", ["serial", "interface"])
