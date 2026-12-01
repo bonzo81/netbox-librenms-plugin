@@ -1436,6 +1436,26 @@ class TestVirtualChassisInventory:
         assert (b"data-vc-inventory-error" in response.content) is read_error
         assert (b"data-vc-serial-unavailable" in response.content) is (not read_error)
 
+    def test_the_dialog_refuses_a_stack_whose_member_rows_repeat_an_index(self, logged_in_client, librenms_server):
+        """Import refuses two chassis rows at one ENTITY index, so the page offers no member and no row to post."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+        _vc, (page, _member) = make_virtual_chassis_members("inventory-repeated-index", count=2)
+        seed_mapping(page, SERVER_KEY, own=6671)
+        inventory = _stack_inventory({"entPhysicalSerialNum": "REPEAT-A"}, {"entPhysicalSerialNum": "REPEAT-B"})
+        inventory[2]["entPhysicalIndex"] = inventory[1]["entPhysicalIndex"]
+        _register_device(librenms_server, 6671, page.name, inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(page))
+
+        html = response.content.decode()
+        assert response.context["vc_inventory_serials"] == []
+        assert response.context["vc_inventory_refusal"] == VC_NUMBERING_UNRECOGNIZED
+        assert "data-vc-inventory-refusal" in html
+        assert [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]] == []
+        assert "librenms_serial_" not in html and "member_id_" not in html
+
     def test_the_dialog_offers_no_row_for_a_serial_that_is_not_text_or_a_number(self, librenms_server):
         """The dialog posts text, so a JSON `true` would reach Sync All as the serial "True"."""
         _vc, members = make_virtual_chassis_members("inventory-boolean", count=2)
