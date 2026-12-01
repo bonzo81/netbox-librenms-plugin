@@ -3609,6 +3609,27 @@ def _rows_with_serial(content, index, serial):
     ]
 
 
+@pytest.mark.parametrize(
+    ("indexes", "marker"),
+    [
+        ((CARD, CARD + 1), {"_row_key": "same"}),
+        ((CARD, CARD + 1), {"_row_key": ["index", CARD]}),
+        ((2, 3), {"_from_transceiver_api": True}),
+    ],
+    ids=["row-key-on-the-cards", "first-card-key-on-the-cards", "transceiver-marker-on-the-switches"],
+)
+def test_a_marker_field_in_the_inventory_response_changes_no_member(ui, vc_grants, indexes, marker):
+    """LibreNMS rows report an internal marker field; each card keeps the member that its switch serial names."""
+    rows = _stack_rows((1, 2), serials=("VCA-0001", "VCB-0001"))
+    rows = [{**row, **marker} if row["entPhysicalIndex"] in indexes else row for row in rows]
+    page, member = vc_grants(rows=rows)
+    content = render(ui, page)
+
+    for index, owner in ((CARD, page), (CARD + 1, member)):
+        (select,) = re.findall(rf'<select[^>]*data-module="{index}".*?</select>', content, flags=re.S)
+        assert f'<option value="{owner.pk}" selected>' in select
+
+
 def test_two_parent_rows_at_one_large_index_refuse_the_tab(ui, vc_grants):
     """Two cards under two members report index 2**63; the duplicate check reads indexes by the same rule as the map."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED

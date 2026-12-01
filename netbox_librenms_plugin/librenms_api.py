@@ -266,6 +266,16 @@ class _TokenScopedSession(requests.Session):
 _session = _TokenScopedSession()
 
 
+def librenms_inventory_rows(inventory: list[dict]) -> list[dict]:
+    """
+    Return the inventory rows without any field whose name starts with an underscore.
+
+    The plugin marks its own inventory row fields with a leading underscore (for example the row key, the
+    transceiver API marker and the LibreNMS port id). LibreNMS reports no such field, so a response cannot set one.
+    """
+    return [{key: value for key, value in item.items() if not key.startswith("_")} for item in inventory]
+
+
 class LibreNMSAPI:
     """Client to interact with the LibreNMS API and retrieve interface data for devices."""
 
@@ -1774,7 +1784,7 @@ class LibreNMSAPI:
                 msg = inventory_data.get("message", "") if isinstance(inventory_data, dict) else ""
                 logger.warning(f"Unexpected inventory response for device {device_id}: {inventory_data}")
                 return False, msg or "Unexpected response format: invalid 'inventory' payload"
-            return True, inventory
+            return True, librenms_inventory_rows(inventory)
         except requests.exceptions.HTTPError as e:
             # Opt-in only, exactly as in get_inventory_filtered: LibreNMS answers 404 for a
             # device that holds no inventory rows as well as for one it does not have.
@@ -1947,7 +1957,7 @@ class LibreNMSAPI:
 
                 # If we got results or didn't specify filters, return
                 if inventory or not params:
-                    return True, inventory
+                    return True, librenms_inventory_rows(inventory)
 
             # If filtered endpoint returned empty but we have filters,
             # try /all endpoint and filter client-side
