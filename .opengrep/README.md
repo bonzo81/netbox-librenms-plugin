@@ -82,6 +82,7 @@ unchecked until that review.
 | `post-write-scope-through-helper` | error | An inline `restrict(user, "add"/"change")` or `restricted_queryset(model, "add"/"change")` existence check of a row that the same block saved or created before. Call `transactions.saved_in_scope()`. |
 | `sync-script-reads-page-server-key` | error | A package script calls `document.querySelector`, `querySelectorAll` or `getElementsByName` for `server_key`. A lookup inside one form is allowed. Vendored and minified files are excluded. |
 | `librenms-number-through-helper` | error | Package code reads `entPhysicalIndex`, `entPhysicalContainedIn`, `entPhysicalParentRelPos`, `entity_physical_index`, `ifIndex` or `port_id` with `int()`, also of a local that a `.get()` of the field set earlier, or uses the raw `.get()` or `[...]` value as a dict or set key, lookup or membership test. Use `entity_number()`, `entity_index()`, `inventory_row_key()`, `normalize_librenms_port_id()` or `coerce_positive_int()`. Limits: a raw value copied into a local and used as a key later, a comprehension key, and a coercion inside another helper are not followed. Tests and migrations are excluded. |
+| `module-type-name-through-view-scope` | error | A template reads a related module type (`<object>.module_type`) in a `{{ }}` or `{% %}` tag. The view loads the type through `restricted_queryset(ModuleType)` and passes it as its own variable. This guard checks one case of the disclosure rule in `import_utils/disclosure.py`. Limits: templates only and the `module_type` relation only; Python code, other relations, and an unscoped type that a view passes under its own name are not checked. |
 
 ## Scope
 
@@ -103,6 +104,7 @@ through its helpers. The template rule applies to `.html` files.
 own conflict after the last attempt.
 `post-write-scope-through-helper` excludes tests and migrations.
 `titled-icon-needs-accessible-name` applies to `.py`, `.html` and `.js` files and excludes tests.
+`module-type-name-through-view-scope` applies to `.html` files.
 The remaining rules apply to Python files in the scan target.
 
 Opengrep 1.30.0 skips test directories during directory scans. The scan script expands the default

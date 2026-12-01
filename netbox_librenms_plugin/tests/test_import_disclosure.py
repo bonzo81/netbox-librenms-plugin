@@ -672,6 +672,7 @@ def test_each_rule_applies_to_its_declared_paths(tmp_path):
     titled_icon = '<i class="mdi mdi-alert" title="Missing"></i>'
     server_key_lookup = "document.querySelector('[name=server_key]');\n"
     serial_compare = "def same(row, serial):\n    return row.serial == serial\n"
+    module_type_read = "{{ module.module_type.model }}"
     sources = {
         # Flagged: a direct HTTP call outside the client.
         "netbox_librenms_plugin/worker.py": http_call,
@@ -690,7 +691,10 @@ def test_each_rule_applies_to_its_declared_paths(tmp_path):
         "netbox_librenms_plugin/tests/test_seed.py": mapping_write + conflict_raise + f"ICON = '{titled_icon}'\n",
         "netbox_librenms_plugin/templates/netbox_librenms_plugin/seed.html": "{{ object.cf.librenms_id }}\n"
         + titled_icon
-        + "\n",
+        + "\n"
+        + module_type_read,
+        # Clean: the module type rule reads templates only.
+        "netbox_librenms_plugin/views/seed_view.py": f"TEXT = '{module_type_read}'\n",
         # Flagged: the icon rule covers package scripts too.
         "netbox_librenms_plugin/static/netbox_librenms_plugin/js/seed.js": f"const ICON = '{titled_icon}';\n",
         # Clean: the mapping module and migrations are the only places that may touch the storage.
@@ -732,6 +736,7 @@ def test_each_rule_applies_to_its_declared_paths(tmp_path):
         ("netbox_librenms_plugin/tests/test_seed.py", "no-stored-mapping-access"),
         ("netbox_librenms_plugin/templates/netbox_librenms_plugin/seed.html", "no-stored-mapping-access-template"),
         ("netbox_librenms_plugin/templates/netbox_librenms_plugin/seed.html", "titled-icon-needs-accessible-name"),
+        ("netbox_librenms_plugin/templates/netbox_librenms_plugin/seed.html", "module-type-name-through-view-scope"),
         ("netbox_librenms_plugin/static/netbox_librenms_plugin/js/seed.js", "titled-icon-needs-accessible-name"),
         ("netbox_librenms_plugin/claims.py", "conflict-raised-without-record"),
         ("netbox_librenms_plugin/views/base/modules_view.py", "metadata-ports-skip-vlan-associations"),
