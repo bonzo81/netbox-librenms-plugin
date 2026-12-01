@@ -2535,6 +2535,10 @@ class ModuleInterfaceTypePreviewView(LibreNMSPermissionMixin, NetBoxObjectPermis
             {
                 "device_pk": page_device.pk,
                 "module": module,
+                # The Module scope does not include its ModuleType, so the type is named only to its viewer.
+                "module_type_name": ModuleDisplay(self, type_ids=[module.module_type_id]).name(
+                    "type", module.module_type_id
+                ),
                 "mismatches": mismatches,
                 "server_key": server_key,
                 "selected_device_id": target_device.pk,

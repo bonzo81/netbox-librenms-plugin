@@ -523,6 +523,25 @@ def test_the_preview_offers_replace_only_for_a_module_type_the_user_can_view(cli
     assert (REPLACE_NO_TYPE in html) is hidden
 
 
+@pytest.mark.parametrize("type_visible", [True, False], ids=["type-in-view-scope", "type-outside-view-scope"])
+def test_the_preview_names_the_installed_module_type_only_in_the_view_scope(client, c8300, type_visible):
+    """The dialog shows the installed module's type, its link and its removal note only to a viewer of the type."""
+    from dcim.models import ModuleType
+
+    device, entities = c8300
+    installed_model = entities[SERVICE_MODULE]["entPhysicalModelName"]
+    installed = install_module(device, _bay_name(entities, REAL_NIM), installed_model, "OLD")
+    # The replacement type stays visible, so only the installed type decides what the dialog names.
+    type_scope = None if type_visible else {"model": entities[REAL_NIM]["entPhysicalModelName"]}
+    client.force_login(_module_writer(f"preview-type-{type_visible}", type_scope=type_scope))
+
+    html = _preview_html(client, device)
+
+    installed_type = ModuleType.objects.get(pk=installed.module_type_id)
+    assert (installed_model in html) is type_visible
+    assert (installed_type.get_absolute_url() in html) is type_visible
+
+
 @pytest.mark.parametrize("bay_view", [True, False], ids=["every-grant", "no-bay-view"])
 def test_the_table_and_the_dialog_offer_move_only_with_every_permission_of_its_writer(
     client, c8300, monkeypatch, bay_view
@@ -4228,6 +4247,29 @@ def test_a_stack_row_that_no_member_reported_offers_no_write(ui, vc_grants, card
     post(ui, action, {**fields, "select": [str(CARD)]})
     assert _installed(page) == (before if withheld or occupant else {("Card Slot", "GR-CARD")})
     assert _installed(member) == set()
+
+
+@pytest.mark.parametrize("module_visible", [True, False], ids=["module-in-view-scope", "module-outside-view-scope"])
+def test_the_controls_of_an_installed_module_need_it_in_the_view_scope(client, vc_grants, module_visible):
+    """Report VC Issue and Replace carry the installed module's pk, so a viewer outside the Module scope gets neither."""
+    from dcim.models import InterfaceTemplate
+
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+
+    page, _member = vc_grants(card={"entPhysicalSerialNum": ""})
+    # A template name without a member position is what the VC naming report is for.
+    InterfaceTemplate.objects.create(module_type=make_module_type_with_bays("GR-OTHER"), name="mgmt", type="1000base-t")
+    module = install_module(page, "Card Slot", "GR-OTHER", "OLD")
+    view_scope = None if module_visible else {"serial": "NOT-THE-INSTALLED-MODULE"}
+    client.force_login(_module_writer(f"vc-report-scope-{module_visible}", view_scope=view_scope))
+
+    content = render(client, page)
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
+
+    assert ('data-action="report-vc-issue"' in row) is module_visible
+    assert ('data-action="replace"' in row) is module_visible
+    assert (f'data-module-id="{module.pk}"' in content) is module_visible
+    assert (f"module_id={module.pk}&" in content) is module_visible
 
 
 @pytest.mark.parametrize(
