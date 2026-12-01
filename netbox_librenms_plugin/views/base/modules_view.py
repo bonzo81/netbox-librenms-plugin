@@ -2121,8 +2121,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         Mark the rows a selected or branch install may act on, and give each top-level row its branch list.
 
         A row is selectable when it is main inventory with a positive index that one row alone shows, it is
-        not Integrated, and it is not on a member that the user may not view. A branch list holds the
-        top-level row and its sub-rows that are selectable, in table order, each with its write target. A
+        not Integrated, and it is not on a member or below a bay that the user may not view. A branch list holds
+        the top-level row and its sub-rows that are selectable, in table order, each with its write target. A
         top-level row offers Install Branch only when its branch list holds an installable sub-row.
         """
         emitted = Counter(coerce_positive_int(row.get("ent_physical_index")) for row in table_data)
@@ -2138,6 +2138,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 and row.get("_source") != OOB_INVENTORY_SOURCE
                 and row.get("status") != "Integrated"
                 and not row.get("member_withheld")
+                and not row.get("bay_withheld")
                 and not row.get("member_unattributed")
                 and not _install_refused(row)
                 # The row's bay comes with the modules of the provider and the parent row, so a withheld one withholds it.
@@ -2505,7 +2506,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     def _build_member_contexts(self, obj, vc_members, items):
         """Build per-member bay context data used for row resolution of the inventory *items*."""
-        from dcim.models import Device, Interface
+        from dcim.models import Device, Interface, ModuleBay
 
         server_key = getattr(self, "_active_server_key", None) or self.librenms_api.server_key
         # One lookup for every row: the writer binds a held port only to its one holder.
@@ -2528,6 +2529,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         viewable_member_ids = set(
             self.restricted_queryset(Device).filter(pk__in=member_ids).values_list("pk", flat=True)
         )
+        viewable_bay_ids = set(
+            self.restricted_queryset(ModuleBay).filter(device_id__in=member_ids).values_list("pk", flat=True)
+        )
         for member in context_members:
             # A member the user may not view contributes no bay, module or interface to its rows.
             withheld = member.pk not in viewable_member_ids
@@ -2535,13 +2539,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             interfaces_by_pk, interfaces_by_name, interfaces_by_module = (
                 ({}, {}, {}) if withheld else self._build_interface_indexes(member)
             )
+            all_bays = self._all_bays_scope(device_bays, module_scoped_bays)
             member_contexts[member.id] = {
                 "device": member,
                 "withheld": withheld,
                 "device_bays": device_bays,
                 "hint_bays": self._displayable_lone_empty_bays(device_bays),
+                # A row that matches one of these bays, or sits below such a row, names no bay and offers no action.
+                "hidden_bay_ids": frozenset(
+                    bay.pk for bays in all_bays.maps for bay in bays.values() if bay.pk not in viewable_bay_ids
+                ),
                 "module_scoped_bays": module_scoped_bays,
-                "all_bays": self._all_bays_scope(device_bays, module_scoped_bays),
+                "all_bays": all_bays,
                 "sibling_counts": {mid: len(bays) for mid, bays in module_scoped_bays.items()},
                 "interfaces_by_pk": interfaces_by_pk,
                 "interfaces_by_name": interfaces_by_name,
@@ -2752,6 +2761,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         row["member_resolution_source"] = resolution_source
         row["member_unattributed"] = resolution_source == UNATTRIBUTED_SOURCE
         row["member_withheld"] = target_context["withheld"]
+        row["bay_withheld"] = row.get("module_bay_id") in target_context["hidden_bay_ids"]
         self._describe_type_fixes_without_page_device(row, item)
         self._apply_carrier_install_rules(row, item, selected_device)
         self._attach_interface_match(row, item, target_context)
@@ -2765,7 +2775,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # scope_preserved=False) and only omits model_suggestion when it returned nothing, so
         # there is no second suggestion to recover here.
         # The table withholds the fix on an unattributed row (see withheld_actions).
-        if row.get("status") == "No Bay" and "model_suggestion" not in row and not row["member_withheld"]:
+        if (
+            row.get("status") == "No Bay"
+            and "model_suggestion" not in row
+            and not row.get("bay_suggestion_withheld")
+            and not row["member_withheld"]
+        ):
             device_type = getattr(selected_device, "device_type", None)
             if device_type:
                 row["device_type_incomplete"] = True
@@ -2855,6 +2870,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             ignore_contexts=ignore_contexts,
         )
         target_context_by_depth = {0: target_context}
+        # A row below a row whose bay the user may not view depends on that bay, so it is withheld too.
+        withheld_by_depth = {0: row["bay_withheld"]}
         for depth, sub_item in sub_items:
             sub_policy = ignore_contexts.get(inventory_row_key(sub_item))
             if sub_policy is None:
@@ -2883,6 +2900,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 provider = provider_by_depth.get(depth, provider_init)
                 parent_row = parent_row_by_depth.get(depth, parent_row_init)
                 holder = holder_by_depth.get(depth, holder_init)
+                above_withheld = withheld_by_depth.get(depth, row["bay_withheld"])
             else:
                 scope_bays = sub_target_context["all_bays"]
                 scope_uninstalled = False
@@ -2890,6 +2908,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_empty_installed_bays = False
                 scope_ambiguous = False
                 provider = parent_row = holder = None
+                above_withheld = False
             self._activate_row_context(sub_target_context, sub_selected_device)
             sub_row = self._build_row(
                 sub_item,
@@ -2911,6 +2930,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sub_row["member_resolution_source"] = sub_resolution_source
             sub_row["member_unattributed"] = sub_resolution_source == UNATTRIBUTED_SOURCE
             sub_row["member_withheld"] = sub_target_context["withheld"]
+            sub_row["bay_withheld"] = (
+                above_withheld or sub_row.get("module_bay_id") in sub_target_context["hidden_bay_ids"]
+            )
+            withheld_by_depth[depth + 1] = sub_row["bay_withheld"]
             sub_row["_bay_provider"] = provider
             sub_row["_parent_row"] = parent_row
             sub_row["_bay_holder"] = holder[0] if holder else None
@@ -2995,7 +3018,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 )
 
             # A child that no member reported can sit on any member, so it installs with no branch.
-            installs_here = sub_selected_device == selected_device and not sub_row["member_unattributed"]
+            installs_here = (
+                sub_selected_device == selected_device
+                and not sub_row["member_unattributed"]
+                and not sub_row["bay_withheld"]
+            )
             if installs_here and sub_row.get("can_install"):
                 sub_row["_branch_installable"] = True
             # When parent bay is uninstalled, sub-rows have empty bays so
@@ -3652,10 +3679,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # prediction (get_module_adoptable_interface_names → naming-plugin rule lookup) reads
         # installed_module.device.device_type/platform, which is otherwise an N+1 per
         # installed-module row (all resolving to the same page device).
-        # A bay that the viewer may not see gives no row a bay, so the table never names it.
+        # Every bay decides a match; the view scope decides only what the table names and offers.
         bays = (
-            displayable(self, ModuleBay)
-            .filter(device=obj)
+            ModuleBay.objects.filter(device=obj)
             .select_related(
                 "installed_module__module_type",
                 "installed_module__device__device_type",
@@ -4451,15 +4477,20 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             )
             row["mapping_source_name"] = name if name in candidates else next(iter(candidates), "")
             bay_shown = self._bay_shown(module_bays)
+            # Every bay decides whether a mapping fixes the row; the display rule decides only what the row names.
             suggestion = self._suggest_bay_mapping(
                 item,
                 module_bays,
                 scope_preserved=scope_preserved,
                 accepted_bay_types=self._accepted_bay_types(matched_type),
-                bay_shown=bay_shown,
+                bay_shown=lambda _bay: True,
             )
             holder_hint = None
-            if suggestion is None:
+            if suggestion and not bay_shown(_bays_named(module_bays, suggestion["example_bay"])[0]):
+                # A mapping into a bay that the user may not see is a fix that the row may not name.
+                suggestion = None
+                row["bay_suggestion_withheld"] = True
+            elif suggestion is None:
                 holder_hint = self._build_holder_install_hint(
                     item,
                     phys_class,

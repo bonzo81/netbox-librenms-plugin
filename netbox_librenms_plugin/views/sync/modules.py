@@ -3145,7 +3145,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
     """
 
     def post(self, request, pk):  # noqa: C901
-        from dcim.models import Device, Interface, Module
+        from dcim.models import Device, Interface, Module, ModuleBay
 
         self.required_object_permissions = {"POST": replace_permissions()}
         if error := self.require_all_permissions("POST"):
@@ -3172,6 +3172,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
+        # Replace installs into the bay of the module, so a bay outside the view scope refuses it.
         installed_module = self.restrict_object_or_404(
             Module,
             "change",
@@ -3179,6 +3180,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             pk=module_id,
             device=target_device,
             pk__in=self.restricted_queryset(Module, "delete").values("pk"),
+            module_bay__in=self.restricted_queryset(ModuleBay),
         )
         # The grant signs the row whose module holds the bay, so a post without it is a stale form.
         holder_index = _coerce_positive_int(request.POST.get("holder_index"))
@@ -3255,6 +3257,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                         pk=module_id,
                         device=target_device,
                         pk__in=self.restricted_queryset(Module, "delete").values("pk"),
+                        module_bay__in=self.restricted_queryset(ModuleBay),
                     )
                     .select_related("module_type", "module_bay")
                     .first()

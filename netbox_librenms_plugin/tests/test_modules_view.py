@@ -7967,6 +7967,7 @@ class TestScopePreservedAcrossIntegratedContainer:
             "port_holders": {},
             "server_key": "test-server",
             "withheld": False,
+            "hidden_bay_ids": frozenset(),
         }
 
         xiom_item = {
