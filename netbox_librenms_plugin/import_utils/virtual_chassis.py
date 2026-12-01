@@ -252,15 +252,19 @@ def select_vc_parent_index(root_rows: list) -> int | None:
     return None
 
 
-def _is_junos_vc_root(row: dict) -> bool:
-    """Return whether *row* is a chassis root whose description names a Junos Virtual Chassis."""
+def _is_junos_vc_chassis(row: dict) -> bool:
+    """Return whether *row* is a chassis row whose description names a Junos Virtual Chassis."""
     descr = row.get("entPhysicalDescr")
     return (
         row.get("entPhysicalClass") == "chassis"
-        and entity_number(row.get("entPhysicalContainedIn")) == 0
         and isinstance(descr, str)
         and JUNOS_VC_ROOT_DESCR_MARKER.casefold() in descr.casefold()
     )
+
+
+def _is_junos_vc_root(row: dict) -> bool:
+    """Return whether *row* is a chassis root whose description names a Junos Virtual Chassis."""
+    return _is_junos_vc_chassis(row) and entity_number(row.get("entPhysicalContainedIn")) == 0
 
 
 # Tabs and repeated spaces in a description read as one space.
@@ -616,9 +620,12 @@ def _is_root(row) -> bool:
     return isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0
 
 
-def _is_stack_root(row) -> bool:
-    """Return whether *row* is a root that marks a stack: a ``stack`` root or a Junos Virtual Chassis root."""
-    return _is_root(row) and (row.get("entPhysicalClass") == "stack" or _is_junos_vc_root(row))
+def _is_unreadable_stack_root(row) -> bool:
+    """Return whether *row* names a stack (a ``stack`` row or a Junos Virtual Chassis row) but no parent or root index."""
+    if not isinstance(row, dict) or not (row.get("entPhysicalClass") == "stack" or _is_junos_vc_chassis(row)):
+        return False
+    parent = entity_number(row.get("entPhysicalContainedIn"))
+    return parent is None or (parent == 0 and not is_entity_index(row.get("entPhysicalIndex")))
 
 
 def _stack_roots(rows: list) -> list:
@@ -655,8 +662,8 @@ def _stack_member_rows_repeat(rows: list) -> bool:
     # Two roots at the selected index decide the shape by response order, so they are a repeat with any children.
     if len(_stack_roots(rows)) > 1:
         return True
-    # The root selection skips a stack root without an index, so it would read the stack as a standalone device.
-    if any(_is_stack_root(row) and not is_entity_index(row.get("entPhysicalIndex")) for row in rows):
+    # The root selection skips such a row, so it would read the stack as a standalone device.
+    if any(_is_unreadable_stack_root(row) for row in rows):
         return True
     root, _children, _shape, candidates = _stack_shape_rows(rows)
     if root is None or not candidates:
