@@ -1364,9 +1364,14 @@ def test_the_vc_details_dialog_renders_a_member_model_with_an_unpaired_surrogate
     assert "C9300\ufffd-48P" in response.content.decode()
 
 
+@pytest.mark.parametrize(
+    ("name", "quoted"),
+    [("Switch\ud800 2", "Switch\ufffd 2"), ("Switch\x00 2", "Switch\ufffd 2"), ("Builtin", "Builtin")],
+    ids=["unpaired-surrogate", "nul", "serial-placeholder-text"],
+)
 @pytest.mark.django_db
-def test_a_bulk_stack_import_stores_a_member_name_with_an_unpaired_surrogate(live_librenms):
-    """The member comment quotes the LibreNMS name, and PostgreSQL text holds no unpaired surrogate."""
+def test_a_bulk_stack_import_quotes_the_member_name_in_a_storable_comment(live_librenms, name, quoted):
+    """The member comment quotes the LibreNMS name; PostgreSQL text holds no NUL and no unpaired surrogate."""
     from dcim.models import Device
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
@@ -1386,7 +1391,7 @@ def test_a_bulk_stack_import_stores_a_member_name_with_an_unpaired_surrogate(liv
     )
     members = [
         _chassis(100, row["serial"], position=1),
-        {**_chassis(101, "SN-SURR-NAME-B", position=2), "entPhysicalName": "Switch\ud800 2"},
+        {**_chassis(101, "SN-SURR-NAME-B", position=2), "entPhysicalName": name},
     ]
     live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
 
@@ -1401,7 +1406,7 @@ def test_a_bulk_stack_import_stores_a_member_name_with_an_unpaired_surrogate(liv
     )
 
     assert result["failed"] == []
-    assert "VC member (LibreNMS: Switch\ufffd 2)" in Device.objects.get(serial="SN-SURR-NAME-B").comments
+    assert f"VC member (LibreNMS: {quoted})" in Device.objects.get(serial="SN-SURR-NAME-B").comments
 
 
 @pytest.mark.parametrize("case", ["numbered", "unnumbered", "masterless"])
