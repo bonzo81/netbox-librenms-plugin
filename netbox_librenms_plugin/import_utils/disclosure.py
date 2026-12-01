@@ -1,5 +1,13 @@
 """
-Disclosure control for import-preview validation results.
+Disclosure control for import-preview validation results, and the disclosure rule of every page.
+
+The rule: a NetBox object that the request did not load through a view-scoped queryset
+(``.restrict(user, "view")``) reaches a page (its name, model, ``str()``, pk or URL, in HTML, a data
+attribute, a tooltip, a copyable report or an alert) only through the helpers of this module
+(:func:`visible_pks`, :func:`visible_object_label`). Otherwise the page shows neutral text and no pk.
+A related object, such as ``module.module_type`` or the members of a chassis, is not in the view scope
+of the object that holds it. The opengrep rule ``module-type-name-through-view-scope`` checks the most
+frequent case: a template that reads a related module type.
 
 The conflict searches in :func:`validate_device_for_import` are unrestricted on purpose: a duplicate
 the viewer cannot see is still a real conflict that must block the import. Identity is therefore

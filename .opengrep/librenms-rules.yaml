@@ -2499,3 +2499,28 @@ rules:
       - pattern-not-inside: |
           def normalize_librenms_port_id(...):
               ...
+
+  - id: module-type-name-through-view-scope
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      This template reads a related module type. A NetBox object that the request did not load
+      through a view-scoped queryset (restrict(user, "view")) reaches a page (its name, model, str(),
+      pk or URL, in HTML, a data attribute, a tooltip, a copyable report or an alert) only through the
+      helpers in import_utils/disclosure.py. Otherwise the page shows neutral text and no pk. The view
+      scope of a Module does not include its ModuleType. Load the type in the view through
+      restricted_queryset(ModuleType) and give it to the template as its own context variable.
+      Limits: this check reads templates only, and only the module_type relation. Python code, other
+      relations, and an unscoped type that the view passes under its own name are not checked.
+    metadata:
+      category: security
+      cwe:
+        - "CWE-200: Exposure of Sensitive Information to an Unauthorized Actor"
+      references:
+        - "netbox_librenms_plugin/import_utils/disclosure.py"
+    paths:
+      include:
+        - "*.html"
+    patterns:
+      - pattern-regex: \{[{%][^}%]*?\b[A-Za-z_]\w*(?:\.\w+)*\.module_type\b
+      - pattern-not-inside: "{# ... #}"
