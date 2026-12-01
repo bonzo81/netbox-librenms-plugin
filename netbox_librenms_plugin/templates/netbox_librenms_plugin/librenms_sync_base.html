@@ -657,6 +657,10 @@
                                             <span class="text-warning small" data-vc-inventory-error>
                                                 Could not read the LibreNMS inventory.
                                             </span>
+                                        {% elif vc_inventory_refusal %}
+                                            <span class="text-warning small" data-vc-inventory-refusal>
+                                                {{ vc_inventory_refusal }}
+                                            </span>
                                         {% elif object.virtual_chassis and serial_unavailable %}
                                             <span class="text-warning small" data-vc-serial-context-unavailable>
                                                 {{ serial_unavailable }}

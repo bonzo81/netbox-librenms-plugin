@@ -604,6 +604,9 @@ def extract_vc_members(rows: list, contexts) -> list[dict]:
     Returns:
         list[dict]: The members in position order, or [] when the rows describe no stack.
 
+    Raises:
+        VCNumberingError: The rows repeat an ENTITY index, or the stack root or a member row has none.
+
     """
     return extract_vc_stack(rows, contexts).members
 
@@ -634,7 +637,7 @@ def _stack_shape_rows(rows: list) -> tuple:
     return root, children, None, []
 
 
-def stack_member_rows_repeat(rows: list) -> bool:
+def _stack_member_rows_repeat(rows: list) -> bool:
     """Return whether *rows* repeat an ENTITY index, or the stack root or a member row has none."""
     # Any repeated index makes a parent lookup ambiguous, by the same rule as the Modules tab.
     if duplicate_inventory_indices(rows):
@@ -665,7 +668,16 @@ def junos_fpc_serials_repeat(rows: list, contexts) -> bool:
 
 
 def extract_vc_stack(rows: list, contexts) -> VcStack:
-    """Return the stack that :func:`extract_vc_members` reads, with the member shape that matched."""
+    """
+    Return the stack that :func:`extract_vc_members` reads, with the member shape that matched.
+
+    Raises:
+        VCNumberingError: The rows repeat an ENTITY index, or the stack root or a member row has none.
+
+    """
+    # Every consumer reads the stack here, so a repeated index refuses it for import, the dialogs and the signature.
+    if _stack_member_rows_repeat(rows):
+        raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
     root, children, shape, candidates = _stack_shape_rows(rows)
     if shape == VC_MEMBER_SHAPE_CHASSIS:
         members = _member_entries(candidates, model_field="entPhysicalModelName")
@@ -755,9 +767,7 @@ class _Attribution:
 
     def _check_numbering(self, rows):
         """Refuse an inventory whose indexes prove no stack, or whose member row serial names another position."""
-        # One index on two rows hides one of them from every lookup by index.
-        if duplicate_inventory_indices(rows):
-            raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
+        # extract_vc_stack refused a repeated index already.
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
         # A row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
         # of the root rows, so a row at index 0 or at another index that is no number makes the parents unknown.
@@ -946,10 +956,11 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
         # They are read lazily: only a Junos FPC shape compares serials, so a broken rule refuses only that decision.
         serial_rules = serial_rules or SerialRules.load()
         rows = [*root_items, *(child_items or [])]
-        # A repeated member row is no proof of a non-stack: refuse it, and cache nothing.
-        if stack_member_rows_repeat(rows):
-            return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
-        members = extract_vc_members(rows, serial_rules.iter_candidates())
+        try:
+            members = extract_vc_members(rows, serial_rules.iter_candidates())
+        except VCNumberingError as exc:
+            # A repeated member row is no proof of a non-stack: refuse it, and cache nothing.
+            return _failed_virtual_chassis_data(str(exc))
         if not members:
             if junos_fpc_serials_repeat(rows, serial_rules.iter_candidates()):
                 return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)

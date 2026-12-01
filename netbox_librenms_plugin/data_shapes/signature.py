@@ -26,7 +26,12 @@ from netbox_librenms_plugin.data_shapes.recordings_store import (
     SERIAL_SENSORS_UNAVAILABLE,
     recording_meta,
 )
-from netbox_librenms_plugin.import_utils.virtual_chassis import extract_vc_stack, select_vc_parent_index
+from netbox_librenms_plugin.import_utils.virtual_chassis import (
+    VCNumberingError,
+    VcStack,
+    extract_vc_stack,
+    select_vc_parent_index,
+)
 from netbox_librenms_plugin.serial_identity import plain_context
 
 # Vendor kinship for the *similarity* signal only — NOT for collapsing distinct OSes into one
@@ -142,6 +147,14 @@ def _vc_rows(recording):
     return root_items, child_items
 
 
+def _detected_stack(rows, contexts) -> VcStack:
+    """Return the stack that detection reads from *rows*; rows that detection refuses hold no stack."""
+    try:
+        return extract_vc_stack(rows, contexts)
+    except VCNumberingError:
+        return VcStack(None, [], [], None)
+
+
 def vc_detecting_context(recording, contexts):
     """
     Return the first of the serial *contexts* under which a raw capture holds a stack, or the first context.
@@ -168,8 +181,8 @@ def vc_detecting_context(recording, contexts):
             read.append(context)
             yield context
 
-    # extract_vc_stack stops reading candidates at the first context that explains the FPC serials.
-    return read[-1] if extract_vc_stack(rows, candidates()).members else first
+    # _detected_stack stops reading candidates at the first context that explains the FPC serials.
+    return read[-1] if _detected_stack(rows, candidates()).members else first
 
 
 def compute_shape_signature(recording, *, serial_context=None):
@@ -204,7 +217,7 @@ def compute_shape_signature(recording, *, serial_context=None):
     elif any(i.get("entPhysicalClass") == "chassis" for i in root_items):
         root_class = "chassis"
     # Live callers supply their serial key. Anonymized recordings already preserve that equality.
-    stack = extract_vc_stack([*root_items, *child_items], (serial_context or plain_context(),))
+    stack = _detected_stack([*root_items, *child_items], (serial_context or plain_context(),))
     members = stack.members
     vc = {
         "present": bool(members),

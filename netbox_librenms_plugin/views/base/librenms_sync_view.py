@@ -14,7 +14,7 @@ from netbox.views import generic
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
 from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row, discovery_for
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
-from netbox_librenms_plugin.import_utils.virtual_chassis import extract_vc_members
+from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError, extract_vc_members
 from netbox_librenms_plugin.librenms_api import LibreNMSLookupError, stored_librenms_id
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.platform_versions import (
@@ -723,6 +723,7 @@ class BaseLibreNMSSyncView(
             "librenms_device_hardware_match": None,
             "vc_inventory_serials": [],
             "vc_inventory_unavailable": False,
+            "vc_inventory_refusal": "",
         }
 
         # A lookup that failed for its own reason must not be reported as a missing device.
@@ -834,7 +835,12 @@ class BaseLibreNMSSyncView(
 
                 # For Virtual Chassis, fetch inventory
                 if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
-                    serials = self._get_vc_inventory_serials(obj)
+                    try:
+                        serials = self._get_vc_inventory_serials(obj)
+                    except VCNumberingError as exc:
+                        # The dialog offers no member for an inventory that import refuses as a stack.
+                        serials = []
+                        librenms_device_details["vc_inventory_refusal"] = str(exc)
                     librenms_device_details["vc_inventory_serials"] = serials or []
                     librenms_device_details["vc_inventory_unavailable"] = serials is None
                 # The serial row and its stored-form badge offer Sync to NetBox on one condition.
@@ -1050,6 +1056,9 @@ class BaseLibreNMSSyncView(
                     'shared_holder': whether another row has the same assigned member
                     'fit_refusal': why the writer cannot store the serial, or ""
                 }
+
+        Raises:
+            VCNumberingError: The inventory repeats an ENTITY index, or the stack root or a member row has none.
 
         """
         success, inventory = self.librenms_api.get_device_inventory(self.librenms_id, missing_is_empty=True)
