@@ -302,9 +302,13 @@ def _vc_serials_modal(items):
     def url(name, **kwargs):
         return "https://plugin.example.com/devices/1/assign-vc-serial/"
 
-    # The plugin package needs NetBox, so the serial text filter is a stub.
+    # The plugin package needs NetBox, so the serial and name text filters are stubs.
     @urls.filter(name="page_text")
     def page_text(value):
+        return "" if value is None else str(value)
+
+    @urls.filter(name="name_text")
+    def name_text(value):
         return "" if value is None else str(value)
 
     engine.template_builtins.append(urls)
