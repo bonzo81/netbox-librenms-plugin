@@ -1537,8 +1537,10 @@ class VCModuleTable(LibreNMSModuleTable):
         ent_index = record.get("ent_physical_index", "")
         # The verify grant signs the page table's rows of this subtree; the grant field carries a verified retarget.
         verify_rows = record.get("verify_rows")
+        # The verify view reads no target from the grant, so the client-readable token never names a hidden member.
+        verify_record = {**record, "selected_device_id": self.device.pk}
         verify_binding = (
-            self.grant(ACTION_VERIFY_MODULE, record, rows=[[index] for index in dict.fromkeys(verify_rows)])
+            self.grant(ACTION_VERIFY_MODULE, verify_record, rows=[[index] for index in dict.fromkeys(verify_rows)])
             if self.grant_index(record) and verify_rows is not None
             else ""
         )

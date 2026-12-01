@@ -4444,6 +4444,7 @@ def test_the_member_select_names_only_the_members_the_user_may_view(client, vc_g
     """Optic 1 belongs to the hidden member by its serial, so its select names no member."""
     from dcim.models import Device, ModuleBay, ModuleType
 
+    from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, read_module_grant
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
     page, member = vc_grants(optic_1_on_member=True)
@@ -4461,6 +4462,12 @@ def test_the_member_select_names_only_the_members_the_user_may_view(client, vc_g
     assert member.name not in content
     assert options(OPTIC_1) == [("", " selected"), (str(page.pk), "")]
     assert options(CARD) == [(str(page.pk), " selected")]
+    # The client can read the signed verify token, so the row on the hidden member signs the page device.
+    (select,) = [attrs for attrs in module_tab_forms(content).selects if attrs.get("data-module") == str(OPTIC_1)]
+    verify_grant = read_module_grant(
+        select["data-verify-binding"], action=ACTION_VERIFY_MODULE, page_device_id=page.pk, server_key=SERVER_KEY
+    )
+    assert verify_grant.device_id == page.pk
 
 
 @pytest.mark.parametrize("module_serial", ["other", "row"])
