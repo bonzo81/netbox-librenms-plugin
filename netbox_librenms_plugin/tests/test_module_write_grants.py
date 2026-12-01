@@ -2029,7 +2029,71 @@ def test_replace_installs_only_into_a_bay_in_the_view_scope(ui, c8300, bay_view)
     response = client.post(action, fields)
 
     assert response.status_code == (302 if bay_view else 404)
-    assert (written_state(device) == before) is not bay_view
+    assert (written_state(device) == before) is (not bay_view)
+
+
+def _signed_manifest_rows(html):
+    """Return the rows that the rendered Install Selected form signs, as the client can read them."""
+    from django.core import signing
+
+    from netbox_librenms_plugin.module_grants import _SALT
+
+    _action, fields = rendered_module_form(html, "install-selected")
+    return {row[0]: row for row in signing.loads(fields["inventory_binding"], salt=_SALT)["rows"]}
+
+
+@pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "other-bay-view"])
+def test_the_install_selected_manifest_names_no_bay_outside_the_view_scope(client, c8300, bay_view):
+    """The client can read the signed manifest, so a row whose bay the user may not view signs no bay pk."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    device, entities = c8300
+    bay = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM))
+    other = ModuleBay.objects.filter(device=device).exclude(pk=bay.pk).first()
+    user = make_user_with_perms(f"manifest-bay-scope-{bay_view}", [("view", Device), ("view", ModuleType)])
+    for action in ("view", "add", "change", "delete"):
+        user = grant(user, action, Module)
+    for action in ("add", "change", "delete"):
+        user = grant(user, action, Interface)
+    user = grant(user, "view", ModuleBay, constraints={"pk": (bay if bay_view else other).pk})
+    client.force_login(user)
+
+    row = _signed_manifest_rows(render(client, device))[REAL_NIM]
+
+    assert (bay.pk in row) is bay_view
+    assert row[2] is bay_view
+
+
+@pytest.mark.parametrize("writer", ["serial", "interface"])
+@pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "bay-view-lost"])
+def test_an_update_message_names_the_bay_only_in_the_view_scope(client, c8300, writer, bay_view):
+    """A user who lost the bay view after the render still updates the module, and the message names no bay."""
+    from dcim.models import ModuleBay
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+    from netbox_librenms_plugin.views.sync.modules import replace_permissions
+
+    device, entities = c8300
+    bay = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM))
+    user = _user_with_permissions(f"update-bay-scope-{writer}-{bay_view}", replace_permissions())
+    client.force_login(grant(user, "view", ModuleBay, name=f"update-bay-scope-{writer}-{bay_view}-bay"))
+    action, fields = WRITERS[writer](client, device, entities)
+    if not bay_view:
+        other = ModuleBay.objects.filter(device=device).exclude(pk=bay.pk).first()
+        ObjectPermission.objects.filter(name=f"update-bay-scope-{writer}-{bay_view}-bay").update(
+            constraints={"pk": other.pk}
+        )
+    before = written_state(device)
+
+    response = post(client, action, fields)
+
+    (message,) = messages_of(response)
+    assert written_state(device) != before, message
+    assert message.startswith("Updated serial for " if writer == "serial" else "Updated "), message
+    assert (bay.name in message) is bay_view, message
 
 
 @pytest.mark.parametrize(
@@ -4448,6 +4512,8 @@ def test_a_row_on_a_hidden_member_shows_no_bay_module_or_action_of_that_member(c
     verify_grant = read_module_grant(select["data-verify-binding"], action=ACTION_VERIFY_MODULE, **scope)
     assert member.pk not in {row[1] for row in manifest.rows}
     assert verify_grant.device_id == page.pk
+    # The client can read the signed Install Selected manifest, so the row names neither the member nor its bay.
+    assert _signed_manifest_rows(content)[OPTIC_1] == [OPTIC_1, page.pk, False, None, None, None]
     # The page member keeps its rows: Card Slot still offers its install.
     assert rendered_module_form(content, "install-module", CARD)
 
