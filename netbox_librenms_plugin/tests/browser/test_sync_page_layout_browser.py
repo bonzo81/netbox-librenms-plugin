@@ -70,6 +70,7 @@ def _engine():
     @stubs.filter(name="name_text")
     def name_text(value):
         return "" if value is None else str(value)
+
     # The real tag reads the request's page query, which this request-less render has none of.
     sync_query = Library()
     sync_query.simple_tag(lambda *args, **kwargs: "?", name="sync_tab_url")
