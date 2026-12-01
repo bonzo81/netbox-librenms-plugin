@@ -611,9 +611,14 @@ def extract_vc_members(rows: list, contexts) -> list[dict]:
     return extract_vc_stack(rows, contexts).members
 
 
+def _is_root(row) -> bool:
+    """Return whether *row* is an inventory row at the top level: its parent index is 0."""
+    return isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0
+
+
 def _stack_roots(rows: list) -> list:
     """Return the root rows at the index that :func:`select_vc_parent_index` selects; more than one is a repeat."""
-    roots = [row for row in rows if isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0]
+    roots = [row for row in rows if _is_root(row)]
     parent_index = select_vc_parent_index(roots)
     if parent_index is None:
         return []
@@ -644,6 +649,12 @@ def _stack_member_rows_repeat(rows: list) -> bool:
         return True
     # Two roots at the selected index decide the shape by response order, so they are a repeat with any children.
     if len(_stack_roots(rows)) > 1:
+        return True
+    # The root selection skips a stack root without an index, so it would read the stack as a standalone device.
+    if any(
+        _is_root(row) and row.get("entPhysicalClass") == "stack" and not is_entity_index(row.get("entPhysicalIndex"))
+        for row in rows
+    ):
         return True
     root, _children, _shape, candidates = _stack_shape_rows(rows)
     if root is None or not candidates:
@@ -938,8 +949,8 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
             return _failed_virtual_chassis_data("LibreNMS root inventory request failed")
 
         root_items = root_items or []
-        # A repeated root row is no proof of a non-stack: refuse it before the root selection, and cache nothing.
-        if duplicate_inventory_indices(root_items):
+        # A repeated root row or a stack root without an index is no proof of a non-stack: refuse it, and cache nothing.
+        if _stack_member_rows_repeat(root_items):
             return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
         parent_index = select_vc_parent_index(root_items)
         if parent_index is None:
