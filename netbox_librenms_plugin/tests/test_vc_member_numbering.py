@@ -1030,6 +1030,38 @@ def test_a_refused_refresh_under_other_serial_rules_drops_the_cached_non_stack(l
     _assert_refused_and_nothing_written(result, device_id, devices_before)
 
 
+def test_a_refused_refresh_of_a_padded_device_id_drops_the_cached_non_stack(live_librenms):
+    """A non-stack is cached for device 7, and a refresh that lists the device as "007" refuses a repeated FPC."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+    from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    lone = _junos_fpc_recording()
+    device_id = lone["device_id"]
+    children_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"
+    lone["responses"][children_key]["inventory"] = lone["responses"][children_key]["inventory"][:1]
+    _serve(live_librenms.server, lone, "junos-padded-id", generic_type.model)
+    live_librenms.api.cache_timeout = 300
+    assert not get_virtual_chassis_data(live_librenms.api, device_id)["is_stack"]
+    row = _serve(live_librenms.server, _junos_fpc_recording(repeat_fpc=True), "junos-padded-id", generic_type.model)
+    padded = {**row, "device_id": f"00{device_id}"}
+    live_librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [padded]}, method="GET")
+    process_device_filters(
+        live_librenms.api,
+        {"hostname": row["hostname"]},
+        vc_detection_enabled=True,
+        clear_cache=True,
+        show_disabled=True,
+    )
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
 def test_a_forced_search_refresh_that_finds_a_repeated_fpc_drops_the_cached_non_stack(live_librenms):
     """The cache holds a non-stack from before; the refresh refuses the repeated FPC, so no import reads the old result."""
     from dcim.models import Device

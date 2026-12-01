@@ -1427,6 +1427,18 @@ class TestVCCacheKey:
         assert _vc_cache_key(server_a, 1, rules) != _vc_cache_key(server_a, 2, rules)
         assert "default" in _vc_cache_key(object(), 1, rules)
 
+    def test_cache_key_normalizes_the_device_id(self):
+        from types import SimpleNamespace
+
+        from netbox_librenms_plugin.import_utils.virtual_chassis import _vc_cache_key
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        server = SimpleNamespace(server_key="server-a")
+        rules = SerialRules(())
+
+        assert _vc_cache_key(server, "007", rules) == _vc_cache_key(server, 7, rules)
+        assert [_vc_cache_key(server, raw, rules) for raw in (True, 0, "abc", 1.5)] == [None, None, None, None]
+
 
 @pytest.mark.django_db
 class TestVirtualChassisHTTPIntegration:
