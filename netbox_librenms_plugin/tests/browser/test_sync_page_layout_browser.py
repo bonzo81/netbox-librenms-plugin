@@ -62,9 +62,13 @@ def _engine():
     def meta(obj, attr):
         return obj._meta[attr]
 
-    # The plugin package needs NetBox, so the serial text filter is a stub.
+    # The plugin package needs NetBox, so the serial and name text filters are stubs.
     @stubs.filter(name="page_text")
     def page_text(value):
+        return "" if value is None else str(value)
+
+    @stubs.filter(name="name_text")
+    def name_text(value):
         return "" if value is None else str(value)
 
     base = ("django.template.loaders.locmem.Loader", {"generic/object.html": "{% block content %}{% endblock %}"})
