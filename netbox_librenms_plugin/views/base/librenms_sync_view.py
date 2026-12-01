@@ -14,7 +14,11 @@ from netbox.views import generic
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
 from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row, discovery_for
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
-from netbox_librenms_plugin.import_utils.virtual_chassis import VCNumberingError, extract_vc_members
+from netbox_librenms_plugin.import_utils.virtual_chassis import (
+    VCNumberingError,
+    extract_vc_members,
+    stack_rows_refusal,
+)
 from netbox_librenms_plugin.librenms_api import LibreNMSLookupError, stored_librenms_id
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.platform_versions import (
@@ -1081,6 +1085,7 @@ class BaseLibreNMSSyncView(
             can_write=self.has_write_permission(),
             can_change=obj.pk in changeable,
             in_chassis=obj.virtual_chassis_id is not None,
+            inventory_refusal=stack_rows_refusal(inventory),
         )
         # The writer rolls back the whole post for a member outside the change scope, so the dialog offers none.
         assignable = (

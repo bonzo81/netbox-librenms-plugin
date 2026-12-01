@@ -18,7 +18,7 @@ from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
 from netbox_librenms_plugin.import_utils.naming import _name_candidates
 from netbox_librenms_plugin.models import RuleConfigurationError
-from netbox_librenms_plugin.import_utils.virtual_chassis import existing_member_name
+from netbox_librenms_plugin.import_utils.virtual_chassis import existing_member_name, stack_rows_refusal
 from netbox_librenms_plugin.platform_versions import (
     FactsSource,
     NewOSPlatform,
@@ -110,6 +110,7 @@ _REFUSAL_LEVELS = {
 VC_SERIALS_WRITE_REFUSAL = "You do not have the plugin write permission, so this dialog cannot assign serials."
 VC_SERIALS_PAGE_REFUSAL = "You cannot change this device, so this dialog cannot assign serials."
 VC_SERIALS_NO_CHASSIS = "Device is not part of a virtual chassis"
+VC_INVENTORY_UNREADABLE = "Could not read the LibreNMS inventory."
 # The refusals that only a stale page or a hand-made post meets; format them with the names in braces.
 DEVICE_GONE = "Device no longer exists."
 VC_SERIALS_DIALOG_STALE = "The VC Serials dialog is out of date. Reload the page and try again."
@@ -262,15 +263,19 @@ def _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_tex
     return ""
 
 
-def vc_serials_refusal(*, can_write, can_change, in_chassis) -> str:
-    """Return why the VC Serials dialog assigns no serial, else ""; the dialog and ``AssignVCSerialView`` call it."""
+def vc_serials_refusal(*, can_write, can_change, in_chassis, inventory_refusal) -> str:
+    """
+    Return why the VC Serials dialog assigns no serial, else ""; the dialog and ``AssignVCSerialView`` call it.
+
+    *inventory_refusal* is why the LibreNMS inventory of the chassis gives no stack: ``stack_rows_refusal``.
+    """
     if not can_write:
         return VC_SERIALS_WRITE_REFUSAL
     if not can_change:
         return VC_SERIALS_PAGE_REFUSAL
     if not in_chassis:
         return VC_SERIALS_NO_CHASSIS
-    return ""
+    return inventory_refusal
 
 
 def vc_member_refusal(member, refusal) -> str:
@@ -982,8 +987,10 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         active_sync_tab = _validated_sync_tab(request)
 
         # The permission checks above ran; the dialog reads the same decision with the grants of the user.
+        in_chassis = device.virtual_chassis_id is not None
+        inventory_refusal, checked = self._checked_stack_row(device, request.POST) if in_chassis else ("", None)
         if refusal := vc_serials_refusal(
-            can_write=True, can_change=True, in_chassis=device.virtual_chassis is not None
+            can_write=True, can_change=True, in_chassis=in_chassis, inventory_refusal=inventory_refusal
         ):
             messages.error(request, refusal)
             return _server_mapping_redirect("device", pk, active_server_key, active_sync_tab)
@@ -993,7 +1000,8 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             messages.error(request, VC_SERIALS_DIALOG_STALE)
             return _server_mapping_redirect("device", pk, active_server_key, active_sync_tab)
 
-        assignments_made, errors = self._assign_checked_serials(request, device, rows)
+        # One transaction for all members: a lock conflict rolls back every member, and the runner retries once.
+        assignments_made, errors = run_transaction(lambda: self._assign_serials(device, rows, checked))
 
         if assignments_made > 0:
             messages.success(
@@ -1010,19 +1018,20 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
 
         return _server_mapping_redirect("device", pk, active_server_key, active_sync_tab)
 
-    def _assign_checked_serials(self, request, device, rows):
-        """Check the LibreNMS row of the chassis, then write the posted serials; return the count and the error texts."""
-        if not rows:
-            return 0, []
-        server_key = self.rebind_api_for_posted_server(request.POST)
+    def _checked_stack_row(self, device, data):
+        """Return why the chassis of *device* gives no stack on the posted server, else "", and the checked LibreNMS row."""
+        server_key = self.rebind_api_for_posted_server(data)
         if server_key is None:
-            return 0, [LIBRENMS_SERVER_UNCONFIGURED]
+            return LIBRENMS_SERVER_UNCONFIGURED, None
+        # The dialog reads the inventory of the chassis sync device, so the writer reads the same rows.
         source = field_sync_device(device, server_key=server_key)
         checked = self.live_host_row(source)
         if refusal := self.host_row_refusal(source, checked):
-            return 0, [refusal]
-        # One transaction for all members: a lock conflict rolls back every member, and the runner retries once.
-        return run_transaction(lambda: self._assign_serials(device, rows, checked))
+            return refusal, None
+        success, inventory = self.librenms_api.get_device_inventory(checked.device_id, missing_is_empty=True)
+        if not success:
+            return VC_INVENTORY_UNREADABLE, None
+        return stack_rows_refusal(inventory), checked
 
     def _assign_serials(self, device, rows, checked):
         """Run one attempt: write each posted member serial; return the count of writes and the error texts."""
@@ -1062,6 +1071,13 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         )
         # Every member that the attempt writes must be in this chassis, so one chassis lock covers them.
         lock_chassis_of(device.pk)
+        if refusal := vc_serials_refusal(
+            can_write=True,
+            can_change=True,
+            in_chassis=Device.objects.filter(pk=device.pk, virtual_chassis_id=device.virtual_chassis_id).exists(),
+            inventory_refusal="",
+        ):
+            raise _SerialsRefused([*errors, refusal])
         try:
             source = _share_locked_source(checked)
         except Device.DoesNotExist:

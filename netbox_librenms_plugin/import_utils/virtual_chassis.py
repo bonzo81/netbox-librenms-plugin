@@ -664,6 +664,11 @@ def _stack_member_rows_repeat(rows: list) -> bool:
     return None in [entity_index(row.get("entPhysicalIndex")) for row in (root, *candidates)]
 
 
+def stack_rows_refusal(rows: list) -> str:
+    """Return why *rows* give no stack that a reader may use, else ""; every reader of a stack and the VC Serials writer call it."""
+    return VC_NUMBERING_UNRECOGNIZED if _stack_member_rows_repeat(rows) else ""
+
+
 def junos_fpc_serials_repeat(rows: list, contexts) -> bool:
     """
     Return whether the FPCs of a Junos root share one serial identity under one of *contexts*.
@@ -689,8 +694,8 @@ def extract_vc_stack(rows: list, contexts) -> VcStack:
 
     """
     # Every consumer reads the stack here, so a repeated index refuses it for import, the dialogs and the signature.
-    if _stack_member_rows_repeat(rows):
-        raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
+    if refusal := stack_rows_refusal(rows):
+        raise VCNumberingError(refusal)
     root, children, shape, candidates = _stack_shape_rows(rows)
     if shape == VC_MEMBER_SHAPE_CHASSIS:
         members = _member_entries(candidates, model_field="entPhysicalModelName")
@@ -952,8 +957,8 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
 
         root_items = root_items or []
         # A repeated root row or a stack root without an index is no proof of a non-stack: refuse it, and cache nothing.
-        if _stack_member_rows_repeat(root_items):
-            return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
+        if refusal := stack_rows_refusal(root_items):
+            return _failed_virtual_chassis_data(refusal)
         parent_index = select_vc_parent_index(root_items)
         if parent_index is None:
             return None
