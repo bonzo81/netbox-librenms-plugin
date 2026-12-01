@@ -42,7 +42,7 @@ from ..serial_identity import (
     stored_form_refusal,
 )
 from ..transactions import atomic_with_events
-from ..utils import exception_text_for, is_vc_position, librenms_text
+from ..utils import exception_text_for, is_vc_position, librenms_name_text, librenms_text
 
 logger = logging.getLogger(__name__)
 
@@ -1420,13 +1420,9 @@ def create_virtual_chassis_with_members(
         raise
 
 
-# PostgreSQL text holds no NUL, and UTF-8 cannot encode an unpaired surrogate.
-_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
-
-
 def _comment_name(member) -> str:
     """Return the LibreNMS name of *member* as text that PostgreSQL can store; a name is no serial placeholder."""
-    return _UNSTORABLE_TEXT.sub("\ufffd", librenms_text(member.get("name"))) or "Unknown"
+    return librenms_name_text(member.get("name")) or "Unknown"
 
 
 def _create_member_devices(master_device, created, vc) -> int:

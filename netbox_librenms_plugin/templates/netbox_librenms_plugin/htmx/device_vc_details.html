@@ -93,14 +93,14 @@
                       Pos —
                     {% endif %}
                   </span>
-                  <code class="flex-grow-1 mb-0">{{ member.suggested_name|default:member.name|page_text|default:"(unknown)" }}</code>
+                  <code class="flex-grow-1 mb-0">{{ member.suggested_name|default:member.name|name_text|default:"(unknown)" }}</code>
                   {% if member.is_master %}
                     <span class="badge bg-success text-white">Master</span>
                   {% endif %}
                 </div>
                 <div class="text-muted mt-2 d-flex flex-wrap gap-3">
                   {% if member.model %}
-                    <span><strong>Model:</strong> {{ member.model|page_text }}</span>
+                    <span><strong>Model:</strong> {{ member.model|name_text }}</span>
                   {% endif %}
                   {% with member_serial=member.serial|page_text %}
                   {% if member_serial %}

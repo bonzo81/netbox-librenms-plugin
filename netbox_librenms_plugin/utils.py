@@ -3051,6 +3051,16 @@ def librenms_text(value) -> str:
     return "" if value is None else str(value).strip()
 
 
+# PostgreSQL text holds no NUL, and UTF-8 cannot encode an unpaired surrogate.
+_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
+def librenms_name_text(value) -> str:
+    """Return a LibreNMS name as :func:`librenms_text` gives it, with each NUL and unpaired surrogate as U+FFFD."""
+    # A name is no serial, so a serial placeholder text such as "Builtin" stays.
+    return _UNSTORABLE_TEXT.sub("\ufffd", librenms_text(value))
+
+
 def normalize_vlan_vid(value) -> int | None:
     """Return one valid NetBox VLAN VID, or None when the source value is unusable."""
     from ipam.models import VLAN
