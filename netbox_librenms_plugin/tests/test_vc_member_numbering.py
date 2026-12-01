@@ -899,6 +899,28 @@ def test_a_repeated_junos_fpc_row_refuses_the_import_instead_of_a_standalone_dev
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{recording['device_id']}").exists()
 
 
+@pytest.mark.parametrize("root_index", [0, 1])
+def test_a_root_response_that_repeats_an_index_refuses_the_import(live_librenms, root_index):
+    """Two FPC rows at the top level both report index 121, so no root selection proves a standalone device."""
+    from dcim.models import Device
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording()
+    device_id = recording["device_id"]
+    responses = recording["responses"]
+    (root,) = responses[f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"]["inventory"]
+    fpcs = responses[f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"]["inventory"]
+    top = [{**root, "entPhysicalIndex": root_index}, *({**fpcs[1], "entPhysicalContainedIn": 0} for _copy in range(2))]
+    responses[f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"] = {"status": "ok", "inventory": top}
+    responses[f"GET /api/v0/inventory/{device_id}/all"] = {"status": "ok", "inventory": top}
+    row = _serve(live_librenms.server, recording, f"junos-root-repeat-{root_index}", generic_type.model)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
 def _assert_refused_and_nothing_written(result, device_id, devices_before):
     from dcim.models import Device, VirtualChassis
 
