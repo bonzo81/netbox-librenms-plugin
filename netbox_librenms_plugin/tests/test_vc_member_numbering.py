@@ -948,6 +948,33 @@ def test_an_import_refuses_a_stack_root_without_an_index(live_librenms, root_ind
     _assert_refused_and_nothing_written(result, device_id, devices_before)
 
 
+@pytest.mark.parametrize("index", ["missing", "kept"])
+@pytest.mark.parametrize("stack", ["stack-root", "junos-root"])
+def test_an_import_refuses_a_stack_root_without_a_parent_index(live_librenms, stack, index):
+    """The root response holds a row that names a stack but no parent, so no root selection proves a standalone device."""
+    from dcim.models import Device
+
+    if stack == "stack-root":
+        _rule(manufacturer=_cisco_type().manufacturer)
+        recording, hardware = copy.deepcopy(load_recording(CISCO)), CISCO_MODEL
+    else:
+        _site, _mfr, generic_type, _role = _shared_infra()
+        recording, hardware = _junos_fpc_recording(), generic_type.model
+    device_id = recording["device_id"]
+    root_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"
+    (root,) = unwrap_response(recording["responses"][root_key])[1]["inventory"]
+    del root["entPhysicalContainedIn"]
+    if index == "missing":
+        del root["entPhysicalIndex"]
+    recording["responses"][root_key] = {"status": "ok", "inventory": [root]}
+    row = _serve(live_librenms.server, recording, f"parentless-{stack}-{index}", hardware)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
 def _junos_fpc_recording(*, repeat_fpc=False, more_fpc_serials=()):
     """Return the Juniper recording as a Junos FPC stack; *repeat_fpc* lists FPC 1 twice, verbatim.
 
