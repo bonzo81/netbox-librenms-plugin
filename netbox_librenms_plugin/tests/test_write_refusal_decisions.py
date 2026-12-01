@@ -77,7 +77,7 @@ ACTIONS = {
             (DEVICE_FIELDS, "UpdateDeviceTypeView.post"),
             (DEVICE_FIELDS, "UpdateDeviceSerialView.post"),
             (DEVICE_FIELDS, "_write_device_serial"),
-            (DEVICE_FIELDS, "AssignVCSerialView._assign_checked_serials"),
+            (DEVICE_FIELDS, "AssignVCSerialView._checked_stack_row"),
             (DEVICE_FIELDS, "AssignVCSerialView._assign_member_serial"),
             *_WRITERS_WITH_OWN_TEXTS,
         ),
