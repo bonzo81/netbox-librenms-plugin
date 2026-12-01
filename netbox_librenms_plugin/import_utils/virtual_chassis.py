@@ -597,14 +597,17 @@ def _stack_shape_rows(rows: list) -> tuple:
 
 
 def stack_member_rows_repeat(rows: list) -> bool:
-    """Return whether the stack root rows and member rows repeat an ENTITY index, or a member row has none."""
+    """Return whether *rows* repeat an ENTITY index, or the stack root or a member row has none."""
+    # Any repeated index makes a parent lookup ambiguous, by the same rule as the Modules tab.
+    if duplicate_inventory_indices(rows):
+        return True
     # Two roots at the selected index decide the shape by response order, so they are a repeat with any children.
     if len(_stack_roots(rows)) > 1:
         return True
     root, _children, _shape, candidates = _stack_shape_rows(rows)
     if root is None or not candidates:
         return False
-    return _indexes_repeat([entity_index(row.get("entPhysicalIndex")) for row in (root, *candidates)])
+    return None in [entity_index(row.get("entPhysicalIndex")) for row in (root, *candidates)]
 
 
 def junos_fpc_serials_repeat(rows: list, contexts) -> bool:

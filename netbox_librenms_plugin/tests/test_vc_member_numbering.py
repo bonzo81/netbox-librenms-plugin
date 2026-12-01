@@ -783,6 +783,34 @@ def test_an_import_refuses_a_stack_whose_member_rows_repeat_an_index(live_libren
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
 
 
+def test_an_import_refuses_a_stack_whose_root_index_a_module_row_repeats(live_librenms):
+    """A module below the stack root also reports the root index 1, so the parent of each switch is ambiguous."""
+    from dcim.models import Device
+
+    _rule(manufacturer=_cisco_type().manufacturer)
+    recording = copy.deepcopy(load_recording(CISCO))
+    device_id = recording["device_id"]
+    children_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=1"
+    children = unwrap_response(recording["responses"][children_key])[1]["inventory"]
+    module = {
+        "entPhysicalIndex": 1,
+        "entPhysicalContainedIn": 1,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Uplink Module",
+        "entPhysicalDescr": "Uplink Module",
+        "entPhysicalSerialNum": "SN-UPLINK",
+        "entPhysicalModelName": "C9300-NM-8X",
+    }
+    recording["responses"][children_key] = {"status": "ok", "inventory": [*children, module]}
+    row = _serve(live_librenms.server, recording, "root-index-repeated", CISCO_MODEL)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    assert result["virtual_chassis_created"] == 0
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
 def test_an_import_refuses_a_stack_whose_member_row_has_no_index(live_librenms):
     """Switch 2 comes back twice at index 0, so no index tells the copies apart, and import writes nothing for it."""
     from dcim.models import Device
