@@ -1420,9 +1420,13 @@ def create_virtual_chassis_with_members(
         raise
 
 
+# PostgreSQL text holds no NUL, and UTF-8 cannot encode an unpaired surrogate.
+_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
 def _comment_name(member) -> str:
-    """Return the LibreNMS name of *member* as text that PostgreSQL can store: no NUL and no unpaired surrogate."""
-    return page_text(member.get("name")).replace("\x00", "\ufffd") or "Unknown"
+    """Return the LibreNMS name of *member* as text that PostgreSQL can store; a name is no serial placeholder."""
+    return _UNSTORABLE_TEXT.sub("\ufffd", librenms_text(member.get("name"))) or "Unknown"
 
 
 def _create_member_devices(master_device, created, vc) -> int:
