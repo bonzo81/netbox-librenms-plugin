@@ -2470,7 +2470,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
 
     def test_module_serial_update_refuses_a_module_outside_the_grant(self):
         """UpdateModuleSerialView writes the serial of a module whose pk comes from the POST, filtered only by device."""
-        from dcim.models import Device, Module
+        from dcim.models import Device, Module, ModuleBay
         from django.contrib.auth import get_user_model
         from django.core.cache import cache
         from users.models import ObjectPermission
@@ -2499,6 +2499,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
                 (Device, "view", {"pk": page_device.pk}),
                 (Module, "view", None),
                 (Module, "change", {"pk__in": [decoy.pk, module.pk]}),
+                (ModuleBay, "view", {"pk": bay.pk}),
             ],
         )
         view = UpdateModuleSerialView()
@@ -2632,7 +2633,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
     @pytest.mark.parametrize("named", ["hidden", "missing"])
     def test_module_serial_update_answers_a_hidden_module_as_a_missing_one(self, named):
         """A module outside the change grant gets the answer of a missing pk, before its device is locked."""
-        from dcim.models import Device, Module
+        from dcim.models import Device, Module, ModuleBay
         from django.core.cache import cache
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
@@ -2658,6 +2659,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             f"scope-modserial-{named}",
             [
                 (Device, "view", {"pk": page_device.pk}),
+                (ModuleBay, "view", {"pk": bay.pk}),
                 (Module, "change", {"device_id": page_device.pk}),
             ],
         )
