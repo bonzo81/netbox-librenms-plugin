@@ -19,6 +19,7 @@ from ..constants import (
 )
 from ..inventory_tree import TRANSCEIVER_API_ROW_KEY, entity_index, entity_number, is_entity_index
 from ..librenms_api import LibreNMSAPI
+from ..librenms_ids import coerce_librenms_id
 from ..models import RuleConfigurationError
 from ..module_grants import duplicate_inventory_indices
 from ..serial_identity import (
@@ -81,22 +82,30 @@ def _failed_virtual_chassis_data(error: str, *, netbox_failed: bool = False) -> 
     return data
 
 
-def _vc_cache_key_prefix(api: LibreNMSAPI, device_id: int | str) -> str:
-    """Return the start of the cache keys of every detection of *device_id* on the server of *api*."""
+def _vc_cache_key_prefix(api: LibreNMSAPI, device_id: int | str) -> str | None:
+    """Return the start of the cache keys of every detection of *device_id* on the server of *api*, or None."""
+    # The import reads 7 and "007" as one device, so the key holds the normalized id; another id has no key.
+    if (librenms_id := coerce_librenms_id(device_id)) is None:
+        return None
     # The server key holds no "_" here, so the prefix of one device never starts the key of another server.
     server = str(getattr(api, "server_key", "default")).replace("%", "%25").replace("_", "%5F")
-    return f"librenms_vc_detection_{server}_{device_id}_"
+    return f"librenms_vc_detection_{server}_{librenms_id}_"
 
 
-def _vc_cache_key(api: LibreNMSAPI, device_id: int | str, serial_rules: SerialRules | None = None) -> str:
-    """Return the cache key of one detection; the serial rules decide the result, so a rule edit changes the key."""
-    return f"{_vc_cache_key_prefix(api, device_id)}{(serial_rules or SerialRules.load()).digest[:16]}"
+def _vc_cache_key(api: LibreNMSAPI, device_id: int | str, serial_rules: SerialRules | None = None) -> str | None:
+    """Return the cache key of one detection, or None for an id that does not normalize."""
+    # The serial rules decide the result, so a rule edit changes the key.
+    if (prefix := _vc_cache_key_prefix(api, device_id)) is None:
+        return None
+    return f"{prefix}{(serial_rules or SerialRules.load()).digest[:16]}"
 
 
 def _forget_detections(api: LibreNMSAPI, device_id: int | str) -> None:
     """Delete the cached detections of *device_id* under every serial rule set; a rule revert must not find one."""
+    if (prefix := _vc_cache_key_prefix(api, device_id)) is None:
+        return
     # Escape every Redis pattern character of the prefix, the backslash too.
-    cache.delete_pattern(re.sub(r"([*?\[\]\\^])", r"\\\1", _vc_cache_key_prefix(api, device_id)) + "*")
+    cache.delete_pattern(re.sub(r"([*?\[\]\\^])", r"\\\1", prefix) + "*")
 
 
 def _forget_after_failure(api: LibreNMSAPI, device_id, failed: dict) -> dict:
@@ -159,7 +168,9 @@ def _cached_virtual_chassis_data(
         return _forget_after_failure(api, device_id, failed)
     _cache_timeout = getattr(api, "cache_timeout", None)
     cache_timeout = 300 if _cache_timeout is None else _cache_timeout
-    if not force_refresh and cache_timeout != 0:
+    # An id that does not normalize has no key, so its detection is not cached.
+    caching = cache_timeout != 0 and cache_key is not None
+    if not force_refresh and caching:
         cached = cache.get(cache_key)
         if cached is not None:
             return _clone_virtual_chassis_data(cached)
@@ -170,7 +181,7 @@ def _cached_virtual_chassis_data(
     if detection_data is None:
         # Cache a confirmed non-stack result so subsequent renders skip repeated reads.
         empty = empty_virtual_chassis_data()
-        if cache_timeout != 0:
+        if caching:
             _publish_detection(api, device_id, cache_key, empty, cache_timeout)
         return _clone_virtual_chassis_data(empty)
 
@@ -180,7 +191,7 @@ def _cached_virtual_chassis_data(
         return _forget_after_failure(api, device_id, detection_data)
 
     cache_value = _clone_virtual_chassis_data(detection_data)
-    if cache_timeout != 0:
+    if caching:
         _publish_detection(api, device_id, cache_key, cache_value, cache_timeout)
     return _clone_virtual_chassis_data(cache_value)
 
