@@ -6404,6 +6404,250 @@ def test_an_ambiguous_row_offers_no_install_carrier_and_no_device_type_fix(setti
     assert "device_type_incomplete" not in row and 'data-action="fix-device-type"' not in row
 
 
+def _hidden_bay_user(tag, device, hidden):
+    """Return a user who may write modules and bay templates, and may view every bay of *device* but *hidden*."""
+    from dcim.models import ModuleBay, ModuleBayTemplate
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate)])
+    for action, model in install_permissions():
+        if model is not ModuleBay:
+            user = grant(user, action, model)
+    visible = ModuleBay.objects.filter(device=device).exclude(pk__in=[bay.pk for bay in hidden])
+    return grant(user, "view", ModuleBay, constraints={"pk__in": list(visible.values_list("pk", flat=True))})
+
+
+def _render_rows(device, rows, user):
+    """Render the cached Modules tab of *device* for *user*; return the HTML and the ``<tr>`` of each index."""
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    html = render_module_tab(device, user=user)
+    return html, {
+        int(index): row for row, index in re.findall(r'(<tr[^>]*data-ent-index="(\d+)".*?</tr>)', html, flags=re.S)
+    }
+
+
+def _install_forms(html, index):
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    return [
+        form
+        for form in module_tab_forms(html).forms
+        if "/install-module/" in form["action"] and form["fields"].get("ent_index") == str(index)
+    ]
+
+
+@pytest.mark.django_db
+def test_a_mapping_into_a_hidden_bay_names_no_bay_and_falls_back_to_no_visible_bay(client, settings):
+    """The mapping sends "Front" to "Cage", which the user may not view; the visible bay "Front" is no fallback."""
+    from dcim.models import Module, ModuleBay
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tables.modules import BAY_WITHHELD_TEXT
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("hidden-target-device", ["Front", "Cage"])
+    optic = make_module_type_with_bays("HIDDEN-TARGET-OPTIC", manufacturer=device.device_type.manufacturer)
+    ModuleBayMapping.objects.create(librenms_name="Front", librenms_class="", netbox_bay_name="Cage")
+    front, cage = ModuleBay.objects.get(device=device, name="Front"), ModuleBay.objects.get(device=device, name="Cage")
+    user = _hidden_bay_user("hidden-target", device, [cage])
+
+    html, rows = _render_rows(device, [_placement_row(3, 0, "Front", optic.model, "HIDDEN-TARGET-SN")], user)
+
+    assert BAY_WITHHELD_TEXT in rows[3]
+    assert front.get_absolute_url() not in rows[3] and cage.get_absolute_url() not in rows[3]
+    assert not _install_forms(html, 3)
+    assert re.search(r'name="select" value="3"[^>]* disabled', rows[3])
+    # The table signed no install of the row, so a posted install into the visible bay is refused.
+    client.force_login(user)
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": device.pk}),
+        {
+            "server_key": "default",
+            "selected_device_id": device.pk,
+            "module_bay_id": front.pk,
+            "module_type_id": optic.pk,
+            "ent_index": 3,
+            "inventory_binding": "",
+        },
+    )
+    assert response.status_code == 302
+    assert not Module.objects.filter(device=device).exists()
+
+
+@pytest.mark.django_db
+def test_a_bay_name_with_a_hidden_twin_stays_ambiguous(settings):
+    """Two cards carry "Cage" and the user may view only one; the row still has no single bay."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device, _card = _two_cards_with_a_cage("hidden-twin")
+    optic = make_module_type_with_bays("HIDDEN-TWIN-OPTIC", manufacturer=device.device_type.manufacturer)
+    first, second = ModuleBay.objects.filter(device=device, name="Cage").order_by("pk")
+    user = _hidden_bay_user("hidden-twin", device, [first])
+
+    html, rows = _render_rows(device, [_placement_row(3, 0, "Cage", optic.model, "HIDDEN-TWIN-OPTIC-SN")], user)
+
+    assert 'data-status="Ambiguous Bay"' in rows[3]
+    assert second.get_absolute_url() not in rows[3]
+    assert not _install_forms(html, 3)
+
+
+@pytest.mark.django_db
+def test_a_child_of_a_card_in_a_hidden_bay_never_lands_in_a_chassis_bay(settings):
+    """The card sits in a bay the user may not view; its "Port 1" child matches the card's bay, not the chassis one."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tables.modules import BAY_WITHHELD_TEXT
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("hidden-parent-device", ["Slot 1", "Port 1"])
+    manufacturer = device.device_type.manufacturer
+    card = install_module(
+        device,
+        "Slot 1",
+        "HIDDEN-PARENT-CARD",
+        serial="HIDDEN-PARENT-CARD-SN",
+        child_bays=["Port 1"],
+        manufacturer=manufacturer,
+    )
+    optic = make_module_type_with_bays("HIDDEN-PARENT-OPTIC", manufacturer=manufacturer)
+    chassis_port = ModuleBay.objects.get(device=device, name="Port 1", module__isnull=True)
+    user = _hidden_bay_user("hidden-parent", device, [card.module_bay])
+
+    html, rows = _render_rows(
+        device,
+        [
+            _placement_row(2, 0, "Slot 1", card.module_type.model, "HIDDEN-PARENT-CARD-SN"),
+            _placement_row(3, 2, "Port 1", optic.model, "HIDDEN-PARENT-OPTIC-SN"),
+        ],
+        user,
+    )
+
+    assert BAY_WITHHELD_TEXT in rows[2] and BAY_WITHHELD_TEXT in rows[3]
+    assert chassis_port.get_absolute_url() not in rows[3]
+    assert not _install_forms(html, 3)
+    assert re.search(r'name="select" value="3"[^>]* disabled', rows[3])
+
+
+@pytest.mark.django_db
+def test_a_hidden_sibling_bay_keeps_the_interface_name_conflict(settings, monkeypatch):
+    """Before NetBox 4.5.6 two sibling bays give one interface name; a hidden sibling still counts."""
+    from dcim.models import InterfaceTemplate, ModuleBay
+
+    from netbox_librenms_plugin import utils
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    # The NetBox version decides whether {module} resolves per leaf bay; the conflict exists only before 4.5.6.
+    monkeypatch.setattr(utils, "netbox_resolves_module_token_per_leaf", lambda: False)
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("hidden-sibling-device", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = install_module(
+        device,
+        "Slot 1",
+        "HIDDEN-SIBLING-CARD",
+        serial="HIDDEN-SIBLING-CARD-SN",
+        child_bays=["Sub 1", "Sub 2"],
+        manufacturer=manufacturer,
+    )
+    leaf = make_module_type_with_bays("HIDDEN-SIBLING-LEAF", manufacturer=manufacturer)
+    InterfaceTemplate.objects.create(module_type=leaf, name="eth{module}", type="1000base-t")
+    user = _hidden_bay_user("hidden-sibling", device, [ModuleBay.objects.get(module=card, name="Sub 2")])
+
+    _html, rows = _render_rows(
+        device,
+        [
+            _placement_row(2, 0, "Slot 1", card.module_type.model, "HIDDEN-SIBLING-CARD-SN"),
+            _placement_row(3, 2, "Sub 1", leaf.model, "HIDDEN-SIBLING-LEAF-SN"),
+        ],
+        user,
+    )
+
+    assert 'data-status="Name Conflict"' in rows[3]
+
+
+@pytest.mark.django_db
+def test_hidden_child_bays_give_no_fix_model_offer(settings):
+    """The card type has a bay template the user may not view, so the type needs no new template."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("hidden-child-device", ["Slot 1"])
+    card = install_module(
+        device,
+        "Slot 1",
+        "HIDDEN-CHILD-CARD",
+        serial="HIDDEN-CHILD-CARD-SN",
+        child_bays=["Sub A"],
+        manufacturer=device.device_type.manufacturer,
+    )
+    user = _hidden_bay_user("hidden-child", device, list(card.modulebays.all()))
+
+    _html, rows = _render_rows(
+        device,
+        [
+            _placement_row(2, 0, "Slot 1", card.module_type.model, "HIDDEN-CHILD-CARD-SN"),
+            _placement_row(3, 2, "Fan 9", "HIDDEN-CHILD-FAN", "HIDDEN-CHILD-FAN-SN"),
+        ],
+        user,
+    )
+
+    assert 'data-status="Installed"' in rows[2]
+    assert 'data-action="fix-model"' not in rows[2]
+
+
+@pytest.mark.django_db
+def test_a_no_bay_row_names_no_hidden_bay_in_its_hints(settings):
+    """The fixes of a No Bay row name only bays that the user may view; a hidden mapping target is still a fix."""
+    from dcim.models import DeviceType, ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("hidden-hint-device", ["Slot 7", "Holder Bay"])
+    card = make_module_type_with_bays("HIDDEN-HINT-CARD", manufacturer=device.device_type.manufacturer)
+    user = _hidden_bay_user("hidden-hint", device, list(ModuleBay.objects.filter(device=device)))
+    # Fix Device Type names the device type, so it shows only to a viewer of the type.
+    user = grant(user, "view", DeviceType)
+
+    html, rows = _render_rows(
+        device,
+        [
+            _placement_row(3, 0, "0/7", card.model, "HIDDEN-HINT-SN-3"),
+            _placement_row(4, 0, "Mystery Card", card.model, "HIDDEN-HINT-SN-4"),
+        ],
+        user,
+    )
+
+    assert "Slot 7" not in html and "Holder Bay" not in html
+    # A mapping to "Slot 7" fixes row 3, so the device type needs no template; row 4 has no such fix.
+    assert 'data-action="fix-device-type"' not in rows[3]
+    assert 'data-action="fix-device-type"' in rows[4]
+
+
 @pytest.mark.django_db
 def test_a_provider_install_decides_the_bay_over_every_bay_of_the_new_module(client, settings):
     """A fresh table sends "Front" to "Cage" by its mapping; the hidden "Cage" refuses the request, not "Front"."""

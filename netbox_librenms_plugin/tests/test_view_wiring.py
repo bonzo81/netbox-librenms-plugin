@@ -3221,11 +3221,12 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         assert holder.module_bay.name not in html
         assert RESTRICTED_BAY_LABEL in html
 
-    def test_module_replace_does_not_name_the_replaced_bay_outside_view_scope(self):
-        """The viewer loses the target bay after the preview; the success message must not name that bay."""
+    def test_module_replace_refuses_a_bay_outside_view_scope(self):
+        """The viewer loses the target bay after the preview; Replace writes nothing and names no bay."""
         from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
         from django.contrib.auth import get_user_model
         from django.core.cache import cache
+        from django.http import Http404
         from users.models import ObjectPermission
 
         from netbox_librenms_plugin.librenms_api import LibreNMSAPI
@@ -3275,12 +3276,12 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         request = self._request(user, fields)
         view.setup(request)
         try:
-            view.post(request, pk=device.pk)
+            with pytest.raises(Http404):
+                view.post(request, pk=device.pk)
         finally:
             cache.delete(cache_key)
 
-        assert not Module.objects.filter(pk=target.pk).exists()
-        assert message_texts(request, "success")
+        assert Module.objects.get(pk=target.pk).serial == "OLD-TARGET-BAY"
         assert all(target.module_bay.name not in text for text in message_texts(request))
 
     def test_module_replace_does_not_name_a_removed_holder_bay_outside_view_scope(self):
