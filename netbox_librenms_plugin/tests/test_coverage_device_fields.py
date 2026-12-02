@@ -96,6 +96,24 @@ def _linked_chassis(librenms, name, *devices, server=SERVER_KEY):
     return chassis
 
 
+def _discoverable_chassis_for_a_member_user(name, client, server):
+    """Log in a user who may change only the second member; discovery would match the unmapped master's IP."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.conftest import ip_on
+
+    master = make_device(f"{name}-master")
+    member = make_device(f"{name}-member")
+    make_virtual_chassis(name, master, member)
+    Device.objects.filter(pk=master.pk).update(primary_ip4=ip_on(master, "198.18.77.1/24", "eth0"))
+    server.device_info_response(device_id=6577, hostname=master.name, ip="198.18.77.1")
+    server.register("/api/v0/devices/198.18.77.1", {"status": "ok", "devices": [{"device_id": 6577}]})
+    client.force_login(
+        make_user_with_perms(f"{name}-user", [("view", Device), ("change", Device)], constraints={"name": member.name})
+    )
+    return master, member
+
+
 def _linked_device(name, device_id, **kwargs):
     return make_device(name, librenms_cf={SERVER_KEY: device_id}, **kwargs)
 
@@ -867,6 +885,20 @@ class TestAssignVCSerialView:
 
         second.refresh_from_db()
         assert second.serial == ""
+        assert _messages(response, "error") == ["Device not found in LibreNMS"]
+
+    def test_the_inventory_check_stores_no_mapping_on_an_unmapped_master(self, client, librenms_server):
+        """Discovery would match the master's primary IP; the writer reads only the stored ID, so it links nothing."""
+        master, member = _discoverable_chassis_for_a_member_user("vc-serial-discover", client, librenms_server)
+
+        response = _post(
+            client, "assign_vc_serial", member, {"librenms_serial_1": "DISCOVER-SERIAL", "member_id_1": str(member.pk)}
+        )
+
+        master.refresh_from_db()
+        member.refresh_from_db()
+        assert stored_mapping_for_test(master) is None
+        assert member.serial == ""
         assert _messages(response, "error") == ["Device not found in LibreNMS"]
 
     def test_an_unreadable_inventory_assigns_no_serial(self, logged_in_client, librenms_server):
