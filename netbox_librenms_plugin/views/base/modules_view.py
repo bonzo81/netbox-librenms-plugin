@@ -474,6 +474,15 @@ def displayable_modules(view):
     return displayable(view, Module).filter(device__in=displayable(view, Device))
 
 
+def viewable_modules(view):
+    """Return the Modules that a writer of *view* may name: the Module, its Device and its bay are in view scope."""
+    from dcim.models import Device, Module, ModuleBay
+
+    return view.restricted_queryset(Module).filter(
+        device__in=view.restricted_queryset(Device), module_bay__in=view.restricted_queryset(ModuleBay)
+    )
+
+
 def authorized_modules(view, action):
     """Return the Modules that a writer of *view* may *action*: in the Module *action* scope, on a viewable Device."""
     from dcim.models import Device, Module
@@ -2052,12 +2061,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     def _show_viewable_objects(self, table_data, shown, writable):
         """Name and link the bays and types of *table_data* that the user may view; drop the module pks it may not see."""
         for row in table_data:
-            if row.get("installed_module_id") and not shown.shows("module", row["installed_module_id"]):
+            hidden = bool(row.get("installed_module_id")) and not shown.shows("module", row["installed_module_id"])
+            if hidden:
                 # Each control of an installed module sends its pk, so a module that the user cannot see has none.
                 del row["installed_module_id"]
-            # The interface writers and the comparison dialog read the module in the view scope, not by a change grant.
-            row["module_outside_view"] = bool(row.get("installed_module_id")) and not writable.accepts_module(
-                row["installed_module_id"]
+            # The interface writers, the comparison dialog and the selected installs read the module in the view
+            # scope, not by a change grant.
+            row["module_outside_view"] = hidden or (
+                bool(row.get("installed_module_id")) and not writable.accepts_module(row["installed_module_id"])
             )
             if (bay_id := row.get("module_bay_id")) is not None:
                 row["module_bay"] = shown.name("bay", bay_id)
@@ -2121,9 +2132,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         Mark the rows a selected or branch install may act on, and give each top-level row its branch list.
 
         A row is selectable when it is main inventory with a positive index that one row alone shows, it is
-        not Integrated, and it is not on a member or below a bay that the user may not view. A branch list holds
-        the top-level row and its sub-rows that are selectable, in table order, each with its write target. A
-        top-level row offers Install Branch only when its branch list holds an installable sub-row.
+        not Integrated, and it is not on a member, below a bay or in a bay with a module that the user may not view.
+        A branch list holds the top-level row and its sub-rows that are selectable, in table order, each with its
+        write target. A top-level row offers Install Branch only when its branch list holds an installable sub-row.
         """
         emitted = Counter(coerce_positive_int(row.get("ent_physical_index")) for row in table_data)
         branch = None
@@ -2139,6 +2150,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 and row.get("status") != "Integrated"
                 and not row.get("member_withheld")
                 and not row.get("bay_withheld")
+                and not row.get("module_outside_view")
                 and not row.get("member_unattributed")
                 and not _install_refused(row)
                 # The row's bay comes with the modules of the provider and the parent row, so a withheld one withholds it.
