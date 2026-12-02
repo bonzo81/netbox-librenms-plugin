@@ -228,7 +228,7 @@ class TestInstallSingleResolutionPaths:
 
     @staticmethod
     def _install(device, item, index_map=None, *, placement, installed_for=None, **overrides):
-        from dcim.models import Interface, ModuleBay
+        from dcim.models import Interface, Module, ModuleBay
 
         from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
         from netbox_librenms_plugin.views.sync.modules import (
@@ -243,6 +243,7 @@ class TestInstallSingleResolutionPaths:
             "changeable_components": {model: model.objects.all() for _, _, model in _module_component_specs()},
             "changeable_interfaces": Interface.objects.all(),
             "deletable_interfaces": Interface.objects.all(),
+            "nameable": Module.objects.all(),
         }
         scope = lock_module_write(
             observe_module_write(device_ids=[device.pk]), incoming=[item.get("entPhysicalSerialNum")]

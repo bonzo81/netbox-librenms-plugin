@@ -224,6 +224,8 @@ STALE_REFUSALS = frozenset(
         "MODULE_BAY_GONE",
         "MODULE_BAY_OCCUPIED",
         "BAY_ALREADY_OCCUPIED",
+        # The table withholds the row; only a view grant lost after the render reaches the writer.
+        "INSTALLED_MODULE_WITHHELD",
         "MOVE_STALE",
         "MOVE_SAVED_OUTSIDE_CHANGE_SCOPE",
         "REPLACE_HOLDER_CHANGED",

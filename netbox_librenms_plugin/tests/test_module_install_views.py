@@ -955,6 +955,55 @@ def test_an_installed_row_that_repeats_its_parents_serial_gets_the_writers_seria
     assert fan.serial == "FAN-OLD"
 
 
+@pytest.mark.parametrize("hidden", ["at-render", "after-render"])
+def test_install_selected_binds_no_port_to_an_installed_module_the_user_may_not_view(live_librenms, hidden):
+    """The occupant is outside the Module view: the table withholds the row, and the writer refuses a later post."""
+    from dcim.models import Interface, Module
+    from django.contrib.auth import get_user_model
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+    from netbox_librenms_plugin.views.sync.modules import INSTALLED_MODULE_WITHHELD, InstallSelectedView
+
+    device = make_device_with_module_bays(f"hidden-occupant-{hidden}", ["Slot 1"])
+    seed_mapping(device, "default", own=75)
+    occupant = install_module(device, "Slot 1", "HIDDEN-OCCUPANT-CARD", serial="SN-HIDDEN")
+    interface = make_interface(device, "Te2/1/1")
+    Interface.objects.filter(pk=interface.pk).update(module=occupant)
+    rows = [
+        _item(
+            10,
+            "HIDDEN-OCCUPANT-CARD",
+            "Slot 1",
+            entPhysicalSerialNum="SN-HIDDEN",
+            _librenms_port_id=7501,
+            _librenms_ifname=interface.name,
+        )
+    ]
+    user = make_user_with_perms(f"hidden-occupant-{hidden}", install_permissions())
+    name = f"hidden-occupant-{hidden}-module"
+    user = grant(user, "view", Module, name=name, constraints=None if hidden == "after-render" else {"pk": 0})
+    view = InstallSelectedView()
+    view._librenms_api = live_librenms.api
+    seed_inventory(view, device, rows, librenms_id=75)
+    _action, fields = rendered_module_form(render_module_tab(device, user=user), "install-selected")
+    if hidden == "after-render":
+        ObjectPermission.objects.filter(name=name).update(constraints={"pk": 0})
+        # A fresh user object drops the permission cache that the render filled.
+        user = get_user_model().objects.get(pk=user.pk)
+    request = make_request("post", {**fields, "select": ["10"]}, user=user, path="/modules/")
+
+    view_post(view, request, pk=device.pk)
+
+    interface.refresh_from_db()
+    assert read_mapping(interface).own_id("default") is None
+    if hidden == "at-render":
+        assert message_texts(request, "error") == [SELECTED_ROWS_REFUSED_MESSAGE.format(rows="Slot 1")]
+    else:
+        assert any(INSTALLED_MODULE_WITHHELD in text for text in message_texts(request)), message_texts(request)
+
+
 @pytest.mark.parametrize(("held", "offered"), [("S/N ABC123", False), ("OTHER123", True)])
 def test_an_empty_bay_offers_no_install_beside_a_legacy_row_that_stores_the_rule_output(live_librenms, held, offered):
     """An earlier release stored "S/N S/N ABC123" as its rule output "S/N ABC123"; the install refuses beside it."""

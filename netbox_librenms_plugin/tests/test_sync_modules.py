@@ -56,7 +56,7 @@ class TestInstallSerialRulePreloading:
 
     def _install_two_items(self, device, bays, module_type, **kwargs):
         # Each row carries the bay that the table placed it in, so no bay matcher runs.
-        from dcim.models import Interface, ModuleBay
+        from dcim.models import Interface, Module, ModuleBay
 
         from netbox_librenms_plugin.module_grants import Placement
         from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
@@ -93,6 +93,7 @@ class TestInstallSerialRulePreloading:
                 changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
                 changeable_interfaces=Interface.objects.all(),
                 deletable_interfaces=Interface.objects.all(),
+                nameable=Module.objects.all(),
                 exact_mappings=[],
                 regex_mappings=[],
                 norm_rules_bay={},
@@ -248,7 +249,7 @@ def _inventory_item(index, model, name, *, parent=0, serial="", phys_class="modu
 
 def _run_install_single(device, item, index_map, module_types):
     """Run the shared installer against unrestricted real model querysets, placed in the bay named like the item."""
-    from dcim.models import Interface, ModuleBay
+    from dcim.models import Interface, Module, ModuleBay
 
     from netbox_librenms_plugin.module_grants import Placement
     from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
@@ -276,6 +277,7 @@ def _run_install_single(device, item, index_map, module_types):
         changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
         changeable_interfaces=Interface.objects.all(),
         deletable_interfaces=Interface.objects.all(),
+        nameable=Module.objects.all(),
         exact_mappings=[],
         regex_mappings=[],
         norm_rules_bay={},

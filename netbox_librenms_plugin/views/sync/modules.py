@@ -147,6 +147,7 @@ from netbox_librenms_plugin.views.base.modules_view import (
     permission_refusal,
     authorized_modules,
     displayable_modules,
+    viewable_modules,
     replace_removable_holders,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -574,6 +575,8 @@ MODULE_BAY_GONE = "Module bay no longer exists."
 MODULE_BAY_OCCUPIED = "Module bay '{bay}' already has a module installed."
 # A branch or selected install binds the row's own module when the bay already holds it.
 BAY_ALREADY_OCCUPIED = "bay already occupied"
+# Names no module: the user may not view the module that the bay holds.
+INSTALLED_MODULE_WITHHELD = "the installed module is outside your view permission"
 REPLACE_HOLDER_CHANGED = "The conflicting module changed. Refresh Modules and try again."
 
 
@@ -1380,6 +1383,16 @@ def _resolve_install_module_type(device, item, module_types, allowed_module_type
     return matched if matched is not None and matched.pk in allowed_module_type_ids else None
 
 
+def _occupied_bay_result(occupant, name, nameable, row_refusal, *, own):
+    """Return the skip of an occupied bay: only the row's own module that the user may name binds its port."""
+    # The table withholds such a row, so a module hidden since the render binds nothing.
+    if not nameable.filter(pk=occupant.pk).exists():
+        return {"status": "skipped", "name": name, "reason": INSTALLED_MODULE_WITHHELD}
+    if reason := row_refusal(creates=False, occupant_other=not own):
+        return {"status": "skipped", "name": name, "reason": reason}
+    return {"status": "skipped", "name": name, "reason": BAY_ALREADY_OCCUPIED, "module_pk": occupant.pk}
+
+
 class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
     """Install a module and all its installable descendants from LibreNMS inventory."""
 
@@ -1428,6 +1441,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
+        nameable = viewable_modules(self)
         page_device = self.restrict_object_or_404(Device, pk=page_device.pk)
         try:
             granted = _authorize_module_grant(
@@ -1530,6 +1544,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         changeable_components=changeable_components,
                         changeable_interfaces=changeable_interfaces,
                         deletable_interfaces=deletable_interfaces,
+                        nameable=nameable,
                         holder_of=holder_of,
                         user=request.user,
                     )
@@ -1623,6 +1638,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         changeable_components,
         changeable_interfaces,
         deletable_interfaces,
+        nameable,
         exact_mappings=None,
         regex_mappings=None,
         norm_rules_bay=None,
@@ -1649,6 +1665,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             changeable_components (dict): The component querysets available for adoption.
             changeable_interfaces (QuerySet): The interfaces the caller can change.
             deletable_interfaces (QuerySet): The interfaces the caller can delete.
+            nameable (QuerySet): The modules the caller may name; an occupant outside it binds nothing.
             exact_mappings (list | None): The optional exact module bay mappings.
             regex_mappings (list | None): The optional regular expression module bay mappings.
             norm_rules_bay (dict | None): The optional module bay normalization rules.
@@ -1731,11 +1748,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     .get(pk=matched_bay.pk)
                 )
                 if occupant := getattr(locked_bay, "installed_module", None):
-                    # Only the row's own module binds its port.
-                    occupant_other = not is_row_module(occupant, matched_type.pk, incoming, serial_context)
-                    if reason := row_refusal(creates=False, occupant_other=occupant_other):
-                        return {"status": "skipped", "name": name, "reason": reason}
-                    return {"status": "skipped", "name": name, "reason": BAY_ALREADY_OCCUPIED, "module_pk": occupant.pk}
+                    own = is_row_module(occupant, matched_type.pk, incoming, serial_context)
+                    return _occupied_bay_result(occupant, name, nameable, row_refusal, own=own)
                 holder_other = bool(placement.bay_id) and _holder_is_other(
                     device, locked_bay, placement.parent_index, naming_map, serial_context
                 )
@@ -1922,6 +1936,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
+        nameable = viewable_modules(self)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
@@ -2019,6 +2034,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         changeable_components=changeable_components,
                         changeable_interfaces=changeable_interfaces,
                         deletable_interfaces=deletable_interfaces,
+                        nameable=nameable,
                         holder_of=holder_of,
                         user=request.user,
                     )
