@@ -271,6 +271,30 @@ class TestCompletedJobResults:
     """Completed jobs are resolved through the real Job model and cache."""
 
     @pytest.mark.django_db
+    def test_an_empty_completed_job_shows_its_own_naming_options(self, client, django_user_model, librenms_server):
+        """The search found no row; the results page still names the search by the options that the job used."""
+        from core.models import Job
+
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_filter_job_rows
+
+        user = _create_user(django_user_model, "completed-job-empty")
+        client.force_login(user)
+        job = Job.objects.create(
+            name="Completed import search",
+            user=user,
+            job_id=uuid4(),
+            status="completed",
+            data=_job_data(total_processed=0, use_sysname=False, strip_domain=True),
+        )
+        store_filter_job_rows(job.pk, [], {}, fetch_time(), 300)
+
+        response = client.get(_import_url(), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        assert list(response.context["table"].data) == []
+        assert (response.context["use_sysname"], response.context["strip_domain"]) == (False, True)
+
+    @pytest.mark.django_db
     def test_completed_job_validates_its_stored_rows_again_and_restores_its_options(
         self,
         django_user_model,
