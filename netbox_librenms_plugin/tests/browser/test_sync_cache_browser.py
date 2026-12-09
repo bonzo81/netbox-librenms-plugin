@@ -1652,8 +1652,8 @@ def _render_remove_mapping_form(page, server_key):
             {
                 "mapping": {"server_key": server_key},
                 "server_key": "production",
-                "lookup_device_pk": 7,
-                "lookup_device_model_name": "device",
+                "mapping_owner_pk": 7,
+                "object_model_name": "device",
                 "csrf_token": "token",
             },
             use_l10n=False,
