@@ -527,7 +527,7 @@ RESTRICTED_DEVICE_TYPE_LABEL = "restricted device type"
 
 class ModuleDisplay:
     """
-    Name and link a bay, a module type or a device type, and send a Module pk, only when the user may see it.
+    Name and link a bay, a module type or a device type, and send a Module or Manufacturer pk, only when shown.
 
     The bay match and the writers read every bay and type, so a hidden object still blocks a write. Only the
     display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
@@ -2013,6 +2013,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """The ModuleDisplay that the row build reads, so a warning names only objects that the user may see."""
         return ModuleDisplay(self)
 
+    def _shown_manufacturer_pk(self, manufacturer):
+        """Return the pk of *manufacturer* for a fix link prefill when the user may see it, else None."""
+        pk = getattr(manufacturer, "pk", None)
+        return pk if self._row_display.shows("manufacturer", pk) else None
+
     def _bay_shown(self, scope):
         """Return a check of the bays of *scope* that the user may see; one read for the bays not read yet."""
         maps = _scope_maps(scope) if scope else []
@@ -2685,8 +2690,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         selected_type = getattr(selected_device, "device_type", None)
         manufacturer = getattr(selected_type, "manufacturer", None)
         self._current_manufacturer = manufacturer
-        self._current_manufacturer_id = getattr(manufacturer, "id", None)
-        self._current_manufacturer_name = getattr(manufacturer, "name", None)
         self._carrier_install_rules = self._carrier_install_rules_for(manufacturer)
 
     @staticmethod
@@ -4507,12 +4510,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # Pre-fill manufacturer from current device so the new mapping
                 # is auto-scoped to the vendor (the user can clear it in the
                 # form to make it global).
-                mfr_id = getattr(self, "_current_manufacturer_id", None)
-                mfr_name = getattr(self, "_current_manufacturer_name", None)
-                if mfr_id:
-                    suggestion.setdefault("manufacturer", mfr_id)
-                    if mfr_name:
-                        suggestion.setdefault("manufacturer_name", mfr_name)
+                if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                    suggestion["manufacturer"] = mfr_id
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
@@ -4547,14 +4546,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     # Pre-fill manufacturer from current device so the new
                     # mapping is auto-scoped to the vendor (the user can clear
                     # it in the form to make it global).
-                    mfr_id = getattr(self, "_current_manufacturer_id", None)
-                    mfr_name = getattr(self, "_current_manufacturer_name", None)
-                    if mfr_id:
-                        type_suggestion.setdefault("manufacturer", mfr_id)
-                        if mfr_name:
-                            type_suggestion.setdefault("manufacturer_name", mfr_name)
+                    if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                        type_suggestion["manufacturer"] = mfr_id
                     row["type_suggestion"] = type_suggestion
-                module_type_create = self._suggest_module_type_create(item, manufacturer)
+                module_type_create = self._suggest_module_type_create(
+                    item, manufacturer if self._shown_manufacturer_pk(manufacturer) else None
+                )
                 if module_type_create:
                     row["module_type_create"] = module_type_create
 
