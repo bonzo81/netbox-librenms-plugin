@@ -209,7 +209,7 @@ def _is_holder(item) -> bool:
 
     """
     model = _normalize_librenms_text(item.get("entPhysicalModelName")).lower()
-    has_serial = bool(_clean_librenms_value(item.get("entPhysicalSerialNum")))
+    has_serial = bool(display(item.get("entPhysicalSerialNum")))
     if model in GENERIC_CONTAINER_MODELS and (model or not has_serial):
         return True
     return (
@@ -3104,7 +3104,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 continue
 
             model = _clean_librenms_value(txr.get("model"))
-            serial = _clean_librenms_value(txr.get("serial"))
+            serial = display(txr.get("serial"))
             txr_type = _clean_librenms_value(txr.get("type"))
 
             # Skip containers and entries with no useful data
@@ -3120,7 +3120,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 existing_model = _clean_librenms_value(existing.get("entPhysicalModelName"))
                 if not existing_model and display_model:
                     existing["entPhysicalModelName"] = display_model
-                existing_serial = _clean_librenms_value(existing.get("entPhysicalSerialNum"))
+                existing_serial = display(existing.get("entPhysicalSerialNum"))
                 if not existing_serial and serial:
                     existing["entPhysicalSerialNum"] = serial
                     inv_serials.add(serial, existing)
@@ -5308,7 +5308,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if item_class not in _INTEGRATED_MODULE_CLASSES:
             return None
         item_serial = item.get("entPhysicalSerialNum")
-        item_serial_text = _clean_librenms_value(item_serial)
+        item_serial_text = display(item_serial)
         if not item_serial_text:
             return None
         item_model = _clean_librenms_value(item.get("entPhysicalModelName")).lower()
