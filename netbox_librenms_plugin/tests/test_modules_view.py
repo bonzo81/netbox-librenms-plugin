@@ -6454,7 +6454,7 @@ class TestNoTypeWarningHints:
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
         msg = BaseModuleTableView._build_no_type_warning(
-            {"entPhysicalModelName": "ASR-9904-FAN"}, type_shown=_shown_to_all
+            {"entPhysicalModelName": "ASR-9904-FAN"}, type_shown=_shown_to_all, maker_shown=_shown_to_all
         )
         assert "ASR-9904-FAN" in msg
         assert "ModuleType" in msg
@@ -6462,7 +6462,9 @@ class TestNoTypeWarningHints:
     def test_handles_missing_model_name(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        msg = BaseModuleTableView._build_no_type_warning({"entPhysicalModelName": ""}, type_shown=_shown_to_all)
+        msg = BaseModuleTableView._build_no_type_warning(
+            {"entPhysicalModelName": ""}, type_shown=_shown_to_all, maker_shown=_shown_to_all
+        )
         assert msg  # non-empty string
 
 
@@ -7845,7 +7847,10 @@ class TestModuleTypeAmbiguityWarning:
         a = self._candidate("XIOM-x2-s36-800g-qsfpdd", "Nokia", pk=1)
         b = self._candidate("XMA2-s", "Nokia", pk=2)
         msg = BaseModuleTableView._build_no_type_warning(
-            {"entPhysicalModelName": "3HE18883AARB01"}, ambiguity_candidates=[a, b], type_shown=_shown_to_all
+            {"entPhysicalModelName": "3HE18883AARB01"},
+            ambiguity_candidates=[a, b],
+            type_shown=_shown_to_all,
+            maker_shown=_shown_to_all,
         )
         assert "3HE18883AARB01" in msg
         assert "2 ModuleTypes" in msg
@@ -7856,7 +7861,7 @@ class TestModuleTypeAmbiguityWarning:
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
         msg = BaseModuleTableView._build_no_type_warning(
-            {"entPhysicalModelName": "X"}, ambiguity_candidates=[], type_shown=_shown_to_all
+            {"entPhysicalModelName": "X"}, ambiguity_candidates=[], type_shown=_shown_to_all, maker_shown=_shown_to_all
         )
         assert "ModuleTypes sharing" not in msg
         assert "No NetBox ModuleType matches 'X'" in msg
