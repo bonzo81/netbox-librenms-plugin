@@ -8820,8 +8820,12 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
         ("physChassis", True),
         ("powerShelf", True),
         ("powerShelfController", True),
+        ("fabricModule", True),
+        ("Backplane", True),
         ("port", False),
+        ("Port", False),
         ("module", False),
+        ("container", False),
     ],
 )
 def test_a_refresh_keeps_an_optic_whose_serial_only_a_non_optic_entity_shares(

@@ -165,27 +165,15 @@ def _serials_not_one_part(item: dict, transceiver: dict, context: SerialContext)
     )
 
 
-# ENTITY-MIB classes of hardware that is never an optic; a port, module, container or other entity can be.
-# The vendor classes come from recordings: Nokia reports physChassis, powerShelf and powerShelfController.
-_NON_OPTIC_CLASSES = frozenset(
-    {
-        "backplane",
-        "chassis",
-        "cpu",
-        "fan",
-        "physChassis",
-        "powerShelf",
-        "powerShelfController",
-        "powerSupply",
-        "sensor",
-        "stack",
-    }
-)
+# The ENTITY-MIB classes that can hold a transceiver; any other class (fan, chassis, a vendor class) never is one.
+_OPTIC_CAPABLE_CLASSES = frozenset({"port", "module", "container", "other", "unknown"})
 
 
 def _never_an_optic(item: dict) -> bool:
     """Return whether an entity's class names hardware that is never a transceiver, whatever its serial."""
-    return _normalize_librenms_text(item.get("entPhysicalClass")) in _NON_OPTIC_CLASSES
+    entity_class = _normalize_librenms_text(item.get("entPhysicalClass")).casefold()
+    # An entity without a class can be the optic.
+    return bool(entity_class) and entity_class not in _OPTIC_CAPABLE_CLASSES
 
 
 def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialContext) -> bool:
