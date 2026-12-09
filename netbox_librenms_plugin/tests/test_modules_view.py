@@ -2350,6 +2350,42 @@ class TestPostInventoryRefresh:
         assert (rows[50]["model"], rows[50]["serial"], rows[50]["librenms_port_id"]) == ("RE-S-1800X4", "-", None)
         assert (rows[60]["serial"], rows[60]["librenms_port_id"]) == ("OPTIC-60", 43)
 
+    @pytest.mark.parametrize(
+        "optic, expected",
+        [
+            ({"ifIndex": 50, "entPhysicalSerialNum": "OPTIC-50"}, ("OPTIC-50", 42)),
+            ({"ifIndex": 50}, ("OPTIC-50", 42)),
+            ({"entPhysicalSerialNum": "OPTIC-50"}, ("OPTIC-50", None)),
+            ({"ifIndex": 50, "entPhysicalSerialNum": "OTHER-1"}, ("OTHER-1", None)),
+        ],
+        ids=["port-and-serial", "port-only", "serial-only", "conflict"],
+    )
+    def test_a_card_at_the_optic_index_takes_no_optic_data_when_another_entity_names_the_optic(
+        self, librenms_server, server_keys, optic, expected
+    ):
+        """Junos names the port ifIndex as the optic index; another entity that names the port or the serial wins."""
+        server_key, _ = server_keys
+        device = _mapped_device("card-at-optic-index", server_key)
+        card = {
+            "entPhysicalIndex": 50,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Routing Engine 0",
+            "entPhysicalModelName": "RE-S-1800X4",
+            "entPhysicalContainedIn": 0,
+        }
+        entity = {"entPhysicalIndex": 77, "entPhysicalClass": "port", "entPhysicalName": "Optic 77", **optic}
+        self._register_successful_refresh(
+            librenms_server,
+            inventory=[card, entity],
+            transceivers=[{"entity_physical_index": 50, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-50"}],
+            ports=[{"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"}],
+        )
+
+        rows = {row["ent_physical_index"]: row for row in _refresh_module_rows(device, server_key)}
+
+        assert (rows[50]["model"], rows[50]["serial"], rows[50]["librenms_port_id"]) == ("RE-S-1800X4", "-", None)
+        assert (rows[77]["serial"], rows[77]["librenms_port_id"]) == expected
+
     def test_post_deduplicates_optics_with_the_device_manufacturer_serial_rules(self, librenms_server, server_keys):
         import sys
 
