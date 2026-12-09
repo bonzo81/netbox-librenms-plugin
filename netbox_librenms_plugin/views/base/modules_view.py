@@ -3117,12 +3117,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if (
                 existing is not None
                 and _coerce_idx(existing.get("ifIndex")) is None
+                and compare(existing.get("entPhysicalSerialNum"), txr.get("serial"), serial_context)
+                is not Comparison.SAME
                 and (
                     (port_ifindex is not None and port_ifindex in inv_by_ifindex)
                     or any(item is not existing for item in inv_serials.find(txr.get("serial")))
                 )
             ):
-                # Another entity names the port or has the optic serial, so the index alone picks no entity.
+                # Another entity names the port or has the optic serial, and the index alone proves no optic.
                 existing = None
             if existing is None and port_ifindex is not None:
                 by_ifindex = inv_by_ifindex.get(port_ifindex)

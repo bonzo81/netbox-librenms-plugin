@@ -2386,6 +2386,34 @@ class TestPostInventoryRefresh:
         assert (rows[50]["model"], rows[50]["serial"], rows[50]["librenms_port_id"]) == ("RE-S-1800X4", "-", None)
         assert (rows[77]["serial"], rows[77]["librenms_port_id"]) == expected
 
+    def test_an_optic_at_its_own_index_keeps_the_optic_data_when_a_blank_port_names_the_port(
+        self, librenms_server, server_keys
+    ):
+        """The entity at the optic index with the optic serial identity is the optic; a blank port takes nothing."""
+        server_key, _ = server_keys
+        device = _mapped_device("optic-at-own-index", server_key)
+        optic = {
+            "entPhysicalIndex": 50,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "Optic 50",
+            "entPhysicalModelName": "SFP-10G-SR",
+            "entPhysicalSerialNum": "OPTIC-50",
+            "entPhysicalContainedIn": 0,
+        }
+        port = {"entPhysicalIndex": 77, "entPhysicalClass": "port", "entPhysicalName": "xe-0/0/0", "ifIndex": 50}
+        self._register_successful_refresh(
+            librenms_server,
+            inventory=[optic, port],
+            transceivers=[{"entity_physical_index": 50, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-50"}],
+            ports=[{"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"}],
+        )
+
+        rows = _refresh_module_rows(device, server_key)
+
+        assert [
+            (row["ent_physical_index"], row["librenms_port_id"]) for row in rows if row["serial"] == "OPTIC-50"
+        ] == [(50, 42)]
+
     def test_post_deduplicates_optics_with_the_device_manufacturer_serial_rules(self, librenms_server, server_keys):
         import sys
 
