@@ -176,6 +176,19 @@ def _never_an_optic(item: dict) -> bool:
     return bool(entity_class) and entity_class not in _OPTIC_CAPABLE_CLASSES
 
 
+# A chassis serial names a chassis member: an optic that reports it would be attributed to that member.
+_MEMBER_IDENTITY_CLASSES = frozenset({"chassis", "stack", "physchassis"})
+
+
+def _may_hide_an_optic(item: dict) -> bool:
+    """Return whether an inventory entity's serial hides an optic of the transceiver API with the same serial."""
+    if _is_holder(item):
+        # The table never shows a holder, so its serial must not hide the optic row either.
+        return False
+    entity_class = _normalize_librenms_text(item.get("entPhysicalClass")).casefold()
+    return not _never_an_optic(item) or entity_class in _MEMBER_IDENTITY_CLASSES
+
+
 def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialContext) -> bool:
     """Return whether an entity matched only by port ifIndex has the optic serial identity, or no model or serial."""
     if _never_an_optic(item) or _serials_not_one_part(item, transceiver, context):
@@ -3060,9 +3073,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         inv_by_index = {
             idx: item for item in inventory_data if (idx := _coerce_idx(item.get("entPhysicalIndex"))) is not None
         }
-        # A fan, power supply or chassis that shares an optic's serial must not hide the optic.
+        # A fan or power supply that shares an optic's serial must not hide the optic; a chassis serial still does.
         inv_serials = group_serials(
-            (item for item in inventory_data if not _never_an_optic(item)),
+            (item for item in inventory_data if _may_hide_an_optic(item)),
             serial_context,
             serial=lambda item: item.get("entPhysicalSerialNum"),
         )

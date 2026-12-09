@@ -8816,12 +8816,15 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
     [
         ("fan", True),
         ("powerSupply", True),
-        ("chassis", True),
-        ("physChassis", True),
         ("powerShelf", True),
         ("powerShelfController", True),
         ("fabricModule", True),
         ("Backplane", True),
+        ("container-builtin", True),
+        # A chassis serial names a member, so the optic that reports it stays hidden.
+        ("chassis", False),
+        ("physChassis", False),
+        ("stack", False),
         ("port", False),
         ("Port", False),
         ("module", False),
@@ -8831,7 +8834,7 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
 def test_a_refresh_keeps_an_optic_whose_serial_only_a_non_optic_entity_shares(
     client, settings, librenms_server, entity_class, optic_shown
 ):
-    """No ifIndex identifies the optic, so only an entity that can be the optic may suppress it by serial."""
+    """No ifIndex identifies the optic: only an entity that can be the optic, or a member chassis, hides it by serial."""
     from django.urls import reverse
 
     from netbox_librenms_plugin.tests.conftest import bind_librenms_server, make_device, make_superuser
@@ -8844,9 +8847,10 @@ def test_a_refresh_keeps_an_optic_whose_serial_only_a_non_optic_entity_shares(
             {
                 "entPhysicalIndex": 5,
                 "entPhysicalName": "Shared serial entity",
-                "entPhysicalClass": entity_class,
+                # A BUILTIN container is a holder: the table hides it.
+                "entPhysicalClass": entity_class.removesuffix("-builtin"),
                 "entPhysicalContainedIn": 0,
-                "entPhysicalModelName": "SHARED-PART",
+                "entPhysicalModelName": "BUILTIN" if entity_class.endswith("-builtin") else "SHARED-PART",
                 "entPhysicalSerialNum": "SHARED-SERIAL-01",
             }
         ],
