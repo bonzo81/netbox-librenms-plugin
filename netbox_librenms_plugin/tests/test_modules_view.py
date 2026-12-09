@@ -2318,6 +2318,38 @@ class TestPostInventoryRefresh:
         assert optic["entPhysicalModelName"] == "SFP-10G-LR"
         assert optic["entPhysicalSerialNum"] == "TAG OPTIC-7"
 
+    def test_an_entity_with_a_bool_serial_takes_no_optic_data(self, librenms_server, server_keys):
+        """Junos names the port ifIndex as the optic index; a control card there with a JSON false serial is no optic."""
+        server_key, _ = server_keys
+        device = _mapped_device("bool-serial-card", server_key)
+        card = {
+            "entPhysicalIndex": 50,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Routing Engine 0",
+            "entPhysicalModelName": "RE-S-1800X4",
+            "entPhysicalSerialNum": False,
+            "entPhysicalContainedIn": 0,
+        }
+        # A port entity that reports no serial at all still takes the optic data.
+        port = {"entPhysicalIndex": 60, "entPhysicalClass": "port", "entPhysicalName": "xe-0/0/1"}
+        self._register_successful_refresh(
+            librenms_server,
+            inventory=[card, port],
+            transceivers=[
+                {"entity_physical_index": index, "port_id": port_id, "model": "SFP-10G-SR", "serial": f"OPTIC-{index}"}
+                for index, port_id in ((50, 42), (60, 43))
+            ],
+            ports=[
+                {"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"},
+                {"port_id": 43, "ifIndex": 60, "ifName": "xe-0/0/1"},
+            ],
+        )
+
+        rows = {row["ent_physical_index"]: row for row in _refresh_module_rows(device, server_key)}
+
+        assert (rows[50]["model"], rows[50]["serial"], rows[50]["librenms_port_id"]) == ("RE-S-1800X4", "-", None)
+        assert (rows[60]["serial"], rows[60]["librenms_port_id"]) == ("OPTIC-60", 43)
+
     def test_post_deduplicates_optics_with_the_device_manufacturer_serial_rules(self, librenms_server, server_keys):
         import sys
 
