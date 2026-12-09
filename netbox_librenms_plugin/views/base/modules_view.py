@@ -182,11 +182,11 @@ _MEMBER_IDENTITY_CLASSES = frozenset({"chassis", "stack", "physchassis"})
 
 def _may_hide_an_optic(item: dict) -> bool:
     """Return whether an inventory entity's serial hides an optic of the transceiver API with the same serial."""
-    if _is_holder(item):
-        # The table never shows a holder, so its serial must not hide the optic row either.
-        return False
     entity_class = _normalize_librenms_text(item.get("entPhysicalClass")).casefold()
-    return not _never_an_optic(item) or entity_class in _MEMBER_IDENTITY_CLASSES
+    if entity_class in _MEMBER_IDENTITY_CLASSES:
+        return True
+    # The table never shows a holder, so its serial must not hide the optic row either.
+    return not _is_holder(item) and not _never_an_optic(item)
 
 
 def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialContext) -> bool:
@@ -3141,7 +3141,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 existing_serial = _clean_librenms_value(existing.get("entPhysicalSerialNum"))
                 if not existing_serial and serial:
                     existing["entPhysicalSerialNum"] = serial
-                    inv_serials.add(serial, existing)
+                # The matched entity is the optic now, also a holder before: its serial hides a second record.
+                inv_serials.add(existing_serial or serial, existing)
                 if port_id:
                     existing["_librenms_port_id"] = port_id
                 if ifname:

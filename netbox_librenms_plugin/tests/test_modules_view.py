@@ -8821,8 +8821,9 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
         ("fabricModule", True),
         ("Backplane", True),
         ("container-builtin", True),
-        # A chassis serial names a member, so the optic that reports it stays hidden.
+        # A chassis serial names a member, so the optic that reports it stays hidden, also from a BUILTIN chassis.
         ("chassis", False),
+        ("chassis-builtin", False),
         ("physChassis", False),
         ("stack", False),
         ("port", False),
@@ -8878,6 +8879,58 @@ def test_a_refresh_keeps_an_optic_whose_serial_only_a_non_optic_entity_shares(
     assert response.status_code == 200
     rows = list(response.context["module_sync"]["table"].data)
     assert ("SFP-10G-SR" in {row.get("model") for row in rows}) is optic_shown
+
+
+@pytest.mark.django_db
+def test_a_refresh_shows_one_optic_when_two_records_report_the_serial_of_a_matched_port(
+    client, settings, librenms_server
+):
+    """The first record matches a serial-holding port by index; a second record of that serial adds no row."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import bind_librenms_server, make_device, make_superuser
+
+    bind_librenms_server(settings, librenms_server, server_key="default")
+    device = make_device("optic-serial-matched-port", librenms_cf={"default": 9360})
+    librenms_server.inventory_response(
+        9360,
+        [
+            {
+                "entPhysicalIndex": 20,
+                "entPhysicalName": "Eth9",
+                "entPhysicalClass": "port",
+                "entPhysicalContainedIn": 0,
+                # A BUILTIN port is a holder until the transceiver record gives it a model.
+                "entPhysicalModelName": "BUILTIN",
+                "entPhysicalSerialNum": "MATCHED-SERIAL-01",
+            }
+        ],
+    )
+    librenms_server.register(
+        "/api/v0/devices/9360/transceivers",
+        {
+            "status": "ok",
+            "transceivers": [
+                {"entity_physical_index": 20, "model": "SFP-10G-SR", "serial": "MATCHED-SERIAL-01", "port_id": 9},
+                {"entity_physical_index": 30, "model": "SFP-10G-SR", "serial": "MATCHED-SERIAL-01", "port_id": 10},
+            ],
+        },
+    )
+    librenms_server.register(
+        "/api/v0/devices/9360/ports",
+        {"status": "ok", "ports": [{"port_id": 9, "ifName": "Eth9"}, {"port_id": 10, "ifName": "Eth10"}]},
+    )
+    client.force_login(make_superuser("optic-serial-matched-port-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_module_sync", args=[device.pk]),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    rows = list(response.context["module_sync"]["table"].data)
+    assert [row.get("model") for row in rows].count("SFP-10G-SR") == 1
 
 
 @pytest.mark.django_db
