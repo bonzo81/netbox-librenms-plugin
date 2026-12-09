@@ -2325,6 +2325,7 @@ class TestModulesActionResponse:
         forms = open_tags(body, "form")
         # Each form action ends in its route, e.g. /move-module/.
         assert {form["action"].rstrip("/").rsplit("/", 1)[-1] for form in forms} == expected_actions
+        assert len(forms) == len(expected_actions)
         for form in forms:
             # The forms are swapped into the modal, so their own target must be the module tab.
             assert form["hx-target"] == "#module-sync-content"
