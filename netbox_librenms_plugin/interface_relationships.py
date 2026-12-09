@@ -289,18 +289,6 @@ _KIND_LABELS = {
 
 def _diagnostics_verdict(diagnostics):
     """Return the one sentence that says which of the empty cases this device is in."""
-    # A snapshot cached by an older release can be missing a counter the report now reads.
-    diagnostics = {
-        key: diagnostics.get(key, 0)
-        for key in (
-            "pairs_seen",
-            "pairs_usable",
-            "pairs_unclassified",
-            "pairs_skipped_sap",
-            "pairs_unresolved_end",
-            "pairs_malformed",
-        )
-    }
     if not diagnostics["pairs_seen"]:
         return (
             "LibreNMS reports no port_stack rows for this device, so it has no interface "
@@ -341,7 +329,7 @@ def relationship_diagnostics_report(cached_data, interface_name_field="ifName"):
         interface_name_field (str): The field the tab names interfaces by.
 
     Returns:
-        dict | None: The template-ready report, or None when the snapshot predates it.
+        dict | None: The template-ready report, or None when the snapshot has no relationship diagnostics.
 
     """
     if not isinstance(cached_data, dict):
@@ -350,7 +338,7 @@ def relationship_diagnostics_report(cached_data, interface_name_field="ifName"):
     if not isinstance(relationships, dict):
         return None
     diagnostics = relationships.get("diagnostics")
-    if not isinstance(diagnostics, dict) or "pairs_seen" not in diagnostics:
+    if not isinstance(diagnostics, dict):
         return None
 
     ports = cached_data.get("ports", [])
