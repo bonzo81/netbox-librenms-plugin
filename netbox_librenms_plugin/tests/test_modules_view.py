@@ -8859,7 +8859,8 @@ def test_a_refresh_shows_one_optic_when_two_records_report_the_serial_of_a_match
 
     assert response.status_code == 200
     rows = list(response.context["module_sync"]["table"].data)
-    assert [row.get("model") for row in rows].count("SFP-10G-SR") == 1
+    # The optic is the matched port at index 20, not a synthetic row of the second record.
+    assert [row["ent_physical_index"] for row in rows if row.get("model") == "SFP-10G-SR"] == [20]
 
 
 @pytest.mark.django_db
