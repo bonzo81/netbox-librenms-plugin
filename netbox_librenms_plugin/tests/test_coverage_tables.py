@@ -134,8 +134,10 @@ class TestDeviceStatusTable:
         assert (sync_url in body) is bool(grant_action)
         assert (f"status-vc-sync-{grant_action}" in body) is bool(grant_action)
         assert "<b>bold</b>" not in body
-        if not grant_action:
-            assert own_url in body
+        # The row names the delegation in each case; a hidden sync member gets a link to the member's own page.
+        (delegated,) = re.findall(r'<a href="([^"]*)"><span class="text-info" data-delegated-sync>', body)
+        assert delegated == (sync_url if grant_action else own_url)
+        assert '<span class="text-danger"><i class="mdi mdi-close-circle"></i>' not in body
 
 
 @pytest.mark.django_db

@@ -46,13 +46,21 @@ class DeviceStatusTable(DeviceTable):
         # Check if device is VC member and redirect to sync device if different
         if hasattr(record, "virtual_chassis") and record.virtual_chassis:
             sync_device = get_librenms_sync_device(record)
-            if sync_device and record.pk != sync_device.pk and self._viewer_may_see(sync_device):
+            if sync_device and record.pk != sync_device.pk:
+                if not self._viewer_may_see(sync_device):
+                    # The member page names the delegation without the hidden sync member.
+                    return format_html(
+                        '<a href="{}"><span class="text-info" data-delegated-sync>'
+                        '<i class="mdi mdi-server-network"></i> Synced by a chassis member</span></a>',
+                        sync_url,
+                    )
                 sync_device_url = reverse(
                     "plugins:netbox_librenms_plugin:device_librenms_sync",
                     kwargs={"pk": sync_device.pk},
                 )
                 return format_html(
-                    '<a href="{}"><span class="text-info"><i class="mdi mdi-server-network"></i> See {}</span></a>',
+                    '<a href="{}"><span class="text-info" data-delegated-sync>'
+                    '<i class="mdi mdi-server-network"></i> See {}</span></a>',
                     sync_device_url,
                     sync_device.name,
                 )
