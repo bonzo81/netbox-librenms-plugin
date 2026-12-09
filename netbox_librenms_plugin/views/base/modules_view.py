@@ -166,7 +166,21 @@ def _serials_not_one_part(item: dict, transceiver: dict, context: SerialContext)
 
 
 # ENTITY-MIB classes of hardware that is never an optic; a port, module, container or other entity can be.
-_NON_OPTIC_CLASSES = frozenset({"backplane", "chassis", "cpu", "fan", "powerSupply", "sensor", "stack"})
+# The vendor classes come from recordings: Nokia reports physChassis, powerShelf and powerShelfController.
+_NON_OPTIC_CLASSES = frozenset(
+    {
+        "backplane",
+        "chassis",
+        "cpu",
+        "fan",
+        "physChassis",
+        "powerShelf",
+        "powerShelfController",
+        "powerSupply",
+        "sensor",
+        "stack",
+    }
+)
 
 
 def _never_an_optic(item: dict) -> bool:

@@ -8813,7 +8813,16 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     ("entity_class", "optic_shown"),
-    [("fan", True), ("powerSupply", True), ("chassis", True), ("port", False), ("module", False)],
+    [
+        ("fan", True),
+        ("powerSupply", True),
+        ("chassis", True),
+        ("physChassis", True),
+        ("powerShelf", True),
+        ("powerShelfController", True),
+        ("port", False),
+        ("module", False),
+    ],
 )
 def test_a_refresh_keeps_an_optic_whose_serial_only_a_non_optic_entity_shares(
     client, settings, librenms_server, entity_class, optic_shown
@@ -9497,7 +9506,8 @@ def test_the_missing_inventory_class_alert_names_a_member_only_to_its_viewer(
     assert module_sync["devices_without_inventory_class"] == ([master, member] if shown else [master])
     assert module_sync["hidden_devices_without_inventory_class"] == (0 if shown else 1)
     # The alert counts a hidden member, so the viewer learns that one more member has no admitted class.
-    assert ('data-hidden-member-count="1"' in alert) is (not shown)
+    hidden_count = re.search(r'data-hidden-member-count="(\d+)">(\d+)\b', alert)
+    assert (hidden_count.groups() if hidden_count else None) == (None if shown else ("1", "1"))
 
 
 @pytest.mark.django_db
