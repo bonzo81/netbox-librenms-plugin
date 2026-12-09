@@ -32,7 +32,6 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
 pytestmark = pytest.mark.django_db
 
 SERVER_KEY = "grants"
-OLD_SALT = "netbox_librenms_plugin.module_inventory_binding"
 
 
 def _recording():
@@ -108,49 +107,6 @@ def edit_cached_row(device, index, **fields):
         if item["entPhysicalIndex"] == index:
             item.update(fields)
     cache.set(cache_key(device), payload)
-
-
-def _old_digest(value):
-    import hashlib
-
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def old_format_token(device, writer, fields):
-    """Sign, for the current state, the payload a page rendered before this change carried."""
-    from django.core import signing
-    from django.core.cache import cache
-
-    inventory = cache.get(cache_key(device))["inventory"]
-    action, target_fields, row_bound = OLD_ACTIONS[writer]
-    index = fields.get("ent_index") or fields.get("parent_index")
-    ent_index = int(index) if index else None
-    if row_bound:
-        digest = _old_digest(next(item for item in inventory if item["entPhysicalIndex"] == ent_index))
-    else:
-        digest = _old_digest({"inventory": inventory})
-    payload = {
-        "device_id": int(fields.get("selected_device_id") or device.pk),
-        "server_key": SERVER_KEY,
-        "action": action,
-        "action_target": {name: int(fields[name]) for name in sorted(target_fields)},
-        "ent_index": ent_index,
-        "inventory_digest": digest,
-    }
-    if action == "install_branch":
-        payload["action_target"] = {"parent_index": ent_index}
-    return signing.dumps(payload, salt=OLD_SALT)
-
-
-# The old action name, the posted fields it bound, and whether it bound one row or the snapshot.
-OLD_ACTIONS = {
-    "install": ("install_module", ("module_bay_id", "module_type_id"), True),
-    "branch": ("install_branch", (), False),
-    "selected": ("install_selected", (), False),
-    "serial": ("update_module_serial", ("module_id",), True),
-    "interface": ("update_module_interface", ("module_id",), True),
-    "replace": ("replace_module", ("module_id",), True),
-}
 
 
 # --- The six writers -------------------------------------------------------------------------------
@@ -240,17 +196,10 @@ def _mutate_ancestor(device, entities, form, writer):
     return "The LibreNMS inventory changed since the Modules table was rendered. Refresh Modules and try again."
 
 
-def _mutate_old_token(device, entities, form, writer):
-    _action, fields = form
-    fields["inventory_binding"] = old_format_token(device, writer, fields)
-    return "Inventory action is stale or does not match this row. Refresh Modules and try again."
-
-
 MUTATIONS = {
     "rule-added": _mutate_rule,
     "device-serial": _mutate_serial,
     "ancestor-row": _mutate_ancestor,
-    "old-token": _mutate_old_token,
 }
 
 
