@@ -461,8 +461,13 @@ class TestGetVCDataHTTP:
         api = _make_api(librenms_server.url)
         device_id = 61
 
-        # Include detection_error to match what _clone_virtual_chassis_data adds
-        cached_data = {"is_stack": True, "member_count": 3, "members": [], "detection_error": None}
+        cached_data = {
+            "is_stack": True,
+            "member_count": 3,
+            "members": [],
+            "detection_failed": False,
+            "detection_error": None,
+        }
 
         cache.set(_vc_cache_key(api, device_id), cached_data, timeout=300)
         result = get_virtual_chassis_data(api, device_id)
@@ -635,7 +640,13 @@ class TestNegativeVCCaching:
         librenms_server.vc_inventory_callable(device_id, root_items, {1: member_items})
 
         # Pre-populate cache with an empty (negative) result.
-        empty_cached = {"is_stack": False, "member_count": 0, "members": [], "detection_error": None}
+        empty_cached = {
+            "is_stack": False,
+            "member_count": 0,
+            "members": [],
+            "detection_failed": False,
+            "detection_error": None,
+        }
 
         cache_key = _vc_cache_key(api, device_id)
         cache.set(cache_key, empty_cached, timeout=300)

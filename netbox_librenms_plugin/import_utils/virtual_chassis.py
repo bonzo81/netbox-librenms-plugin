@@ -42,23 +42,18 @@ def empty_virtual_chassis_data() -> dict:
     }
 
 
-def _clone_virtual_chassis_data(data: dict | None) -> dict:
-    """Return a defensive copy of cached VC data to avoid shared references."""
-    if not data:
-        return empty_virtual_chassis_data()
-
-    members = [member.copy() for member in data.get("members", [])]
+def _clone_virtual_chassis_data(data: dict) -> dict:
+    """Return a defensive copy of VC data; its writers always set the five keys of ``empty_virtual_chassis_data``."""
+    members = [member.copy() for member in data["members"]]
     for member, position in zip(members, _member_positions([m.get("position") for m in members]), strict=True):
         member["position"] = position
 
-    member_count = data.get("member_count") or len(members)
-
     return {
-        "is_stack": bool(data.get("is_stack")),
-        "member_count": member_count,
+        "is_stack": data["is_stack"],
+        "member_count": data["member_count"],
         "members": members,
-        "detection_failed": bool(data.get("detection_failed")),
-        "detection_error": data.get("detection_error"),
+        "detection_failed": data["detection_failed"],
+        "detection_error": data["detection_error"],
     }
 
 
@@ -116,9 +111,6 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
 
     if detection_data.get("detection_failed"):
         return _clone_virtual_chassis_data(detection_data)
-
-    if "detection_error" not in detection_data:
-        detection_data["detection_error"] = None
 
     cache_value = _clone_virtual_chassis_data(detection_data)
     if cache_timeout != 0:

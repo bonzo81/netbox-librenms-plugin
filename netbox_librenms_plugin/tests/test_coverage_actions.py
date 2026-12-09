@@ -645,7 +645,15 @@ class TestBulkImportConfirmView:
                         "device_name": "unknown-master-stack",
                         "validation": {
                             "virtual_chassis": vc_master_view(
-                                _clone_virtual_chassis_data({"is_stack": True, "member_count": 2, "members": members}),
+                                _clone_virtual_chassis_data(
+                                    {
+                                        "is_stack": True,
+                                        "member_count": 2,
+                                        "members": members,
+                                        "detection_failed": False,
+                                        "detection_error": None,
+                                    }
+                                ),
                                 "SN-1" if master_identified else "ROOT",
                                 vc_serial_key(),
                             )
