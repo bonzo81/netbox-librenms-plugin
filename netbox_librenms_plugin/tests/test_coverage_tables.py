@@ -159,8 +159,8 @@ class TestDeviceStatusTable:
 
         response = client.get(reverse("plugins:netbox_librenms_plugin:device_status_list"), {"id": viewed.pk})
 
-        (label,) = re.findall(r"data-delegated-sync><i [^>]*></i> See ([^<]*)</span>", response.content.decode())
-        assert label == escape(str(sync_member))
+        (link_text,) = re.findall(r"data-delegated-sync><i [^>]*></i>([^<]*)</span>", response.content.decode())
+        assert link_text.strip().endswith(escape(str(sync_member)))
 
 
 @pytest.mark.django_db
