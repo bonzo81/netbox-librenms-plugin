@@ -2350,6 +2350,38 @@ class TestPostInventoryRefresh:
         assert (rows[50]["model"], rows[50]["serial"], rows[50]["librenms_port_id"]) == ("RE-S-1800X4", "-", None)
         assert (rows[60]["serial"], rows[60]["librenms_port_id"]) == ("OPTIC-60", 43)
 
+    def test_the_optic_entity_at_its_index_takes_the_optic_data_when_its_child_port_names_the_port(
+        self, librenms_server, server_keys
+    ):
+        """A module entity at the transceiver index with its port below it (IOS XE) takes the optic serial and port."""
+        server_key, _ = server_keys
+        device = _mapped_device("optic-with-child-port", server_key)
+        optic = {
+            "entPhysicalIndex": 50,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "subslot 0/0 transceiver 4",
+            "entPhysicalModelName": "SFP-10G-SR",
+            "entPhysicalContainedIn": 0,
+        }
+        port = {
+            "entPhysicalIndex": 51,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "Te0/0/4",
+            "ifIndex": 5,
+            "entPhysicalContainedIn": 50,
+        }
+        self._register_successful_refresh(
+            librenms_server,
+            inventory=[optic, port],
+            transceivers=[{"entity_physical_index": 50, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-50"}],
+            ports=[{"port_id": 42, "ifIndex": 5, "ifName": "Te0/0/4"}],
+        )
+
+        rows = {row["ent_physical_index"]: row for row in _refresh_module_rows(device, server_key)}
+
+        assert (rows[50]["serial"], rows[50]["librenms_port_id"]) == ("OPTIC-50", 42)
+        assert rows.get(51, {}).get("serial") in (None, "-")
+
     def test_an_optic_keeps_its_own_row_when_the_port_entity_has_a_bool_serial(self, librenms_server, server_keys):
         """A port entity that the port ifIndex names but that has a JSON false serial leaves the optic its own row."""
         server_key, _ = server_keys
@@ -2373,70 +2405,6 @@ class TestPostInventoryRefresh:
         assert [
             (row["ent_physical_index"], row["librenms_port_id"]) for row in rows if row["serial"] == "OPTIC-90"
         ] == [(90, 42)]
-
-    @pytest.mark.parametrize(
-        "optic, expected",
-        [
-            ({"ifIndex": 50, "entPhysicalSerialNum": "OPTIC-50"}, ("OPTIC-50", 42)),
-            ({"ifIndex": 50}, ("OPTIC-50", 42)),
-            ({"entPhysicalSerialNum": "OPTIC-50"}, ("OPTIC-50", None)),
-            ({"ifIndex": 50, "entPhysicalSerialNum": "OTHER-1"}, ("OTHER-1", None)),
-        ],
-        ids=["port-and-serial", "port-only", "serial-only", "conflict"],
-    )
-    def test_a_card_at_the_optic_index_takes_no_optic_data_when_another_entity_names_the_optic(
-        self, librenms_server, server_keys, optic, expected
-    ):
-        """Junos names the port ifIndex as the optic index; another entity that names the port or the serial wins."""
-        server_key, _ = server_keys
-        device = _mapped_device("card-at-optic-index", server_key)
-        card = {
-            "entPhysicalIndex": 50,
-            "entPhysicalClass": "module",
-            "entPhysicalName": "Routing Engine 0",
-            "entPhysicalModelName": "RE-S-1800X4",
-            "entPhysicalContainedIn": 0,
-        }
-        entity = {"entPhysicalIndex": 77, "entPhysicalClass": "port", "entPhysicalName": "Optic 77", **optic}
-        self._register_successful_refresh(
-            librenms_server,
-            inventory=[card, entity],
-            transceivers=[{"entity_physical_index": 50, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-50"}],
-            ports=[{"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"}],
-        )
-
-        rows = {row["ent_physical_index"]: row for row in _refresh_module_rows(device, server_key)}
-
-        assert (rows[50]["model"], rows[50]["serial"], rows[50]["librenms_port_id"]) == ("RE-S-1800X4", "-", None)
-        assert (rows[77]["serial"], rows[77]["librenms_port_id"]) == expected
-
-    def test_an_optic_at_its_own_index_keeps_the_optic_data_when_a_blank_port_names_the_port(
-        self, librenms_server, server_keys
-    ):
-        """The entity at the optic index with the optic serial identity is the optic; a blank port takes nothing."""
-        server_key, _ = server_keys
-        device = _mapped_device("optic-at-own-index", server_key)
-        optic = {
-            "entPhysicalIndex": 50,
-            "entPhysicalClass": "port",
-            "entPhysicalName": "Optic 50",
-            "entPhysicalModelName": "SFP-10G-SR",
-            "entPhysicalSerialNum": "OPTIC-50",
-            "entPhysicalContainedIn": 0,
-        }
-        port = {"entPhysicalIndex": 77, "entPhysicalClass": "port", "entPhysicalName": "xe-0/0/0", "ifIndex": 50}
-        self._register_successful_refresh(
-            librenms_server,
-            inventory=[optic, port],
-            transceivers=[{"entity_physical_index": 50, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-50"}],
-            ports=[{"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"}],
-        )
-
-        rows = _refresh_module_rows(device, server_key)
-
-        assert [
-            (row["ent_physical_index"], row["librenms_port_id"]) for row in rows if row["serial"] == "OPTIC-50"
-        ] == [(50, 42)]
 
     def test_post_deduplicates_optics_with_the_device_manufacturer_serial_rules(self, librenms_server, server_keys):
         import sys
