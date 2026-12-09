@@ -6135,7 +6135,8 @@ class TestSuggestBayMapping:
 
         assert BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": hidden}, bay_shown=bay_shown) is None
         # The hidden bay shares the name, so a mapping to "Slot 0" would leave the row ambiguous.
-        scope = ChainMap({"Slot 0": hidden}, {"Slot 0": shown})
+        # The shown bay comes first, so a lookup of the first bay alone would suggest it.
+        scope = ChainMap({"Slot 0": shown}, {"Slot 0": hidden})
         assert BaseModuleTableView._suggest_bay_mapping(item, scope, bay_shown=bay_shown) is None
         assert BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": shown}, bay_shown=bay_shown) is not None
 
