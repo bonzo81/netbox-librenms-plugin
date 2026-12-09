@@ -313,9 +313,9 @@ class TestTransceiverMergeReadsSerialsAsSerials:
 
         assert merged["entPhysicalSerialNum"] == ""
 
-    @pytest.mark.parametrize("serial, text", [(123, "123"), ("ABC123", "ABC123")])
-    def test_a_number_or_text_serial_fills_an_entity_with_a_bool_serial(self, settings, librenms_server, serial, text):
-        """An entity serial that is a bool is no serial, so the transceiver serial fills it; numbers stay serials."""
+    @pytest.mark.parametrize("serial", [123, "ABC123"])
+    def test_an_entity_with_a_bool_serial_takes_no_optic_data(self, settings, librenms_server, serial):
+        """An entity serial that is a bool proves no part, so a number or text optic serial does not fill it."""
         entity = {
             "entPhysicalIndex": 310,
             "entPhysicalName": "Transceiver slot",
@@ -326,9 +326,9 @@ class TestTransceiverMergeReadsSerialsAsSerials:
         }
         transceiver = {"entity_physical_index": 310, "model": "SFP-10G-LR", "serial": serial, "type": "SFP+"}
 
-        (merged,) = self._merge(settings, librenms_server, [transceiver], [entity])
+        (merged,) = self._merge(settings, librenms_server, [transceiver], [dict(entity)])
 
-        assert merged["entPhysicalSerialNum"] == text
+        assert merged == entity
 
 
 def test_a_container_with_a_bool_serial_is_a_holder():

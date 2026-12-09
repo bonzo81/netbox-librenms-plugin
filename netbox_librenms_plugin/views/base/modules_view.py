@@ -46,6 +46,7 @@ from netbox_librenms_plugin.serial_identity import (
     compare,
     display,
     is_identity,
+    is_serial_value,
     HolderQuery,
     held_on_devices,
     module_move_identity,
@@ -3126,6 +3127,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             display_model = model or (txr_type if txr_type not in _SKIP_TRANSCEIVER_TYPES else "")
 
             if existing is not None:
+                if not is_serial_value(existing.get("entPhysicalSerialNum")):
+                    # A serial field that holds no serial (a JSON bool) proves no part, so the entity takes no optic data.
+                    continue
                 existing[_TRANSCEIVER_API_MATCH] = True
                 # Supplement existing inventory item if model/serial is missing or a placeholder
                 existing_model = _clean_librenms_value(existing.get("entPhysicalModelName"))
