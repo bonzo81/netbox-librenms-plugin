@@ -1633,7 +1633,7 @@ def test_an_hx_confirm_question_asks_in_the_plugin_modal(page, accept):
     assert page.evaluate("window.confirmCalls") == []
 
 
-def _render_remove_mapping_form(page, server_key):
+def _render_remove_mapping_form(page, server_key, object_model_name="device"):
     """Render the sync page's real remove-mapping form, cut out of its template, with the page script."""
     from django.template import Context, Engine, Library
 
@@ -1654,7 +1654,7 @@ def _render_remove_mapping_form(page, server_key):
                 "mapping": {"server_key": server_key},
                 "server_key": "production",
                 "mapping_owner_pk": 7,
-                "object_model_name": "device",
+                "object_model_name": object_model_name,
                 "csrf_token": "token",
             },
             use_l10n=False,
@@ -1696,8 +1696,9 @@ def test_remove_mapping_asks_in_the_plugin_modal_and_a_dismissal_submits_nothing
     assert page.evaluate("window.confirmCalls") == []
 
 
-def test_remove_mapping_confirmed_in_the_modal_submits_once_and_shows_the_key_as_text(page):
-    _render_remove_mapping_form(page, "o'lab <b>x</b>")
+@pytest.mark.parametrize("object_model_name", ["device", "virtualmachine"])
+def test_remove_mapping_confirmed_in_the_modal_submits_once_and_shows_the_key_as_text(page, object_model_name):
+    _render_remove_mapping_form(page, "o'lab <b>x</b>", object_model_name)
 
     page.get_by_role("button", name="Remove").click()
     message = page.locator(f"{CONFIRM_MODAL} [data-confirm-message]")
@@ -1709,7 +1710,7 @@ def test_remove_mapping_confirmed_in_the_modal_submits_once_and_shows_the_key_as
     assert action == "/remove-mapping/7/"
     assert ["server_key", "o'lab <b>x</b>"] in pairs
     assert ["active_server_key", "production"] in pairs
-    assert ["object_type", "device"] in pairs
+    assert ["object_type", object_model_name] in pairs
     assert page.evaluate("window.confirmCalls") == []
 
 
