@@ -1641,7 +1641,8 @@ def _render_remove_mapping_form(page, server_key):
 
     @urls.simple_tag(name="url")
     def url(name, **kwargs):
-        return "/remove-mapping/"
+        # A missing owner pk renders as "", so the action then fails the check of the submitted form.
+        return f"/remove-mapping/{kwargs['pk']}/"
 
     engine = Engine()
     engine.template_builtins.append(urls)
@@ -1667,7 +1668,8 @@ def _render_remove_mapping_form(page, server_key):
             window.submitted = [];
             document.querySelector('form').addEventListener('submit', event => {
                 event.preventDefault();
-                window.submitted.push(Array.from(new FormData(event.target, event.submitter).entries()));
+                const pairs = Array.from(new FormData(event.target, event.submitter).entries());
+                window.submitted.push([event.target.getAttribute('action'), pairs]);
             });
         }"""
     )
@@ -1703,9 +1705,11 @@ def test_remove_mapping_confirmed_in_the_modal_submits_once_and_shows_the_key_as
     assert message.locator("b").count() == 0
     page.locator(CONFIRM_MODAL).get_by_role("button", name="Confirm").click()
 
-    [pairs] = page.evaluate("window.submitted")
+    [[action, pairs]] = page.evaluate("window.submitted")
+    assert action == "/remove-mapping/7/"
     assert ["server_key", "o'lab <b>x</b>"] in pairs
     assert ["active_server_key", "production"] in pairs
+    assert ["object_type", "device"] in pairs
     assert page.evaluate("window.confirmCalls") == []
 
 
