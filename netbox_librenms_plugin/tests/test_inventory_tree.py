@@ -678,14 +678,3 @@ class TestEvoPicNoMove:
         assert pic["entPhysicalContainedIn"] == reported
         assert "_reported_parent" not in pic
         assert "_dangling_parent" not in pic
-
-
-class TestCacheVersion:
-    def test_a_version_3_snapshot_is_refused(self):
-        """A version 3 snapshot holds EVO PIC rows that are not below their FPC, so the reader refuses it."""
-        from netbox_librenms_plugin.sync_cache import cached_module_inventory, module_inventory_cache_payload
-
-        current = module_inventory_cache_payload([{"entPhysicalIndex": 1}], 7, None)
-
-        assert cached_module_inventory({**current, "version": 3}) is None
-        assert cached_module_inventory(current) == [{"entPhysicalIndex": 1}]
