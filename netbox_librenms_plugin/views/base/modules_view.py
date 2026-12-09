@@ -530,12 +530,13 @@ class ModuleDisplay:
     display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
     """
 
-    # kind -> (model name, name field, label); a Module has no name, so only ``shows`` reads it.
+    # kind -> (model name, name field, label); a Module or a Manufacturer has no label, so only ``shows`` reads it.
     _KINDS = {
         "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
         "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
         "device_type": ("DeviceType", "model", RESTRICTED_DEVICE_TYPE_LABEL),
         "module": ("Module", "pk", None),
+        "manufacturer": ("Manufacturer", "name", None),
     }
 
     def __init__(self, view, **pks):
@@ -544,11 +545,17 @@ class ModuleDisplay:
         self._names = {kind: {} for kind in self._KINDS}
         self.prefetch(**pks)
 
-    def prefetch(self, *, bay_ids=(), type_ids=(), device_type_ids=(), module_ids=()):
+    def prefetch(self, *, bay_ids=(), type_ids=(), device_type_ids=(), module_ids=(), manufacturer_ids=()):
         """Read the objects of each kind in the given pks that the user may see; one query for each kind."""
         from dcim import models
 
-        asked = (("bay", bay_ids), ("type", type_ids), ("device_type", device_type_ids), ("module", module_ids))
+        asked = (
+            ("bay", bay_ids),
+            ("type", type_ids),
+            ("device_type", device_type_ids),
+            ("module", module_ids),
+            ("manufacturer", manufacturer_ids),
+        )
         for kind, pks in asked:
             missing = {pk for pk in pks if pk is not None} - self._asked[kind]
             if missing:
@@ -4510,11 +4517,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             ambiguity_candidates = self._find_ambiguity_candidates(
                 model_name, ambiguities, manufacturer=row_manufacturer, norm_rules=norm_rules_type
             )
-            self._row_display.prefetch(type_ids=[mt.pk for mt in ambiguity_candidates])
+            self._row_display.prefetch(
+                type_ids=[mt.pk for mt in ambiguity_candidates],
+                manufacturer_ids=[mt.manufacturer_id for mt in ambiguity_candidates],
+            )
             row["model_warning"] = self._build_no_type_warning(
                 item,
                 ambiguity_candidates=ambiguity_candidates,
                 type_shown=lambda mt: self._row_display.shows("type", mt.pk),
+                maker_shown=lambda mt: self._row_display.shows("manufacturer", mt.manufacturer_id),
             )
             # Don't offer "Add Module Type" or auto-mapping when the user
             # already has too many; they must disambiguate first.
@@ -5223,7 +5234,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return suggestion
 
     @staticmethod
-    def _build_no_type_warning(item, ambiguity_candidates=None, *, type_shown):
+    def _build_no_type_warning(item, ambiguity_candidates=None, *, type_shown, maker_shown):
         """
         Hint when LibreNMS reports a model that NetBox doesn't define.
 
@@ -5231,12 +5242,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         instances, the warning explains that NetBox has *multiple* types
         sharing the same model/part_number string, so the plugin refuses to
         guess.  The message names each conflicting ``manufacturer / model``
-        pair that the user may see, and counts the others as restricted.
+        pair that the user may see, and counts the others as restricted. It
+        leaves out the manufacturer of a shown type that the user may not see.
 
         Args:
             item (dict): The LibreNMS inventory item to describe.
             ambiguity_candidates (list | None): Conflicting NetBox ModuleType instances.
             type_shown (Callable): Returns True for a ModuleType that the user may see.
+            maker_shown (Callable): Returns True for a ModuleType whose Manufacturer the user may see.
 
         Returns:
             str: The warning for the missing or ambiguous module type.
@@ -5247,9 +5260,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return "LibreNMS did not report a model name for this item; cannot match to a NetBox ModuleType."
         if ambiguity_candidates:
             shown = [mt for mt in ambiguity_candidates if type_shown(mt)]
-            names = [
-                f"{(mt.manufacturer.name if getattr(mt, 'manufacturer', None) else '?')} / {mt.model}" for mt in shown
-            ]
+            names = [f"{mt.manufacturer.name} / {mt.model}" if maker_shown(mt) else mt.model for mt in shown]
             if hidden := len(ambiguity_candidates) - len(shown):
                 names.append(f"{hidden} {RESTRICTED_TYPE_LABEL}{'s' if hidden > 1 else ''}")
             return (
