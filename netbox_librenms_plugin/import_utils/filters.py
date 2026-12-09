@@ -100,8 +100,7 @@ def get_librenms_devices_for_import(
     server_key: str = None,
     *,
     force_refresh: bool = False,
-    return_cache_status: bool = False,
-) -> List[dict] | tuple[List[dict], bool]:
+) -> List[dict]:
     """
     Retrieve LibreNMS devices based on filters.
 
@@ -117,17 +116,13 @@ def get_librenms_devices_for_import(
             - disabled: Include disabled devices (0=active only, 1=all)
         server_key: Key for specific server configuration (used if api not provided)
         force_refresh: When True, bypass the cache and fetch fresh data
-        return_cache_status: When True, returns (devices, from_cache) tuple
 
     Returns:
-        List of device dictionaries from LibreNMS, or tuple of (devices, from_cache)
-        if return_cache_status is True. from_cache=True means data was loaded from
-        existing cache; from_cache=False means data was just fetched from LibreNMS.
+        List of device dictionaries from LibreNMS.
     """
     if api is None:
         api = LibreNMSAPI(server_key=server_key)
-    read = read_librenms_devices_for_import(api, filters, force_refresh=force_refresh)
-    return (read.devices, read.from_cache) if return_cache_status else read.devices
+    return read_librenms_devices_for_import(api, filters, force_refresh=force_refresh).devices
 
 
 def split_device_filters(filters: dict | None) -> tuple[dict, dict]:  # noqa: C901
