@@ -4,7 +4,7 @@ import operator
 import re
 from collections import ChainMap, Counter, defaultdict
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import cached_property, reduce
 
 from django.contrib import messages
 from django.core.cache import cache
@@ -1996,6 +1996,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         shown_pks = visible_pks(Device, [device.pk for device in refused], self.request.user)
         shown = [device for device in refused if device.pk in shown_pks]
         return shown, len(refused) - len(shown)
+
+    @cached_property
+    def _row_display(self):
+        """The ModuleDisplay that the row build reads, so a warning names only objects that the user may see."""
+        return ModuleDisplay(self)
 
     def _module_display(self, table_data):
         """Return the ModuleDisplay of the bays, types and modules of *table_data*: one query for each model."""
@@ -4492,20 +4497,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             ambiguity_candidates = self._find_ambiguity_candidates(
                 model_name, ambiguities, manufacturer=row_manufacturer, norm_rules=norm_rules_type
             )
-            row["model_warning"] = self._build_no_type_warning(item, ambiguity_candidates=ambiguity_candidates)
-            if ambiguity_candidates:
-                row["module_type_ambiguity"] = [
-                    {
-                        "pk": mt.pk,
-                        "model": mt.model,
-                        "manufacturer": mt.manufacturer.name if getattr(mt, "manufacturer", None) else "",
-                        "url": mt.get_absolute_url() if hasattr(mt, "get_absolute_url") else "",
-                    }
-                    for mt in ambiguity_candidates
-                ]
-                # Don't offer "Add Module Type" or auto-mapping when the user
-                # already has too many — they need to disambiguate first.
-            else:
+            self._row_display.prefetch(type_ids=[mt.pk for mt in ambiguity_candidates])
+            row["model_warning"] = self._build_no_type_warning(
+                item,
+                ambiguity_candidates=ambiguity_candidates,
+                type_shown=lambda mt: self._row_display.shows("type", mt.pk),
+            )
+            # Don't offer "Add Module Type" or auto-mapping when the user
+            # already has too many; they must disambiguate first.
+            if not ambiguity_candidates:
                 type_suggestion = self._suggest_type_mapping(item, matched_bay)
                 if type_suggestion:
                     # Pre-fill manufacturer from current device so the new
@@ -5205,7 +5205,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return suggestion
 
     @staticmethod
-    def _build_no_type_warning(item, ambiguity_candidates=None):
+    def _build_no_type_warning(item, ambiguity_candidates=None, *, type_shown):
         """
         Hint when LibreNMS reports a model that NetBox doesn't define.
 
@@ -5213,11 +5213,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         instances, the warning explains that NetBox has *multiple* types
         sharing the same model/part_number string, so the plugin refuses to
         guess.  The message names each conflicting ``manufacturer / model``
-        pair so the user can resolve the data issue in NetBox itself.
+        pair that the user may see, and counts the others as restricted.
 
         Args:
             item (dict): The LibreNMS inventory item to describe.
             ambiguity_candidates (list | None): Conflicting NetBox ModuleType instances.
+            type_shown (Callable): Returns True for a ModuleType that the user may see.
 
         Returns:
             str: The warning for the missing or ambiguous module type.
@@ -5227,14 +5228,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if not model:
             return "LibreNMS did not report a model name for this item; cannot match to a NetBox ModuleType."
         if ambiguity_candidates:
-            names = ", ".join(
-                f"{(mt.manufacturer.name if getattr(mt, 'manufacturer', None) else '?')} / {mt.model}"
-                for mt in ambiguity_candidates
-            )
+            shown = [mt for mt in ambiguity_candidates if type_shown(mt)]
+            names = [
+                f"{(mt.manufacturer.name if getattr(mt, 'manufacturer', None) else '?')} / {mt.model}" for mt in shown
+            ]
+            if hidden := len(ambiguity_candidates) - len(shown):
+                names.append(f"{hidden} {RESTRICTED_TYPE_LABEL}{'s' if hidden > 1 else ''}")
             return (
                 f"Cannot match LibreNMS model '{model}': NetBox has "
                 f"{len(ambiguity_candidates)} ModuleTypes sharing this model or part_number "
-                f"({names}). Resolve the duplicate in NetBox (delete one, "
+                f"({', '.join(names)}). Resolve the duplicate in NetBox (delete one, "
                 "rename, or set distinct part_numbers) so the lookup becomes unambiguous."
             )
         return (

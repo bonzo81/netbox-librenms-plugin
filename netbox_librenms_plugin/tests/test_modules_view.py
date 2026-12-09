@@ -79,6 +79,22 @@ def _bare_view(view_class):
     return view
 
 
+def _as_superuser(view):
+    """Give *view* a request of a superuser, so its warnings read real permissions and name every object."""
+    from django.test import RequestFactory
+
+    from netbox_librenms_plugin.tests.conftest import make_superuser
+
+    view.request = RequestFactory().get("/")
+    view.request.user = make_superuser()
+    return view
+
+
+def _shown_to_all(obj):
+    """Let the user see every module type; the tests of a pure warning read no permission."""
+    return True
+
+
 def _make_view():
     """Instantiate BaseModuleTableView bypassing __init__."""
     from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
@@ -6386,14 +6402,16 @@ class TestNoTypeWarningHints:
     def test_includes_model_name(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        msg = BaseModuleTableView._build_no_type_warning({"entPhysicalModelName": "ASR-9904-FAN"})
+        msg = BaseModuleTableView._build_no_type_warning(
+            {"entPhysicalModelName": "ASR-9904-FAN"}, type_shown=_shown_to_all
+        )
         assert "ASR-9904-FAN" in msg
         assert "ModuleType" in msg
 
     def test_handles_missing_model_name(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        msg = BaseModuleTableView._build_no_type_warning({"entPhysicalModelName": ""})
+        msg = BaseModuleTableView._build_no_type_warning({"entPhysicalModelName": ""}, type_shown=_shown_to_all)
         assert msg  # non-empty string
 
 
@@ -7776,7 +7794,7 @@ class TestModuleTypeAmbiguityWarning:
         a = self._candidate("XIOM-x2-s36-800g-qsfpdd", "Nokia", pk=1)
         b = self._candidate("XMA2-s", "Nokia", pk=2)
         msg = BaseModuleTableView._build_no_type_warning(
-            {"entPhysicalModelName": "3HE18883AARB01"}, ambiguity_candidates=[a, b]
+            {"entPhysicalModelName": "3HE18883AARB01"}, ambiguity_candidates=[a, b], type_shown=_shown_to_all
         )
         assert "3HE18883AARB01" in msg
         assert "2 ModuleTypes" in msg
@@ -7786,7 +7804,9 @@ class TestModuleTypeAmbiguityWarning:
     def test_warning_unchanged_when_no_ambiguity(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        msg = BaseModuleTableView._build_no_type_warning({"entPhysicalModelName": "X"}, ambiguity_candidates=[])
+        msg = BaseModuleTableView._build_no_type_warning(
+            {"entPhysicalModelName": "X"}, ambiguity_candidates=[], type_shown=_shown_to_all
+        )
         assert "ModuleTypes sharing" not in msg
         assert "No NetBox ModuleType matches 'X'" in msg
 
@@ -7819,12 +7839,12 @@ class TestModuleTypeAmbiguityWarning:
 
 @pytest.mark.django_db
 class TestBuildRowAmbiguityWiring:
-    """_build_row populates module_type_ambiguity and suppresses module_type_create when ambiguous."""
+    """_build_row names the ambiguous candidates and suppresses module_type_create when ambiguous."""
 
     def _view(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        view = _bare_view(BaseModuleTableView)
+        view = _as_superuser(_bare_view(BaseModuleTableView))
         view._device_manufacturer = None
         view._norm_rules_type = None
         return view
@@ -7863,18 +7883,8 @@ class TestBuildRowAmbiguityWiring:
             manufacturer=device.device_type.manufacturer,
         )
         assert row["status"] == "No Type"
-        assert "ModuleTypes sharing" in row["model_warning"]
-        assert len(row["module_type_ambiguity"]) == 2
-        candidates_by_manufacturer = {
-            candidate["manufacturer"]: candidate for candidate in row["module_type_ambiguity"]
-        }
         for candidate in (candidate_a, candidate_b):
-            assert candidates_by_manufacturer[candidate.manufacturer.name] == {
-                "pk": candidate.pk,
-                "model": candidate.model,
-                "manufacturer": candidate.manufacturer.name,
-                "url": candidate.get_absolute_url(),
-            }
+            assert candidate.manufacturer.name in row["model_warning"]
         # When ambiguous we must NOT offer to create yet another duplicate.
         assert "module_type_create" not in row
         assert "type_suggestion" not in row
@@ -7902,7 +7912,6 @@ class TestBuildRowAmbiguityWiring:
             manufacturer=manufacturer,
         )
         assert row["status"] == "No Type"
-        assert "module_type_ambiguity" not in row
         assert row["module_type_create"]["model"] == "BRAND-NEW"
 
 
