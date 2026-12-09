@@ -1,9 +1,12 @@
 """
-The No Type and No Bay warnings of the Modules tab name only the bays and module types that the user may see.
+The No Type and No Bay warnings and fix links of the Modules tab name only the objects that the user may see.
 
 The type ambiguity and the bay mapping suggestion read every object, so a hidden object still decides the row.
 Each test renders the real Modules tab over HTTP for a user whose view grant leaves out one object.
 """
+
+import re
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -63,3 +66,66 @@ def test_the_no_bay_suggestion_names_a_bay_only_with_view_on_it(client, c8300, s
     html = render(client, device)
 
     assert (HIDDEN_BAY_WORD in html) is (scope == "covers")
+
+
+def _maker_user(name, device, maker_grant, **scopes):
+    """Return a module writer who may add type and bay fixes, with *maker_grant* on the device manufacturer."""
+    from dcim.models import Manufacturer, ModuleType
+
+    from netbox_librenms_plugin.models import ModuleBayMapping, ModuleTypeMapping
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+    user = _module_writer(f"{name}-{maker_grant}", **scopes)
+    for model in (ModuleType, ModuleTypeMapping, ModuleBayMapping):
+        user = grant(user, "add", model)
+    maker = device.device_type.manufacturer
+    if maker_grant == "view-others":
+        Manufacturer.objects.create(name="Other Works", slug="other-works")
+        return grant(user, "view", Manufacturer, constraints=_all_but(Manufacturer, maker))
+    return grant(user, maker_grant, Manufacturer) if maker_grant else user
+
+
+def _fix_link_manufacturers(html, index, *paths):
+    """Return the manufacturer prefill of each fix link of row *index* whose href holds one of *paths*."""
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{index}".*?</tr>', html, flags=re.S)
+    queries = [
+        parse_qs(urlsplit(href.replace("&amp;", "&")).query)
+        for path in paths
+        for href in re.findall(rf'href="([^"]*{path}[^"]*)"', row)
+    ]
+    assert len(queries) == len(paths), row
+    return [query.get("manufacturer", []) for query in queries]
+
+
+@pytest.mark.parametrize("maker_grant", [None, "view", "change", "view-others"])
+def test_the_no_type_links_carry_the_device_manufacturer_only_with_view_or_change_on_it(client, c8300, maker_grant):  # noqa: F811
+    """No type matches the NIM; Add Type Mapping and Add Module Type carry the maker pk only when the user sees it."""
+    from dcim.models import ModuleType
+
+    device, entities = c8300
+    ModuleType.objects.filter(model=_nim(entities)[0]).update(model=TWIN_TYPE, part_number="")
+    client.force_login(_maker_user("type-fix-maker", device, maker_grant))
+
+    html = render(client, device)
+
+    expected = [str(device.device_type.manufacturer_id)] if maker_grant in {"view", "change"} else []
+    assert _fix_link_manufacturers(html, REAL_NIM, "module-type-mappings/add", "module-types/add") == [
+        expected,
+        expected,
+    ]
+
+
+@pytest.mark.parametrize("maker_grant", [None, "view", "change", "view-others"])
+def test_the_no_bay_link_carries_the_device_manufacturer_only_with_view_or_change_on_it(client, c8300, maker_grant):  # noqa: F811
+    """The NIM bay has another name; Add Bay Mapping carries the maker pk only when the user sees it."""
+    from dcim.models import ModuleBay
+
+    device, entities = c8300
+    ModuleBay.objects.filter(device=device, name=_bay_name(entities, REAL_NIM)).delete()
+    ModuleBay.objects.create(device=device, name=f"{HIDDEN_BAY_WORD} entity 1")
+    client.force_login(_maker_user("bay-fix-maker", device, maker_grant))
+
+    html = render(client, device)
+
+    expected = [str(device.device_type.manufacturer_id)] if maker_grant in {"view", "change"} else []
+    assert _fix_link_manufacturers(html, REAL_NIM, "module-bay-mappings/add") == [expected]
