@@ -496,6 +496,12 @@ class TestDeviceFetching:
         mis_keyed = {5204: _device_payload(9999, hostname="wrong")}
         assert fetch_device_with_cache(5204, api, libre_devices_cache=mis_keyed)["hostname"] == "live-after-miskey"
 
+        server.device_info_response(device_id=5207, hostname="live-after-id-less")
+        id_less = {
+            5207: {key: value for key, value in _device_payload(5207, hostname="id-less").items() if key != "device_id"}
+        }
+        assert fetch_device_with_cache(5207, api, libre_devices_cache=id_less)["hostname"] == "live-after-id-less"
+
     def test_django_cache_precedes_http_and_is_server_scoped(self, librenms_api):
         from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
         from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
