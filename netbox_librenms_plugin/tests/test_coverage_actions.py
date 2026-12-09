@@ -3349,6 +3349,31 @@ class TestApplyImportIntentToValidation:
         assert VM_PLACEMENT_ISSUE not in validation["issues"]
         assert quoted in validation["issues"]
 
+    def test_a_selected_cluster_removes_the_clustered_host_refusal(self):
+        """A standalone host refused the VM; a cluster selection then places it, so that refusal goes."""
+        from netbox_librenms_plugin.import_plan import ImportObjectType, ImportRowIntent, VMPlacementMethod
+        from netbox_librenms_plugin.import_validation_helpers import VM_HOST_CLUSTER_ISSUE
+        from netbox_librenms_plugin.views.imports.actions import _apply_import_intent_to_validation
+
+        cluster = make_cluster("selection-cluster-after-host")
+        validation = {
+            "cluster": {"found": False, "cluster": None},
+            "vm_placement": {"method": "host", "found": False, "host_device": None},
+            "device_role": {"found": True, "role": make_device("selection-host-refusal-role").role},
+            "issues": [VM_HOST_CLUSTER_ISSUE],
+        }
+        intent = ImportRowIntent(
+            source_device_id=1,
+            object_type=ImportObjectType.VIRTUAL_MACHINE,
+            vm_placement_method=VMPlacementMethod.CLUSTER,
+            cluster_id=cluster.pk,
+        )
+
+        _apply_import_intent_to_validation(validation, intent, is_vm=True, user=make_superuser())
+
+        assert validation["issues"] == []
+        assert validation["can_import"] is True
+
     def test_vm_rejects_a_cluster_outside_the_user_view_scope(self):
         """A forged cluster selection must stay unavailable during row validation."""
         from virtualization.models import Cluster
