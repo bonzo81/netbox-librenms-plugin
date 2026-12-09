@@ -59,7 +59,7 @@ from netbox_librenms_plugin.serial_identity import (
     retype_scope,
     written_device_conflict,
 )
-from netbox_librenms_plugin.server_selection import build_server_mappings, get_librenms_sync_device
+from netbox_librenms_plugin.server_selection import build_server_mappings, get_librenms_sync_device, mapping_owner
 from netbox_librenms_plugin.sync_cache import SyncTab
 from netbox_librenms_plugin.transactions import (
     atomic_with_events,
@@ -135,12 +135,6 @@ def field_sync_device(device, *, server_key):
     """Return the device whose LibreNMS link the Sync page fields read: for a chassis member, the chassis sync member."""
     # A legacy ID on the member must not shadow the scoped ID of another member; the helper orders them.
     return get_librenms_sync_device(device, server_key=server_key) or device
-
-
-def mapping_owner(obj):
-    """Return the object whose server mappings the Sync page table shows and its forms change."""
-    # The rule of resolve_object_server(): a chassis member with a mapping on any server, not on the active one.
-    return get_librenms_sync_device(obj, server_key=None) or obj
 
 
 def mapping_owner_refusal(obj) -> str:
