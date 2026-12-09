@@ -3325,6 +3325,30 @@ class TestApplyImportIntentToValidation:
         assert validation["can_import"] is True
         assert validation["is_ready"] is True
 
+    @pytest.mark.parametrize("placement_found", [True, False], ids=["site-found", "cluster-missing"])
+    def test_vm_placement_keeps_an_issue_that_quotes_the_placement_text(self, placement_found):
+        """Another issue can quote LibreNMS text with "VM placement"; a placement change removes only its own issue."""
+        from netbox_librenms_plugin.import_plan import ImportObjectType, ImportRowIntent, VMPlacementMethod
+        from netbox_librenms_plugin.import_validation_helpers import VM_PLACEMENT_ISSUE
+        from netbox_librenms_plugin.views.imports.actions import _apply_import_intent_to_validation
+
+        quoted = "Stack member 2: Cannot check VC member serial 'VM placement requires a matching site'"
+        validation = {
+            "site": {"found": placement_found},
+            "cluster": {"found": False, "cluster": None},
+            "vm_placement": {"method": "site", "found": False, "host_device": None},
+            "issues": [VM_PLACEMENT_ISSUE, quoted],
+        }
+        method = VMPlacementMethod.SITE if placement_found else VMPlacementMethod.CLUSTER
+        intent = ImportRowIntent(
+            source_device_id=1, object_type=ImportObjectType.VIRTUAL_MACHINE, vm_placement_method=method
+        )
+
+        _apply_import_intent_to_validation(validation, intent, is_vm=True, user=make_superuser())
+
+        assert VM_PLACEMENT_ISSUE not in validation["issues"]
+        assert quoted in validation["issues"]
+
     def test_vm_rejects_a_cluster_outside_the_user_view_scope(self):
         """A forged cluster selection must stay unavailable during row validation."""
         from virtualization.models import Cluster
