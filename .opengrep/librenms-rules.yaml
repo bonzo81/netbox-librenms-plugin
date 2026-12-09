@@ -2408,3 +2408,26 @@ rules:
                     metavariable: $BUILDER
                     regex: "^(_assign_id|link_import|attach_oob|clear_oob|convert_legacy|release_server\
                       |set_preference|promote_to_host|mark_migrated|merge_links)$"
+
+  - id: librenms-serial-read-as-text
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This call reads a LibreNMS serial with a text helper. The helper turns a JSON bool into the
+      text "False", and a serial group then reads that text as a hardware identity. Read a serial
+      for a page or a row with serial_identity.display(), and compare serials with
+      serial_identity.compare().
+    metadata:
+      category: correctness
+    paths:
+      exclude: ["**/tests/**"]
+    patterns:
+      - pattern-either:
+          - pattern: $F($X.get("$KEY", ...))
+          - pattern: $F($X["$KEY"])
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(_clean_librenms_value|_normalize_librenms_text|librenms_text|str)$
+      - metavariable-regex:
+          metavariable: $KEY
+          regex: (?i).*serial
