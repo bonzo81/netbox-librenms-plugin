@@ -171,8 +171,11 @@ _NON_OPTIC_CLASSES = frozenset({"backplane", "chassis", "cpu", "fan", "powerSupp
 
 
 def _never_an_optic(item: dict) -> bool:
-    """Return whether an entity's class names hardware that is never a transceiver, whatever its serial."""
-    return _normalize_librenms_text(item.get("entPhysicalClass")) in _NON_OPTIC_CLASSES
+    """Return whether an entity is never a transceiver: its class names other hardware, or its serial is a bool."""
+    # A serial field that holds no serial (a JSON bool) proves no part, so the entity takes no optic data.
+    return _normalize_librenms_text(item.get("entPhysicalClass")) in _NON_OPTIC_CLASSES or not is_serial_value(
+        item.get("entPhysicalSerialNum")
+    )
 
 
 def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialContext) -> bool:
@@ -3146,9 +3149,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             display_model = model or (txr_type if txr_type not in _SKIP_TRANSCEIVER_TYPES else "")
 
             if existing is not None:
-                if not is_serial_value(existing.get("entPhysicalSerialNum")):
-                    # A serial field that holds no serial (a JSON bool) proves no part, so the entity takes no optic data.
-                    continue
                 existing[_TRANSCEIVER_API_MATCH] = True
                 # Supplement existing inventory item if model/serial is missing or a placeholder
                 existing_model = _clean_librenms_value(existing.get("entPhysicalModelName"))

@@ -2350,6 +2350,30 @@ class TestPostInventoryRefresh:
         assert (rows[50]["model"], rows[50]["serial"], rows[50]["librenms_port_id"]) == ("RE-S-1800X4", "-", None)
         assert (rows[60]["serial"], rows[60]["librenms_port_id"]) == ("OPTIC-60", 43)
 
+    def test_an_optic_keeps_its_own_row_when_the_port_entity_has_a_bool_serial(self, librenms_server, server_keys):
+        """A port entity that the port ifIndex names but that has a JSON false serial leaves the optic its own row."""
+        server_key, _ = server_keys
+        device = _mapped_device("bool-serial-port", server_key)
+        port = {
+            "entPhysicalIndex": 77,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "xe-0/0/0",
+            "entPhysicalSerialNum": False,
+            "ifIndex": 50,
+        }
+        self._register_successful_refresh(
+            librenms_server,
+            inventory=[port],
+            transceivers=[{"entity_physical_index": 90, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-90"}],
+            ports=[{"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"}],
+        )
+
+        rows = _refresh_module_rows(device, server_key)
+
+        assert [
+            (row["ent_physical_index"], row["librenms_port_id"]) for row in rows if row["serial"] == "OPTIC-90"
+        ] == [(90, 42)]
+
     @pytest.mark.parametrize(
         "optic, expected",
         [
