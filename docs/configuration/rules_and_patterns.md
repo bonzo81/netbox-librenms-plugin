@@ -177,7 +177,7 @@ When you upgrade, check rules that matched only part of a serial. A rule with a 
 
 Before you correct that rule, the report omits the stored `ABC123-REV` because the rule leaves it unchanged. After you upgrade, compare the serials in NetBox with LibreNMS to confirm they match, even when the report is empty.
 
-The report keys Module serials with the full-match rules too. In this release, the Modules tab still applies each `serial` rule as a substitution. So for Modules, the report shows what the full-match rules change, not what the Modules tab compares. For example, with the pattern `^ID-([A-Z0-9]+)` and the replacement `\1`, the Modules tab compares a Module that stores `ID-ABC123-REV` as `ABC123-REV`, but the report omits that Module, because the full-match rule leaves its serial unchanged.
+The report keys Module serials with the same full-match rules that the Modules tab uses, so the upgrade check of rules that matched only part of a serial applies to Modules too. For example, with the pattern `^ID-([A-Z0-9]+)` and the replacement `\1`, the Modules tab leaves a Module serial `ID-ABC123-REV` unchanged, and the report omits that Module.
 
 The plugin does not coordinate a serial rule change with serial writes that run at the same time. A rule change that commits during an import or a serial update can let two rows store serials that the new rules key to one value. A later lookup whose serial matches both rows then reports a conflict and binds neither. The plugin also does not check a device type change or a serial change that is made outside the plugin, for example in the NetBox UI.
 
