@@ -7641,6 +7641,8 @@ def test_the_missing_inventory_class_alert_names_a_member_only_to_its_viewer(
     assert member.get_absolute_url() not in alert
     assert module_sync["devices_without_inventory_class"] == ([master, member] if shown else [master])
     assert module_sync["hidden_devices_without_inventory_class"] == (0 if shown else 1)
+    # The alert counts a hidden member, so the viewer learns that one more member has no admitted class.
+    assert ('data-hidden-member-count="1"' in alert) is (not shown)
 
 
 @pytest.mark.django_db

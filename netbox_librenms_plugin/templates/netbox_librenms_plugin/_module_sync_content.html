@@ -14,7 +14,7 @@
     <i class="mdi mdi-alert me-2"></i>
     <div>
         No inventory class is admitted for
-        {% for device in refused %}<strong>{{ device }}</strong>{% if not forloop.last or hidden %}, {% endif %}{% endfor %}{% if hidden %}{{ hidden }} chassis member{{ hidden|pluralize }} outside your view scope{% endif %}:
+        {% for device in refused %}<strong>{{ device }}</strong>{% if not forloop.last or hidden %}, {% endif %}{% endfor %}{% if hidden %}<span data-hidden-member-count="{{ hidden }}">{{ hidden }} chassis member{{ hidden|pluralize }} outside your view scope</span>{% endif %}:
         no enabled include rule applies, so the table shows no ENTITY-MIB rows for {{ refused|length|add:hidden|pluralize:"it,them" }}.
         Add or enable one in
         <a href="{% url 'plugins:netbox_librenms_plugin:inventoryignorerule_list' %}">Inventory Rules</a>.
