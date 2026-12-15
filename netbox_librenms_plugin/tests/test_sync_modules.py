@@ -5300,6 +5300,20 @@ def test_stack_inventory_places_a_row_on_its_member_for_each_index_form(index, k
     )
 
 
+@pytest.mark.parametrize("position", [None, 3], ids=["none", "no-such-member"])
+def test_stack_inventory_refuses_a_placement_on_a_member_without_a_chassis_row(position):
+    """An explicit on_member entry must name a member, so the test cannot fall back to the page device."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalIndex": 5, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    with pytest.raises(AssertionError, match="has no chassis row"):
+        stack_inventory([row], members, on_member={5: position})
+
+
 @pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
 def test_stack_inventory_keeps_a_row_without_an_index(index):
     """The table skips a row without a positive int index, so the collision check skips it too."""
