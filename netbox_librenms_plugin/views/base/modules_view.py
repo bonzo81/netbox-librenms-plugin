@@ -1992,8 +1992,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
         from dcim.models import Device
 
-        from netbox_librenms_plugin.import_utils.disclosure import visible_pks
-
         # A VC row follows the rules of the member it targets, so each policy that a row uses counts.
         policies = {
             context["selected_device"].pk: (context["selected_device"], context["ignore_rules"])
@@ -2004,7 +2002,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             for device, rules in policies.values()
             if not any(rule.action == rule.ACTION_INCLUDE for rule in rules)
         ]
-        shown_pks = visible_pks(Device, [device.pk for device in refused], self.request.user)
+        shown_pks = set(
+            displayable(self, Device).filter(pk__in=[device.pk for device in refused]).values_list("pk", flat=True)
+        )
         shown = [device for device in refused if device.pk in shown_pks]
         return shown, len(refused) - len(shown)
 
