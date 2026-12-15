@@ -898,6 +898,24 @@ def test_a_write_that_fails_validation_leaves_the_row_and_the_change_log_unchang
 
 
 @pytest.mark.django_db
+def test_a_write_that_fails_validation_drops_the_event_of_a_row_that_apply_created():
+    from dcim.models import Site
+
+    site = _site("existing-row-related")
+
+    def apply(row):
+        _site("existing-row-related-new")
+        row.slug = "not a slug"
+
+    with _netbox_request_context():
+        with pytest.raises(ValidationError):
+            update_existing_row(Site.objects.filter(pk=site.pk), apply)
+
+        assert _queued_events() == {}
+    assert not Site.objects.filter(slug="existing-row-related-new").exists()
+
+
+@pytest.mark.django_db
 def test_a_row_that_already_holds_the_values_is_neither_validated_nor_saved():
     from dcim.models import Site
 
