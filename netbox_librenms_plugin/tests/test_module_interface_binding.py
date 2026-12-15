@@ -21,11 +21,16 @@ from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, re
 pytestmark = pytest.mark.django_db
 
 
+def _serial_of(model):
+    """Return the serial that the module of *model* and its cached row share, so the row names that module."""
+    return f"SN-{model}"
+
+
 def _module_with_interfaces(device, bay_name, model, names):
     """Install a module and give it interfaces named *names*."""
     from dcim.models import Interface
 
-    module = install_module(device, bay_name, model)
+    module = install_module(device, bay_name, model, serial=_serial_of(model))
     for name in names:
         Interface.objects.create(device=device, module=module, name=name, type="other")
     return module
@@ -45,7 +50,7 @@ def _adoption_inventory_row(model, name):
         "entPhysicalDescr": name,
         "entPhysicalClass": "module",
         "entPhysicalContainedIn": 0,
-        "entPhysicalSerialNum": "",
+        "entPhysicalSerialNum": _serial_of(model),
     }
 
 
@@ -189,7 +194,7 @@ class TestModuleTableShowsTheWriterChoice:
     ):
         from django.core.cache import cache
 
-        device, module, row, cache_key = self._seed(source[:5], interface_names, identity)
+        device, module, row, cache_key = self._seed(source.split()[0], interface_names, identity)
         user = make_superuser()
         shown = module.interfaces.get(name=expected)
         try:
@@ -494,7 +499,13 @@ class TestUpdateModuleInterfaceAdoption:
         device = make_device(f"{tag}-device", librenms_cf={"default": ADOPTION_LIBRENMS_ID})
         bay = make_module_bay(device, f"{tag} Bay")
         module_type = make_module_type(f"{tag.upper()}-CARD")
-        module = Module.objects.create(device=device, module_bay=bay, module_type=module_type, status="active")
+        module = Module.objects.create(
+            device=device,
+            module_bay=bay,
+            module_type=module_type,
+            serial=_serial_of(module_type.model),
+            status="active",
+        )
         # Templates are added after the install so the interfaces stay standalone.
         for name in template_names:
             InterfaceTemplate.objects.create(module_type=module_type, name=name, type="other")

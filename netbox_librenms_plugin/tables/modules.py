@@ -12,18 +12,20 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_INSTALL_SELECTED_ROW,
     ACTION_MARK_BUILT_IN,
     ACTION_MISMATCH_PREVIEW,
+    ACTION_MOVE_MODULE,
     ACTION_UPDATE_INTERFACE,
     ACTION_UPDATE_SERIAL,
     ACTION_VERIFY_MODULE,
     RENDER_ATTRIBUTED,
     RENDER_PINNED,
+    Placement,
     installed_module_target,
     sign_module_grant,
+    signed_device_id,
 )
 from netbox_librenms_plugin.utils import (
     SYNC_TABLE_HEADER_ATTRS,
     coerce_positive_int,
-    netbox_relocates_module_subtree,
     note_icon,
     oob_badge_html,
     paginate_sync_table,
@@ -35,6 +37,51 @@ TREE_PREFIX = "└─\u00a0"
 
 # Only an install keeps its visible label; carrier installs differ from each other only by that label.
 LABELLED_MODULE_ACTIONS = frozenset({"install", "install-carrier"})
+
+UNATTRIBUTED_ROW_REASON = (
+    "The plugin cannot tell which stack member reported this part, so it offers no write action. "
+    "Select the member to show its actions."
+)
+# The member check signs the row's index, so it cannot run while LibreNMS reports an index twice.
+UNATTRIBUTED_ROW_INDEX_AMBIGUOUS = (
+    "The plugin cannot tell which stack member reported this part, so it offers no write action. "
+    "LibreNMS reports one index for more than one row, so no member check runs. "
+    "Refresh Modules when LibreNMS reports each index once."
+)
+# The data-action of each control that writes the row's modules or interfaces, or an inventory rule for the row.
+MODULE_WRITE_ACTIONS = frozenset(
+    {
+        "install",
+        "install-branch",
+        "install-carrier",
+        "update-serial",
+        "update-interface",
+        "review-interface-types",
+        "replace",
+        "move",
+        "mark-built-in",
+    }
+)
+# The controls that write a bay template, a bay mapping or a carrier rule from the page device's bays or types.
+PAGE_DEVICE_WRITE_ACTIONS = frozenset(
+    {"add-bay-mapping", "map-existing-bay", "add-carrier-rule", "fix-model", "fix-device-type"}
+)
+# The controls that no write flag withholds: rules and types keyed by LibreNMS text, and the read-only VC report.
+UNGATED_ACTIONS = frozenset({"add-type-mapping", "add-module-type", "report-vc-issue"})
+# The one rule of the controls that a row flag withholds.
+ROW_FLAG_WITHHELD_ACTIONS = {
+    # The row can belong to any member, so no control may write it onto the page device.
+    "member_unattributed": MODULE_WRITE_ACTIONS | PAGE_DEVICE_WRITE_ACTIONS,
+    # Nothing links the optic to an entity or the occupant, so no control may write a module for it.
+    "unlinked_optic": MODULE_WRITE_ACTIONS,
+    # The interface writers, the comparison dialog and the VC report read the installed module in the view scope.
+    "module_outside_view": frozenset({"update-interface", "review-interface-types", "replace", "report-vc-issue"}),
+}
+
+
+def withheld_actions(record) -> frozenset:
+    """Return the data-action of each control that the row flags of *record* withhold."""
+    return frozenset().union(*(actions for flag, actions in ROW_FLAG_WITHHELD_ACTIONS.items() if record.get(flag)))
 
 
 def module_action_control(tag, action, css, attrs, title, icon, label):
@@ -111,11 +158,13 @@ class LibreNMSModuleTable(tables.Table):
         device=None,
         server_key="",
         has_write_permission=False,
-        can_add_module=False,
-        can_change_module=False,
+        can_install_module=False,
         can_change_interface=False,
         can_review_interface_types=False,
-        can_delete_module=False,
+        can_open_comparison=False,
+        can_replace_module=False,
+        can_move_module=False,
+        can_update_module_serial=False,
         can_add_module_bay_template=False,
         can_add_module_type=False,
         can_add_carrier_rule=False,
@@ -135,11 +184,14 @@ class LibreNMSModuleTable(tables.Table):
         self.policy_fingerprint = ""
         self.render_mode = RENDER_ATTRIBUTED
         self.has_write_permission = has_write_permission
-        self.can_add_module = can_add_module
-        self.can_change_module = can_change_module
+        self.can_install_module = can_install_module
         self.can_change_interface = can_change_interface
         self.can_review_interface_types = can_review_interface_types
-        self.can_delete_module = can_delete_module
+        # Each action flag holds every object permission that the action's writer requires.
+        self.can_open_comparison = can_open_comparison
+        self.can_replace_module = can_replace_module
+        self.can_move_module = can_move_module
+        self.can_update_module_serial = can_update_module_serial
         self.can_add_module_bay_template = can_add_module_bay_template
         self.can_add_module_type = can_add_module_type
         self.can_add_carrier_rule = can_add_carrier_rule
@@ -184,7 +236,7 @@ class LibreNMSModuleTable(tables.Table):
                     # RuntimeError: pytest "Database access not allowed" in unit-test contexts
                     # whose self.device is a MagicMock with a real-looking virtual_chassis_id.
                     self._installed_modules_by_id = {}
-        if not (has_write_permission and can_add_module) and hasattr(self, "columns"):
+        if not (has_write_permission and can_install_module) and hasattr(self, "columns"):
             self.columns["selection"].column.visible = False
         self.tab = "modules"
         self.htmx_url = None
@@ -193,7 +245,7 @@ class LibreNMSModuleTable(tables.Table):
     @property
     def selection_allowed(self) -> bool:
         """Return whether the viewer may select rows for a selected install."""
-        return bool(self.has_write_permission and self.can_add_module)
+        return bool(self.has_write_permission and self.can_install_module)
 
     @property
     def grants_enabled(self) -> bool:
@@ -208,7 +260,7 @@ class LibreNMSModuleTable(tables.Table):
         """Sign one action of *record* for this page, snapshot, policy and render mode."""
         return sign_module_grant(
             page_device_id=self.device.pk,
-            device_id=record.get("selected_device_id") or self.device.pk,
+            device_id=signed_device_id(record, self.device.pk),
             server_key=self.server_key,
             action=action,
             ent_index=record.get("ent_physical_index"),
@@ -220,8 +272,8 @@ class LibreNMSModuleTable(tables.Table):
         )
 
     def selection_override(self, record):
-        """Sign the selected install of *record* onto its target, for a row a verify render made selectable."""
-        return self.grant(ACTION_INSTALL_SELECTED_ROW, record)
+        """Sign the selected install of *record* onto its target and where the verify render placed it."""
+        return self.grant(ACTION_INSTALL_SELECTED_ROW, record, action_target=Placement.of(record).action_target)
 
     def render_selection(self, value, record):
         """Render the row checkbox; a row a selected install can not act on gets a disabled one."""
@@ -320,8 +372,23 @@ class LibreNMSModuleTable(tables.Table):
         return format_html("{}", value)
 
     def render_serial(self, value, record):
-        """Render serial number."""
-        return format_html("{}", value or "-")
+        """Render the LibreNMS serial, mark a stored form that differs, and say why a serial update is not offered."""
+        html = format_html("{}", value or "-")
+        if record.get("serial_stored_form_differs"):
+            # The bay loader does not apply the viewer's Module scope, so the badge names no stored serial.
+            html = format_html(
+                '{} <span class="badge text-bg-info" title="NetBox stores another form of this serial, which names '
+                'the same hardware. Update the serial to store the LibreNMS text.">stored form differs</span>',
+                value or "-",
+            )
+        if refusal := record.get("serial_fit_refusal"):
+            # The minimum width keeps a narrow column from wrapping the reason one word per line.
+            html = format_html(
+                '{} <span class="d-inline-block text-muted small" style="min-width: 10rem" data-serial-fit-refusal>{}</span>',
+                html,
+                refusal,
+            )
+        return html
 
     def render_description(self, value, record):
         """Render description, truncated for display."""
@@ -376,7 +443,7 @@ class LibreNMSModuleTable(tables.Table):
             '<span class="text-warning">No matching bay; installed at <a href="{}">{} / {}</a></span>',
             conflict.get_absolute_url(),
             conflict.device.name,
-            conflict.module_bay.name,
+            record["serial_conflict_bay_name"],
         )
 
     def render_module_bay(self, value, record):
@@ -491,6 +558,7 @@ class LibreNMSModuleTable(tables.Table):
             "Name Conflict": "bg-warning text-dark",
             "Type Mismatch": "bg-warning text-dark",
             "Integrated": "bg-body-secondary text-body border",
+            "Ambiguous Bay": "bg-warning text-dark",
         }
         badge_class = badge_classes.get(value, "bg-secondary text-white")
         warning = record.get("model_warning")
@@ -501,6 +569,8 @@ class LibreNMSModuleTable(tables.Table):
             display_text = "No Bay on Parent"
         elif no_bay_reason == "interface_child":
             display_text = "Missing Child Bay"
+        elif no_bay_reason == "ambiguous_parent":
+            display_text = "Ambiguous Parent"
         else:
             display_text = value
 
@@ -569,8 +639,9 @@ class LibreNMSModuleTable(tables.Table):
         else:
             status_html = format_html('<span class="badge {}">{}</span>', badge_class, display_text)
 
+        withheld = withheld_actions(record)
         # "Fix Model" badge on the parent row when its installed module type is missing bay templates.
-        if record.get("model_incomplete"):
+        if record.get("model_incomplete") and "fix-model" not in withheld:
             url = record.get("model_incomplete_url", "")
             name = record.get("model_incomplete_name", "module type")
             target_pk = record.get("model_incomplete_target_pk")
@@ -584,11 +655,12 @@ class LibreNMSModuleTable(tables.Table):
                 suggestion=suggestion,
                 fallback_url=url,
                 label="Fix Model",
+                action="fix-model",
             )
             return status_html + fix_html + possible_carrier_html + interface_type_html
 
         # "Fix Device Type" badge when the device type is missing bay templates for this component.
-        if record.get("device_type_incomplete"):
+        if record.get("device_type_incomplete") and "fix-device-type" not in withheld:
             url = record.get("device_type_incomplete_url", "")
             name = record.get("device_type_incomplete_name", "device type")
             target_pk = record.get("device_type_incomplete_target_pk")
@@ -602,13 +674,14 @@ class LibreNMSModuleTable(tables.Table):
                 suggestion=suggestion,
                 fallback_url=url,
                 label="Fix Device Type",
+                action="fix-device-type",
             )
             return status_html + fix_html + possible_carrier_html + interface_type_html
 
         return status_html + possible_carrier_html + interface_type_html
 
     def _render_fix_bay_template_badge(
-        self, *, title, target_kind, target_pk, target_label, suggestion, fallback_url, label
+        self, *, title, target_kind, target_pk, target_label, suggestion, fallback_url, label, action
     ):
         """
         Render a "Fix Model" / "Fix Device Type" badge.
@@ -632,6 +705,7 @@ class LibreNMSModuleTable(tables.Table):
             suggestion (dict): The LibreNMS-derived bay template fields.
             fallback_url (str): The URL for the linked fallback, or an empty string when it is unavailable.
             label (str): The text shown on the badge.
+            action (str): The badge's data-action, one of :data:`PAGE_DEVICE_WRITE_ACTIONS`.
 
         Returns:
             SafeString: The HTMX button, empty safe string, linked fallback, or non-interactive fallback markup.
@@ -657,12 +731,13 @@ class LibreNMSModuleTable(tables.Table):
                 }
             )
             return format_html(
-                ' <button type="button" class="badge bg-warning text-dark border-0"'
+                ' <button type="button" class="badge bg-warning text-dark border-0" data-action="{}"'
                 ' title="{}"'
                 ' hx-get="{}?{}"'
                 ' hx-target="#htmx-modal-content"'
                 ' hx-swap="innerHTML">'
                 '<i class="mdi mdi-wrench-outline"></i> {}</button>',
+                action,
                 title,
                 modal_url,
                 params,
@@ -677,14 +752,17 @@ class LibreNMSModuleTable(tables.Table):
             return mark_safe("")
         if fallback_url:
             return format_html(
-                ' <a href="{}" class="badge bg-warning text-dark" title="{}">'
+                ' <a href="{}" class="badge bg-warning text-dark" data-action="{}" title="{}">'
                 '<i class="mdi mdi-wrench-outline"></i> {}</a>',
                 fallback_url,
+                action,
                 title,
                 label,
             )
         return format_html(
-            ' <span class="badge bg-warning text-dark" title="{}"><i class="mdi mdi-wrench-outline"></i> {}</span>',
+            ' <span class="badge bg-warning text-dark" data-action="{}" title="{}">'
+            '<i class="mdi mdi-wrench-outline"></i> {}</span>',
+            action,
             title,
             label,
         )
@@ -703,21 +781,30 @@ class LibreNMSModuleTable(tables.Table):
         # A row on a member the user may not view names none of its objects, so it offers no action.
         if record.get("member_withheld"):
             return ""
-
         buttons = []
+        withheld = withheld_actions(record)
+
+        def offered(action):
+            return action not in withheld
+
+        if record.get("member_unattributed"):
+            buttons.append(
+                format_html(
+                    '<span class="d-inline-block text-muted small" style="min-width: 12rem" data-member-unattributed>{}</span>',
+                    UNATTRIBUTED_ROW_REASON if self.grant_index(record) else UNATTRIBUTED_ROW_INDEX_AMBIGUOUS,
+                )
+            )
 
         # Single install button (requires add permission). The view resolves the row by index, so a
         # row without one can only submit a form the view refuses; the carrier action below has no
         # inventory row of its own and stays indexless.
-        if self.can_add_module and record.get("can_install") and self.grant_index(record):
+        if offered("install") and self.can_install_module and record.get("can_install") and self.grant_index(record):
             url = reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": self.device.pk})
+            placement = Placement.of(record)
             inventory_binding = self.grant(
                 ACTION_INSTALL_MODULE,
                 record,
-                action_target={
-                    "module_bay_id": record.get("module_bay_id"),
-                    "module_type_id": record.get("module_type_id"),
-                },
+                action_target={**placement.action_target, "module_type_id": record.get("module_type_id")},
             )
             buttons.append(
                 format_html(
@@ -732,6 +819,7 @@ class LibreNMSModuleTable(tables.Table):
                     '<input type="hidden" name="selected_device_id" value="{}">'
                     '<input type="hidden" name="ent_index" value="{}">'
                     '<input type="hidden" name="module_bay_id" value="{}">'
+                    '<input type="hidden" name="holder_index" value="{}">'
                     '<input type="hidden" name="module_type_id" value="{}">'
                     '<input type="hidden" name="inventory_binding" value="{}">{}</form>',
                     url,
@@ -741,6 +829,7 @@ class LibreNMSModuleTable(tables.Table):
                     record.get("selected_device_id") or self.device.pk,
                     record.get("ent_physical_index", ""),
                     record.get("module_bay_id", ""),
+                    placement.parent_index or "",
                     record.get("module_type_id", ""),
                     inventory_binding,
                     module_action_control(
@@ -757,7 +846,8 @@ class LibreNMSModuleTable(tables.Table):
 
         # Install branch button for parents with installable children (requires add)
         if (
-            self.can_add_module
+            offered("install-branch")
+            and self.can_install_module
             and record.get("has_installable_children")
             and record.get("branch_rows")
             and self.grant_index(record)
@@ -810,16 +900,20 @@ class LibreNMSModuleTable(tables.Table):
         # Update serial button for serial mismatch rows (requires change). The view resolves the
         # serial through the cached row, so a row without an index has no usable action.
         if (
-            self.can_change_module
+            self.can_update_module_serial
             and record.get("can_update_serial")
             and record.get("installed_module_id")
+            and offered("update-serial")
             and self.grant_index(record)
         ):
             url = reverse("plugins:netbox_librenms_plugin:update_module_serial", kwargs={"pk": self.device.pk})
+            holder_index = Placement.of(record).parent_index
             inventory_binding = self.grant(
                 ACTION_UPDATE_SERIAL,
                 record,
-                action_target=installed_module_target(record["installed_module_id"], record["module_bay_id"]),
+                action_target=installed_module_target(
+                    record["installed_module_id"], record["module_bay_id"], holder_index
+                ),
             )
             buttons.append(
                 format_html(
@@ -834,6 +928,7 @@ class LibreNMSModuleTable(tables.Table):
                     '<input type="hidden" name="selected_device_id" value="{}">'
                     '<input type="hidden" name="module_id" value="{}">'
                     '<input type="hidden" name="ent_index" value="{}">'
+                    '<input type="hidden" name="holder_index" value="{}">'
                     '<input type="hidden" name="inventory_binding" value="{}">{}</form>',
                     url,
                     url,
@@ -842,6 +937,7 @@ class LibreNMSModuleTable(tables.Table):
                     record.get("selected_device_id") or self.device.pk,
                     record["installed_module_id"],
                     record.get("ent_physical_index") or "",
+                    holder_index or "",
                     inventory_binding,
                     module_action_control(
                         "button",
@@ -859,6 +955,7 @@ class LibreNMSModuleTable(tables.Table):
             getattr(self, "can_change_interface", False)
             and record.get("can_update_interface_binding")
             and record.get("installed_module_id")
+            and offered("update-interface")
             and self.grant_index(record)
         ):
             url = reverse("plugins:netbox_librenms_plugin:update_module_interface", kwargs={"pk": self.device.pk})
@@ -905,6 +1002,7 @@ class LibreNMSModuleTable(tables.Table):
             getattr(self, "can_review_interface_types", False)
             and record.get("interface_type_mismatch_count")
             and record.get("installed_module_id")
+            and offered("review-interface-types")
         ):
             preview_url = reverse(
                 "plugins:netbox_librenms_plugin:module_interface_type_preview",
@@ -934,28 +1032,37 @@ class LibreNMSModuleTable(tables.Table):
                 )
             )
 
-        # Replace button for type/serial mismatch rows (requires add+change+delete)
+        # Replace button for type/serial mismatch rows: it opens the comparison dialog, which also offers Move and
+        # Update Serial Only, so a user who may open the dialog and run one of them gets it.
         if (
-            self.can_add_module
-            and self.can_change_module
-            and self.can_delete_module
+            self.can_open_comparison
+            and (
+                self.can_replace_module
+                or self.can_move_module
+                or (self.can_update_module_serial and record.get("can_update_serial"))
+            )
             and record.get("can_replace")
             and record.get("installed_module_id")
+            and offered("replace")
             and self.grant_index(record)
         ):
             preview_url = reverse(
                 "plugins:netbox_librenms_plugin:module_mismatch_preview", kwargs={"pk": self.device.pk}
             )
+            holder_index = Placement.of(record).parent_index
             preview_params = urlencode(
                 {
                     "module_id": record["installed_module_id"],
                     "ent_index": record.get("ent_physical_index", ""),
+                    "holder_index": holder_index or "",
                     "server_key": self.server_key or "",
                     "selected_device_id": record.get("selected_device_id") or self.device.pk,
                     "inventory_binding": self.grant(
                         ACTION_MISMATCH_PREVIEW,
                         record,
-                        action_target=installed_module_target(record["installed_module_id"], record["module_bay_id"]),
+                        action_target=installed_module_target(
+                            record["installed_module_id"], record["module_bay_id"], holder_index
+                        ),
                     ),
                 }
             )
@@ -977,19 +1084,19 @@ class LibreNMSModuleTable(tables.Table):
                 )
             )
 
-        # Move button for can_install rows where a single serial conflict exists (requires change+delete).
-        # Below NetBox 4.7 a move strands the module's components and nested modules, so it is not offered.
+        # Move button for an empty bay whose serial one other module holds; ``move_refusal`` set can_move_from.
         if (
-            netbox_relocates_module_subtree()
-            and self.can_change_module
-            and self.can_delete_module
+            self.can_move_module
             and record.get("can_move_from")
+            and offered("move")
             and record.get("serial_conflict_module")
             and record.get("serial_conflict_visible")
             and record.get("module_bay_id")
+            and self.grant_index(record)
         ):
             move_url = reverse("plugins:netbox_librenms_plugin:move_module", kwargs={"pk": self.device.pk})
             conflict_module = record["serial_conflict_module"]
+            placement = Placement.of(record)
             buttons.append(
                 format_html(
                     '<form method="post" action="{}" style="display:inline">'
@@ -997,19 +1104,27 @@ class LibreNMSModuleTable(tables.Table):
                     '<input type="hidden" name="server_key" value="{}">'
                     '<input type="hidden" name="selected_device_id" value="{}">'
                     '<input type="hidden" name="conflict_module_id" value="{}">'
-                    '<input type="hidden" name="target_bay_id" value="{}">{}</form>',
+                    '<input type="hidden" name="target_bay_id" value="{}">'
+                    '<input type="hidden" name="ent_index" value="{}">'
+                    '<input type="hidden" name="holder_index" value="{}">'
+                    '<input type="hidden" name="inventory_binding" value="{}">'
+                    '<input type="hidden" name="move_token" value="{}">{}</form>',
                     move_url,
                     self.csrf_token,
                     self.server_key,
                     record.get("selected_device_id") or self.device.pk,
                     conflict_module.pk,
                     record["module_bay_id"],
+                    record.get("ent_physical_index", ""),
+                    placement.parent_index or "",
+                    self.grant(ACTION_MOVE_MODULE, record, action_target=placement.action_target),
+                    record.get("move_token", ""),
                     module_action_control(
                         "button",
                         "move",
                         "btn-info",
                         mark_safe(' type="submit"'),
-                        f"Move module from {conflict_module.device.name} / {conflict_module.module_bay.name} to this bay",
+                        f"Move module from {conflict_module.device.name} / {record['serial_conflict_bay_name']} to this bay",
                         "mdi-arrow-right",
                         "Move",
                     ),
@@ -1019,7 +1134,8 @@ class LibreNMSModuleTable(tables.Table):
         # "Install Carrier" buttons for No Bay rows where one or more
         # CarrierAutoInstallRule rows match. One button per (rule, empty bay)
         # candidate. Suggest-only — the user clicks to install.
-        if self.can_add_module and record.get("carrier_install_options"):
+        # The carrier form posts no inventory row, so the rule is the only gate of a flagged row.
+        if self.can_install_module and record.get("carrier_install_options") and offered("install-carrier"):
             install_url = reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": self.device.pk})
             for opt in record["carrier_install_options"]:
                 buttons.append(
@@ -1065,6 +1181,7 @@ class LibreNMSModuleTable(tables.Table):
             and record.get("holder_hint_present")
             and not record.get("carrier_install_options")
             and getattr(self, "can_add_carrier_rule", False)
+            and offered("add-carrier-rule")
         ):
             base_url = reverse("plugins:netbox_librenms_plugin:carrierautoinstallrule_add")
             return_url = getattr(self, "return_url", "") or ""
@@ -1108,6 +1225,7 @@ class LibreNMSModuleTable(tables.Table):
             record.get("status") == "No Bay"
             and record.get("model_suggestion")
             and getattr(self, "can_add_module_bay_mapping", False)
+            and offered("add-bay-mapping")
         ):
             sug = record["model_suggestion"]
             base_url = reverse("plugins:netbox_librenms_plugin:modulebaymapping_add")
@@ -1142,12 +1260,13 @@ class LibreNMSModuleTable(tables.Table):
         if (
             record.get("status") == "No Bay"
             and not record.get("model_suggestion")
-            and record.get("device_empty_bay_names")
+            and record.get("mappable_bay_names")
             and not record.get("depth")
             and not record.get("no_bay_reason")
             and record.get("item_class") != "port"
             and record.get("mapping_source_name")
             and getattr(self, "can_map_existing_bay", False)
+            and offered("map-existing-bay")
         ):
             mapping_url = reverse(
                 "plugins:netbox_librenms_plugin:add_bay_template",
@@ -1244,7 +1363,7 @@ class LibreNMSModuleTable(tables.Table):
                 )
             )
 
-        if built_in_control := self._built_in_control(record):
+        if offered("mark-built-in") and (built_in_control := self._built_in_control(record)):
             buttons.append(built_in_control)
 
         # Report-VC-normalization-issue button: appears only on installed-module rows when
@@ -1252,7 +1371,11 @@ class LibreNMSModuleTable(tables.Table):
         # the installed module's interface templates (typically: unsupported vendor naming).
         # `virtual_chassis_id` is an int in production (or None); MagicMock-only tests
         # see a MagicMock here, which the isinstance check correctly skips.
-        if record.get("installed_module_id") and isinstance(getattr(self.device, "virtual_chassis_id", None), int):
+        if (
+            offered("report-vc-issue")
+            and record.get("installed_module_id")
+            and isinstance(getattr(self.device, "virtual_chassis_id", None), int)
+        ):
             from netbox_librenms_plugin.utils import detect_vc_normalization_noop
 
             # Served from the __init__ batch prefetch (with interface templates), so this
@@ -1418,9 +1541,11 @@ class VCModuleTable(LibreNMSModuleTable):
             else ""
         )
 
-        options = render_vc_member_options(self._vc_members, selected_device_id)
+        # A row that no member reported names no member, so a pick of any member, the page device too, runs the verify.
+        shown_member_id = None if record.get("member_unattributed") else selected_device_id
+        options = render_vc_member_options(self._vc_members, shown_member_id)
         # A row on a member the user may not view names no member.
-        if not any(str(member.pk) == str(selected_device_id) for member in self._vc_members):
+        if not any(str(member.pk) == str(shown_member_id) for member in self._vc_members):
             options = format_html('<option value="" selected>Select a member</option>{}', options)
         return format_html(
             '<select name="device_selection_{0}" id="device_selection_{0}" '

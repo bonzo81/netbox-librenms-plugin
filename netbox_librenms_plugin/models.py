@@ -932,8 +932,11 @@ class NormalizationRule(FullCleanOnSaveMixin, NetBoxModel):
 
         Raises:
             RuleConfigurationError: When the stored pattern or replacement does not work.
+            TypeError: The rule is a serial rule; serial_identity evaluates those.
 
         """
+        if self.scope == self.SCOPE_SERIAL:
+            raise TypeError("A serial rule extracts a group; serial_identity evaluates it.")
         if self.VID_PLACEHOLDER not in self.match_pattern:
             return self.compiled_match_pattern.sub(self.replacement, value)
         if vid is None:

@@ -530,8 +530,7 @@ class SingleModuleVerifyView(
             "branch_rows": [entry for entry in row.get("branch_rows", []) if entry[0] in page_rows],
             "verify_rows": page_rows,
         }
-        if not any(index != ent_physical_index for index, _target in row["branch_rows"]):
-            row["has_installable_children"] = False
+        BaseModuleTableView._mark_install_branch_offers([row], table.data)
         if row.get("selectable") and table.selection_allowed:
             row["selection_grant"] = table.selection_override(row)
         formatted_row = table.format_module_data(row)
@@ -871,10 +870,21 @@ class DeviceModuleTableView(BaseModuleTableView):
 
     def get_table(self, data, obj):
         """Return the module sync table."""
-        from ..sync.modules import module_interface_type_preview_permissions
+        from ..base.modules_view import (
+            holds_permissions,
+            install_permissions,
+            mismatch_preview_permissions,
+            module_serial_permissions,
+            move_permissions,
+        )
+        from ..sync.modules import module_interface_type_preview_permissions, replace_permissions
 
         user = self.request.user
         has_write_permission = self.has_write_permission()
+
+        def may(permissions):
+            return has_write_permission and holds_permissions(user, permissions)
+
         server_key = getattr(self, "_active_server_key", None) or self.librenms_api.server_key
         table_class, member_kwargs = LibreNMSModuleTable, {}
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
@@ -890,8 +900,7 @@ class DeviceModuleTableView(BaseModuleTableView):
             **member_kwargs,
             server_key=server_key,
             has_write_permission=has_write_permission,
-            can_add_module=has_write_permission and user.has_perm("dcim.add_module"),
-            can_change_module=has_write_permission and user.has_perm("dcim.change_module"),
+            can_install_module=may(install_permissions()),
             can_change_interface=has_write_permission and user.has_perm("dcim.change_interface"),
             can_review_interface_types=(
                 has_write_permission
@@ -901,7 +910,10 @@ class DeviceModuleTableView(BaseModuleTableView):
                     for action, model in module_interface_type_preview_permissions()
                 )
             ),
-            can_delete_module=has_write_permission and user.has_perm("dcim.delete_module"),
+            can_open_comparison=may(mismatch_preview_permissions()),
+            can_replace_module=may(replace_permissions()),
+            can_move_module=may(move_permissions()),
+            can_update_module_serial=may(module_serial_permissions()),
             can_add_module_bay_template=(has_write_permission and user.has_perm("dcim.add_modulebaytemplate")),
             can_add_module_type=(has_write_permission and user.has_perm("dcim.add_moduletype")),
             can_add_carrier_rule=(

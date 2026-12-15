@@ -146,6 +146,26 @@ def make_request(method="post", data=None, *, user=None, path="/", **factory_kwa
     return request
 
 
+@contextmanager
+def queued_events(user):
+    """Open NetBox's request event queue as its request processor does, without the flush; yield its reader."""
+    from netbox.context import current_request, events_queue
+
+    request = make_request(user=user)
+    request.id = uuid4()
+    request_token, queue_token = current_request.set(request), events_queue.set({})
+
+    def read():
+        """Return the ``(model name, pk)`` of each queued event."""
+        return {(event["object_type"].model, event["object_id"]) for event in events_queue.get().values()}
+
+    try:
+        yield read
+    finally:
+        current_request.reset(request_token)
+        events_queue.reset(queue_token)
+
+
 def queued_request(user):
     """Return the ``copy_safe_request()`` copy that the import view queues with a background job."""
     from uuid import uuid4
@@ -349,6 +369,98 @@ def rendered_preview_query(device, ent_index, *, user=None, server_key="default"
     return dict(parse_qsl(urlsplit(url).query))
 
 
+def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, page=None, server_key="default"):
+    """
+    Return the fields of a Move offer: its token, and the grant of a cached row that reports the compared serial.
+
+    The token signs the *source* module, the target bay, the *occupant* tree and the serial. *incoming* is the LibreNMS
+    serial that the offer compared; None takes the source's stored serial. *page* is the device whose Modules page
+    offers the Move; None takes the device of the target bay. A cached row of that serial signs the grant; without
+    one, the row is added to the page's snapshot.
+    """
+    from dcim.models import ModuleBay
+    from django.core.cache import cache
+
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.module_grants import (
+        ACTION_MOVE_MODULE,
+        RENDER_ATTRIBUTED,
+        module_inventory_snapshot_digest,
+        sign_module_grant,
+    )
+    from netbox_librenms_plugin.serial_identity import display, module_subtree_serials
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.sync_cache import cached_module_inventory
+    from netbox_librenms_plugin.utils import coerce_positive_int
+    from netbox_librenms_plugin.views.base.modules_view import move_offer_token
+    from netbox_librenms_plugin.views.mixins import CacheMixin
+    from netbox_librenms_plugin.views.sync.modules import (
+        _get_cached_module_snapshot,
+        _get_sync_device_for_inventory,
+        _never_installable_reason,
+    )
+
+    tree = module_subtree_serials(occupant.pk) if occupant is not None else ()
+    bay = ModuleBay.objects.get(pk=target_bay_id if occupant is None else occupant.module_bay_id)
+    serial = source.serial if incoming is None else incoming
+    page = page if page is not None else bay.device
+    sync_device = _get_sync_device_for_inventory(page, server_key)
+    get_cache_key = CacheMixin().get_cache_key
+    snapshot = _get_cached_module_snapshot(sync_device, server_key, get_cache_key)
+    inventory = cached_module_inventory(snapshot) if snapshot is not None else []
+    # A grant signs only a positive index of an installable row, as the table does; the token signs the serial text.
+    index = next(
+        (
+            row_index
+            for item in inventory
+            if display(item.get("entPhysicalSerialNum")) == display(serial)
+            and _never_installable_reason(item) is None
+            and (row_index := coerce_positive_int(item.get("entPhysicalIndex"))) is not None
+        ),
+        None,
+    )
+    if index is None:
+        index = max((coerce_positive_int(item.get("entPhysicalIndex")) or 0 for item in inventory), default=0) + 1
+        row = {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Moved module",
+            "entPhysicalModelName": "MOVED-MODULE",
+            "entPhysicalSerialNum": serial,
+        }
+        mapping = read_mapping(sync_device)
+        librenms_id = mapping.own_id(server_key) or 1
+        inventory = [*inventory, row]
+        # The Move check compares the OOB controller of the snapshot, so the extended snapshot keeps it.
+        payload = trusted_module_inventory_payload(
+            sync_device,
+            inventory,
+            server_key=server_key,
+            librenms_id=librenms_id,
+            oob_librenms_id=snapshot.get("oob_librenms_id") if snapshot is not None else mapping.oob_id(server_key),
+        )
+        cache.set(get_cache_key(sync_device, "inventory", server_key=server_key), payload, timeout=300)
+    fingerprint = load_inventory_policy(page.pk).fingerprint
+    binding = sign_module_grant(
+        page_device_id=page.pk,
+        device_id=bay.device_id,
+        server_key=server_key,
+        action=ACTION_MOVE_MODULE,
+        ent_index=index,
+        action_target={"module_bay_id": bay.pk},
+        inventory_digest=module_inventory_snapshot_digest(inventory),
+        policy_fingerprint=fingerprint,
+        render_mode=RENDER_ATTRIBUTED,
+    )
+    return {
+        "move_token": str(move_offer_token(source, bay.pk, tree, serial, fingerprint)),
+        "inventory_binding": binding,
+        "ent_index": str(index),
+        "server_key": server_key,
+    }
+
+
 def rendered_modal_form(device, ent_index, path_part, *, user=None, server_key="default"):
     """Return ``(action URL, fields)`` of a form in the modal that the rendered Replace button of row *ent_index* opens."""
     from types import SimpleNamespace
@@ -434,15 +546,94 @@ def missing_pk(model, offset=1000):
     return (highest_pk or 0) + offset
 
 
-def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1):
-    """Build a module inventory payload bound to the device's verified current LibreNMS mapping."""
-    from netbox_librenms_plugin.sync_cache import module_inventory_cache_payload
+def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1, oob_librenms_id=None):
+    """Build a module inventory payload bound to the device's verified current LibreNMS mapping and OOB controller."""
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.sync_cache import module_inventory_cache_payload, module_snapshot_serial_context
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
     seed_mapping(device, server_key, own=librenms_id)
     # cf is a cached_property over the applicable custom fields: drop it so the next read sees the write.
     device.__dict__.pop("cf", None)
-    return module_inventory_cache_payload(inventory, librenms_id, None)
+    # Read the chassis from the database, as the production writer does, not from cached relations.
+    serial_context = module_snapshot_serial_context(load_inventory_policy(device.pk), device)
+    return module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, serial_context=serial_context)
+
+
+# The root of a stack inventory: module sync gives a row a member only below a member row of a stack.
+STACK_ROOT_INDEX = 9000
+
+
+def stack_root_row():
+    """Return the ``stack`` root row that holds the member chassis rows of a stack inventory."""
+    return {
+        "entPhysicalIndex": STACK_ROOT_INDEX,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "stack",
+        "entPhysicalName": "Stack",
+        "entPhysicalSerialNum": "",
+    }
+
+
+def stack_inventory(rows, members, *, on_member=None):
+    """
+    Return *rows* as the stack inventory of the Virtual Chassis *members*.
+
+    Each root ``chassis`` row moves under a stack root at the position of the member whose serial
+    it carries, else of the next member without a row. Each member without a row gets a
+    serial-less chassis row, so the stack names every member. *on_member* maps a row index to a
+    member position: that row moves under the member's chassis row.
+    """
+    from netbox_librenms_plugin.utils import coerce_positive_int
+
+    rows = [dict(row) for row in rows]
+    free = list(members)
+    chassis = [
+        row for row in rows if row.get("entPhysicalContainedIn") == 0 and row.get("entPhysicalClass") == "chassis"
+    ]
+    owners = {}
+    # A row that carries a member's serial takes that member first, so a serial-less row cannot take it.
+    for row in chassis:
+        owner = next(
+            (member for member in free if member.serial and member.serial == row.get("entPhysicalSerialNum")), None
+        )
+        if owner is not None:
+            free.remove(owner)
+            owners[id(row)] = owner
+    for row in chassis:
+        if id(row) not in owners:
+            assert free, "stack_inventory needs a member for each root chassis row"
+            owners[id(row)] = free.pop(0)
+        row.update(entPhysicalContainedIn=STACK_ROOT_INDEX, entPhysicalParentRelPos=owners[id(row)].vc_position)
+    # The page reads each index as a positive int, so "9000" and 9000 are the same index; it skips any other value.
+    used = {index for row in rows if (index := coerce_positive_int(row.get("entPhysicalIndex"))) is not None}
+    assert STACK_ROOT_INDEX not in used, "stack_inventory needs a free index for the stack root"
+    extra = []
+    for member in free:
+        index = STACK_ROOT_INDEX + 1 + member.vc_position
+        assert index not in used, f"stack_inventory needs a free index for member {member.vc_position}"
+        extra.append(
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalContainedIn": STACK_ROOT_INDEX,
+                "entPhysicalClass": "chassis",
+                "entPhysicalName": f"Member {member.vc_position}",
+                "entPhysicalSerialNum": "",
+                "entPhysicalParentRelPos": member.vc_position,
+            }
+        )
+    # Only a member chassis row names a member; another row under the root stays in the inventory.
+    member_rows = {
+        row["entPhysicalParentRelPos"]: row["entPhysicalIndex"]
+        for row in [*chassis, *extra]
+        if coerce_positive_int(row.get("entPhysicalIndex")) is not None
+    }
+    for row in rows:
+        if row.get("entPhysicalIndex") in (on_member or {}):
+            position = on_member[row["entPhysicalIndex"]]
+            assert position in member_rows, f"stack_inventory: member {position} has no chassis row with an index"
+            row["entPhysicalContainedIn"] = member_rows[position]
+    return [stack_root_row(), *rows, *extra]
 
 
 def assert_locked_before_update(captured, table):

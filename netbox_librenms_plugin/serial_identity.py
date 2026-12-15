@@ -22,7 +22,8 @@ candidate row is then confirmed under its own context. The count of confirmed ro
 any permission filter, so a row that the user cannot see still makes a match Ambiguous.
 
 A writer takes ``assignment_lock`` for the serials of its whole write set before row locks,
-then resolves again and writes ``stored_form``.
+then resolves again and writes ``stored_form``. Participating Module writers use
+``module_writes`` to lock their complete Device scope before Module, bay and component rows.
 """
 
 import enum
@@ -30,7 +31,8 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import NamedTuple
 
 from django.core.exceptions import ValidationError
 from django.db.models import BooleanField, CharField, F, Func
@@ -105,6 +107,23 @@ class Resolution:
     def object(self):
         """Return the one matching row of a Unique outcome, else None."""
         return self.matches[0] if self.kind is ResolutionKind.UNIQUE else None
+
+    def excluding(self, pks) -> "Resolution":
+        """
+        Return this outcome without the rows whose pk is in *pks*.
+
+        Raises:
+            RuntimeError: The read stopped early and too few rows remain to count; the lookup needs more ``spare``.
+
+        """
+        excluded = set(pks)
+        uncertain = tuple(row for row in self.uncertain if row.pk not in excluded)
+        if self.kind not in (ResolutionKind.UNIQUE, ResolutionKind.AMBIGUOUS):
+            return replace(self, uncertain=uncertain)
+        remaining = tuple(row for row in self.matches if row.pk not in excluded)
+        if not self.complete and len(remaining) < _AMBIGUOUS_AT:
+            raise RuntimeError("The serial lookup stopped before the excluded rows; give it more spare reads.")
+        return _counted(remaining, complete=self.complete, uncertain=uncertain)
 
 
 def write_refusal(resolution: Resolution) -> Resolution | None:
@@ -320,6 +339,11 @@ def follows_plan(device, value: str | None, planned: str | None) -> bool:
     return value == planned or (value is None and device.serial == planned)
 
 
+def module_move_identity(incoming, stored, destination: SerialContext) -> Comparison:
+    """Return how the destination rules compare the stored serial of a moved module with the *incoming* serial."""
+    return compare(stored, incoming, destination)
+
+
 def stored_form_differs(stored, incoming, context: SerialContext) -> bool:
     """Return whether *stored* names the hardware of *incoming* but is not the form a writer stores for it."""
     # The exact stored text: padding around a matching serial is another form too.
@@ -399,6 +423,12 @@ def fingerprint(values: Iterable, context: SerialContext) -> str:
     """Return an opaque fingerprint of the identities in *values*, or "" when none has one."""
     keys = sorted({key for value in values if (key := naming_token(value, context))})
     return hashlib.sha256(json.dumps(keys).encode()).hexdigest() if keys else ""
+
+
+def freshness_token(stored, context: SerialContext) -> int:
+    """Return a positive int that a module grant signs: the stored text, its context and that context's rules."""
+    payload = json.dumps([_text(stored), context.manufacturer_id, context.rules_digest], separators=(",", ":"))
+    return int.from_bytes(hashlib.sha256(payload.encode()).digest()[:7], "big") + 1
 
 
 @dataclass
@@ -542,12 +572,15 @@ def _row_candidates(stored, context, by_key, by_own_key, writer) -> tuple:
     return tuple(dict.fromkeys(candidates))
 
 
-def _drop_settled(value, probes, by_key, by_own_key):
-    """Remove *value* from its key lists: two holders settle it as Ambiguous, so a later row does not read it."""
+def _settle(value, count, full, probes, by_key, by_own_key) -> bool:
+    """Return whether *count* settles *value*; a settled value leaves its key lists, so a later row does not read it."""
+    if count != full:
+        return False
     for bucket in (by_key, by_own_key):
         for key in probes[value]:
             if value in (values := bucket.get(key, ())):
                 values.remove(value)
+    return True
 
 
 def _mark_unavailable(unavailable, values, probes, stored, reason):
@@ -563,7 +596,9 @@ def _resolve(
     rules,
     row_context,
     lock,
+    spare=0,
     writer=None,
+    stop_at_ambiguity=False,
 ):
     """
     Read the candidate rows of *values* once and confirm each row under its own context.
@@ -587,6 +622,7 @@ def _resolve(
     matched_pks = {value: set() for value in open_values}
     uncertain = {value: [] for value in open_values}
     by_key = _values_by_key(open_values, probes)
+    full = _AMBIGUOUS_AT + spare
     saturated = 0
     unavailable = {}
     complete = True
@@ -611,21 +647,21 @@ def _resolve(
                 if _matches_serial(stored, value, context, writer):
                     matches[value].append(row)
                     matched_pks[value].add(row.pk)
-                    if len(matches[value]) == _AMBIGUOUS_AT:
-                        saturated += 1
-                        _drop_settled(value, probes, by_key, by_own_key)
+                    saturated += _settle(value, len(matches[value]), full, probes, by_key, by_own_key)
                     if writer is not None and _writer_only_match(stored, value, context, writer):
                         uncertain[value].append(row)
             for value in by_own_key.get(stored, ()):
                 if row.pk not in matched_pks[value]:
                     uncertain[value].append(row)
-            # The read goes on after the count is settled: a later row can have an Unavailable context.
             complete = saturated < len(open_values)
+            # Device contexts can be unavailable even after the match count is settled.
+            if stop_at_ambiguity and not complete:
+                break
     for value in open_values:
         if value in unavailable:
             results[value] = Resolution(ResolutionKind.UNAVAILABLE, reason=unavailable[value])
         else:
-            capped = len(matches[value]) == _AMBIGUOUS_AT
+            capped = len(matches[value]) == full
             results[value] = _counted(tuple(matches[value]), complete=not capped, uncertain=tuple(uncertain[value]))
     return results
 
@@ -700,6 +736,59 @@ def is_sole_holder(device, incoming, *, rules: SerialRules, exclude_pks=()) -> b
     """Return whether *device* is the one Device, apart from *exclude_pks*, that holds the hardware *incoming* names."""
     holder = resolve_device(incoming, rules=rules, exclude_pks=exclude_pks).object
     return holder is not None and holder.pk == device.pk
+
+
+def resolve_modules(
+    serials: Iterable,
+    *,
+    rules: SerialRules | None = None,
+    device_ids=None,
+    exclude_pks=(),
+    lock=False,
+    spare=0,
+    writer: SerialContext | None = None,
+) -> dict:
+    """
+    Return ``{serial_text: Resolution}``: the Modules that hold each incoming serial, in one query.
+
+    Args:
+        serials: The incoming LibreNMS serials. Result keys are their trimmed text.
+        rules: The batch's serial rules; None reads them.
+        device_ids: Only Modules on these Devices count; None counts every Module.
+        exclude_pks: Modules to leave out before the count, for example the module that a write replaces.
+        lock: Lock confirmed matches ``FOR UPDATE`` and check their identity again; the caller holds a transaction.
+        spare: Read this many matches past the Ambiguous count, so that ``Resolution.excluding`` can
+            leave out up to this many rows per serial later.
+        writer: The target's context of a write; the result then also holds the ``uncertain`` rows of a Resolution.
+
+    """
+    from dcim.models import Module
+
+    rules = rules or SerialRules.load()
+    queryset = Module.objects.select_related("device__device_type", "module_type", "module_bay")
+    if device_ids is not None:
+        queryset = queryset.filter(device_id__in=list(device_ids))
+    if exclude_pks:
+        queryset = queryset.exclude(pk__in=list(exclude_pks))
+    return _resolve(
+        queryset,
+        serials,
+        rules=rules,
+        row_context=lambda module: rules.for_module_target(module.device),
+        lock=lock,
+        spare=spare,
+        stop_at_ambiguity=True,
+        writer=writer,
+    )
+
+
+def resolve_module(
+    serial, *, rules: SerialRules | None = None, device_ids=None, exclude_pks=(), lock=False, writer=None
+):
+    """Return the Resolution of one incoming serial among Modules; see :func:`resolve_modules`."""
+    return resolve_modules(
+        [serial], rules=rules, device_ids=device_ids, exclude_pks=exclude_pks, lock=lock, writer=writer
+    )[_text(serial)]
 
 
 def assignment_lock(serials: Iterable, *, model, rules: SerialRules) -> None:
@@ -814,6 +903,18 @@ def _lock_type_row(device_pk) -> tuple:
     return chassis_id, DeviceType.objects.filter(pk=type_id).values_list("manufacturer_id", flat=True).get()
 
 
+def locked_type_context(device, *, rules: SerialRules | None) -> SerialContext:
+    """
+    Return the serial context of the DeviceType of *device*, under a lock on the device row.
+
+    It is the context of the device's Modules, and of the members of a chassis that the device
+    masters. A type change holds the row until it commits, so a write waits and then reads the new
+    type; call it before the lookup of the write. None reads the rules.
+    """
+    _chassis_id, manufacturer_id = _lock_type_row(device.pk)
+    return (rules or SerialRules.load()).context(manufacturer_id)
+
+
 def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=(), context=None) -> Assignment:
     """
     Decide the serial write of a locked Device, after ``assignment_lock``.
@@ -865,6 +966,108 @@ def written_device_conflict(device, *, rules: SerialRules, exclude_pks=()) -> Re
         device.serial, context, rules=rules, exclude_pks=[device.pk, *exclude_pks], master=device
     )
     return write_refusal(conflict)
+
+
+def module_assignment(module, incoming, *, rules: SerialRules) -> Assignment:
+    """
+    Decide the serial write of a locked Module, after ``assignment_lock``.
+
+    The caller holds the Device owner lock before the Module row lock. The Module's
+    device decides the context. Another Module on that device that holds the identity
+    refuses the write, as an install refuses it.
+    """
+    from dcim.models import Module
+
+    device = module.device
+    context = locked_type_context(device, rules=rules)
+    if not is_identity(incoming, context):
+        return Assignment(None, absent=True)
+    value = stored_form(incoming, Module)
+    if _stored_text(module.serial) == value:
+        return Assignment(None)
+    # The Device lock serializes its module writers. A conflict only refuses this write,
+    # so it must not wait for a Module held by a writer that is waiting for this Device.
+    (held,) = held_on_devices([HolderQuery(incoming, device.pk, context, (module.pk,))], rules=rules)
+    if held is not None:
+        return Assignment(None, held)
+    return Assignment(value)
+
+
+@dataclass(frozen=True)
+class HolderQuery:
+    """One question to :func:`held_on_devices`: does a Module on *device_id* hold *serial*, apart from *exclude_pks*."""
+
+    serial: object
+    device_id: int
+    # The writer context of the target Device.
+    context: SerialContext
+    exclude_pks: tuple = ()
+
+
+def held_on_devices(queries, *, rules: SerialRules | None, lock=False) -> list:
+    """
+    Return, per :class:`HolderQuery`, the refusing Resolution of the Modules on its Device that hold its serial, or None.
+
+    This is the one reader of a serial holder on a module write's target Device: the Modules tab and the module
+    writers both call it. Identity is device-scoped: a serial on another Device never refuses. A legacy row that
+    stores the writer's key of the serial can be the same part, so it refuses too, and so does an identity that
+    cannot be read. One read per writer context; *lock* locks the confirmed matches in the caller's transaction.
+    """
+    results = [None] * len(queries)
+    groups = {}
+    for position, query in enumerate(queries):
+        groups.setdefault(query.context.fingerprint, []).append((position, query))
+    for members in groups.values():
+        devices = {query.device_id for _position, query in members}
+        excluded = {pk for _position, query in members for pk in query.exclude_pks}
+        found = _holder_read([query for _position, query in members], devices, excluded, rules=rules, lock=lock)
+        # Rows that ask the same question of one Device share its read alone.
+        alone = {}
+        for position, query in members:
+            held = _held_on(found[_text(query.serial)], query, alone=len(devices) == 1)
+            if held is None:
+                # The read of several Devices stopped early or met an unreadable row: read this Device alone.
+                key = (query.device_id, _text(query.serial), frozenset(query.exclude_pks))
+                if key not in alone:
+                    one = _holder_read([query], {query.device_id}, set(query.exclude_pks), rules=rules, lock=lock)
+                    alone[key] = _held_on(one[_text(query.serial)], query, alone=True)
+                held = alone[key]
+            results[position] = held or None
+    return results
+
+
+def _holder_read(queries, devices, excluded, *, rules, lock):
+    """Read the Modules on *devices* that hold the serials of *queries* under their common writer context."""
+    single = len(queries) == 1
+    return resolve_modules(
+        [query.serial for query in queries],
+        rules=rules,
+        device_ids=sorted(devices),
+        # One query leaves its rows out of the read; a batch reads past them and leaves them out per query.
+        exclude_pks=excluded if single else (),
+        spare=0 if single else len(excluded),
+        lock=lock,
+        writer=queries[0].context,
+    )
+
+
+def _held_on(found: Resolution, query: HolderQuery, *, alone: bool):
+    """
+    Return the refusing Resolution of *found* on the Device of *query*, False when none holds it, or None when unknown.
+
+    *alone* is True when the read covered only that Device. A read of several Devices cannot tell when it stopped
+    early or met an unreadable row, because the rows it did not count can be on any of them.
+    """
+    if found.kind is ResolutionKind.UNAVAILABLE:
+        return found if alone else None
+    if not found.complete and not alone:
+        return None
+    excluded = set(query.exclude_pks)
+    matches = tuple(row for row in found.matches if row.device_id == query.device_id and row.pk not in excluded)
+    uncertain = tuple(row for row in found.uncertain if row.device_id == query.device_id and row.pk not in excluded)
+    if not matches and not uncertain:
+        return False
+    return _counted(matches, complete=found.complete, uncertain=uncertain)
 
 
 # The refusal of a DeviceType change; it names no device, because the lookup is unrestricted.
@@ -1014,6 +1217,94 @@ def _retype_refused(device, device_type, *, rules: SerialRules, scope: RetypeSco
         return False
     after = resolve_devices_write(admitted, new, rules=rules, exclude_pks=[pk for pk, _serial in rows])
     return any(write_refusal(resolution) is not None for resolution in after.values())
+
+
+# The refusal of a module move; it names no module, because the lookup is unrestricted.
+RELOCATION_HELD = (
+    "Moving this module would give one serial identity to two modules of the destination device, or a moved "
+    "serial changed while the move was checked. Nothing was moved."
+)
+
+
+class TreeModule(NamedTuple):
+    """One Module of a module tree: what a write that deletes or moves the tree compares with its preview."""
+
+    pk: int
+    serial: str
+    module_type_id: int
+
+
+def module_subtree_serials(module_pk) -> tuple:
+    """Return the sorted ``TreeModule`` rows of the Module *module_pk* and of every Module below it."""
+    return module_subtrees([module_pk]).get(module_pk, ())
+
+
+def module_subtrees(module_pks) -> dict:
+    """Return, for each existing Module of *module_pks*, its ``module_subtree_serials`` value; one read per depth."""
+    from dcim.models import Module
+
+    roots = [pk for pk in module_pks if pk is not None]
+    fields = ("pk", "serial", "module_type_id")
+    found = {row[0]: [TreeModule(*row)] for row in Module.objects.filter(pk__in=roots).values_list(*fields)}
+    # Each module below a root carries that root, so one read serves every tree of a depth.
+    frontier = {pk: pk for pk in found}
+    while frontier:
+        children = Module.objects.filter(module_bay__module_id__in=frontier).values_list(
+            *fields, "module_bay__module_id"
+        )
+        next_frontier = {}
+        for *row, parent in children:
+            found[frontier[parent]].append(TreeModule(*row))
+            next_frontier[row[0]] = frontier[parent]
+        frontier = next_frontier
+    return {pk: tuple(sorted(tree)) for pk, tree in found.items()}
+
+
+def relocation_conflict(module, target_device, moving, *, rules: SerialRules, scope, exclude_pks=()) -> bool:
+    """Check a move after the shared writer locked both Devices before any Module.
+
+    The caller holds the complete owner set. This helper never expands that set.
+    Compare the moved identities again before native relocation and counter saves.
+    *exclude_pks* are rows that the move deletes first.
+    """
+    from dcim.models import Module
+
+    scope.require_devices([module.device_id, target_device.pk])
+    list(
+        Module.objects.select_for_update()
+        .filter(pk__in=[node.pk for node in moving])
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+    target = locked_type_context(target_device, rules=rules)
+    if module_subtree_serials(module.pk) != moving:
+        return True
+    return bool(relocations_held({module.pk: moving}, target, target_device.pk, rules=rules, exclude_pks=exclude_pks))
+
+
+def relocations_held(trees, target: SerialContext, target_device_id, *, rules: SerialRules, exclude_pks=()) -> set:
+    """Return the keys of the ``TreeModule`` *trees* that a move onto the target Device refuses; one read.
+
+    The Move offers and ``relocation_conflict`` share this check. *exclude_pks* are rows that the move deletes first.
+    """
+    serials_of, held = {}, set()
+    for key, tree in trees.items():
+        serials_of[key] = [node.serial for node in tree if target._key(node.serial)]
+        # The destination may not hold one identity twice, also when the moved modules shared it before.
+        if len({target._key(serial) for serial in serials_of[key]}) < len(serials_of[key]):
+            held.add(key)
+    wanted = [serial for key, serials in serials_of.items() if key not in held for serial in serials]
+    if not wanted:
+        return held
+    excluded = {node.pk for tree in trees.values() for node in tree} | set(exclude_pks)
+    found = resolve_modules(wanted, rules=rules, device_ids=[target_device_id], exclude_pks=excluded, writer=target)
+    for key, serials in serials_of.items():
+        # A held tree sent no serial to the read. A legacy row that stores the key of a moved serial refuses too.
+        if key not in held and any(
+            found[_text(serial)].kind in REFUSING or found[_text(serial)].uncertain for serial in serials
+        ):
+            held.add(key)
+    return held
 
 
 def report_rows(rules: SerialRules | None = None):

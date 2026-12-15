@@ -121,6 +121,37 @@ def _serial_rule(field, value):
     return change
 
 
+def _module_rule_added(model_name, fields):
+    """Return a change that adds a row of a module rule table, whose *fields* callable gives the column values."""
+
+    def change(page, member, virtual_chassis):
+        from netbox_librenms_plugin import models
+
+        values = fields()
+        before = fingerprint(page)
+        getattr(models, model_name).objects.create(**values)
+        return before
+
+    return change
+
+
+def _type_mapping():
+    from netbox_librenms_plugin.tests.conftest import make_module_type
+
+    return {"librenms_model": "POLICY-REPORTED", "netbox_module_type": make_module_type("POLICY-MAPPED")}
+
+
+def _carrier_rule():
+    from netbox_librenms_plugin.tests.conftest import make_module_type
+
+    return {
+        "librenms_child_class": "port",
+        "librenms_child_name_pattern": "Transceiver",
+        "netbox_bay_name_pattern": "Slot 1",
+        "carrier_module_type": make_module_type("POLICY-CARRIER"),
+    }
+
+
 CHANGES = {
     "rule-added": _rule_added,
     "rule-deleted": _rule_deleted,
@@ -143,6 +174,17 @@ CHANGES = {
     "serial-rule-pattern": _serial_rule("match_pattern", "^SN (.+)$"),
     "serial-rule-replacement": _serial_rule("replacement", r"\g<1>"),
     "serial-rule-priority": _serial_rule("priority", 5),
+    "module-bay-rule": _module_rule_added(
+        "NormalizationRule", lambda: {"scope": "module_bay", "match_pattern": "^Slot", "replacement": "Bay"}
+    ),
+    "module-type-rule": _module_rule_added(
+        "NormalizationRule", lambda: {"scope": "module_type", "match_pattern": "^X-(.+)$", "replacement": r"\1"}
+    ),
+    "bay-mapping": _module_rule_added(
+        "ModuleBayMapping", lambda: {"librenms_name": "Slot 1", "librenms_class": "", "netbox_bay_name": "Slot 1"}
+    ),
+    "type-mapping": _module_rule_added("ModuleTypeMapping", _type_mapping),
+    "carrier-rule": _module_rule_added("CarrierAutoInstallRule", _carrier_rule),
 }
 
 
@@ -155,7 +197,7 @@ def test_each_policy_input_changes_the_fingerprint(chassis, change):
 
 
 def test_inputs_outside_the_policy_keep_the_fingerprint(chassis):
-    """Bays, names and other rule scopes decide where a row installs, not whether the table renders it."""
+    """Bays, names and the rule scopes that the Modules table does not apply leave the fingerprint as it is."""
     from dcim.models import Device, ModuleBay
 
     from netbox_librenms_plugin.models import NormalizationRule
@@ -164,7 +206,7 @@ def test_inputs_outside_the_policy_keep_the_fingerprint(chassis):
     before = fingerprint(page)
     _update(ModuleBay, ModuleBay.objects.get(device=member, name="Slot 1").pk, name="Slot 9")
     _update(Device, member.pk, name="policy-member-renamed")
-    NormalizationRule.objects.create(scope="module_bay", match_pattern="^Slot", replacement="Bay")
+    NormalizationRule.objects.create(scope="device_type", match_pattern="^DT", replacement="Type")
 
     assert fingerprint(page) == before
 
@@ -289,3 +331,42 @@ def test_a_chassis_change_between_the_two_device_reads_refuses_the_load(chassis,
     with connection.execute_wrapper(change_after_the_page_read), pytest.raises(Device.DoesNotExist):
         load_inventory_policy(page.pk)
     assert changed
+
+
+@pytest.mark.django_db
+class TestChassisSerialContext:
+    """The serial context of a chassis policy reads the master that the fingerprint signs."""
+
+    def test_the_chassis_serial_context_reads_the_master_that_the_fingerprint_signs(self, chassis):
+        """A master change after the load does not change the context: the policy signed the loaded master."""
+        from dcim.models import VirtualChassis
+
+        from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        page, member, virtual_chassis = chassis
+        _update(VirtualChassis, virtual_chassis.pk, master=page)
+        manufacturer_id = page.device_type.manufacturer_id
+        NormalizationRule.objects.create(
+            scope="serial", manufacturer_id=manufacturer_id, match_pattern="^PREFIX-(.+)$", replacement=r"\1"
+        )
+        policy = load_inventory_policy(page.pk)
+        _update(VirtualChassis, virtual_chassis.pk, master=member)
+
+        context = policy.chassis_serial_context()
+
+        assert (context.manufacturer_id, context.unavailable) == (manufacturer_id, "")
+
+    def test_a_master_outside_the_loaded_members_gives_an_unavailable_context(self, chassis):
+        """A chassis master that is not one of the loaded members cannot decide the member serials."""
+        from dcim.models import VirtualChassis
+
+        from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+        from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+        page, _member, virtual_chassis = chassis
+        outsider = make_device_with_module_bays("policy-outsider", ["Slot 1"])
+        _update(VirtualChassis, virtual_chassis.pk, master=outsider)
+
+        assert load_inventory_policy(page.pk).chassis_serial_context().unavailable == UNAVAILABLE_MASTER_LINK

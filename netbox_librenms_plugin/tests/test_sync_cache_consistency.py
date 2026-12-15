@@ -45,6 +45,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change, 
 from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form
 from netbox_librenms_plugin.server_mappings import mark_migrated
 from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
+from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
 
 
 def test_browser_contract_serializes_states_from_the_domain_enum():
@@ -349,10 +350,123 @@ def test_cable_cache_fragment_does_not_rewrite_the_snapshot(client, settings, pr
 
 
 @pytest.mark.django_db
+def test_module_cache_status_keeps_the_module_snapshot_when_an_applicable_serial_rule_is_broken(client, settings):
+    """The tab names a broken serial rule over the snapshot of LibreNMS facts, so the status keeps that snapshot."""
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    _configure_servers(settings)
+    device = make_device("cache-status-module-broken-rule", librenms_cf={"primary": {"id": 6409}})
+    cache.set(
+        _cache_key("inventory", device, "primary"),
+        module_inventory_cache_payload([], 6409, None, serial_context=SerialRules.load().for_device(device)),
+        timeout=300,
+    )
+    _seed_snapshot("ports", device, "primary")
+    rule = NormalizationRule.objects.create(
+        scope="serial",
+        manufacturer=device.device_type.manufacturer,
+        match_pattern=r"^S/N\s+(.+)$",
+        replacement=r"\1",
+    )
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"invalid-\1")
+    client.force_login(make_superuser("cache-status-module-broken-rule-user"))
+    url = reverse(
+        "plugins:netbox_librenms_plugin:sync_cache_status",
+        kwargs={"object_type": "device", "pk": device.pk},
+    )
+
+    response = client.get(url, {"server_key": "primary"})
+
+    assert response.status_code == 200
+    tabs = response.json()["tabs"]
+    assert set(tabs) == {tab.value for tab in SyncCacheConsistency(device).applicable_tabs()}
+    assert (tabs["modules"]["state"], tabs["modules"]["snapshot_available"]) == ("ready", True)
+    assert (tabs["interfaces"]["state"], tabs["interfaces"]["snapshot_available"]) == ("ready", True)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stamp", ["current", "stale"])
+def test_module_cache_status_compares_the_serial_stamp_once_the_broken_rule_works(client, settings, stamp):
+    """A broken bay mapping keeps the snapshot whatever its stamp; once the mapping works, a stale stamp is stale."""
+    from netbox_librenms_plugin.models import ModuleBayMapping, NormalizationRule
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    _configure_servers(settings)
+    device = make_device(f"cache-status-module-stamp-{stamp}", librenms_cf={"primary": {"id": 6413}})
+    _seed_snapshot("ports", device, "primary")
+    stale = SerialRules.load().for_device(device)
+    NormalizationRule.objects.create(
+        scope="serial", manufacturer=device.device_type.manufacturer, match_pattern=r"^S/N\s+(.+)$", replacement=r"\1"
+    )
+    current = SerialRules.load().for_device(device)
+    assert current.fingerprint != stale.fingerprint
+    cache.set(
+        _cache_key("inventory", device, "primary"),
+        module_inventory_cache_payload([], 6413, None, serial_context=current if stamp == "current" else stale),
+        timeout=300,
+    )
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    (mapping,) = ModuleBayMapping.objects.bulk_create(
+        [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+    )
+    client.force_login(make_superuser(f"cache-status-module-stamp-{stamp}-user"))
+    url = reverse(
+        "plugins:netbox_librenms_plugin:sync_cache_status",
+        kwargs={"object_type": "device", "pk": device.pk},
+    )
+
+    broken = client.get(url, {"server_key": "primary"})
+    mapping.delete()
+    fixed = client.get(url, {"server_key": "primary"})
+
+    assert broken.status_code == fixed.status_code == 200
+    assert broken.json()["tabs"]["modules"]["snapshot_available"] is True
+    assert fixed.json()["tabs"]["modules"]["snapshot_available"] is (stamp == "current")
+
+
+@pytest.mark.django_db
+def test_module_cache_status_offers_no_snapshot_under_an_unavailable_chassis_context(client, settings):
+    """The Modules tab shows no rows when the chassis master is outside the chassis, so status must not call it ready."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.sync_cache import module_snapshot_serial_context
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+    _configure_servers(settings)
+    device = make_device("cache-status-module-stray", librenms_cf={"primary": {"id": 6411}})
+    chassis = make_virtual_chassis("cache-status-module-stray-vc", device)
+    outsider = make_device("cache-status-module-stray-master")
+    other = VirtualChassis.objects.create(name="cache-status-module-stray-other")
+    # NetBox refuses this link in clean(), so only a write that skips it stores it.
+    Device.objects.filter(pk=outsider.pk).update(virtual_chassis=other, vc_position=1)
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=outsider)
+    device.refresh_from_db()
+    owner = SyncCacheConsistency(device)._primary_owner(SyncTab.MODULES, "primary")
+    context = module_snapshot_serial_context(load_inventory_policy(device.pk), owner)
+    payload = module_inventory_cache_payload([], 6411, None, serial_context=context)
+    cache.set(_cache_key("inventory", device, "primary"), payload, timeout=300)
+    client.force_login(make_superuser("cache-status-module-stray-user"))
+    url = reverse(
+        "plugins:netbox_librenms_plugin:sync_cache_status",
+        kwargs={"object_type": "device", "pk": device.pk},
+    )
+
+    response = client.get(url, {"server_key": "primary"})
+
+    assert owner.pk == device.pk and context.unavailable
+    assert response.status_code == 200
+    assert response.json()["tabs"]["modules"]["snapshot_available"] is False
+
+
+@pytest.mark.django_db
 def test_module_cache_status_rejects_a_snapshot_of_another_oob_link_like_the_tab(client, settings):
     """A snapshot merged from another OOB controller is one the Modules tab rejects, so status must not call it ready."""
+    from netbox_librenms_plugin.serial_identity import SerialRules
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
-    from netbox_librenms_plugin.views.sync.modules import _get_cached_inventory_for_device
+    from netbox_librenms_plugin.sync_cache import cached_module_inventory
+    from netbox_librenms_plugin.views.sync.modules import _get_cached_module_snapshot
 
     _configure_servers(settings)
     device = make_device("cache-status-module-oob", librenms_cf={"primary": {"id": 6407, "oob": {"id": 6408}}})
@@ -369,12 +483,20 @@ def test_module_cache_status_rejects_a_snapshot_of_another_oob_link_like_the_tab
 
     get_cache_key = DeviceModuleTableView().get_cache_key
 
-    cache.set(key, module_inventory_cache_payload([], 6407, 6408), timeout=300)
+    cache.set(
+        key,
+        module_inventory_cache_payload([], 6407, 6408, serial_context=SerialRules.load().for_device(device)),
+        timeout=300,
+    )
     current = client.get(status_url, {"server_key": "primary"}).json()["tabs"]["modules"]
-    current_rows = _get_cached_inventory_for_device(device, "primary", get_cache_key)
-    cache.set(key, module_inventory_cache_payload([], 6407, 6499), timeout=300)
+    current_rows = cached_module_inventory(_get_cached_module_snapshot(device, "primary", get_cache_key))
+    cache.set(
+        key,
+        module_inventory_cache_payload([], 6407, 6499, serial_context=SerialRules.load().for_device(device)),
+        timeout=300,
+    )
     stale = client.get(status_url, {"server_key": "primary"}).json()["tabs"]["modules"]
-    stale_rows = _get_cached_inventory_for_device(device, "primary", get_cache_key)
+    stale_rows = cached_module_inventory(_get_cached_module_snapshot(device, "primary", get_cache_key))
     fragment = client.get(fragment_url, {"server_key": "primary"})
 
     assert (current["state"], current["snapshot_available"], current_rows) == ("ready", True, [])
@@ -387,6 +509,7 @@ def test_module_cache_status_rejects_a_snapshot_of_another_oob_link_like_the_tab
 @pytest.mark.parametrize("remap", ["save", "concurrent_row_write"])
 def test_module_cache_status_agrees_with_the_tab_after_the_host_mapping_changes(client, settings, remap):
     """A snapshot of the old host id is one the Modules tab discards, so status must not call it ready."""
+    from netbox_librenms_plugin.serial_identity import SerialRules
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping_row
 
     _configure_servers(settings)
@@ -407,7 +530,11 @@ def test_module_cache_status_agrees_with_the_tab_after_the_host_mapping_changes(
         rendered = fragment.status_code == 200 and fragment.context["module_sync"]["table"] is not None
         return status["snapshot_available"], rendered
 
-    cache.set(_cache_key("inventory", device, "primary"), module_inventory_cache_payload([], 6407, None), timeout=300)
+    cache.set(
+        _cache_key("inventory", device, "primary"),
+        module_inventory_cache_payload([], 6407, None, serial_context=SerialRules.load().for_device(device)),
+        timeout=300,
+    )
     before = status_and_fragment()
     if remap == "save":
         seed_mapping(device, "primary", own=6410)
@@ -422,6 +549,8 @@ def test_module_cache_status_agrees_with_the_tab_after_the_host_mapping_changes(
 @pytest.mark.django_db
 def test_module_cache_fragment_does_not_discover_a_missing_host_id(client, settings, primary_librenms):
     """An OOB-mapped module fragment must not discover a missing host identity."""
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
     _configure_servers(settings)
     device = make_device(
         "cache-only-module",
@@ -429,7 +558,7 @@ def test_module_cache_fragment_does_not_discover_a_missing_host_id(client, setti
     )
     cache.set(
         _cache_key("inventory", device, "primary"),
-        module_inventory_cache_payload([], 9999, 6405),
+        module_inventory_cache_payload([], 9999, 6405, serial_context=SerialRules.load().for_device(device)),
         timeout=300,
     )
     client.force_login(make_superuser("cache-only-module-user"))
@@ -1285,6 +1414,8 @@ def test_unchanged_module_serial_preserves_other_snapshots(client, settings, dja
     """Submitting the existing serial must not publish a cache mutation."""
     from django.contrib.messages import get_messages
 
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
     _configure_servers(settings)
     device = make_device("cache-module-unchanged", librenms_cf={"primary": {"id": 641}})
     bay = ModuleBay.objects.create(device=device, name="Slot 1")
@@ -1294,7 +1425,10 @@ def test_unchanged_module_serial_preserves_other_snapshots(client, settings, dja
     )
     module = Module.objects.create(device=device, module_bay=bay, module_type=module_type, serial="OLD")
     inventory_payload = module_inventory_cache_payload(
-        [_module_row(8102, bay, module_type, "UNCHANGED-SERIAL")], 641, None
+        [_module_row(8102, bay, module_type, "UNCHANGED-SERIAL")],
+        641,
+        None,
+        serial_context=SerialRules.load().for_device(device),
     )
     _seed_snapshot("inventory", device, "primary", inventory_payload)
     _seed_snapshot("ports", device, "primary")
@@ -1323,6 +1457,8 @@ def test_module_mutation_without_posted_server_uses_active_namespace(
     django_capture_on_commit_callbacks,
 ):
     """A module writer must resolve its active namespace before it mutates."""
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
     _configure_servers(settings)
     device = make_device("cache-module-missing-server", librenms_cf={"primary": {"id": 642}})
     bay = ModuleBay.objects.create(device=device, name="Slot 1")
@@ -1331,7 +1467,9 @@ def test_module_mutation_without_posted_server_uses_active_namespace(
         model="Cache Scoped Module",
     )
     module = Module.objects.create(device=device, module_bay=bay, module_type=module_type, serial="OLD")
-    inventory_payload = module_inventory_cache_payload([_module_row(8103, bay, module_type, "NEW")], 642, None)
+    inventory_payload = module_inventory_cache_payload(
+        [_module_row(8103, bay, module_type, "NEW")], 642, None, serial_context=SerialRules.load().for_device(device)
+    )
     _seed_snapshot(
         "inventory",
         device,
@@ -1588,8 +1726,12 @@ def test_module_serial_update_without_a_usable_server_refuses_the_write(
 
 
 @pytest.mark.django_db
-def test_module_move_succeeds_without_a_configured_librenms_server(client, settings):
-    """A NetBox-only module move must not depend on constructing a LibreNMS client."""
+def test_module_move_refuses_without_a_configured_librenms_server(client, settings):
+    """The Move offer is a grant of a cached LibreNMS row, so a post without a configured server moves nothing."""
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.sync.modules import NO_LIBRENMS_SERVER_MESSAGE
+
     configure_no_librenms_servers(settings)
     device = make_device("cache-move-without-server")
     source_bay = ModuleBay.objects.create(device=device, name="Slot 1")
@@ -1604,11 +1746,19 @@ def test_module_move_succeeds_without_a_configured_librenms_server(client, setti
 
     # Relocation exists from NetBox 4.7; CI also gates 4.4/4.6, where the view refuses.
     with patch("netbox_librenms_plugin.views.sync.modules.netbox_relocates_module_subtree", return_value=True):
-        response = client.post(url, {"conflict_module_id": str(module.pk), "target_bay_id": str(target_bay.pk)})
+        response = client.post(
+            url,
+            {
+                "conflict_module_id": str(module.pk),
+                "target_bay_id": str(target_bay.pk),
+                **move_offer_fields(None, module, target_bay.pk),
+            },
+        )
 
     assert response.status_code == 302
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [NO_LIBRENMS_SERVER_MESSAGE]
     module.refresh_from_db()
-    assert module.module_bay == target_bay
+    assert module.module_bay == source_bay
 
 
 @pytest.mark.django_db

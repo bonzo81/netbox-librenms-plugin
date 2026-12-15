@@ -3051,52 +3051,6 @@ def librenms_text(value) -> str:
     return "" if value is None else str(value).strip()
 
 
-def normalize_serial(value) -> str:
-    """
-    Return the trimmed str form of a LibreNMS serial; only None means missing.
-
-    LibreNMS returns all-digit serials as JSON numbers, so the value must be
-    coerced before stripping — and ``str(value or "")`` would silently drop the
-    real-but-falsey serial ``0``. Call sites skip a placeholder with
-    ``normalize_stack_serial``.
-
-    ``Device.serial`` stores this form. A vendor marker such as Juniper's leading "S/N "
-    stays: ``serials_match`` applies the ``serial`` NormalizationRule chain to both sides.
-
-    Args:
-        value: The raw serial as returned by LibreNMS (str, number, or None).
-
-    """
-    return "" if value is None else str(value).strip()
-
-
-def normalize_stack_serial(value) -> str:
-    """Return a serial usable as stack identity evidence, preserving numeric zero."""
-    serial = normalize_serial(value)
-    return "" if is_librenms_placeholder(serial) else serial
-
-
-def normalize_inventory_serial(value, manufacturer=None, preloaded_rules=None) -> str:
-    """
-    Trim a LibreNMS serial, then apply the serial-scope NormalizationRule chain.
-
-    Vendors decorate the ENTITY-MIB serial: Juniper reports "S/N BCFB9793". Keeping that
-    transformation in a rule shows the operator why a stored serial differs from the raw
-    inventory, and lets them add the next vendor without a release. Callers keep their own
-    placeholder guards, as ``normalize_serial`` does.
-    """
-    from netbox_librenms_plugin.models import NormalizationRule
-
-    serial = normalize_serial(value)
-    if not serial:
-        return serial
-    # Strip again: a rule that drops a prefix without its trailing space leaves the stored
-    # serial padded, which reads as a mismatch against the same serial normalized elsewhere.
-    return apply_normalization_rules(
-        serial, NormalizationRule.SCOPE_SERIAL, manufacturer=manufacturer, preloaded_rules=preloaded_rules
-    ).strip()
-
-
 def normalize_vlan_vid(value) -> int | None:
     """Return one valid NetBox VLAN VID, or None when the source value is unusable."""
     from ipam.models import VLAN

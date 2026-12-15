@@ -173,7 +173,8 @@ def test_an_fpc_accessory_container_gives_no_member_serial(recording_server, des
 @pytest.mark.parametrize(("descr", "is_fpc"), [param for param in _FPC_ACCESSORIES if not param.values[1]])
 def test_an_fpc_accessory_container_follows_the_fpc_that_it_names(descr, is_fpc):
     """The accessory has no serial: it is no FPC, so the stack holds and the accessory goes to member 1."""
-    from netbox_librenms_plugin.import_utils.virtual_chassis import attribute_inventory, chassis_serial_key
+    from netbox_librenms_plugin.import_utils.virtual_chassis import attribute_inventory
+    from netbox_librenms_plugin.serial_identity import SerialRules
     from netbox_librenms_plugin.tests.conftest import junos_vc_inventory, make_junos_vc_members
 
     master, member = make_junos_vc_members(f"fpc-accessory-{uuid.uuid4().hex[:8]}")
@@ -187,7 +188,8 @@ def test_an_fpc_accessory_container_follows_the_fpc_that_it_names(descr, is_fpc)
         "entPhysicalContainedIn": 1,
     }
 
-    owners = attribute_inventory([*junos_vc_inventory(), accessory], [master, member], chassis_serial_key(master))
+    inventory = [*junos_vc_inventory(), accessory]
+    owners = attribute_inventory(inventory, [master, member], SerialRules.load().for_device(master))
 
     assert owners[-1] == (member, "junos-member")
 

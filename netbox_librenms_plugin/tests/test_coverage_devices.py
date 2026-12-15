@@ -120,7 +120,7 @@ class TestDeviceTables:
         assert isinstance(plain_table, LibreNMSModuleTable)
         assert isinstance(chassis_table, VCModuleTable)
         assert plain_table.htmx_url == "/sync/?tab=modules&server_key=default"
-        assert plain_table.can_add_module is True
+        assert plain_table.can_install_module is True
         assert plain_table.can_change_interface is True
 
     def test_module_table_uses_the_active_render_server(self, live_librenms):
@@ -143,9 +143,10 @@ class TestDeviceTables:
         table = view.get_table([], device)
 
         assert table.has_write_permission is False
-        assert table.can_add_module is False
-        assert table.can_change_module is False
-        assert table.can_delete_module is False
+        assert table.can_install_module is False
+        assert table.can_update_module_serial is False
+        assert table.can_replace_module is False
+        assert table.can_move_module is False
 
 
 @pytest.mark.django_db
