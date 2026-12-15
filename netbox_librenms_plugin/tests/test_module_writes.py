@@ -290,11 +290,10 @@ def test_opposite_bulk_destinations_commit_one_complete_batch_without_a_lock_cyc
 
     results = run_in_threads(partial(batch, 0), partial(batch, 1), barriers=(start,), timeout=30)
     assert sorted(results) == ["committed", "stale"]
-    prefixes = {
-        serial.rsplit("-", 1)[0]
-        for serial in Module.objects.filter(pk__in=[module.pk for module in modules]).values_list("serial", flat=True)
-    }
-    assert len(prefixes) == 1, "a stale multi-Device batch must leave no partial writes"
+    winner = results.index("committed")
+    stored = dict(Module.objects.filter(pk__in=[module.pk for module in modules]).values_list("pk", "serial"))
+    # The committed batch writes each of its serials, and the stale batch writes none.
+    assert stored == {module.pk: f"BULK-{winner}-{module.pk}" for module in modules}
 
 
 @transactional_db_with_all_apps()
