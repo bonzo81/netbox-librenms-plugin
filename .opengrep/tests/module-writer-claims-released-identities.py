@@ -88,6 +88,15 @@ class MoveModuleView(View):
             ),
             rules=rules,
         )
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(
+            observe_module_write(
+                device_ids=[target_device.pk],
+                subtree_roots=[occupant_id] if same_device_move else [],
+                observed_ids=[conflict_module_id] if same_device_move else [],
+            ),
+            rules=rules,
+        )
 
 
 class InstallModuleView(View):
