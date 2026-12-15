@@ -1,6 +1,5 @@
 """HTMX endpoints and POST handlers for importing LibreNMS devices."""
 
-import functools
 import json
 import logging
 import re
@@ -8,9 +7,7 @@ from dataclasses import astuple, replace
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import netaddr
-
 from django.contrib import messages
-from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, ValidationError
 from django.db import DatabaseError, DataError, IntegrityError, transaction
 from django.http import HttpResponse, JsonResponse
@@ -51,6 +48,7 @@ from netbox_librenms_plugin.import_plan import (
     InvalidImportIntent,
     MatchedSitePlacement,
     VMPlacementMethod,
+    compile_import_row_plan,
     parse_import_row_intent,
     parse_import_row_plan,
     partition_import_plans,
@@ -63,7 +61,7 @@ from netbox_librenms_plugin.import_utils import (
     detect_bulk_collisions,
     detect_collisions_for_device_ids,
     fetch_device_with_cache,
-    get_import_device_cache_key,
+    forget_device_row,
     get_librenms_device_by_id,
     get_virtual_chassis_data,
     required_import_permissions,
@@ -79,23 +77,24 @@ from netbox_librenms_plugin.import_utils.device_operations import (
     attach_basis_holds,
     effective_import_device_type,
     identity_blocks_import,
+    import_permission_refusal,
+    import_permissions,
+    import_refusal,
     match_import_device_type,
 )
 from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
-from netbox_librenms_plugin.import_utils.virtual_chassis import (
-    candidate_vc_serial_keys,
-    DeviceSerialLookup,
-    vc_master_view,
-    vc_serial_key,
-)
+from netbox_librenms_plugin.import_utils.permissions import VM_IMPORT_PERMISSIONS
+from netbox_librenms_plugin.import_utils.virtual_chassis import vc_master_view
 from netbox_librenms_plugin.import_validation_helpers import (
     MERGE_WITHHELD,
+    VM_SITE_PLACEMENT_ISSUE,
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
     apply_role_to_validation,
     merge_candidate_pks,
     reset_cluster,
+    set_missing_vm_placement,
 )
 from netbox_librenms_plugin.ip_addressing import parse_host_address
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
@@ -116,6 +115,13 @@ from netbox_librenms_plugin.platform_versions import (
     platform_visible,
     reason_text,
     target_label,
+)
+from netbox_librenms_plugin.serial_identity import (
+    SerialRules,
+    assignment_lock,
+    display,
+    is_sole_holder,
+    lock_chassis_of,
 )
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
@@ -144,11 +150,11 @@ from netbox_librenms_plugin.utils import (
     CREATE_MISSING_INTERFACES_PREFERENCE,
     IMPORT_CONTEXT_COLUMNS_PREFERENCE,
     INTERFACE_SYNC_OPTIONS_PREFERENCE,
+    LIBRENMS_SERVER_UNCONFIGURED,
     SET_PRIMARY_IP_PREFERENCE,
-    acquire_advisory_transaction_lock,
     coerce_model_pk,
-    normalize_serial,
-    normalize_stack_serial,
+    coerce_positive_int,
+    exception_text_for,
     resolve_naming_preferences,
     save_interface_name_preference,
     save_user_pref,
@@ -156,7 +162,6 @@ from netbox_librenms_plugin.utils import (
     validate_import_context_columns,
     validate_interface_sync_options,
     validation_error_detail,
-    exception_text_for,
 )
 from netbox_librenms_plugin.views.imports.offers import (
     ATTACH_BASIS_LOST,
@@ -166,7 +171,7 @@ from netbox_librenms_plugin.views.imports.offers import (
     HOST_ACTIONS,
     NOT_CHANGEABLE,
     SAME_SYNC_DEVICE,
-    SERIAL_WRITERS,
+    SERIAL_USE,
     VALUE_NOT_OFFERED,
     Action,
     Merge,
@@ -177,8 +182,6 @@ from netbox_librenms_plugin.views.imports.offers import (
     field_refusal,
     import_offers,
     needs_declared,
-    serial_conflict,
-    serial_differs,
 )
 from netbox_librenms_plugin.views.imports.oob_ip import (
     OOB_IP_TEXTS,
@@ -188,6 +191,13 @@ from netbox_librenms_plugin.views.imports.oob_ip import (
     find_oob_address,
     may_add,
     usable_oob_interfaces,
+)
+from netbox_librenms_plugin.views.imports.serials import (
+    SERIAL_MATCH_LOST,
+    SerialUse,
+    lock_serials,
+    serial_state,
+    set_row_values,
 )
 from netbox_librenms_plugin.views.imports.shown import (
     SHOWN_CHANGED,
@@ -204,6 +214,15 @@ from netbox_librenms_plugin.views.mixins import (
 )
 
 logger = logging.getLogger(__name__)
+
+# A renderer that gets no row reads LibreNMS itself; a None row is a read that found no device.
+_NOT_READ = object()
+
+# The locked refusal of a serial-verified ID migration; the pre-lock check has its own text.
+MIGRATION_SERIAL_NOT_SOLE_HOLDER = (
+    "Serial number not confirmed: the device does not hold the LibreNMS serial, or another "
+    "device holds it too. Check the force checkbox to migrate without serial verification."
+)
 
 
 def _import_page_url(server_key):
@@ -344,11 +363,6 @@ def _resolve_vc_detection_enabled(request) -> bool:
         parsed = _parse_boolish((query.get("enable_vc_detection") or [None])[-1])
         if parsed is not None:
             return parsed
-
-        # Backward compatibility for legacy URLs that used skip_vc_detection.
-        skip_vc = _parse_boolish((query.get("skip_vc_detection") or [None])[-1])
-        if skip_vc is not None:
-            return not skip_vc
 
     return False
 
@@ -543,9 +557,12 @@ def _write_mapping_rows(view, model, lookup, duplicate_message, *, field, target
 
 
 def _lock_librenms_id_assignment_target(view, target_model, target_pk, librenms_id, server_key):
-    """Lock one server/ID claim and its target, then reject ownership across Devices and VMs."""
+    """Lock the chassis of a Device target, one server/ID claim and the target; reject ownership across models."""
+    from dcim.models import Device
     from virtualization.models import VirtualMachine as NetBoxVM
 
+    if target_model is Device:
+        lock_chassis_of(target_pk)
     try:
         locked_target, id_conflict = lock_librenms_id_assignment(
             librenms_id,
@@ -591,55 +608,11 @@ class _OobIpRefused(Exception):
         self.reason = reason
 
 
-def _acquire_serial_assignment_lock(serial: str) -> None:
-    """
-    Serialize serial-assignment guards on the serial value (transaction-scoped advisory lock).
+def _hold_device_row(device_pk) -> None:
+    """Lock the Device row *device_pk* ``FOR NO KEY UPDATE`` until the transaction ends; a deleted row locks nothing."""
+    from dcim.models import Device
 
-    Concurrent writers of the SAME serial contend on one lock, and the second writer's
-    conflict check then sees the first one's committed row — closing the both-pass race a
-    conflict-row lock never covered (it locks nothing while the serial is unassigned).
-    It also replaces that second row lock: with own-row locks already held, two
-    swap-direction requests locking each other's conflict row deadlock (A→B / B→A).
-    Must be called inside ``transaction.atomic()``; the lock releases on commit/rollback.
-
-    Args:
-        serial: The trimmed serial being assigned.
-
-    Raises:
-        RuntimeError: When called in autocommit — the lock would release immediately.
-
-    """
-    acquire_advisory_transaction_lock(f"netbox-librenms-plugin:device-serial:{serial}")
-
-
-def _apply_conflict_checked_serial(device, incoming_serial: str, user) -> HttpResponse | None:
-    """
-    Assign *incoming_serial* to *device* under the serial advisory lock, or report the conflict.
-
-    Shared by the conflict view's update / update_serial / sync_serial actions so the three can't
-    drift on the lock, the ownership guard, or the message. Must be called inside
-    ``transaction.atomic()`` — the advisory lock is transaction-scoped, so the read-then-write is
-    only serialized while the caller's transaction is open.
-
-    NetBox deliberately has no DB-level uniqueness on ``Device.serial``: during moves and
-    replacements two devices may temporarily share one. Conflicts therefore surface as an error
-    for the user to resolve rather than a constraint violation.
-
-    Args:
-        device: The Device to mutate. ``serial`` is set in memory only; the caller persists it.
-        incoming_serial: The already-trimmed serial from LibreNMS.
-        user: The requesting user. The conflict lookup is unrestricted (a duplicate the user cannot
-            see still blocks the write), so only their view scope decides whether it is named.
-
-    Returns:
-        HttpResponse | None: An HTMX error toast when another device owns the serial, else None.
-
-    """
-    _acquire_serial_assignment_lock(incoming_serial)
-    if refusal := serial_conflict(device, incoming_serial, user):
-        return _htmx_error_response(refusal)
-    device.serial = incoming_serial
-    return None
+    list(Device.objects.select_for_update(no_key=True, of=("self",)).filter(pk=device_pk).values_list("pk"))
 
 
 def _save_device(
@@ -789,7 +762,7 @@ class DeviceImportHelperMixin:
     """Mixin providing common validation and rendering helpers for device import views."""
 
     def _forget_import_row(self, device_id):
-        cache.delete(get_import_device_cache_key(device_id, self.librenms_api.server_key))
+        forget_device_row(device_id, self.librenms_api.server_key)
 
     def read_live_row(self, device_id):
         """
@@ -827,7 +800,7 @@ class DeviceImportHelperMixin:
         return row, validation, selections, None
 
     def get_validated_device_with_selections(
-        self, device_id: int, request, *, libre_device: dict | None = None
+        self, device_id: int, request, *, libre_device=_NOT_READ
     ) -> tuple[dict | None, dict | None, ImportRowIntent]:
         """
         Get LibreNMS device, validate it, and apply user selections.
@@ -837,8 +810,8 @@ class DeviceImportHelperMixin:
         Args:
             device_id: LibreNMS device ID.
             request: Django request object.
-            libre_device: Optional pre-fetched LibreNMS device data. The LibreNMS side is
-                invariant within a single request, so the post-commit re-validation after a
+            libre_device: Optional pre-fetched LibreNMS device data; None is a read that found no device.
+                The LibreNMS side is invariant within a single request, so the post-commit re-validation after a
                 promote/merge can pass the device fetched earlier to skip a redundant
                 ``fetch_device_with_cache`` call. The NetBox-side ``validate_device_for_import``
                 is still re-run so the refreshed row reflects the just-committed state.
@@ -850,7 +823,7 @@ class DeviceImportHelperMixin:
         """
         # Reuse a caller-supplied device, else use cached device data from the table load
         # (both eliminate redundant API calls).
-        if libre_device is None:
+        if libre_device is _NOT_READ:
             libre_device = fetch_device_with_cache(device_id, self.librenms_api)
 
         if not libre_device:
@@ -1041,21 +1014,6 @@ class DeviceImportHelperMixin:
         return _attach_messages_oob(response, request)
 
 
-def _set_missing_vm_placement(validation: dict, method: VMPlacementMethod, issue: str) -> None:
-    """Set an incomplete VM placement and keep the row non-executable."""
-    reset_cluster(validation)
-    validation["vm_placement"] = {
-        "method": method.value,
-        "found": False,
-        "host_device": None,
-    }
-    validation["issues"] = [item for item in validation["issues"] if "VM placement" not in item]
-    validation["issues"].append(issue)
-    from netbox_librenms_plugin.import_validation_helpers import recalculate_validation_status
-
-    recalculate_validation_status(validation, is_vm=True)
-
-
 def _apply_import_intent_to_validation(
     validation: dict,
     intent: ImportRowIntent,
@@ -1091,19 +1049,15 @@ def _apply_import_intent_to_validation(
             if placement_found:
                 validation["issues"] = [item for item in validation["issues"] if "VM placement" not in item]
             else:
-                _set_missing_vm_placement(
-                    validation,
-                    method,
-                    "VM placement requires a LibreNMS location that matches a NetBox site",
-                )
+                set_missing_vm_placement(validation, method.value, VM_SITE_PLACEMENT_ISSUE)
         elif method is VMPlacementMethod.CLUSTER:
             cluster = Cluster.objects.restrict(user, "view").filter(pk=intent.cluster_id).first()
             if cluster:
                 apply_cluster_to_validation(validation, cluster)
             else:
-                _set_missing_vm_placement(
+                set_missing_vm_placement(
                     validation,
-                    method,
+                    method.value,
                     "VM placement requires a selected cluster",
                 )
         else:
@@ -1118,9 +1072,9 @@ def _apply_import_intent_to_validation(
             if host_device:
                 apply_host_to_validation(validation, host_device)
             else:
-                _set_missing_vm_placement(
+                set_missing_vm_placement(
                     validation,
-                    method,
+                    method.value,
                     "VM placement requires a selected host device",
                 )
 
@@ -1173,9 +1127,13 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         errors = []
         refused = []
         seen_ids = set()
-        serial_lookup = DeviceSerialLookup()
-        serial_key_for = serial_lookup.key_for
-        candidate_keys = functools.cache(candidate_vc_serial_keys)
+        # The rows of *refused* as the collision check reads them: a refused row still claims its match.
+        refused_rows = []
+        serial_rules = SerialRules.load()
+
+        def refuse(device_id, device_name, validation, error):
+            refused.append((device_id, error))
+            refused_rows.append({"device_id": device_id, "device_name": device_name, "validation": validation})
 
         for raw_device_id in device_ids:
             try:
@@ -1195,11 +1153,11 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 continue
 
             try:
-                plan = parse_import_row_plan(request.POST, device_id)
+                intent = parse_import_row_intent(request.POST, device_id)
             except InvalidImportIntent as exc:
                 refused.append((device_id, str(exc)))
                 continue
-            is_vm = plan.is_vm
+            is_vm = intent.is_vm
 
             validation = validate_device_for_import(
                 libre_device,
@@ -1208,13 +1166,11 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 use_sysname=use_sysname,
                 strip_domain=strip_domain,
                 server_key=self.librenms_api.server_key,
-                declared=plan.declared,
+                declared=intent.declared,
                 # Keep confirm modal aligned with import-time behavior: always
                 # detect VC membership so stack members are visible before import.
                 include_vc_detection=True,
-                serial_key_for=serial_key_for,
-                serial_lookup=serial_lookup,
-                candidate_keys=candidate_keys,
+                serial_rules=serial_rules,
             )
             # Mark validation with VC detection flag for proper URL generation in table
             # Bulk confirm should respect the initial filter's VC detection preference
@@ -1225,13 +1181,19 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             if validation.get("virtual_chassis", {}).get("is_stack"):
                 # Preview the names and the master the way import makes them: with the resolved DeviceType's rules.
                 device_type = effective_import_device_type((validation.get("device_type") or {}).get("device_type"))
-                serial_key = serial_key_for(getattr(device_type, "manufacturer", None))
                 validation["virtual_chassis"] = update_vc_member_suggested_names(
-                    validation["virtual_chassis"], device_name, serial_key
+                    validation["virtual_chassis"], device_name, serial_rules=serial_rules, device_type=device_type
                 )
                 validation["virtual_chassis"] = vc_master_view(
-                    validation["virtual_chassis"], libre_device.get("serial"), serial_key
+                    validation["virtual_chassis"], libre_device.get("serial"), serial_rules.for_device_type(device_type)
                 )
+
+            # An incomplete placement refuses the row after validation, so its match still counts for collisions.
+            try:
+                plan = compile_import_row_plan(intent)
+            except InvalidImportIntent as exc:
+                refuse(device_id, device_name, validation, str(exc))
+                continue
 
             from dcim.models import DeviceRole, Rack
             from virtualization.models import Cluster
@@ -1240,7 +1202,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             role_id = target.role_id
             role = DeviceRole.objects.restrict(request.user, "view").filter(pk=role_id).first() if role_id else None
             if role_id and role is None:
-                refused.append((device_id, f"Device ID {device_id} has an unavailable role selection"))
+                refuse(device_id, device_name, validation, f"Device ID {device_id} has an unavailable role selection")
                 continue
             rack = None
             cluster = None
@@ -1253,7 +1215,9 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     else None
                 )
                 if target.rack_id and rack is None:
-                    refused.append((device_id, f"Device ID {device_id} has an unavailable rack selection"))
+                    refuse(
+                        device_id, device_name, validation, f"Device ID {device_id} has an unavailable rack selection"
+                    )
                     continue
             else:
                 placement_method = (
@@ -1277,15 +1241,62 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                         .first()
                     )
 
-                if isinstance(target.placement, MatchedSitePlacement) and not validation.get("site", {}).get("found"):
-                    refused.append((device_id, f"Device ID {device_id} has no matching NetBox site for VM placement"))
-                    continue
+                if isinstance(target.placement, MatchedSitePlacement):
+                    from dcim.models import Site
+
+                    site_match = validation.get("site", {})
+                    matched_site = site_match.get("site") if site_match.get("found") else None
+                    # The writer places the VM only on a Site that the user can view, so a hidden Site matches nothing.
+                    if (
+                        matched_site is None
+                        or not Site.objects.restrict(request.user, "view").filter(pk=matched_site.pk).exists()
+                    ):
+                        refuse(
+                            device_id,
+                            device_name,
+                            validation,
+                            f"Device ID {device_id} has no matching NetBox site for VM placement",
+                        )
+                        continue
                 if isinstance(target.placement, ClusterPlacement) and cluster is None:
-                    refused.append((device_id, f"Device ID {device_id} has an unavailable cluster selection"))
+                    refuse(
+                        device_id,
+                        device_name,
+                        validation,
+                        f"Device ID {device_id} has an unavailable cluster selection",
+                    )
                     continue
                 if isinstance(target.placement, HostPlacement) and host_device is None:
-                    refused.append((device_id, f"Device ID {device_id} has an unavailable host-device selection"))
+                    refuse(
+                        device_id,
+                        device_name,
+                        validation,
+                        f"Device ID {device_id} has an unavailable host-device selection",
+                    )
                     continue
+
+            # The import writer refuses this row, so the form does not submit it. The text names no NetBox object.
+            # The form submits the operator's selection, so that mode decides the writer; validation can switch modes.
+            if is_vm:
+                refusal = import_permission_refusal([p for p in VM_IMPORT_PERMISSIONS if not request.user.has_perm(p)])
+            else:
+                refusal = import_refusal(
+                    validation,
+                    device_id,
+                    libre_device.get("serial"),
+                    missing_permissions=[
+                        perm
+                        for perm in import_permissions(validation, creates_chassis=validation["creates_chassis"])
+                        if not request.user.has_perm(perm)
+                    ],
+                    site=validation["site"].get("site"),
+                    device_type=effective_import_device_type(validation["device_type"].get("device_type")),
+                    role=role or validation["device_role"].get("role"),
+                    serial_rules=serial_rules,
+                )
+            if refusal:
+                refuse(device_id, device_name, validation, f"Device ID {device_id} cannot be imported: {refusal}")
+                continue
 
             if is_vm:
                 if cluster:
@@ -1333,7 +1344,8 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             "declared_choices": DECLARED_LABELS.items(),
         }
 
-        collisions = scope_bulk_collisions(detect_bulk_collisions(devices), request.user)
+        # A refused row still counts: two rows that target one NetBox object get the collision answer.
+        collisions = scope_bulk_collisions(detect_bulk_collisions([*devices, *refused_rows]), request.user)
         # After collision detection, which must key on the unrestricted matches to stop two rows
         # writing the same NetBox device.
         scope_validation_disclosures([entry.get("validation") for entry in devices], request.user)
@@ -1356,6 +1368,70 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             "netbox_librenms_plugin/htmx/bulk_import_confirm.html",
             context,
         )
+
+
+# The refusals of a bulk import post that the import page never offers: a hand-made selection or a failed run.
+NO_DEVICES_SELECTED = "No devices selected"
+NO_DEVICES_SELECTED_MESSAGE = "No devices selected for import"
+INVALID_DEVICE_IDENTIFIER = "Invalid device identifier"
+INVALID_DEVICE_IDENTIFIER_MESSAGE = "Invalid device identifier supplied"
+INVALID_IMPORT_SELECTION = "Invalid import selection"
+IMPORT_FAILED = "Import failed. Please check server logs."
+BULK_IMPORT_FAILED = "Bulk import failed. Please check server logs."
+
+
+def _bulk_import_summary(request, is_htmx, device_result, vm_result, sync_fallback_msg, precheck_skip_msg):
+    """Report the outcome of a synchronous bulk import; return the toasts of the HTMX answer."""
+    # Combine results
+    success_count = len(device_result.get("success", [])) + len(vm_result.get("success", []))
+    failed_count = len(device_result.get("failed", [])) + len(vm_result.get("failed", []))
+    skipped_count = len(device_result.get("skipped", [])) + len(vm_result.get("skipped", []))
+
+    # Build summary text once. The two response paths surface it differently and must
+    # not double up: the HTMX path renders device_import_row.html (which deliberately
+    # does NOT include inc/messages.html) and shows htmx_toasts via an OOB swap, so any
+    # messages.* queued here would NOT be consumed and would leak onto the next full
+    # page load as stale/duplicate toasts. So only queue Django messages for the
+    # non-HTMX (redirect) path; the HTMX path relies solely on htmx_toasts.
+    htmx_toasts = []  # [(bg_class, mdi_class, label, text), ...]
+
+    # Surface the background→synchronous fallback to HTMX users too: the non-HTMX
+    # path queued a Django message before the import ran, but the HTMX path renders
+    # only htmx_toasts — without this entry the blocking synchronous run happens
+    # with no explanation and the user may re-submit or assume the job system worked.
+    if sync_fallback_msg is not None:
+        # Informational: the fallback did the work, so a warning next to the success toast
+        # reads as a failed import.
+        htmx_toasts.append(("text-bg-info", "mdi-information", "Info", sync_fallback_msg))
+
+    if success_count:
+        _msg = f"Successfully imported {success_count} LibreNMS device{'s' if success_count != 1 else ''}"
+        if not is_htmx:
+            messages.success(request, _msg)
+        htmx_toasts.append(("text-bg-success", "mdi-check-circle", "Success", _msg))
+    # An imported object whose follow-up work failed, such as its virtual chassis or version platform.
+    for warning in [*device_result["warnings"], *vm_result.get("warnings", [])]:
+        if not is_htmx:
+            messages.warning(request, warning)
+        htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", warning))
+
+    if failed_count:
+        _msg = f"Failed to import {failed_count} device{'s' if failed_count != 1 else ''}"
+        if not is_htmx:
+            messages.error(request, _msg)
+        htmx_toasts.append(("text-bg-danger", "mdi-alert-circle", "Error", _msg))
+    if skipped_count:
+        _msg = f"Skipped {skipped_count} existing device{'s' if skipped_count != 1 else ''}"
+        if not is_htmx:
+            messages.warning(request, _msg)
+        htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", _msg))
+    # Rows the collision pre-check couldn't fetch/validate were skipped (not imported) rather
+    # than blocking the whole batch; surface that so the user knows which rows to retry.
+    if precheck_skip_msg:
+        if not is_htmx:
+            messages.warning(request, precheck_skip_msg)
+        htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", precheck_skip_msg))
+    return htmx_toasts
 
 
 class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
@@ -1399,12 +1475,11 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         # Rebind to the POSTed server, failing closed on a blank/unknown/misconfigured key so a
         # missing or broken default can't raise a 500 via the lazy self.librenms_api property.
         if _rebind_configured_import_server(self, request.POST) is None:
-            msg = "Selected LibreNMS server is no longer configured."
             # HTMX gets a 200 OOB toast; a non-HTMX POST must get the normal
             # message + redirect flow, not a toast fragment served as a full page.
             if is_htmx:
-                return _htmx_error_response(msg)
-            messages.error(request, msg)
+                return _htmx_error_response(LIBRENMS_SERVER_UNCONFIGURED)
+            messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
             return redirect(_invalid_import_page_url(request.POST))
         active_import_url = _import_page_url(self.librenms_api.server_key)
 
@@ -1414,8 +1489,8 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             # showErrorToast); a non-HTMX POST gets the message + redirect flow so
             # full-page users actually see the error, not a bare 400 body.
             if is_htmx:
-                return HttpResponse("No devices selected", status=400)
-            messages.error(request, "No devices selected for import")
+                return HttpResponse(NO_DEVICES_SELECTED, status=400)
+            messages.error(request, NO_DEVICES_SELECTED_MESSAGE)
             return redirect(active_import_url)
 
         try:
@@ -1425,8 +1500,8 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             parsed_ids = list(dict.fromkeys(int(device_id) for device_id in device_ids))
         except (TypeError, ValueError):
             if is_htmx:
-                return HttpResponse("Invalid device identifier", status=400)
-            messages.error(request, "Invalid device identifier supplied")
+                return HttpResponse(INVALID_DEVICE_IDENTIFIER, status=400)
+            messages.error(request, INVALID_DEVICE_IDENTIFIER_MESSAGE)
             return redirect(active_import_url)
 
         use_sysname, strip_domain = resolve_naming_preferences(request)
@@ -1443,10 +1518,9 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             import_plans = [parse_import_row_plan(request.POST, device_id) for device_id in parsed_ids]
         except InvalidImportIntent as exc:
             logger.warning("Rejecting invalid import plan: %s", exc)
-            public_message = "Invalid import selection"
             if is_htmx:
-                return HttpResponse(public_message, status=400)
-            messages.error(request, public_message)
+                return HttpResponse(INVALID_IMPORT_SELECTION, status=400)
+            messages.error(request, INVALID_IMPORT_SELECTION)
             return redirect(active_import_url)
 
         device_ids_to_import, manual_mappings_per_device, vm_imports = partition_import_plans(import_plans)
@@ -1461,8 +1535,7 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         # every import, before either path starts.
         required_import_perms = required_import_permissions(device_ids_to_import, vm_imports)
         missing_import_perms = [p for p in required_import_perms if not request.user.has_perm(p)]
-        if missing_import_perms:
-            deny_msg = f"You do not have permission to import these rows (missing: {', '.join(missing_import_perms)})."
+        if deny_msg := import_permission_refusal(missing_import_perms):
             messages.error(request, deny_msg)
             if is_htmx:
                 # 200 + HX-Redirect, like the other denial paths: HTMX skips the swap on non-2xx.
@@ -1636,60 +1709,13 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         except Exception:  # pragma: no cover - defensive guard
             logger.exception("Error during bulk import")
             if request.htmx:
-                return HttpResponse("Import failed. Please check server logs.", status=500)
-            messages.error(request, "Bulk import failed. Please check server logs.")
+                return HttpResponse(IMPORT_FAILED, status=500)
+            messages.error(request, BULK_IMPORT_FAILED)
             return redirect(active_import_url)
 
-        # Combine results
-        success_count = len(device_result.get("success", [])) + len(vm_result.get("success", []))
-        failed_count = len(device_result.get("failed", [])) + len(vm_result.get("failed", []))
-        skipped_count = len(device_result.get("skipped", [])) + len(vm_result.get("skipped", []))
-
-        # Build summary text once. The two response paths surface it differently and must
-        # not double up: the HTMX path renders device_import_row.html (which deliberately
-        # does NOT include inc/messages.html) and shows htmx_toasts via an OOB swap, so any
-        # messages.* queued here would NOT be consumed and would leak onto the next full
-        # page load as stale/duplicate toasts. So only queue Django messages for the
-        # non-HTMX (redirect) path; the HTMX path relies solely on htmx_toasts. (is_htmx
-        # was resolved at the top of post().)
-        htmx_toasts = []  # [(bg_class, mdi_class, label, text), ...]
-
-        # Surface the background→synchronous fallback to HTMX users too: the non-HTMX
-        # path queued a Django message before the import ran, but the HTMX path renders
-        # only htmx_toasts — without this entry the blocking synchronous run happens
-        # with no explanation and the user may re-submit or assume the job system worked.
-        if sync_fallback_msg is not None:
-            # Informational: the fallback did the work, so a warning next to the success toast
-            # reads as a failed import.
-            htmx_toasts.append(("text-bg-info", "mdi-information", "Info", sync_fallback_msg))
-
-        if success_count:
-            _msg = f"Successfully imported {success_count} LibreNMS device{'s' if success_count != 1 else ''}"
-            if not is_htmx:
-                messages.success(request, _msg)
-            htmx_toasts.append(("text-bg-success", "mdi-check-circle", "Success", _msg))
-        # An imported object whose follow-up work failed, such as its virtual chassis or version platform.
-        for warning in [*device_result["warnings"], *vm_result.get("warnings", [])]:
-            if not is_htmx:
-                messages.warning(request, warning)
-            htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", warning))
-
-        if failed_count:
-            _msg = f"Failed to import {failed_count} device{'s' if failed_count != 1 else ''}"
-            if not is_htmx:
-                messages.error(request, _msg)
-            htmx_toasts.append(("text-bg-danger", "mdi-alert-circle", "Error", _msg))
-        if skipped_count:
-            _msg = f"Skipped {skipped_count} existing device{'s' if skipped_count != 1 else ''}"
-            if not is_htmx:
-                messages.warning(request, _msg)
-            htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", _msg))
-        # Rows the collision pre-check couldn't fetch/validate were skipped (not imported) rather
-        # than blocking the whole batch; surface that so the user knows which rows to retry.
-        if precheck_skip_msg:
-            if not is_htmx:
-                messages.warning(request, precheck_skip_msg)
-            htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", precheck_skip_msg))
+        htmx_toasts = _bulk_import_summary(
+            request, is_htmx, device_result, vm_result, sync_fallback_msg, precheck_skip_msg
+        )
 
         if request.htmx:
             # Return updated rows for all imported devices using HTMX OOB swaps
@@ -1705,6 +1731,7 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             imported_vm_ids = {item["device_id"] for item in vm_result.get("success", [])}
 
             refreshed_devices = []
+            serial_rules = SerialRules.load()
 
             # Re-validate each imported device with fresh status.
             for device_id in imported_device_ids:
@@ -1730,20 +1757,12 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                         server_key=self.librenms_api.server_key,
                         use_sysname=sync_options.get("use_sysname", True),
                         strip_domain=sync_options.get("strip_domain", False),
+                        serial_rules=serial_rules,
                     )
                     validation["import_as_vm"] = is_vm
 
                     libre_device["_validation"] = validation
-                    # Cache the raw LibreNMS payload only. This key is shared by every user, and
-                    # the validation it would otherwise carry holds matches from unrestricted
-                    # searches; the row table and the modal scope or recompute it per request.
-                    cache_key = get_import_device_cache_key(device_id, self.librenms_api.server_key)
-                    cache.set(
-                        cache_key,
-                        {key: value for key, value in libre_device.items() if key != "_validation"},
-                        self.librenms_api.cache_timeout,
-                    )
-
+                    # The row only renders: a store could recreate a shared row that another request deleted.
                     refreshed_devices.append(libre_device)
 
             if refreshed_devices:
@@ -1829,14 +1848,13 @@ class DeviceVCDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 status=200,
             )
 
-        # Preview the master the way import will match it: with the matched DeviceType's rules.
-        match = match_import_device_type(libre_device, self.librenms_api)
-        device_type = effective_import_device_type(match.get("device_type") if match and match["matched"] else None)
-        vc_data = vc_master_view(
-            get_virtual_chassis_data(self.librenms_api, device_id),
-            libre_device.get("serial"),
-            vc_serial_key(getattr(device_type, "manufacturer", None)),
-        )
+        serial_rules = SerialRules.load()
+        vc_data = get_virtual_chassis_data(self.librenms_api, device_id, serial_rules=serial_rules)
+        if vc_data["is_stack"]:
+            # Preview the master under the matched DeviceType's rules.
+            match = match_import_device_type(libre_device, self.librenms_api)
+            device_type = effective_import_device_type(match.get("device_type") if match and match["matched"] else None)
+            vc_data = vc_master_view(vc_data, libre_device.get("serial"), serial_rules.for_device_type(device_type))
 
         context = {
             "libre_device": libre_device,
@@ -1981,7 +1999,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "offers": {action.value: offers.get(action) for action in Action},
             "host_action": host_action,
             "host_offer": offers.get(host_action),
-            "host_changes": self._host_changes(validation["existing_device"], host_action, offers.get(host_action)),
+            "host_changes": self._host_changes(validation["existing_device"], offers.get(host_action)),
             "device_id_text": str(offers.device_id),
             "existing_link": self._shown_link(validation["existing_device"]),
             # An icon carries the text of each field, so one visible text says why the row gives no value.
@@ -2051,16 +2069,13 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         return {"role_choice": True, "role_pane": role}
 
     @staticmethod
-    def _host_changes(existing, action, offer) -> list[tuple]:
+    def _host_changes(existing, offer) -> list[tuple]:
         """Return the label and the new value of each field that the host action changes besides the link."""
-        from dcim.models import Device
-
         if offer is None or offer.withheld:
             return []
         fields = offer.plan.fields
-        serial = normalize_serial(offer.plan.checked.row.get("serial"))
-        if action in SERIAL_WRITERS and isinstance(existing, Device) and normalize_stack_serial(serial):
-            fields["serial"] = serial
+        if offer.plan.serial is not None:
+            fields["serial"] = offer.plan.serial
         return [
             (existing._meta.get_field(field).verbose_name, value)
             for field, value in fields.items()
@@ -2107,11 +2122,11 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
     @staticmethod
     def _build_sync_info(libre_device, existing_device, actor):
         """Build sync comparison data between LibreNMS device and existing NetBox device."""
-        librenms_serial = normalize_serial(libre_device.get("serial")) or "-"
+        librenms_serial = display(libre_device.get("serial")) or "-"
         librenms_os = libre_device.get("os") or "-"
         librenms_hardware = libre_device.get("hardware") or "-"
 
-        serial_synced = not serial_differs(existing_device, libre_device)
+        serial = serial_state(existing_device, libre_device.get("serial"), rules=SerialRules.load(), user=actor)
 
         # Platform comparison
         platform_assessment = assess_platform(
@@ -2148,11 +2163,13 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
                 else:
                     device_type_synced = False
 
-        all_synced = serial_synced and platform_synced and device_type_synced
+        all_synced = not serial.differs and platform_synced and device_type_synced
 
         return {
             "librenms_serial": librenms_serial,
-            "serial_synced": serial_synced,
+            "serial_synced": not serial.differs,
+            "serial_same": serial.same,
+            "serial_unavailable": serial.unavailable,
             "platform_info": platform_info,
             "platform_synced": platform_synced,
             "librenms_hardware": librenms_hardware,
@@ -2334,8 +2351,7 @@ class DeviceConflictActionView(
         logger.info("%s on %s pk=%s from LibreNMS ID %s", action, existing_device_type, existing_device.pk, device_id)
 
         # Clear cached validation so re-validation picks up the changes
-        cache_key = get_import_device_cache_key(device_id, self.librenms_api.server_key)
-        cache.delete(cache_key)
+        forget_device_row(device_id, self.librenms_api.server_key)
 
         # Re-validate and render updated row
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
@@ -2351,13 +2367,22 @@ class DeviceConflictActionView(
         from dcim.models import Device
 
         device_id, row = plan.checked.device_id, plan.checked.row
+        is_device, incoming = isinstance(existing_device, Device), row.get("serial")
         # The lock on the server and the ID serializes writers of both models with the owner check.
-        with transaction.atomic():
+        with atomic_with_events():
+            serial_rules, scope = SerialRules.load(), None
+            # The serial locks come before the claim and the row lock: a link also reads who holds the serial.
+            if is_device:
+                scope = lock_serials(
+                    existing_device, incoming, rules=serial_rules, retypes=plan.device_type is not None
+                )
             locked, lock_error = _lock_librenms_id_assignment_target(
                 self, type(existing_device), existing_device.pk, device_id, self.librenms_api.server_key
             )
             if lock_error is not None:
                 return lock_error
+            if plan.serial_matched and not is_sole_holder(locked, incoming, rules=serial_rules):
+                return _htmx_error_response(SERIAL_MATCH_LOST)
             verdict = recheck(plan.checked, locked)
             if not verdict.allowed:
                 log_refusal(verdict)
@@ -2372,40 +2397,57 @@ class DeviceConflictActionView(
                 )
             except ValueError as exc:
                 return _htmx_error_response(str(exc))
-            fields = self._set_fields(locked, plan)
-            serial = normalize_serial(row.get("serial"))
-            if action in SERIAL_WRITERS and isinstance(locked, Device) and normalize_stack_serial(serial):
-                if error := _apply_conflict_checked_serial(locked, serial, self.request.user):
-                    return error
-                fields.append("serial")
+            refusal, fields = set_row_values(
+                locked,
+                plan.fields,
+                SERIAL_USE[action] if is_device else SerialUse.IGNORE,
+                incoming,
+                rules=serial_rules,
+                user=self.request.user,
+                serial_matched=plan.serial_matched,
+                locked=True,
+                scope=scope,
+            )
+            if refusal:
+                return _htmx_error_response(refusal)
             return _save_device(locked, fields, checked=plan.checked, request=self.request, mapping=mapping_change)
 
-    @staticmethod
-    def _set_fields(obj, plan) -> list[str]:
-        """Set the values of *plan* on *obj*, and return their field names."""
-        for field, value in plan.fields.items():
-            setattr(obj, field, value)
-        return list(plan.fields)
+    def _write_fields(self, existing_device, action, plan, _intent) -> HttpResponse | None:
+        """Write the name, the device type or the serial of the row, or return the error response."""
+        from dcim.models import Device
 
-    def _write_fields(self, existing_device, _action, plan, _intent) -> HttpResponse | None:
-        """Write the name or the device type of *plan*, or return the error response."""
-        return _save_device(
-            existing_device, self._set_fields(existing_device, plan), checked=plan.checked, request=self.request
-        )
-
-    def _write_serial(self, existing_device, _action, plan, _intent) -> HttpResponse | None:
-        """Write the serial of the row, or return the error response."""
-        with transaction.atomic():
-            devices = self.restricted_queryset(type(existing_device), "change").select_for_update(of=("self",))
+        use, incoming = SERIAL_USE.get(action, SerialUse.IGNORE), plan.checked.row.get("serial")
+        with atomic_with_events():
+            serial_rules, scope = SerialRules.load(), None
+            if isinstance(existing_device, Device):
+                scope = lock_serials(
+                    existing_device,
+                    incoming if use is not SerialUse.IGNORE else None,
+                    rules=serial_rules,
+                    retypes=plan.device_type is not None,
+                )
+                lock_chassis_of(existing_device.pk)
+            rows = self.restricted_queryset(type(existing_device), "change").select_for_update(of=("self",))
             try:
-                locked = devices.get(pk=existing_device.pk)
+                locked = rows.get(pk=existing_device.pk)
             except ObjectDoesNotExist:
                 return _htmx_error_response("Device no longer exists; it may have been deleted concurrently.")
-            serial = normalize_serial(plan.checked.row.get("serial"))
-            # The offer saw no conflict; the serial lock decides again.
-            if error := _apply_conflict_checked_serial(locked, serial, self.request.user):
-                return error
-            return _save_device(locked, ["serial"], checked=plan.checked, request=self.request)
+            # The offer saw no conflict; the serial locks decide again.
+            refusal, fields = set_row_values(
+                locked,
+                plan.fields,
+                use,
+                incoming,
+                rules=serial_rules,
+                user=self.request.user,
+                locked=True,
+                scope=scope,
+            )
+            if refusal:
+                return _htmx_error_response(refusal)
+            if not fields:
+                return None
+            return _save_device(locked, fields, checked=plan.checked, request=self.request)
 
     def _write_platform(self, existing_device, _action, plan, _intent) -> HttpResponse | None:
         """Apply the platform of the row, or return the error response."""
@@ -2425,15 +2467,25 @@ class DeviceConflictActionView(
             messages.add_message(self.request, *report)
         return None
 
-    def _migrate_id(self, existing_device, _action, plan, _intent) -> HttpResponse | None:
+    def _migrate_id(self, existing_device, _action, plan, intent) -> HttpResponse | None:
         """Scope the legacy ID of the matched object to the server, or return the error response."""
+        from dcim.models import Device
+
         device_id, server_key = plan.checked.device_id, self.librenms_api.server_key
-        with transaction.atomic():
+        serial = plan.checked.row.get("serial")
+        serial_verified = not intent.force and isinstance(existing_device, Device)
+        with atomic_with_events():
+            serial_rules = SerialRules.load()
+            if serial_verified:
+                lock_serials(existing_device, serial, rules=serial_rules, retypes=False)
             locked, lock_error = _lock_librenms_id_assignment_target(
                 self, type(existing_device), existing_device.pk, device_id, server_key
             )
             if lock_error is not None:
                 return lock_error
+            # The locked row must be the one Device that holds the serial, also among rows the user cannot see.
+            if serial_verified and not is_sole_holder(locked, serial, rules=serial_rules):
+                return _htmx_error_response(MIGRATION_SERIAL_NOT_SOLE_HOLDER)
             # The value can change before the lock: another request can migrate it.
             if read_mapping(locked).legacy.queryable_id != device_id:
                 return _htmx_error_response(_IDENTITY_CHANGED)
@@ -2456,7 +2508,7 @@ class DeviceConflictActionView(
         **dict.fromkeys(HOST_ACTIONS, _write_host),
         Action.SYNC_NAME: _write_fields,
         Action.UPDATE_TYPE: _write_fields,
-        Action.SYNC_SERIAL: _write_serial,
+        Action.SYNC_SERIAL: _write_fields,
         Action.SYNC_PLATFORM: _write_platform,
         Action.MIGRATE: _migrate_id,
     }
@@ -2774,7 +2826,7 @@ class AddAsOOBView(
         if error := _invalid_import_intent_response(request, device_id):
             return error
 
-        from dcim.models import Device
+        from dcim.models import Device, VirtualChassis
 
         existing_device_id = request.POST.get("existing_device_id")
         if not existing_device_id:
@@ -2814,17 +2866,24 @@ class AddAsOOBView(
         sync_device, checked, oob_type = offer.plan.owner, offer.plan.checked, offer.plan.oob_type
         oob_ip_str = libre_device.get("ip") or None
 
-        with transaction.atomic():
+        with atomic_with_events():
             matched_pk = existing_device.pk
-            if matched_pk != sync_device.pk:
-                # Both members, in pk order as every writer that locks several members of a chassis.
-                members = Device.objects.select_for_update(of=("self",)).filter(pk__in=[matched_pk, sync_device.pk])
-                list(members.order_by("pk").values_list("pk"))
+            serial_rules = SerialRules.load()
+            if validation.get("existing_match_type") == "serial":
+                lock_serials(existing_device, libre_device.get("serial"), rules=serial_rules, retypes=False)
+            # The matched member stays as it is too; a serial writer locks a member before its master.
+            hold_matched = matched_pk != sync_device.pk
+            matched_is_master = hold_matched and VirtualChassis.objects.filter(master_id=matched_pk).exists()
+            if hold_matched and not matched_is_master:
+                _hold_device_row(matched_pk)
             sync_device, lock_error = _lock_librenms_id_assignment_target(
                 self, Device, sync_device.pk, librenms_id, server_key
             )
             if lock_error is not None:
                 return lock_error
+
+            if matched_is_master:
+                _hold_device_row(matched_pk)
 
             # A legacy ID that another request wrote before the lock is valid on every server, so it converts first.
             locked_mapping = read_mapping(sync_device)
@@ -2842,7 +2901,7 @@ class AddAsOOBView(
             else:
                 matched = self.restricted_queryset(Device, "change").filter(pk=matched_pk).first()
             if matched is None or not attach_basis_holds(
-                matched, libre_device, validation, server_key, selections.declared
+                matched, libre_device, validation, server_key, selections.declared, serial_rules=serial_rules
             ):
                 return _htmx_error_response(ATTACH_BASIS_LOST)
             owner = get_librenms_sync_device(matched, server_key=server_key) or matched
@@ -2875,8 +2934,7 @@ class AddAsOOBView(
             server_key,
         )
 
-        cache_key = get_import_device_cache_key(device_id, server_key)
-        cache.delete(cache_key)
+        forget_device_row(device_id, server_key)
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
@@ -3178,7 +3236,12 @@ class PromoteToHostView(
         plan = offer.plan
         new_host_id, server_key = device_id, self.librenms_api.server_key
 
-        with transaction.atomic():
+        with atomic_with_events():
+            # The promotion rests on a serial match: the serial identity lock comes before the claim and the row lock.
+            # A type override decides the identity of the stored serials too.
+            serial_rules = SerialRules.load()
+            incoming = libre_device.get("serial")
+            scope = lock_serials(existing_device, incoming, rules=serial_rules, retypes=plan.device_type is not None)
             existing_device, lock_error = _lock_librenms_id_assignment_target(
                 self,
                 Device,
@@ -3188,6 +3251,8 @@ class PromoteToHostView(
             )
             if lock_error is not None:
                 return lock_error
+            if not is_sole_holder(existing_device, incoming, rules=serial_rules):
+                return _htmx_error_response(SERIAL_MATCH_LOST)
             if read_mapping(existing_device).legacy.is_legacy:
                 return _htmx_error_response(CONVERT_FIRST)
 
@@ -3213,10 +3278,21 @@ class PromoteToHostView(
             # interface-assigned IP-sync flow — not from auto-created global
             # records here.
             # Each field that the user did not choose keeps its value in NetBox.
-            for field, value in plan.fields.items():
-                setattr(existing_device, field, value)
+            refusal, fields = set_row_values(
+                existing_device,
+                plan.fields,
+                SerialUse.COMPARE,
+                incoming,
+                rules=serial_rules,
+                user=request.user,
+                serial_matched=True,
+                locked=True,
+                scope=scope,
+            )
+            if refusal:
+                return _htmx_error_response(refusal)
             if err := _save_device(
-                existing_device, list(plan.fields), checked=plan.checked, request=request, mapping=mapping_change
+                existing_device, fields, checked=plan.checked, request=request, mapping=mapping_change
             ):
                 return err
 
@@ -3229,8 +3305,7 @@ class PromoteToHostView(
             plan.oob_type,
         )
 
-        cache_key = get_import_device_cache_key(device_id, server_key)
-        cache.delete(cache_key)
+        forget_device_row(device_id, server_key)
 
         # Reuse the LibreNMS device already fetched above (invariant within this request); only the
         # NetBox-side validation needs to re-run to reflect the just-committed promotion/merge.
@@ -3303,6 +3378,8 @@ class MergeNetBoxDevicesView(
             return _htmx_error_response(offer.text)
         winner, donor, checked_moves = offer.plan.winner, offer.plan.donor, offer.plan.checked_moves
         checked_pair = (offer.plan.winner_sync.pk, offer.plan.donor_sync.pk)
+        # The "oob_named" candidate is the one that holds the serial, apart from the hostname match.
+        serial_peer_pk = coerce_positive_int((validation["merge_candidates"].get("oob_named") or {}).get("pk"))
         changeable = self.restricted_queryset(Device, "change")
         server_key = self.librenms_api.server_key
 
@@ -3331,6 +3408,8 @@ class MergeNetBoxDevicesView(
             # it from unlocked rows would let a concurrent VC edit (a member joining/leaving, or the
             # id moving between members) shift the sync member to a row we never locked — splitting
             # the link across the VC. Non-VC merges add no members, so they lock the same two rows.
+            serial_rules = SerialRules.load()
+            assignment_lock([libre_device.get("serial")], model=Device, rules=serial_rules)
             try:
                 lock_pks = {winner.pk, donor.pk}
                 for candidate in (winner, donor):
@@ -3348,6 +3427,14 @@ class MergeNetBoxDevicesView(
             locked_by_pk = {d.pk: d for d in locked}
             winner = locked_by_pk[winner.pk]
             donor = locked_by_pk[donor.pk]
+            hostname_match_pk = winner.pk if serial_peer_pk == donor.pk else donor.pk
+            if serial_peer_pk not in (winner.pk, donor.pk) or not is_sole_holder(
+                locked_by_pk[serial_peer_pk],
+                libre_device.get("serial"),
+                rules=serial_rules,
+                exclude_pks=[hostname_match_pk],
+            ):
+                return _htmx_error_response(SERIAL_MATCH_LOST)
 
             # Resolve the sync devices from the now-locked, current state.
             try:
@@ -3484,8 +3571,7 @@ class MergeNetBoxDevicesView(
             oob_ip_transferred,
         )
 
-        cache_key = get_import_device_cache_key(device_id, server_key)
-        cache.delete(cache_key)
+        forget_device_row(device_id, server_key)
 
         # Reuse the LibreNMS device already fetched above (invariant within this request); only the
         # NetBox-side validation needs to re-run to reflect the just-committed promotion/merge.

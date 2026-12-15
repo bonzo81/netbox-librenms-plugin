@@ -1,6 +1,7 @@
 """What an import dialog shows, so that a request writes only what its user saw."""
 
 import json
+from dataclasses import astuple
 
 from dcim.models import Device
 from django.utils.crypto import constant_time_compare, salted_hmac
@@ -8,8 +9,10 @@ from django.utils.crypto import constant_time_compare, salted_hmac
 from netbox_librenms_plugin.import_plan import ImportRowIntent, import_row_fields
 from netbox_librenms_plugin.import_validation_helpers import LINKED_MATCHES, merge_candidate_pks
 from netbox_librenms_plugin.platform_versions import platform_version_tracking_enabled
+from netbox_librenms_plugin.serial_identity import SerialRules
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.views.imports.oob_ip import decide_oob_ip
+from netbox_librenms_plugin.views.imports.serials import serial_state
 
 SHOWN_FIELD = "shown_digest"
 SHOWN_CHANGED = "The LibreNMS or NetBox data changed since the details were opened. Open the details again."
@@ -57,6 +60,10 @@ def shown_digest(request, row, validation, server_key) -> str:
         [validation["resolved_name"], validation["suggested_name"]],
         platform_version_tracking_enabled(),
         _shown_oob_ip(request, row, validation, server_key),
+        # A serial rule decides whether the two serials are the same.
+        astuple(
+            serial_state(validation["existing_device"], row.get("serial"), rules=SerialRules.load(), user=request.user)
+        ),
     ]
     # Keyed, because the match can include an object that the user may not view.
     return salted_hmac(__name__, json.dumps(shown), algorithm="sha256").hexdigest()

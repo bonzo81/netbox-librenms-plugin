@@ -13,12 +13,14 @@ query path is broken. Reserve mocks for the LibreNMS HTTP boundary and for error
 cannot produce (a lock ``DatabaseError``, a ``save()`` that raises).
 """
 
+import re
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from uuid import uuid4
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
 from netbox_librenms_plugin.tests.conftest import make_superuser
+from netbox_librenms_plugin.tests.lock_conflict_helpers import locks_table
 
 
 def bind_and_call(view, request, method, **kwargs):
@@ -210,25 +212,35 @@ class _ModuleTabParser(HTMLParser):
 
     def __init__(self, html):
         super().__init__(convert_charrefs=True)
-        self.forms, self.links, self.selects = [], [], []
+        self.forms, self.links, self.selects, self.submit_buttons = [], [], [], []
         self.manifest = None
         self.table_attrs = {}
         self._open_forms = []
         # The named form <select> that is open, and the open <option> without a value attribute.
         self._select = self._text_option = None
+        # A disabled <optgroup> disables each of its options.
+        self._group_disabled = False
         self.feed(html)
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == "form":
-            self._open_forms.append({"action": attrs.get("action", ""), "fields": {}})
+            self._open_forms.append(
+                {"action": attrs.get("action", ""), "id": attrs.get("id"), "fields": {}, "selects": {}}
+            )
             self.forms.append(self._open_forms[-1])
+        elif tag == "button" and attrs.get("type", "submit") == "submit":
+            # A submit button belongs to the form that its form attribute names, else to the form that contains it.
+            owner = attrs.get("form") or (self._open_forms[-1]["id"] if self._open_forms else None)
+            self.submit_buttons.append({"form": owner, "enabled": "disabled" not in attrs})
         elif tag == "table" and attrs.get("id") == "librenms-module-table":
             self.table_attrs = attrs
         elif tag == "input" and attrs.get("name"):
             self._input(attrs)
         elif tag == "select":
             self._open_select(attrs)
+        elif tag == "optgroup" and self._select is not None:
+            self._group_disabled = "disabled" in attrs
         elif tag == "option" and self._select is not None:
             self._option(attrs)
         if attrs.get("hx-get"):
@@ -238,15 +250,27 @@ class _ModuleTabParser(HTMLParser):
 
     def handle_data(self, data):
         if self._text_option is not None:
-            self._text_option["fields"][self._text_option["name"]] += data.strip()
+            self._text_option["text"] += data
 
     def handle_endtag(self, tag):
         if tag == "form" and self._open_forms:
             self._open_forms.pop()
         elif tag == "option":
             self._text_option = None
+        elif tag == "optgroup":
+            self._group_disabled = False
         elif tag == "select":
+            if self._select is not None:
+                # Keyed by the submitted value: an option without a value attribute submits its text.
+                options = self._select["options"]
+                for option in options:
+                    if "text" in option:
+                        # A browser strips and collapses ASCII whitespace, not every Unicode space.
+                        option["value"] = re.sub(r"[\t\n\f\r ]+", " ", option.pop("text")).strip(" ")
+                self._select["shown"]["options"] = {option["value"]: not option["disabled"] for option in options}
+                self._submit_select(self._select)
             self._select = self._text_option = None
+            self._group_disabled = False
 
     def _input(self, attrs):
         # A browser submits a checkbox or radio only when it is checked, and "on" without a value.
@@ -260,16 +284,31 @@ class _ModuleTabParser(HTMLParser):
         if attrs.get("data-module") is not None:
             self.selects.append(attrs)
         if self._open_forms and attrs.get("name"):
-            self._select = {"fields": self._open_forms[-1]["fields"], "name": attrs["name"], "state": None}
+            self._select = {"fields": self._open_forms[-1]["fields"], "name": attrs["name"], "options": []}
+            # Each named select records whether it is enabled and which option values it enables.
+            self._select["shown"] = self._open_forms[-1]["selects"][attrs["name"]] = {
+                "enabled": "disabled" not in attrs,
+                "options": {},
+            }
 
     def _option(self, attrs):
-        # A browser submits the first selected option, or the first option when none is selected.
-        select = self._select
-        state = "selected" if "selected" in attrs else "first"
-        if select["state"] is None or (state == "selected" and select["state"] == "first"):
-            select["fields"][select["name"]] = attrs.get("value", "")
-            select["state"] = state
-            self._text_option = None if "value" in attrs else select
+        disabled = "disabled" in attrs or self._group_disabled
+        option = {"value": attrs.get("value", ""), "selected": "selected" in attrs, "disabled": disabled}
+        self._select["options"].append(option)
+        if "value" not in attrs:
+            option["text"] = ""
+        self._text_option = None if "value" in attrs else option
+
+    @staticmethod
+    def _submit_select(select):
+        # A browser omits a disabled select; else it submits the last selected option, or the first enabled one.
+        if not select["shown"]["enabled"]:
+            return
+        chosen = next((option for option in reversed(select["options"]) if option["selected"]), None)
+        if chosen is None:
+            chosen = next((option for option in select["options"] if not option["disabled"]), None)
+        if chosen is not None and not chosen["disabled"]:
+            select["fields"][select["name"]] = chosen["value"]
 
 
 def module_tab_forms(html):
@@ -418,6 +457,49 @@ def assert_locked_before_update(captured, table):
         f"{table} must have exactly one lock/update pair: locks={locks} updates={updates}"
     )
     assert locks[0] < updates[0], f"{table} was updated before it was locked: locks={locks} updates={updates}"
+
+
+def first_serial_lock(statements, model, serial):
+    """Return the index of the first captured statement that takes a serial identity lock of *serial* on *model*."""
+    from django.db import connection, transaction
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.serial_identity import SerialRules, assignment_lock
+
+    # The lock statements of the serial itself; a lock of another identity does not count.
+    with transaction.atomic(), CaptureQueriesContext(connection) as own:
+        assignment_lock([serial], model=model, rules=SerialRules.load())
+    locks = {query["sql"] for query in own.captured_queries if "pg_advisory_xact_lock" in query["sql"]}
+    assert locks, f"{serial!r} has no serial identity lock"
+    return next(i for i, sql in enumerate(statements) if sql in locks)
+
+
+def first_table_lock(statements, model):
+    """Return the index of the first captured statement that locks rows of the *model* table, by any predicate."""
+    return next(i for i, sql in enumerate(statements) if locks_table(sql, model))
+
+
+def retype_shape(target, shape, new_maker):
+    """Give *target* two serials that only the rule of *new_maker* keys to one value: on chassis members or on modules."""
+    from dcim.models import VirtualChassis
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.conftest import install_module, make_device, make_module_bay, make_virtual_chassis
+
+    NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=new_maker
+    )
+    if shape == "chassis-members":
+        target.serial = "XABC"
+        target.save()
+        member = make_device(f"{target.name}-member", serial="ABC")
+        chassis = make_virtual_chassis(f"{target.name}-chassis", target, member)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=target)
+    else:
+        for number, serial in ((1, "XABC"), (2, "ABC")):
+            make_module_bay(target, f"Slot {number}", position=str(number))
+            install_module(target, f"Slot {number}", f"{target.name}-card-{number}".upper(), serial=serial)
+    target.refresh_from_db()
 
 
 # =============================================================================

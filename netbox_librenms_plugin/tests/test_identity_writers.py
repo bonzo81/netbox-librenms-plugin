@@ -21,7 +21,7 @@ from netbox_librenms_plugin.server_mappings import (
     promote_to_host,
 )
 from netbox_librenms_plugin.views.imports.actions import _save_device, _save_merge_group
-from netbox_librenms_plugin.views.sync.device_fields import _write_device_field
+from netbox_librenms_plugin.views.sync.device_fields import _write_device_field, _write_device_serial
 from netbox_librenms_plugin.views.sync.devices import _push_location
 
 VIEWS = Path(__file__).parents[1] / "views"
@@ -31,6 +31,7 @@ SINKS = {
     "_save_fields",
     "_save_merge_group",
     "_write_device_field",
+    "_write_device_serial",
     "apply_platform",
     "update_device_field",
     "update_existing_row",
@@ -51,9 +52,10 @@ WRITERS = {
     ("sync/device_fields.py", "CreateAndAssignPlatformView.post", "apply_platform"): CHECKED,
     ("sync/device_fields.py", "UpdateDeviceNameView.post", "_write_device_field"): CHECKED,
     ("sync/device_fields.py", "UpdateDevicePlatformView.post", "apply_platform"): CHECKED,
-    ("sync/device_fields.py", "UpdateDeviceSerialView.post", "_write_device_field"): CHECKED,
+    ("sync/device_fields.py", "UpdateDeviceSerialView.post", "_write_device_serial"): CHECKED,
     ("sync/device_fields.py", "UpdateDeviceTypeView.post", "_write_device_field"): CHECKED,
     ("sync/device_fields.py", "_write_device_field", "update_existing_row"): CHECKED,
+    ("sync/device_fields.py", "_write_device_serial", "update_existing_row"): CHECKED,
     ("sync/devices.py", "UpdateDeviceLocationView.post", "_push_location"): CHECKED,
     ("sync/devices.py", "_push_location", "update_device_field"): CHECKED,
     ("imports/actions.py", "CreatePlatformFromImportView.post", "apply_platform"): CHECKED,
@@ -62,7 +64,6 @@ WRITERS = {
     ("imports/actions.py", "DeviceConflictActionView._write_fields", "_save_device"): CHECKED,
     ("imports/actions.py", "DeviceConflictActionView._write_host", "_save_device"): CHECKED,
     ("imports/actions.py", "DeviceConflictActionView._write_platform", "apply_platform"): CHECKED,
-    ("imports/actions.py", "DeviceConflictActionView._write_serial", "_save_device"): CHECKED,
     ("imports/actions.py", "PromoteToHostView.post", "_save_device"): CHECKED,
     ("imports/actions.py", "_save_device", "_save_fields"): CHECKED,
     ("imports/actions.py", "MergeNetBoxDevicesView.post", "_save_merge_group"): VERDICTS,
@@ -117,6 +118,7 @@ def test_the_guard_sees_a_planted_writer(source, call):
     ("sink", "requirement"),
     [
         (_write_device_field, "checked"),
+        (_write_device_serial, "checked"),
         (apply_platform, "checked"),
         (_push_location, "checked"),
         (_save_device, "checked"),

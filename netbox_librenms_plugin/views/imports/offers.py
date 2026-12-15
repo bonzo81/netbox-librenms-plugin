@@ -1,7 +1,6 @@
 """What an import action may write for the NetBox object that a LibreNMS row matches: the dialog and the POST read it here."""
 
 import copy
-import logging
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -27,15 +26,10 @@ from netbox_librenms_plugin.identity_rule import (
     slots_of,
     storable_pks,
 )
-from netbox_librenms_plugin.import_utils import visible_object_label
 from netbox_librenms_plugin.import_utils.device_operations import attach_basis_holds, oob_type_of_row
-from netbox_librenms_plugin.import_utils.virtual_chassis import (
-    chassis_serial_key,
-    devices_with_serial,
-    serials_match,
-)
 from netbox_librenms_plugin.import_validation_helpers import LINKED_MATCHES, MERGE_WITHHELD, merge_candidate_pks
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.models import RuleConfigurationError
 from netbox_librenms_plugin.platform_versions import (
     PlatformFacts,
     PlatformOperation,
@@ -46,6 +40,7 @@ from netbox_librenms_plugin.platform_versions import (
     platform_visible,
     reason_text,
 )
+from netbox_librenms_plugin.serial_identity import SerialRules
 from netbox_librenms_plugin.server_mappings import (
     ContainerStatus,
     MappingRole,
@@ -59,14 +54,8 @@ from netbox_librenms_plugin.server_mappings import (
     read_mapping,
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
-from netbox_librenms_plugin.utils import (
-    exception_text_for,
-    normalize_serial,
-    normalize_stack_serial,
-    write_failure_message,
-)
-
-logger = logging.getLogger(__name__)
+from netbox_librenms_plugin.utils import exception_text_for, write_failure_message
+from netbox_librenms_plugin.views.imports.serials import SerialState, SerialUse, serial_state, set_row_values
 
 NOT_OFFERED = "This action is not available for this device now. Refresh and try again."
 VALUE_NOT_OFFERED = "The import does not offer one of the submitted values. Refresh and try again."
@@ -110,7 +99,13 @@ class Action(StrEnum):
 HOST_ACTIONS = (Action.LINK, Action.UPDATE, Action.UPDATE_SERIAL)
 # The operations that copy one value of the linked row.
 FIELD_ACTIONS = (Action.SYNC_NAME, Action.UPDATE_TYPE, Action.SYNC_SERIAL, Action.SYNC_PLATFORM)
-SERIAL_WRITERS = frozenset({Action.UPDATE, Action.UPDATE_SERIAL})
+# What each operation does with the serial of the row; the others ignore it.
+SERIAL_USE = {
+    Action.LINK: SerialUse.COMPARE,
+    Action.UPDATE: SerialUse.STORE,
+    Action.UPDATE_SERIAL: SerialUse.REQUIRE,
+    Action.SYNC_SERIAL: SerialUse.REQUIRE,
+}
 _NAME_WRITERS = frozenset({Action.LINK, Action.UPDATE})
 
 
@@ -152,15 +147,18 @@ def _set_values(**values) -> dict:
 
 @dataclass(frozen=True)
 class HostPlan:
-    """The checked row of the matched object, and the name and the device type that the request writes."""
+    """The checked row of the matched object, and the name, the device type and the serial that the request writes."""
 
     checked: CheckedRow
+    # The serial of the row selected the object, so the write needs the same match.
+    serial_matched: bool = False
     name: str | None = None
     device_type: DeviceType | None = None
+    serial: str | None = None
 
     @property
     def fields(self) -> dict:
-        """Return the values that replace the ones in NetBox, by field name."""
+        """Return the values that replace the ones in NetBox, by field name; the serial has its own decision."""
         return _set_values(name=self.name, device_type=self.device_type)
 
 
@@ -261,31 +259,6 @@ def needs_declared(row, validation) -> bool:
     return validation.get("existing_device") is not None and not linked and lacks_address(row)
 
 
-def serial_differs(device, row) -> bool:
-    """Return whether *row* reports a serial that *device* does not have."""
-    serial = normalize_serial(row.get("serial"))
-    if not normalize_stack_serial(serial):
-        return False
-    return not serials_match(getattr(device, "serial", None), serial, chassis_serial_key(device))
-
-
-def serial_conflict(device, serial, user) -> str | None:
-    """
-    Return why *device* cannot take *serial*, which another Device has, or None.
-
-    NetBox has no unique constraint on ``Device.serial``, so a conflict is an error for the user to solve. The
-    lookup is unrestricted; the text names the other Device only to a user who may see it.
-    """
-    holder = next(iter(devices_with_serial(serial, exclude_pk=device.pk, limit=1)), None)
-    if holder is None:
-        return None
-    # The log names no identity either: the serial alone lets an operator find the owner.
-    logger.warning("Serial assignment blocked: '%s' is already assigned to another device", serial)
-    if visible_object_label(holder, user) is None:
-        return f"Serial conflict: '{serial}' is already assigned to a device outside your view scope."
-    return f"Serial conflict: '{serial}' is already assigned to device '{holder.name}' (ID: {holder.pk})"
-
-
 def _platform_limit(device) -> str | None:
     """Return why the platform of *device* does not fit its device type, as ``Device.clean()`` decides it."""
     platform, device_type = device.platform, device.device_type
@@ -372,6 +345,7 @@ class ImportOffers(Mapping):
         self._server = view.librenms_api.server_key
         self._existing = validation.get("existing_device")
         self._decided: dict[Operation, Offer] = {}
+        self._serial_rules = SerialRules.load()
 
     def __getitem__(self, operation) -> Offer:
         if operation not in self._operations:
@@ -439,7 +413,7 @@ class ImportOffers(Mapping):
         if isinstance(self._existing, Device):
             if self._validation.get("device_type_mismatch"):
                 yield Action.UPDATE_TYPE
-            if serial_differs(self._existing, self._row):
+            if self.serial_state.differs:
                 yield Action.SYNC_SERIAL
         assessment = self.platform_assessment
         if assessment.state is PlatformState.BLOCKED or (
@@ -447,6 +421,11 @@ class ImportOffers(Mapping):
             and assessment.operation is not PlatformOperation.CREATE_OS_PLATFORM
         ):
             yield Action.SYNC_PLATFORM
+
+    @cached_property
+    def serial_state(self) -> SerialState:
+        """How the serial of the row compares with the one of the matched object."""
+        return serial_state(self._existing, self._row.get("serial"), rules=self._serial_rules, user=self._user)
 
     @cached_property
     def platform_assessment(self):
@@ -500,7 +479,8 @@ class ImportOffers(Mapping):
             return self._attach_offer()
         if refused := self.refused_host:
             return refused
-        plan = HostPlan(self._host_check)
+        serial_matched = self._validation.get("existing_match_type") == "serial" and isinstance(self._existing, Device)
+        plan = HostPlan(self._host_check, serial_matched=serial_matched)
         if operation in HOST_ACTIONS:
             return self._host_offer(operation, plan)
         if operation == Action.MIGRATE:
@@ -550,9 +530,9 @@ class ImportOffers(Mapping):
         )
         if refused := self._refused_after(plan.checked, plan.fields):
             return refused
-        refusal = _refusal_of_values(existing, plan.fields, self._user)
-        if refusal is None and action in SERIAL_WRITERS and isinstance(existing, Device):
-            refusal = self._serial_refusal()
+        if refusal := _refusal_of_values(existing, plan.fields, self._user):
+            return _withheld(refusal)
+        refusal, plan = self._with_serial(action, plan)
         if refusal:
             return _withheld(refusal)
         try:
@@ -570,16 +550,35 @@ class ImportOffers(Mapping):
             return _withheld(str(exc))
         return Offer(Step.WRITE, force_required=forced, plan=plan)
 
-    def _serial_refusal(self) -> str | None:
-        serial = normalize_serial(self._row.get("serial"))
-        if not normalize_stack_serial(serial):
-            return None
-        conflict = serial_conflict(self._existing, serial, self._user)
-        return conflict or _refusal_of_values(self._existing, {"serial": serial}, self._user)
+    def _with_serial(self, action, plan) -> tuple[str | None, HostPlan]:
+        """Return why the serials refuse *action*, and *plan* with the serial that it stores."""
+        refusal, serial = self._serial_outcome(
+            SERIAL_USE.get(action, SerialUse.IGNORE), plan.fields, plan.serial_matched
+        )
+        return refusal, replace(plan, serial=serial)
+
+    def _serial_outcome(self, use, fields, serial_matched) -> tuple[str | None, str | None]:
+        """Return why the serials refuse *fields*, and the serial that the operation stores, as the write decides it."""
+        if not isinstance(self._existing, Device):
+            return None, None
+        changed = copy.copy(self._existing)
+        try:
+            refusal, columns = set_row_values(
+                changed,
+                fields,
+                use,
+                self._row.get("serial"),
+                rules=self._serial_rules,
+                user=self._user,
+                serial_matched=serial_matched,
+            )
+        except RuleConfigurationError as exc:
+            return exc.shown_to(self._user).public_message, None
+        return refusal, changed.serial if "serial" in columns else None
 
     def _migrate_offer(self, plan) -> Offer:
         # The match is the legacy ID itself; the lock reads it again.
-        return Offer(Step.WRITE, force_required=not self._validation.get("serial_confirmed"), plan=plan)
+        return Offer(Step.WRITE, force_required=not self._validation.get("legacy_id_serial_confirmed"), plan=plan)
 
     def _field_offer(self, action, plan) -> Offer:
         existing, validation = self._existing, self._validation
@@ -587,12 +586,12 @@ class ImportOffers(Mapping):
             plan = replace(plan, name=validation["suggested_name"])
             refusal = _refusal_of_values(existing, plan.fields, self._user)
         elif action == Action.SYNC_SERIAL:
-            refusal = self._serial_refusal()
+            refusal, plan = self._with_serial(action, plan)
         elif action == Action.UPDATE_TYPE:
             plan = replace(plan, device_type=validation["device_type"]["device_type"])
             if refused := self._refused_after(plan.checked, plan.fields):
                 return refused
-            refusal = _refusal_of_values(existing, plan.fields, self._user)
+            refusal = _refusal_of_values(existing, plan.fields, self._user) or self._with_serial(action, plan)[0]
         else:
             platform = self.platform_assessment.target or self.platform_assessment.os_platform
             if platform and (refused := self._refused_after(plan.checked, {"platform": platform})):
@@ -637,7 +636,9 @@ class ImportOffers(Mapping):
         )
         if refused := self._refused_row(owner, checked):
             return refused
-        if not attach_basis_holds(matched, self._row, self._validation, self._server, self._declared):
+        if not attach_basis_holds(
+            matched, self._row, self._validation, self._server, self._declared, serial_rules=self._serial_rules
+        ):
             return _withheld(ATTACH_BASIS_LOST)
         candidate = self._validation.get("oob_candidate") or {}
         oob_type = candidate.get("type") or oob_type_of_row(self._row)
@@ -699,7 +700,9 @@ class ImportOffers(Mapping):
             return refused
         if refusal := _refusal_of_values(self._existing, plan.fields, self._user):
             return _withheld(refusal)
-        return replace(offer, plan=plan)
+        # The serial selected the Device, so the new type must keep the match.
+        refusal, _serial = self._serial_outcome(SerialUse.COMPARE, plan.fields, True)
+        return _withheld(refusal) if refusal else replace(offer, plan=plan)
 
     def _merge_offer(self, merge: Merge) -> Offer:
         pks = merge_candidate_pks(self._validation)

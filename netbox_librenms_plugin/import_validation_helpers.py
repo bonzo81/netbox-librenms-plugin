@@ -20,6 +20,21 @@ LINKED_MATCHES = ("librenms_id", "librenms_oob")
 # The ``serial_action`` of a row that matches two objects, when the viewer may not see both of them.
 MERGE_WITHHELD = "merge_withheld"
 
+# The serial actions of a row that the role decision names as the OOB controller of the matched Device.
+OOB_CONTROLLER_ROLES = ("oob_candidate", "oob_already_linked")
+
+# The issue of a new Device row without a role; a role selection removes exactly this issue.
+ROLE_SELECTION_ISSUE = "Device role must be manually selected before import"
+
+# The issue of a VM row with matched-site placement and no Site that the viewer may place it on.
+VM_SITE_PLACEMENT_ISSUE = "VM placement requires a LibreNMS location that matches a NetBox site"
+
+
+def shows_vm_setup(validation: dict) -> bool:
+    """Return whether the row shows the VM setup: the submitted intent decides, else the validated mode."""
+    intent = validation.get("_import_intent")
+    return bool(intent.is_vm if intent is not None else validation.get("import_as_vm", False))
+
 
 def merge_candidate_pks(validation: dict) -> set:
     """
@@ -90,13 +105,13 @@ def apply_role_to_validation(validation: dict, role, is_vm: bool = False) -> Non
     Modifies validation dict in-place:
         - Sets device_role["found"] = True
         - Sets device_role["role"] = role
-        - Removes "role" related issues
+        - Removes the ROLE_SELECTION_ISSUE
         - Recalculates can_import and is_ready flags
 
     """
     validation["device_role"]["found"] = True
     validation["device_role"]["role"] = role
-    remove_validation_issue(validation, "role")
+    validation["issues"] = [issue for issue in validation["issues"] if issue != ROLE_SELECTION_ISSUE]
     recalculate_validation_status(validation, is_vm)
 
 
@@ -297,11 +312,10 @@ def clear_match_derived_action_fields(validation: dict) -> None:
     """
     Reset the action/name fields derived from a hostname/serial match.
 
-    Shared by ``device_operations``' terminal-ambiguity teardown and
-    ``bulk_import._clear_existing_match_derived_fields`` so the two clearing
-    paths can't drift on the common field set. Context-specific state
-    (match-type demotion, linkage, migration/device-type flags) stays with
-    the callers.
+    Shared by ``device_operations``' terminal-ambiguity teardown and the
+    disclosure scope, so the clearing paths can't drift on the common field
+    set. Context-specific state (match-type demotion, linkage, migration and
+    device-type flags) stays with the callers.
 
     ``promote_to_host`` follows the "absent otherwise" contract (see
     :func:`apply_oob_detection_result`) and is popped; ``merge_candidates``
@@ -360,6 +374,15 @@ def reset_cluster(validation: dict) -> None:
         "cluster": None,
         "available_clusters": validation.get("cluster", {}).get("available_clusters", []),
     }
+
+
+def set_missing_vm_placement(validation: dict, method: str, issue: str) -> None:
+    """Set an incomplete VM placement of *method* with *issue*, and keep the row non-executable."""
+    reset_cluster(validation)
+    validation["vm_placement"] = {"method": method, "found": False, "host_device": None}
+    validation["issues"] = [item for item in validation["issues"] if "VM placement" not in item]
+    validation["issues"].append(issue)
+    recalculate_validation_status(validation, is_vm=True)
 
 
 def recalculate_validation_status(validation: dict, is_vm: bool = False) -> None:

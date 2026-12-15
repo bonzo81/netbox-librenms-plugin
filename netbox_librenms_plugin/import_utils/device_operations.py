@@ -1,10 +1,12 @@
 """Device validation, import, and fetch operations."""
 
+import functools
 import logging
+from collections.abc import Callable
 
 from dcim.models import Device, DeviceRole, DeviceType, Rack, Site, VirtualChassis
 from django.core.cache import cache
-from django.db import transaction
+from django.db import DatabaseError
 from django.db.models import Q
 from django.utils import timezone
 from tenancy.models import Tenant
@@ -24,6 +26,8 @@ from ..identity_rule import (
     host_verdict,
 )
 from ..import_validation_helpers import (
+    OOB_CONTROLLER_ROLES,
+    ROLE_SELECTION_ISSUE,
     apply_merge_candidates,
     apply_oob_detection_result,
     clear_match_derived_action_fields,
@@ -32,6 +36,28 @@ from ..ip_addressing import parse_host_address
 from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
 from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..models import RuleConfigurationError
+from ..serial_identity import (
+    REFUSING,
+    UNAVAILABLE_MASTER_LINK,
+    Comparison,
+    Resolution,
+    ResolutionKind,
+    SerialRules,
+    assignment_lock,
+    compare,
+    display,
+    is_identity,
+    is_sole_holder,
+    keeps_stored_serial,
+    message_text,
+    other_device_holder,
+    resolve_device,
+    resolve_device_write,
+    resolve_devices_write,
+    stored_form,
+    stored_form_refusal,
+)
+from ..transactions import atomic_with_events
 from ..platform_versions import (
     HIDDEN_PLATFORM,
     PlatformFacts,
@@ -48,23 +74,27 @@ from ..utils import (
     find_matching_location,
     find_matching_site,
     is_vc_position,
+    librenms_text,
     match_librenms_hardware_to_device_type,
-    normalize_serial,
-    normalize_stack_serial,
     parse_location_for_import,
     resolve_location_mapping,
 )
-from .cache import get_import_device_cache_key
+from .cache import cached_device_rows, device_row, fetch_time, get_import_device_cache_key, store_device_rows
 from .naming import _name_candidates, _resolve_device_name
+from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
+    _existing_member_name,
+    _load_vc_member_name_pattern,
     _member_name,
-    chassis_serial_key,
-    devices_with_serial,
+    _member_positions,
     empty_virtual_chassis_data,
+    existing_member_name_refusal,
     get_virtual_chassis_data,
-    serials_match,
+    identify_vc_master,
+    members_to_create,
+    stack_members,
+    stack_refusal,
     update_vc_member_suggested_names,
-    vc_serial_key,
 )
 from netbox_librenms_plugin.server_mappings import (
     IDENTITY_BUSY_MESSAGE,
@@ -88,7 +118,16 @@ logger = logging.getLogger(__name__)
 # not-reliably-checked. Keep it a shared constant so the producer and every consumer can't drift
 # apart — a silent text change would otherwise defeat the fail-closed guarantee.
 VALIDATION_ERROR_ISSUE_PREFIX = "Validation error:"
+# The fragment of the blocker of a row whose serial no lookup can read.
 STACK_DETECTION_FAILED_MESSAGE = "Stack detection failed. Refresh LibreNMS data and try again."
+# The import writer could not read the LibreNMS row; format it with the device_id.
+LIBRENMS_DEVICE_UNREADABLE = "Failed to retrieve device {device_id} from LibreNMS"
+# A selection of the import form names an object that the user may not view.
+RACK_UNAVAILABLE = "Selected rack is unavailable"
+ROLE_UNAVAILABLE = "Selected role is unavailable"
+RAW_NAMES_DISAGREE_ISSUE = (
+    "The LibreNMS hostname and sysName name different NetBox objects; rename one of them before importing or linking."
+)
 
 
 def _resolve_rack_for_import(site, rack_token):
@@ -151,6 +190,80 @@ def oob_type_of_row(libre_device: dict) -> str:
         normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", ""))
         or _detect_oob_type_from_name(libre_device.get("hostname") or libre_device.get("sysName") or "")
         or "oob"
+    )
+
+
+def _name_holders(name) -> frozenset:
+    """Return the NetBox Devices and VMs that carry *name* by the database ``iexact``."""
+    return frozenset(
+        (model, pk)
+        for model in (Device, VirtualMachine)
+        for pk in model.objects.filter(name__iexact=name).values_list("pk", flat=True)
+    )
+
+
+def _raw_names(naming_criteria) -> tuple:
+    """Return the raw LibreNMS names of the row, in the order of the naming preference."""
+    names = (naming_criteria["raw_sysname"], naming_criteria["raw_hostname"])
+    return names if naming_criteria["use_sysname"] else names[::-1]
+
+
+def _held_raw_names(hostname, raw_names) -> list:
+    """Return the names of *raw_names* that a NetBox object carries, in order; none when *hostname* is held."""
+    if _name_holders(hostname):
+        return []
+    return [name for name in dict.fromkeys(filter(None, raw_names)) if _name_holders(name)]
+
+
+def _name_match(hostname, raw_names) -> str:
+    """
+    Return the name that binds the row.
+
+    The resolved *hostname* wins when an object carries it. Else the first held name of *raw_names* binds, in the
+    order of the naming preference.
+    """
+    return next(iter(_held_raw_names(hostname, raw_names)), hostname)
+
+
+def _raw_names_disagree(hostname, raw_names) -> bool:
+    """Return whether two held raw names name different NetBox objects while no object carries *hostname*."""
+    return len({_name_holders(name) for name in _held_raw_names(hostname, raw_names)}) > 1
+
+
+def _ip_resolves_to_an_object(primary_ip) -> bool:
+    """Return whether *primary_ip* resolves to one or several NetBox Devices or VMs."""
+    if not primary_ip:
+        return False
+    try:
+        matched, ambiguous, _ips = resolve_device_by_host_ip(primary_ip)
+    except ValueError:
+        # An address that does not parse names no object.
+        return False
+    return ambiguous or matched is not None
+
+
+def _discover_serial(incoming_serial, serial_discoveries, serial_rules):
+    """Return the serial lookup of one row: from the batch lookup of its search when there is one."""
+    serial = display(incoming_serial)
+    if serial and serial_discoveries is not None:
+        return serial_discoveries()[serial]
+    return resolve_device(incoming_serial, rules=serial_rules)
+
+
+def _serial_decides(serial_discovery, name, hostname, libre_device) -> bool:
+    """Return whether the serial match, not the match of *name*, decides the row, so the host or OOB role is decided."""
+    raw_name = name != hostname
+    # The role decision pairs a row of the resolved name only when LibreNMS reports an OOB controller type.
+    if not raw_name and not normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", "")):
+        return False
+    discovery = serial_discovery()
+    if discovery.kind in (ResolutionKind.ABSENT, ResolutionKind.NO_MATCH):
+        return False
+    if raw_name:
+        return True
+    return (
+        discovery.kind is ResolutionKind.UNIQUE
+        and Device.objects.filter(pk=discovery.object.pk, name__iexact=name).exists()
     )
 
 
@@ -224,8 +337,8 @@ def resolve_device_by_host_ip(primary_ip):
     whichever duplicate row sorts first. An IP can be a Device's ``oob_ip`` while assigned
     to no interface, so the assigned-object scan alone would miss an OOB-only link.
 
-    Shared by :func:`validate_device_for_import` and ``bulk_import._refresh_existing_device``
-    so the two paths can't drift on which device a management IP resolves to.
+    Shared by :func:`validate_device_for_import` and the import views, so they agree on which
+    device a management IP resolves to.
 
     Args:
         primary_ip: The management IP (host form) to resolve.
@@ -270,7 +383,30 @@ def resolve_device_by_host_ip(primary_ip):
     return None, False, matching_ips
 
 
-def _try_chassis_device_type_match(api, device_id, preloaded_device_type_rules: dict | None = None):
+def read_chassis_models(api, device_id) -> list[str] | None:
+    """
+    Return the chassis model texts that LibreNMS reports for *device_id*, in the order that the match tries them.
+
+    Each chassis row gives its entPhysicalName (often the chassis part number), then its entPhysicalModelName.
+    A placeholder is left out. A failed read gives None, so a caller that keeps the texts can tell it from no text.
+    """
+    # The device is a listed LibreNMS row, so a 404 means that it has no inventory.
+    success, inventory = api.get_inventory_filtered(device_id, ent_physical_class="chassis", missing_is_empty=True)
+    if not success:
+        return None
+    if not inventory:
+        return []
+    return [
+        value
+        for item in inventory
+        for field in ("entPhysicalName", "entPhysicalModelName")
+        if not is_librenms_placeholder(value := librenms_text(item.get(field)))
+    ]
+
+
+def _try_chassis_device_type_match(
+    api, device_id, preloaded_device_type_rules: dict | None = None, *, chassis_models=None
+):
     """
     Attempt device type matching using chassis inventory fields.
 
@@ -288,30 +424,21 @@ def _try_chassis_device_type_match(api, device_id, preloaded_device_type_rules: 
         preloaded_device_type_rules (dict | None): Optional device_type NormalizationRule set from
             :func:`preload_normalization_rules`, threaded into the inner match so bulk imports don't
             reissue the rule query per device.
+        chassis_models: Optional function that gives the chassis model texts of a device in place of
+            :func:`read_chassis_models`, for example the texts that a background search job read.
 
     Returns:
         dict | None: Dict with matched/device_type/match_type keys, or None on failure.
 
     """
     try:
-        success, inventory = api.get_inventory_filtered(device_id, ent_physical_class="chassis")
-        if not success or not inventory:
-            return None
-
-        for item in inventory:
-            # Try entPhysicalName first (often the chassis part number like CHAS-BP-MX480-S)
-            for field in ("entPhysicalName", "entPhysicalModelName"):
-                value = normalize_serial(item.get(field))
-                if not is_librenms_placeholder(value):
-                    chassis_match = match_librenms_hardware_to_device_type(
-                        value, preloaded_rules=preloaded_device_type_rules
-                    )
-                    if chassis_match is None:
-                        continue
-                    if chassis_match["matched"]:
-                        chassis_match["match_type"] = "chassis"
-                        chassis_match["chassis_model"] = value
-                        return chassis_match
+        values = chassis_models(device_id) if chassis_models is not None else read_chassis_models(api, device_id)
+        for value in values or ():
+            chassis_match = match_librenms_hardware_to_device_type(value, preloaded_rules=preloaded_device_type_rules)
+            if chassis_match is not None and chassis_match["matched"]:
+                chassis_match["match_type"] = "chassis"
+                chassis_match["chassis_model"] = value
+                return chassis_match
     except RuleConfigurationError:
         raise
     except Exception:
@@ -320,11 +447,14 @@ def _try_chassis_device_type_match(api, device_id, preloaded_device_type_rules: 
     return None
 
 
-def match_import_device_type(libre_device: dict, api=None, preloaded_device_type_rules: dict | None = None):
+def match_import_device_type(
+    libre_device: dict, api=None, preloaded_device_type_rules: dict | None = None, *, chassis_models=None
+):
     """
     Return the DeviceType match for a LibreNMS row: mapping or hardware first, then the chassis model.
 
     Validation and the Virtual Chassis details dialog both read the matched DeviceType from here.
+    *chassis_models* gives the chassis model texts in place of a LibreNMS read; see ``_try_chassis_device_type_match``.
 
     Returns:
         dict | None: ``{matched, device_type, match_type}``, or None when several DeviceTypes match.
@@ -336,7 +466,10 @@ def match_import_device_type(libre_device: dict, api=None, preloaded_device_type
     # When the hardware string matches nothing, the chassis model is a second lookup source.
     if dt_match is not None and not dt_match["matched"] and api and libre_device.get("device_id"):
         chassis_match = _try_chassis_device_type_match(
-            api, libre_device["device_id"], preloaded_device_type_rules=preloaded_device_type_rules
+            api,
+            libre_device["device_id"],
+            preloaded_device_type_rules=preloaded_device_type_rules,
+            chassis_models=chassis_models,
         )
         if chassis_match and chassis_match["matched"]:
             dt_match = chassis_match
@@ -402,6 +535,76 @@ def _determine_device_name(
     return _resolve_device_name(libre_device, use_sysname=use_sysname, strip_domain=strip_domain, device_id=device_id)[
         0
     ]
+
+
+def _write_conflict(existing_device, incoming_serial, serial_rules) -> Resolution | None:
+    """Return the refusing Resolution of the Devices that a serial write of *incoming_serial* on *existing_device* would duplicate."""
+    other = resolve_device_write(
+        incoming_serial, serial_rules.for_device(existing_device), rules=serial_rules, exclude_pks=[existing_device.pk]
+    )
+    return other if other.kind in REFUSING else None
+
+
+def _flag_serial_conflict(result, other, incoming_serial, phase) -> bool:
+    """
+    Flag the serial conflict of a matched device when *other*, the refusing Resolution of its action, is set.
+
+    Returns:
+        bool: True when another Device holds the incoming serial, several do, or the lookup cannot tell.
+
+    """
+    if other is None:
+        return False
+    result["serial_action"] = "conflict"
+    result["serial_duplicate"] = True
+    # The lookup is unrestricted, so only the display gate may name the holder (see disclosure.py).
+    result["serial_conflict"] = {
+        "pk": other.object.pk if other.object is not None else None,
+        "serial": display(incoming_serial),
+        "phase": phase,
+        "ambiguous": other.kind is ResolutionKind.AMBIGUOUS,
+        "unavailable": other.reason,
+    }
+    return True
+
+
+LEGACY_HOLDERS_UNCHECKED_PREFIX = "The other holders of the serial cannot be checked:"
+
+
+def check_legacy_id_serial(result, device, incoming_serial, serial_rules) -> None:
+    """Set the ``legacy_id_serial_*`` flags of a legacy-linked *device* in the validation *result*."""
+    # Unavailable until the lookup returns, so a failed lookup never reads as a shared serial.
+    result["legacy_id_serial_confirmed"] = False
+    result["legacy_id_serial_unavailable"] = True
+    result["legacy_id_serial_shared"] = False
+    try:
+        holders = resolve_device(incoming_serial, rules=serial_rules)
+    except RuleConfigurationError as exc:
+        # The legacy ID names the Device, so another maker's broken rule hides only the other holders.
+        result["warnings"].append(f"{LEGACY_HOLDERS_UNCHECKED_PREFIX} {exception_text_for(exc, Device, None)}")
+        return
+    holder = holders.object
+    confirmed = holder is not None and holder.pk == device.pk
+    result["legacy_id_serial_confirmed"] = confirmed
+    result["legacy_id_serial_unavailable"] = holders.kind is ResolutionKind.UNAVAILABLE
+    # One holder that is not the device (the serial changed after the comparison) leaves it unconfirmed, not shared.
+    result["legacy_id_serial_shared"] = holders.kind is ResolutionKind.AMBIGUOUS
+
+
+def serial_unavailable_issue(incoming_serial) -> str:
+    """Return the blocker of a row whose serial lookup is Unavailable."""
+    # The constant, not the lookup's reason: the issue text must carry nothing that an unscoped lookup returned.
+    return f"Serial '{message_text(incoming_serial)}' cannot be matched: {UNAVAILABLE_MASTER_LINK}"
+
+
+def _serial_taken_message(device_id, incoming_serial, taken) -> str:
+    """Return why the import of *device_id* stops: a NetBox device already holds its serial, or the lookup cannot tell."""
+    if taken.kind is ResolutionKind.UNAVAILABLE:
+        return f"Cannot import device {device_id}: its serial cannot be matched. {taken.reason}"
+    return (
+        f"Cannot import device {device_id}: a NetBox device already has serial '{message_text(incoming_serial)}'. "
+        "Refresh the import list."
+    )
 
 
 def _flag_ambiguous_librenms_id(result, librenms_id, exc):
@@ -585,7 +788,7 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
             serial_action_value = "link"
         else:
             block_warnings.append(
-                f"A device with serial {serial} already exists in NetBox but its hostname differs "
+                f"A device with serial {message_text(serial)} already exists in NetBox but its hostname differs "
                 f"(LibreNMS: '{hostname}'). Device may have been reinstalled."
             )
             serial_action_value = "hostname_differs"
@@ -599,20 +802,23 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     }
 
 
-def attach_basis_holds(matched, libre_device: dict, validation: dict, server_key: str, declared) -> bool:
+def attach_basis_holds(
+    matched, libre_device: dict, validation: dict, server_key: str, declared, *, serial_rules: SerialRules
+) -> bool:
     """
     Return whether the LibreNMS row is still the OOB controller of the Device *matched* that *validation* found.
 
     The name, the serial or the address of the row must still identify *matched* alone. Then the identity rule
     must see a controller in the row, or the serial match must still give the row the controller's role.
     """
-    serial = normalize_serial(libre_device.get("serial"))
+    serial = libre_device.get("serial")
     match = validation.get("existing_match_type")
     by_serial = match == "serial"
     if by_serial:
-        found = [device.pk for device in devices_with_serial(serial)] == [matched.pk]
+        found = is_sole_holder(matched, serial, rules=serial_rules)
     elif match == "hostname":
-        named = Device.objects.filter(name__iexact=validation["resolved_name"]).values_list("pk", flat=True)
+        name = _name_match(validation["resolved_name"], _raw_names(validation["naming_criteria"]))
+        named = Device.objects.filter(name__iexact=name).values_list("pk", flat=True)
         found = list(named[:2]) == [matched.pk]
     else:
         owner, ambiguous, _rows = resolve_device_by_host_ip(libre_device.get("ip"))
@@ -626,8 +832,45 @@ def attach_basis_holds(matched, libre_device: dict, validation: dict, server_key
         return False
     link = _describe_existing_librenms_link(matched, server_key)
     name = validation["resolved_name"]
-    role = _detect_serial_match_role(matched, link, name, serial, libre_device, server_key)
+    role = _detect_serial_match_role(matched, link, name, display(serial), libre_device, server_key)
     return role["oob_candidate"] is not None
+
+
+def _stack_import(validation, incoming_serial, serial_rules, device_type) -> tuple[bool, str]:
+    """
+    Return whether the import creates a chassis for the stack of *validation*, and the :func:`stack_refusal` of it.
+
+    *device_type* is the DeviceType that the row imports as; its serial rules decide the master and the member names.
+    """
+    vc = validation.get("virtual_chassis") or {}
+    if not vc.get("is_stack"):
+        return False, ""
+    context = serial_rules.for_device_type(device_type)
+    master = identify_vc_master(vc["members"], incoming_serial, context)
+    # A stack without an identified master imports as one device and creates no member.
+    if master is None:
+        return False, ""
+    members = stack_members(vc["members"], master)
+    taken = resolve_devices_write([serial for _member, _position, serial in members], context, rules=serial_rules)
+    pattern = _load_vc_member_name_pattern()
+    base_name = validation["resolved_name"]
+
+    # The stack writer names the members and the master of this stack in the same way.
+    def named(_member, position, serial):
+        return _member_name(base_name, position, serial, pattern, context)
+
+    planned = list(members_to_create(members, taken, named))
+    positions = _member_positions([member.get("position") for member in vc["members"]])
+    master_position = next(pos for member, pos in zip(vc["members"], positions, strict=True) if member is master)
+    return True, stack_refusal(
+        vc["members"],
+        master,
+        pattern=pattern,
+        context=context,
+        taken=taken,
+        planned=planned,
+        master_name=named(master, master_position, master.get("serial")),
+    )
 
 
 def validate_device_for_import(  # noqa: C901
@@ -642,9 +885,9 @@ def validate_device_for_import(  # noqa: C901
     use_sysname: bool = True,
     strip_domain: bool = False,
     preloaded_device_type_rules: dict | None = None,
-    serial_key_for=vc_serial_key,
-    serial_lookup=devices_with_serial,
-    candidate_keys=None,
+    serial_rules: SerialRules | None = None,
+    serial_discoveries: Callable[[], dict[str, Resolution]] | None = None,
+    chassis_models: Callable[[int], list[str] | None] | None = None,
     declared: Declared | None = None,
 ) -> dict:
     """
@@ -670,9 +913,9 @@ def validate_device_for_import(  # noqa: C901
         use_sysname: If True, prefer sysName over hostname (matches import behavior).
         strip_domain: If True, strip domain suffix from device name.
         preloaded_device_type_rules: Optional device-type normalization rules keyed for lookup.
-        serial_key_for: Returns the :func:`vc_serial_key` of a Manufacturer; a batch passes one memoized callable.
-        serial_lookup: Find serial holders with a batch-local rule snapshot.
-        candidate_keys: Returns :func:`candidate_vc_serial_keys` for VC detection; a batch passes one memoized callable.
+        serial_rules: The batch's :class:`SerialRules`; None reads them once for this device.
+        serial_discoveries: Optional lazy batch of serial lookup results for search fallback.
+        chassis_models: Optional function that gives the chassis model texts of a device in place of a LibreNMS read.
         declared: What the user says a row without an address is. None withholds the import of such a row.
 
     Returns:
@@ -694,7 +937,11 @@ def validate_device_for_import(  # noqa: C901
                     # 'hostname_differs', 'oob_candidate', 'promote_to_host', 'merge_netbox_devices';
                     # 'merge_withheld' is set only for a viewer who may not see both devices
                 'serial_confirmed': bool,  # librenms_id match and serial matches
+                'legacy_id_serial_confirmed': bool,  # Legacy-linked device is the one holder of the serial
+                'legacy_id_serial_unavailable': bool,  # The holder lookup of that serial cannot read every row
+                'legacy_id_serial_shared': bool,  # The holder lookup found several Devices with that serial
                 'serial_duplicate': bool,  # Incoming serial already on a different device
+                'serial_unavailable': bool,  # Validation stopped at an Unavailable serial lookup
                 'serial_role_choice_available': bool,  # Both oob_candidate and promote_to_host valid
                 'oob_candidate': dict or None,  # {device, type, version, ip} when detected (devices only)
                 # 'promote_to_host': dict — CONDITIONAL, present only when host promotion is available
@@ -704,6 +951,7 @@ def validate_device_for_import(  # noqa: C901
                 'name_matches': bool,  # Existing object's name matches the resolved name
                 'name_sync_available': bool,  # Existing object's name differs (sync offered)
                 'suggested_name': str or None,  # Name to suggest when name_sync_available
+                'member_name_refusal': str,  # Why a linked stack member gets no name, or ""
                 'device_type_mismatch': bool,  # Existing device's type differs from LibreNMS (devices only)
                 'naming_criteria': dict or None,  # How resolved_name was derived (use_sysname/strip_domain)
                 'virtual_chassis': dict,  # VC detection state, empty_virtual_chassis_data() shape
@@ -781,6 +1029,9 @@ def validate_device_for_import(  # noqa: C901
         "ambiguous_librenms_id": False,  # True when the librenms_id matches >1 NetBox object (import blocked)
         "serial_action": None,  # None, "link", "conflict", "update_serial", "hostname_differs", "oob_candidate", "promote_to_host", "merge_netbox_devices"
         "serial_confirmed": False,  # True when librenms_id match and serial matches
+        "legacy_id_serial_confirmed": False,  # True when the legacy-linked device is the one holder of the serial
+        "legacy_id_serial_unavailable": False,  # True when the holder lookup of that serial cannot read every row
+        "legacy_id_serial_shared": False,  # True when the holder lookup found several Devices with that serial
         "serial_duplicate": False,  # True when incoming serial is already on a different device
         # {"pk", "serial", "phase"} for the device already holding the incoming serial. The
         # lookup is unrestricted, so only the display gate may name it (see disclosure.py).
@@ -794,8 +1045,13 @@ def validate_device_for_import(  # noqa: C901
         "name_matches": False,  # True when existing device name matches LibreNMS sysName
         "name_sync_available": False,  # True when existing device name differs from sysName
         "suggested_name": None,  # sysName to suggest when name_sync_available is True
+        "member_name_refusal": "",  # Why the member name pattern gives a linked stack member no name
         "device_type_mismatch": False,  # True when existing device's type differs from LibreNMS
         "issues": [],
+        "write_refusals": [],  # The issues that the import writer refuses; they are in "issues" too
+        "creates_chassis": False,  # Whether the import creates a virtual chassis for the stack of the row
+        "netbox_failed": False,  # True when validation stopped at a NetBox database error or a broken stored rule
+        "serial_unavailable": False,  # True when validation stopped at an Unavailable serial lookup
         "warnings": [],
         "virtual_chassis": empty_virtual_chassis_data(),
         "site": {
@@ -852,6 +1108,8 @@ def validate_device_for_import(  # noqa: C901
     }
 
     try:
+        serial_rules = serial_rules or SerialRules.load()
+        incoming_serial = libre_device.get("serial")
         # 1. Check if device/VM already exists in NetBox
         # Always check both Devices AND VMs to properly detect existing objects
         librenms_id = libre_device.get("device_id")
@@ -987,20 +1245,14 @@ def validate_device_for_import(  # noqa: C901
                     # The row carries the controller's hostname and serial, so it never names the host.
                     pass
                 elif hostname and existing_device.virtual_chassis and is_vc_position(existing_device.vc_position):
-                    serial_key = chassis_serial_key(existing_device)
-                    incoming_serial = libre_device.get("serial")
-                    vc_expected_name = _member_name(
-                        hostname,
-                        existing_device.vc_position,
-                        incoming_serial if serial_key(incoming_serial) else existing_device.serial,
-                        None,
-                        serial_key,
-                    )
-                    if existing_device.name == vc_expected_name:
+                    vc_expected_name = _existing_member_name(hostname, existing_device, serial_rules)
+                    if vc_expected_name and existing_device.name == vc_expected_name:
                         result["name_matches"] = True
-                    else:
+                    elif vc_expected_name:
                         result["name_sync_available"] = True
                         result["suggested_name"] = vc_expected_name
+                    else:
+                        result["member_name_refusal"] = existing_member_name_refusal(existing_device, serial_rules)
                 elif hostname and existing_device.name == hostname:
                     result["name_matches"] = True
                 elif hostname and existing_device.name != hostname:
@@ -1011,58 +1263,91 @@ def validate_device_for_import(  # noqa: C901
                 # OOB sub-key (existing_match_type == "librenms_oob"): the incoming payload is the
                 # OOB controller's, so comparing it against the host record's serial would surface
                 # bogus replacement/conflict warnings on a row that is already correctly linked.
-                incoming_serial = normalize_serial(libre_device.get("serial"))
-                if result["existing_match_type"] != "librenms_oob" and normalize_stack_serial(incoming_serial):
-                    if serials_match(existing_device.serial, incoming_serial, chassis_serial_key(existing_device)):
-                        result["serial_confirmed"] = True
-                    elif normalize_serial(existing_device.serial):
-                        serial_conflict = next(
-                            iter(serial_lookup(incoming_serial, exclude_pk=existing_device.pk, limit=1)), None
+                # No LibreNMS serial text, no comparison: the context reads the device type and chassis.
+                drift = None
+                if result["existing_match_type"] != "librenms_oob" and display(incoming_serial):
+                    context = serial_rules.for_device(existing_device)
+                    drift = compare(existing_device.serial, incoming_serial, context)
+                if drift is None:
+                    pass
+                elif drift is Comparison.SAME:
+                    result["serial_confirmed"] = True
+                    # The legacy ID converts on the serial only for its one holder; the POST checks it again under lock.
+                    if result["librenms_id_needs_migration"]:
+                        check_legacy_id_serial(result, existing_device, incoming_serial, serial_rules)
+                elif drift is Comparison.UNAVAILABLE:
+                    result["warnings"].append(f"The serial cannot be compared: {UNAVAILABLE_MASTER_LINK}")
+                elif is_identity(incoming_serial, context) and display(existing_device.serial):
+                    if not _flag_serial_conflict(
+                        result,
+                        _write_conflict(existing_device, incoming_serial, serial_rules),
+                        incoming_serial,
+                        "updating",
+                    ):
+                        result["serial_action"] = "update_serial"
+                        result["warnings"].append(
+                            f"Serial number differs from the NetBox record "
+                            f"(LibreNMS: '{message_text(incoming_serial)}'). Hardware may have been replaced."
                         )
-                        if serial_conflict:
-                            result["serial_action"] = "conflict"
-                            result["serial_duplicate"] = True
-                            result["serial_conflict"] = {
-                                "pk": serial_conflict.pk,
-                                "serial": incoming_serial,
-                                "phase": "updating",
-                            }
-                        else:
-                            result["serial_action"] = "update_serial"
-                            result["warnings"].append(
-                                f"Serial number differs from the NetBox record "
-                                f"(LibreNMS: '{incoming_serial}'). Hardware may have been replaced."
-                            )
 
         # Only check hostname/serial/IP if not already matched by librenms_id.
         # Skip when an ambiguous librenms_id was flagged — hostname/serial/IP matching
         # would otherwise rebind existing_device/existing_match_type and defeat the
         # fail-closed ambiguity contract (mirrors the librenms_id block guard above).
+        # The name that an existing NetBox object carries: the resolved name, the raw hostname or the raw sysName.
+        matched_name = hostname
+        cross_model_warning = None
+        serial = display(incoming_serial)
+        # The raw name check and the serial match below share one lookup.
+        serial_discovery = functools.cache(
+            functools.partial(_discover_serial, incoming_serial, serial_discoveries, serial_rules)
+        )
+
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
-            # Check by hostname/name - Check both VMs and Devices for conflicts
-            existing_vm = VirtualMachine.objects.filter(name__iexact=hostname).first()
-            existing_device = Device.objects.filter(name__iexact=hostname).first()
+            raw_names = _raw_names(result["naming_criteria"])
+            matched_name = _name_match(hostname, raw_names)
+            raw_names_disagree = _raw_names_disagree(hostname, raw_names)
+            # A raw name binds only when the management IP names no object; else the IP stage below decides the role.
+            # A row that LibreNMS reports as an OOB controller is never the host that a raw name names.
+            if matched_name != hostname and (
+                _ip_resolves_to_an_object(libre_device.get("ip"))
+                or normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", ""))
+            ):
+                matched_name, raw_names_disagree = hostname, False
+            # A raw name binds only when the serial names no Device; else the serial match below decides.
+            if not import_as_vm and _serial_decides(serial_discovery, matched_name, hostname, libre_device):
+                existing_vm = existing_device = None
+            elif raw_names_disagree:
+                result["issues"].append(RAW_NAMES_DISAGREE_ISSUE)
+                result["existing_match_type"] = "ambiguous_hostname_or_serial"
+                result["can_import"] = False
+                result["is_ready"] = False
+                return result
+            else:
+                # Check by hostname/name - Check both VMs and Devices for conflicts
+                existing_vm = VirtualMachine.objects.filter(name__iexact=matched_name).first()
+                existing_device = Device.objects.filter(name__iexact=matched_name).first()
 
             # If BOTH exist with same hostname, it's ambiguous - don't match either
             if existing_vm and existing_device:
                 logger.warning(
                     f"Hostname conflict: Both VM '{existing_vm.name}' and Device "
-                    f"'{existing_device.name}' exist with hostname '{hostname}'"
+                    f"'{existing_device.name}' exist with hostname '{matched_name}'"
                 )
-                result["warnings"].append(
-                    f"Both a VM and Device exist with hostname '{hostname}' in NetBox. "
+                cross_model_warning = (
+                    f"Both a VM and Device exist with hostname '{matched_name}' in NetBox. "
                     f"Cannot determine which to match. Please set the librenms_id custom field on the correct object."
                 )
+                result["warnings"].append(cross_model_warning)
                 # Fail closed when EITHER side ALSO has same-model duplicates. Nothing binds in
                 # this branch, so the Stage-1 duplicate guard below (keyed on a bound
                 # existing_device) never sees them — without this, two Devices plus one VM on a
                 # hostname would sail through as a new import, i.e. the VM's presence would
                 # RELAX the terminal protection the 2-Devices-no-VM case gets. Mirrors that
-                # guard's terminal state (message keeps the "hostname/serial" substring the
-                # refresh-path blocker cleanup keys on), including its early return: a
-                # hostname-bound duplicate never falls through to serial/IP re-binding either.
-                _device_peers = list(Device.objects.filter(name__iexact=hostname)[:2])
-                _vm_peers = list(VirtualMachine.objects.filter(name__iexact=hostname)[:2])
+                # guard's terminal state, including its early return: a hostname-bound
+                # duplicate never falls through to serial/IP re-binding either.
+                _device_peers = list(Device.objects.filter(name__iexact=matched_name)[:2])
+                _vm_peers = list(VirtualMachine.objects.filter(name__iexact=matched_name)[:2])
                 if len(_device_peers) > 1 or len(_vm_peers) > 1:
                     _dup_kind = "devices" if len(_device_peers) > 1 else "virtual machines"
                     _dup_msg = (
@@ -1102,45 +1387,57 @@ def validate_device_for_import(  # noqa: C901
                 result["existing_librenms_link"] = _describe_existing_librenms_link(existing_device, server_key)
 
                 # Check for serial conflict on hostname-matched device.
-                incoming_serial = normalize_serial(libre_device.get("serial"))
-                if normalize_stack_serial(incoming_serial) and not serials_match(
-                    existing_device.serial, incoming_serial, chassis_serial_key(existing_device)
-                ):
-                    serial_conflict = next(
-                        iter(serial_lookup(incoming_serial, exclude_pk=existing_device.pk, limit=1)), None
-                    )
-                    if serial_conflict:
-                        result["serial_action"] = "conflict"
-                        result["serial_duplicate"] = True
-                        result["serial_conflict"] = {
-                            "pk": serial_conflict.pk,
-                            "serial": incoming_serial,
-                            "phase": "importing",
-                        }
-                    else:
+                drift = None
+                if display(incoming_serial):
+                    context = serial_rules.for_device(existing_device)
+                    drift = compare(existing_device.serial, incoming_serial, context)
+                # The link refuses another holder of the same serial, so validation offers no link either.
+                same_serial_held = drift is Comparison.SAME and _flag_serial_conflict(
+                    result,
+                    other_device_holder(existing_device, incoming_serial, rules=serial_rules),
+                    incoming_serial,
+                    "importing",
+                )
+                if drift is Comparison.UNAVAILABLE:
+                    # The link refuses a serial that it cannot compare, so validation offers no link either.
+                    unavailable = Resolution(ResolutionKind.UNAVAILABLE, reason=context.unavailable)
+                    _flag_serial_conflict(result, unavailable, incoming_serial, "importing")
+                elif drift is not None and is_identity(incoming_serial, context) and drift is not Comparison.SAME:
+                    if not _flag_serial_conflict(
+                        result,
+                        _write_conflict(existing_device, incoming_serial, serial_rules),
+                        incoming_serial,
+                        "importing",
+                    ):
                         result["serial_action"] = "update_serial"
                         result["warnings"].append(
                             f"Hostname matches but the serial differs from the NetBox record "
-                            f"(LibreNMS: '{incoming_serial}'). Hardware may have been replaced."
+                            f"(LibreNMS: '{message_text(incoming_serial)}'). Hardware may have been replaced."
                         )
-                else:
+                elif not same_serial_held:
                     link_note = _describe_link_note(result["existing_librenms_link"])
                     result["warnings"].append(f"A device with this hostname already exists in NetBox ({link_note})")
 
                 result["can_import"] = False
 
             # Check by serial number (strong physical match - hardware identity)
+            serial_matches = []
             if not result["existing_device"]:
-                # Normalize the incoming serial before the exact indexed lookup. Migration 0012
-                # canonicalizes legacy Device rows, and every plugin write path stores this same
-                # normalized form, so matching and persistence share one representation.
-                serial = normalize_serial(libre_device.get("serial"))
-                if normalize_stack_serial(serial) and not import_as_vm:
+                if not import_as_vm:
                     # Serial is not unique in NetBox, so .first() would bind an arbitrary row
                     # and the downstream serial/OOB/merge flow would derive its guidance from a
                     # random device. Require a unique match before binding, mirroring the
-                    # merge-peer [:2] guard (issue #101).
-                    serial_matches = serial_lookup(serial)
+                    # merge-peer [:2] guard (issue #101). The owner counts equivalent rows under
+                    # the serial rules, also rows that the user cannot see.
+                    discovery = serial_discovery()
+                    serial_matches = list(discovery.matches)
+                    if discovery.kind is ResolutionKind.UNAVAILABLE:
+                        # The row stays unresolved: a weaker IP match must not bind it.
+                        result["serial_unavailable"] = True
+                        result["issues"].append(serial_unavailable_issue(incoming_serial))
+                        result["can_import"] = False
+                        result["is_ready"] = False
+                        return result
                     if len(serial_matches) > 1:
                         # Device.serial is not unique in NetBox, so several rows already share it.
                         # Binding to an arbitrary one is wrong, and importing anyway would mint YET
@@ -1150,32 +1447,40 @@ def validate_device_for_import(  # noqa: C901
                         # against, so the sync-serial UI (which needs one existing_device) can't apply.
                         result["serial_duplicate"] = True
                         result["issues"].append(
-                            f"Multiple NetBox devices share serial '{serial}'; resolve the duplicate "
+                            f"Multiple NetBox devices share serial '{message_text(serial)}'; resolve the duplicate "
                             "serial before importing."
                         )
                         existing_by_serial = None
                     else:
-                        existing_by_serial = serial_matches[0] if serial_matches else None
+                        existing_by_serial = discovery.object
+                    if existing_by_serial:
+                        # Capture existing device's current LibreNMS linkage so the UI can
+                        # present accurate state (NOT just "not linked to LibreNMS").
+                        existing_link = _describe_existing_librenms_link(existing_by_serial, server_key)
+                        # Decide OOB-candidate / promote-to-host / link / hostname-differs role
+                        # for the incoming device (pure: reads state, doesn't mutate result).
+                        role = _detect_serial_match_role(
+                            existing_by_serial, existing_link, hostname, serial, libre_device, server_key
+                        )
+                        # Update & Link writes the serial, so a row that the write would duplicate blocks the match.
+                        if (
+                            role["serial_action"] == "hostname_differs"
+                            and not keeps_stored_serial(existing_by_serial.serial, incoming_serial, Device)
+                            and _write_conflict(existing_by_serial, incoming_serial, serial_rules)
+                        ):
+                            result["serial_duplicate"] = True
+                            result["issues"].append(
+                                f"Another NetBox device holds serial '{message_text(serial)}' under the serial rules of the "
+                                "matched device; resolve the duplicate serial before importing."
+                            )
+                            existing_by_serial = None
                     if existing_by_serial:
                         logger.info(f"Found existing device by serial: {existing_by_serial.name} (serial={serial})")
                         result["existing_device"] = existing_by_serial
                         result["existing_match_type"] = "serial"
                         result["can_import"] = False
-
-                        # Capture existing device's current LibreNMS linkage so the UI can
-                        # present accurate state (NOT just "not linked to LibreNMS").
-                        existing_link = _describe_existing_librenms_link(existing_by_serial, server_key)
                         result["existing_librenms_link"] = existing_link
-
-                        # Decide OOB-candidate / promote-to-host / link / hostname-differs role
-                        # for the incoming device (pure: reads state, doesn't mutate result),
-                        # then apply the decision.
-                        apply_oob_detection_result(
-                            result,
-                            **_detect_serial_match_role(
-                                existing_by_serial, existing_link, hostname, serial, libre_device, server_key
-                            ),
-                        )
+                        apply_oob_detection_result(result, **role)
 
             # Refresh local variable to reflect any VM-mode adjustments made during detection
             # (e.g. existing VM found by hostname sets result["import_as_vm"] = True).
@@ -1193,7 +1498,6 @@ def validate_device_for_import(  # noqa: C901
             # the Stage-2 merge-candidate detection below both run the identical UNIQUE [:2] query
             # for the matched type, so share the result instead of issuing it twice per device.
             _match_type = result.get("existing_match_type")
-            _serial_now = normalize_serial(libre_device.get("serial"))
             _dup_eligible = result.get("existing_device") is not None and _match_type in ("hostname", "serial")
             # VM matches are just as vulnerable: NetBox only enforces VM-name uniqueness per
             # cluster, so the VM hostname match above binds .first() among cross-cluster
@@ -1205,33 +1509,30 @@ def validate_device_for_import(  # noqa: C901
             _matched_is_vm = isinstance(result.get("existing_device"), VirtualMachine)
             _PeerModel = VirtualMachine if _matched_is_vm else Device
             _hostname_peers = (
-                list(_PeerModel.objects.filter(name__iexact=hostname)[:2])
-                if _dup_eligible and _match_type == "hostname" and hostname
+                list(_PeerModel.objects.filter(name__iexact=matched_name)[:2])
+                if _dup_eligible and _match_type == "hostname" and matched_name
                 else []
             )
             _serial_peers = (
                 # Reuse the Stage-1 serial [:2] result (issue #101 guard, computed above) instead of
                 # re-issuing the identical UNIQUE query — keeps the single-query invariant while the
                 # fail-closed guard stays in place. Only defined when existing_match_type == "serial".
-                serial_matches
-                if _dup_eligible and _match_type == "serial" and normalize_stack_serial(_serial_now)
-                else []
+                serial_matches if _dup_eligible and _match_type == "serial" else []
             )
             if _dup_eligible:
                 _dup_current = False
-                if _match_type == "hostname" and hostname:
+                if _match_type == "hostname" and matched_name:
                     _dup_current = len(_hostname_peers) > 1
                 elif _match_type == "serial":
-                    _dup_current = bool(normalize_stack_serial(_serial_now)) and len(_serial_peers) > 1
+                    _dup_current = len(_serial_peers) > 1
                 if _dup_current:
                     # Arbitrary .first() match among duplicates: block link/promote/import and
                     # surface a blocking issue. The match is left for display only.
                     # Drop the arbitrary existing_device and all match-derived linkage/name state:
                     # this is a terminal ambiguity, so retaining the .first() row would let
-                    # bulk_import treat it as a real existing match — `_refresh_existing_device`
-                    # short-circuits on a set existing_device (skipping the ambiguity re-check) and
-                    # the exclude_existing / collision paths key off it — pinning the row to the
-                    # wrong device. Only existing_match_type carries the ambiguity forward.
+                    # bulk_import treat it as a real existing match (the exclude_existing and
+                    # collision paths key off it), pinning the row to the wrong device. Only
+                    # existing_match_type carries the ambiguity forward.
                     result["existing_device"] = None
                     result["existing_librenms_link"] = None
                     clear_match_derived_action_fields(result)
@@ -1242,8 +1543,6 @@ def validate_device_for_import(  # noqa: C901
                     result["existing_match_type"] = "ambiguous_hostname_or_serial"
                     result["can_import"] = False
                     result["is_ready"] = False
-                    # Both wordings keep the "hostname/serial" substring the refresh-path
-                    # blocker cleanup keys on (_AMBIGUOUS_SERIAL_IP_MARKERS in bulk_import).
                     _dup_kind = "virtual machines" if _matched_is_vm else "devices"
                     _dup_msg = (
                         f"Multiple NetBox {_dup_kind} share this device's hostname/serial; resolve the "
@@ -1265,12 +1564,14 @@ def validate_device_for_import(  # noqa: C901
             # physical box (host + OOB) imported as separate entries. Surface
             # this as a merge action instead of silently picking one.
             try:
-                _serial_for_pair = normalize_serial(libre_device.get("serial"))
+                _serial_for_pair = serial
                 if (
-                    normalize_stack_serial(_serial_for_pair)
+                    _serial_for_pair
                     and not import_as_vm
                     and result.get("existing_device") is not None
                     and result.get("existing_match_type") in ("hostname", "serial")
+                    # A row that the role decision names as the OOB controller keeps that role.
+                    and result.get("serial_action") not in OOB_CONTROLLER_ROLES
                 ):
                     # The CURRENT side comes from result["existing_device"], which an earlier
                     # hostname/serial match set via .first() — so with duplicate NetBox names or
@@ -1297,7 +1598,7 @@ def validate_device_for_import(  # noqa: C901
                             _serial_match = _serial_peers[0]
                         elif len(_serial_peers) > 1:
                             result["warnings"].append(
-                                f"Multiple NetBox devices share serial '{_serial_for_pair}'; merge suggestion skipped."
+                                f"Multiple NetBox devices share serial '{message_text(_serial_for_pair)}'; merge suggestion skipped."
                             )
                     # Whichever path landed first, look the other one up too. Require a UNIQUE
                     # peer: serial isn't unique in NetBox (and names are only unique per site),
@@ -1305,12 +1606,12 @@ def validate_device_for_import(  # noqa: C901
                     # surface the wrong merge target. Fetch up to 2; only pair on exactly one,
                     # otherwise skip the suggestion and warn.
                     if _hostname_match and not _serial_match:
-                        _serial_peers = serial_lookup(_serial_for_pair, exclude_pk=_hostname_match.pk)
-                        if len(_serial_peers) == 1:
-                            _serial_match = _serial_peers[0]
-                        elif len(_serial_peers) > 1:
+                        _peer = resolve_device(incoming_serial, rules=serial_rules, exclude_pks=[_hostname_match.pk])
+                        if _peer.kind is ResolutionKind.UNIQUE:
+                            _serial_match = _peer.object
+                        elif _peer.kind is ResolutionKind.AMBIGUOUS:
                             result["warnings"].append(
-                                f"Multiple NetBox devices share serial '{_serial_for_pair}'; merge suggestion skipped."
+                                f"Multiple NetBox devices share serial '{message_text(_serial_for_pair)}'; merge suggestion skipped."
                             )
                     elif _serial_match and not _hostname_match and hostname:
                         _hostname_peers = list(
@@ -1358,23 +1659,18 @@ def validate_device_for_import(  # noqa: C901
                 logger.exception("merge-candidate detection failed")
 
             # Check by primary IP (weaker match, IP could be reassigned).
-            if not result["existing_device"]:
+            # A serial match that a duplicate serial refused ends the lookup: the issue blocks the row.
+            if not result["existing_device"] and not result["serial_duplicate"]:
                 primary_ip = libre_device.get("ip")
                 if primary_ip:
                     # Shared resolver: scans every net_host row across the interface-assignment and
-                    # oob_ip-FK paths and fails closed on >1 distinct device (mirrors
-                    # _refresh_existing_device in bulk_import.py via the same helper).
+                    # oob_ip-FK paths and fails closed on >1 distinct device.
                     matched_object, ip_ambiguous, matching_ips = resolve_device_by_host_ip(primary_ip)
                     if ip_ambiguous:
                         # Duplicate net_host rows point at >1 distinct NetBox device — binding to
                         # an arbitrary one could re-home the import to the wrong device, so fail
-                        # closed (mirrors the librenms_id cross-model ambiguity guard above).
-                        # Put this collision into the same terminal ambiguity state the
-                        # hostname/serial guard uses, so a cached primary-IP collision can be
-                        # cleared by _refresh_existing_device() once the duplicate IP assignment is
-                        # resolved. The message carries the shared "serial or management IP" marker
-                        # the refresh cleanup strips on; without the match_type + marker the stale
-                        # blocker would survive refresh and keep the row blocked until cache expiry.
+                        # closed (mirrors the librenms_id cross-model ambiguity guard above), in the
+                        # same terminal ambiguity state that the hostname/serial guard uses.
                         result["existing_match_type"] = "ambiguous_hostname_or_serial"
                         result["issues"].append(
                             f"Multiple NetBox devices match this device's serial or management IP "
@@ -1449,6 +1745,10 @@ def validate_device_for_import(  # noqa: C901
                             )
                             result["can_import"] = False
 
+        # A serial or management IP match below the name collision binds the row, so the collision is not open.
+        if result["existing_device"] is not None and cross_model_warning in result["warnings"]:
+            result["warnings"].remove(cross_model_warning)
+
         # Refresh local mode after ALL detection branches. The refresh at the top of the
         # unmatched-device block only runs when nothing matched by librenms_id; an existing
         # VM matched directly by librenms_id (above) sets result["import_as_vm"]=True but
@@ -1516,7 +1816,10 @@ def validate_device_for_import(  # noqa: C901
             # 3. Validate DeviceType (required)
             hardware = libre_device.get("hardware", "")
             dt_match = match_import_device_type(
-                libre_device, api, preloaded_device_type_rules=preloaded_device_type_rules
+                libre_device,
+                api,
+                preloaded_device_type_rules=preloaded_device_type_rules,
+                chassis_models=chassis_models,
             )
 
             if dt_match is None:
@@ -1552,7 +1855,7 @@ def validate_device_for_import(  # noqa: C901
                 # 4. DeviceRole (required for new devices) - Must be manually selected
                 logger.debug(f"[{hostname}] Issues BEFORE adding role issue: {result['issues']}")
                 result["device_role"]["found"] = False
-                result["issues"].append("Device role must be manually selected before import")
+                result["issues"].append(ROLE_SELECTION_ISSUE)
                 logger.debug(f"[{hostname}] Issues AFTER adding role issue: {result['issues']}")
             # Provide list of available roles for user selection (cached)
             cache_key = "librenms_import_all_roles"
@@ -1663,7 +1966,7 @@ def validate_device_for_import(  # noqa: C901
                 try:
                     logger.debug(f"Calling get_virtual_chassis_data for device {device_id}")
                     vc_detection = get_virtual_chassis_data(
-                        api, device_id, force_refresh=force_vc_refresh, candidate_keys=candidate_keys
+                        api, device_id, force_refresh=force_vc_refresh, serial_rules=serial_rules
                     )
                     logger.debug(
                         f"VC detection result: is_stack={vc_detection.get('is_stack')}, "
@@ -1681,7 +1984,7 @@ def validate_device_for_import(  # noqa: C901
                             )
                             device_type = effective_import_device_type(result["device_type"].get("device_type"))
                             result["virtual_chassis"] = update_vc_member_suggested_names(
-                                vc_detection, hostname, serial_key_for(getattr(device_type, "manufacturer", None))
+                                vc_detection, hostname, serial_rules=serial_rules, device_type=device_type
                             )
                 except Exception as e:
                     logger.exception("Exception during VC detection for device %s: %s", hostname, e)
@@ -1719,6 +2022,16 @@ def validate_device_for_import(  # noqa: C901
                         f"NetBox record. This may indicate the wrong device was matched."
                     )
         else:
+            # The import stores the LibreNMS serial, and the writer refuses one that does not fit the field.
+            if not import_as_vm and (refusal := stored_form_refusal(incoming_serial, Device)):
+                result["write_refusals"].append(refusal)
+            if not import_as_vm:
+                # The preview reads the matched DeviceType; import_refusal decides again under the one that imports.
+                device_type = effective_import_device_type(result["device_type"].get("device_type"))
+                result["creates_chassis"], refusal = _stack_import(result, incoming_serial, serial_rules, device_type)
+                if refusal:
+                    result["write_refusals"].append(refusal)
+            result["issues"].extend(result["write_refusals"])
             result["can_import"] = len(result["issues"]) == 0
 
             if import_as_vm:
@@ -1745,6 +2058,7 @@ def validate_device_for_import(  # noqa: C901
         # The validation result has no viewer: it is cached and shown to any import user.
         detail = exception_text_for(e, VirtualMachine if import_as_vm else Device, None)
         result["issues"].append(f"{VALIDATION_ERROR_ISSUE_PREFIX} {detail}")
+        result["netbox_failed"] = isinstance(e, (DatabaseError, RuleConfigurationError))
         return result
 
 
@@ -1792,18 +2106,13 @@ def set_new_object_refusal(validation: dict, libre_device: dict, server_key: str
     else:
         device_type = effective_import_device_type((validation.get("device_type") or {}).get("device_type"))
         new_object = Device(name=validation.get("resolved_name"), device_type=device_type, platform=platform)
-    remove_new_object_refusal(validation)
-    checked = new_object_check(new_object, server_key, libre_device.get("device_id"), libre_device, declared)
-    # Only a fixed text can become an issue: the validation result has no viewer.
-    validation["issues"].extend(text for text in _NEW_OBJECT_REFUSALS if text == checked.message)
-
-
-def remove_new_object_refusal(validation: dict) -> None:
-    """Remove the refusal that :func:`set_new_object_refusal` added to *validation*."""
     issues = validation.setdefault("issues", [])
     for text in _NEW_OBJECT_REFUSALS:
         if text in issues:
             issues.remove(text)
+    checked = new_object_check(new_object, server_key, libre_device.get("device_id"), libre_device, declared)
+    # Only a fixed text can become an issue: the validation result has no viewer.
+    validation["issues"].extend(text for text in _NEW_OBJECT_REFUSALS if text == checked.message)
 
 
 def identity_blocks_import(validation: dict) -> bool:
@@ -1847,6 +2156,73 @@ def import_platform_warnings(label, plan, text_viewer):
     return [f"Imported {label} with {assigned}: {detail}"]
 
 
+# The refusals of a Device row without the objects that the import needs; validation lists them as issues too.
+SITE_REQUIRED = "Site is required but not provided"
+DEVICE_TYPE_REQUIRED = "Device type is required but not provided"
+DEVICE_ROLE_REQUIRED = "Device role is required but not provided"
+
+
+def import_permissions(validation, *, creates_chassis) -> list[str]:
+    """
+    Return the model permissions that the import writer needs for the row of *validation*; the bulk form reads them.
+
+    *creates_chassis* tells whether the import creates a virtual chassis for the row, under the DeviceType that it
+    imports as: the validation's ``creates_chassis`` for the bulk form, and the writer's master decision after a
+    manual DeviceType applies.
+    """
+    if validation.get("import_as_vm"):
+        return list(VM_IMPORT_PERMISSIONS)
+    return [*DEVICE_IMPORT_PERMISSIONS, *(CHASSIS_IMPORT_PERMISSIONS if creates_chassis else ())]
+
+
+def import_permission_refusal(missing) -> str:
+    """Return why the import refuses a user that lacks the model permissions *missing*, else ""."""
+    return f"You do not have the permissions that the import needs (missing: {', '.join(missing)})." if missing else ""
+
+
+def import_refusal(
+    validation, device_id, incoming_serial, *, missing_permissions, site, device_type, role, serial_rules
+) -> str:
+    """
+    Return why the import writer refuses the Device row of *validation* before any write, else "".
+
+    The bulk form and the import writers call it. *missing_permissions* are the :func:`import_permissions`
+    that the user lacks; *site*, *device_type* and *role* are the objects that the import uses.
+    """
+    if validation.get("virtual_chassis", {}).get("detection_failed"):
+        return STACK_DETECTION_FAILED_MESSAGE
+    if validation.get("existing_device"):
+        # No name: the match came from an unrestricted search, and this text reaches job data and job logs.
+        return f"Device {device_id} already exists in NetBox"
+    # Validation sets existing_device=None for both ambiguities, and a manual mapping would create a duplicate.
+    if validation.get("ambiguous_librenms_id"):
+        return "Import blocked: ambiguous LibreNMS ID matches multiple NetBox records."
+    if validation.get("existing_match_type") == "ambiguous_hostname_or_serial":
+        return (
+            "Import blocked: this device's hostname, serial, or management IP matches multiple NetBox devices; "
+            "resolve the duplicate first."
+        )
+    # The writer's serial lookup under the lock refuses these rows too, with the same text.
+    if validation.get("serial_duplicate"):
+        return _serial_taken_message(device_id, incoming_serial, Resolution(ResolutionKind.AMBIGUOUS))
+    if validation.get("serial_unavailable"):
+        unavailable = Resolution(ResolutionKind.UNAVAILABLE, reason=UNAVAILABLE_MASTER_LINK)
+        return _serial_taken_message(device_id, incoming_serial, unavailable)
+    if refusal := import_permission_refusal(missing_permissions):
+        return refusal
+    if not site:
+        return SITE_REQUIRED
+    if not device_type:
+        return DEVICE_TYPE_REQUIRED
+    if not role:
+        return DEVICE_ROLE_REQUIRED
+    # The serial that does not fit the field, and the stack that the stack writer refuses under this DeviceType.
+    return (
+        stored_form_refusal(incoming_serial, Device)
+        or _stack_import(validation, incoming_serial, serial_rules, device_type)[1]
+    )
+
+
 def import_single_device(  # noqa: C901
     device_id: int,
     server_key: str = None,
@@ -1856,6 +2232,8 @@ def import_single_device(  # noqa: C901
     libre_device: dict = None,
     user=None,
     text_viewer=None,
+    serial_rules: SerialRules | None = None,
+    missing_permissions=(),
 ) -> dict:
     """
     Import a single LibreNMS device to NetBox.
@@ -1879,6 +2257,8 @@ def import_single_device(  # noqa: C901
         user: User whose view scope authorizes explicit object selections.
         text_viewer: User who reads the ``error`` text. None (the default) for text that is saved,
             such as job output, so that only the hidden text of a NetBox refusal is kept.
+        serial_rules: The batch's :class:`SerialRules`; None reads them once for this import.
+        missing_permissions: The :func:`import_permissions` of the row that the caller found the user lacks.
 
     Returns:
         dict: Import result with structure:
@@ -1911,10 +2291,12 @@ def import_single_device(  # noqa: C901
                     "success": False,
                     "device": None,
                     "message": "",
-                    "error": f"Failed to retrieve device {device_id} from LibreNMS",
+                    "error": LIBRENMS_DEVICE_UNREADABLE.format(device_id=device_id),
                     "synced": {},
                 }
 
+        # The validation and the write use one snapshot of the serial rules.
+        serial_rules = serial_rules or SerialRules.load()
         # Validate device if validation not provided
         if validation is None:
             use_sysname_opt = sync_options.get("use_sysname", True) if sync_options else True
@@ -1926,57 +2308,8 @@ def import_single_device(  # noqa: C901
                 strip_domain=strip_domain_opt,
                 server_key=api.server_key,
                 declared=declared,
+                serial_rules=serial_rules,
             )
-
-        if validation.get("virtual_chassis", {}).get("detection_failed"):
-            return {
-                "success": False,
-                "device": None,
-                "message": "",
-                "error": STACK_DETECTION_FAILED_MESSAGE,
-                "synced": {},
-            }
-
-        # Check if device already exists
-        if validation.get("existing_device"):
-            return {
-                "success": False,
-                "device": validation["existing_device"],
-                "message": "",
-                # No name: the match came from an unrestricted search and this string reaches
-                # job data and job logs, which any holder of core.view_job can read.
-                "error": f"Device {device_id} already exists in NetBox",
-                "synced": {},
-            }
-
-        # Hard fail-closed guard: an ambiguous librenms_id (matches >1 NetBox record) is the
-        # terminal blocker — validate_device_for_import() sets existing_device=None for it, so the
-        # check above doesn't catch it, and a manual_mappings import would otherwise create a
-        # duplicate Device under the ambiguous id. Block the create outright.
-        if validation.get("ambiguous_librenms_id"):
-            return {
-                "success": False,
-                "device": None,
-                "message": "",
-                "error": "Import blocked: ambiguous LibreNMS ID matches multiple NetBox records.",
-                "synced": {},
-            }
-
-        # Parallel terminal-ambiguity guard: a duplicate hostname/serial match is also a terminal
-        # blocker — validate_device_for_import() sets existing_device=None AND
-        # existing_match_type="ambiguous_hostname_or_serial" for it, so neither the existing_device
-        # check above nor the ambiguous_librenms_id guard catches it. Without this, a manual_mappings
-        # import (which supplies site/type/role and so skips the `if not site` fail-closed below)
-        # would create a duplicate Device under the unresolved ambiguity — the same fail-open the
-        # ambiguous_librenms_id guard exists to prevent.
-        if validation.get("existing_match_type") == "ambiguous_hostname_or_serial":
-            return {
-                "success": False,
-                "device": None,
-                "message": "",
-                "error": "Import blocked: this device's hostname, serial, or management IP matches multiple NetBox devices; resolve the duplicate first.",
-                "synced": {},
-            }
 
         # Use validation-derived matches, allow manual mappings to override specific fields
         site = validation["site"].get("site")
@@ -2005,39 +2338,51 @@ def import_single_device(  # noqa: C901
                         "success": False,
                         "device": None,
                         "message": "",
-                        "error": "Selected rack is unavailable",
+                        "error": RACK_UNAVAILABLE,
                         "synced": {},
                     }
                 rack_explicitly_selected = True
 
-        # Validate required fields
-        if not site:
+        # The refusals before any write; the bulk confirmation reads the same function.
+        if refusal := import_refusal(
+            validation,
+            device_id,
+            libre_device.get("serial"),
+            missing_permissions=missing_permissions,
+            site=site,
+            device_type=device_type,
+            role=device_role,
+            serial_rules=serial_rules,
+        ):
+            detection_failed = validation.get("virtual_chassis", {}).get("detection_failed")
             return {
                 "success": False,
-                "device": None,
+                "device": None if detection_failed else validation.get("existing_device"),
                 "message": "",
-                "error": "Site is required but not provided",
-                "synced": {},
-            }
-        if not device_type:
-            return {
-                "success": False,
-                "device": None,
-                "message": "",
-                "error": "Device type is required but not provided",
-                "synced": {},
-            }
-        if not device_role:
-            return {
-                "success": False,
-                "device": None,
-                "message": "",
-                "error": "Device role is required but not provided",
+                "error": refusal,
                 "synced": {},
             }
 
         # Create device in NetBox
-        with transaction.atomic():
+        with atomic_with_events():
+            # The serial identity locks come first; then the lookup sees a concurrent import's committed device.
+            incoming_serial = display(libre_device.get("serial"))
+            assignment_lock([incoming_serial], model=Device, rules=serial_rules)
+            # The insert writes the type row's device count anyway; lock it now, so the context is its manufacturer.
+            device_type = DeviceType.objects.select_for_update(no_key=True).get(pk=device_type.pk)
+            if incoming_serial:
+                taken = resolve_device_write(
+                    incoming_serial, serial_rules.for_device_type(device_type), rules=serial_rules
+                )
+                if taken.kind in REFUSING:
+                    return {
+                        "success": False,
+                        "device": None,
+                        "message": "",
+                        # No name: the lookup is unrestricted and this string reaches job data and logs.
+                        "error": _serial_taken_message(device_id, incoming_serial, taken),
+                        "synced": {},
+                    }
             _locked_owner, conflict = lock_librenms_id_assignment(device_id, api.server_key)
             if conflict is not None:
                 return {
@@ -2085,9 +2430,9 @@ def import_single_device(  # noqa: C901
             if platform_plan.platform is not None:
                 device_data["platform"] = platform_plan.platform
 
-            # Persist the trimmed raw serial; the exact indexed match lookups read this form.
-            serial = normalize_serial(libre_device.get("serial"))
-            if normalize_stack_serial(serial):
+            # Persist the trimmed LibreNMS text; serial_identity keys it when it compares.
+            serial = stored_form(incoming_serial, Device)
+            if serial:
                 device_data["serial"] = serial
 
             location_name = libre_device.get("location", "")
@@ -2222,7 +2567,9 @@ def fetch_device_with_cache(
         libre_devices_cache: Optional pre-fetched device cache dict
 
     Returns:
-        Device dict from LibreNMS, or None when neither a cache nor LibreNMS has the row of *device_id*
+        Device dict from LibreNMS, or None if not found or *device_id* is not a LibreNMS device ID. A row of the
+        Django cache or the API carries its read time; a cached row of another device is read live again, and an
+        API payload that names another device is None.
 
     Example:
         >>> # Simple usage
@@ -2242,17 +2589,22 @@ def fetch_device_with_cache(
 
     # Check Django cache
     cache_key = get_import_device_cache_key(device_id, server_key or api.server_key)
-    libre_device = cache.get(cache_key)
-
-    if not row_identity_matches(libre_device, device_id):
+    if cache_key is None:
+        return None
+    # A cached row of another device is a miss, as a live read of another device is.
+    libre_device = cached_device_rows([device_id], server_key or api.server_key).get(device_id)
+    if libre_device is None:
         # Fallback to API fetch. Read LIVE: both this function's caches (the pre-fetched dict and the
         # import Django cache) have already missed, so the fallback must reflect current LibreNMS
         # state — not the separate 60s get_device_info snapshot a sync-tab render may have populated —
         # or the confirm modal / re-rendered row shows metadata that disagrees with what import uses.
-        libre_device = get_librenms_device_by_id(api, device_id, use_cache=False)
-        if libre_device:
-            # Cache for future use
-            cache.set(cache_key, libre_device, timeout=api.cache_timeout)
+        fetched_at = fetch_time()
+        live = get_librenms_device_by_id(api, device_id, use_cache=False)
+        # A payload of another device is no read of this one: it stores nothing.
+        if not row_identity_matches(live, device_id):
+            return None
+        libre_device = device_row(live, fetched_at)
+        store_device_rows([libre_device], fetched_at, server_key or api.server_key, api.cache_timeout)
 
     return libre_device
 
