@@ -731,7 +731,8 @@ def test_a_broken_serial_rule_refuses_the_interface_types_but_not_a_bay_template
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    "cached", ["oob-controller", "row-without-index", "oob-row", "number-serial", "empty-cache-oob-controller"]
+    "cached",
+    ["oob-controller", "row-without-index", "oob-row", "number-serial", "text-index", "empty-cache-oob-controller"],
 )
 def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(client, cached):
     """The helper reuses an eligible cached row or adds one; the Move accepts the grant and moves the module."""
@@ -742,6 +743,7 @@ def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(c
     from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
     from netbox_librenms_plugin.tests.conftest import make_module_bay, make_superuser
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.sync_cache import cached_module_inventory
     from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
     from netbox_librenms_plugin.views.mixins import CacheMixin
@@ -760,25 +762,35 @@ def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(c
         "row-without-index": [{"entPhysicalSerialNum": module.serial}],
         # An OOB row is read-only, so the helper adds a main-inventory row.
         "oob-row": [{"entPhysicalIndex": 5, "entPhysicalSerialNum": module.serial, "_source": OOB_INVENTORY_SOURCE}],
+        # The Move writer looks up the int index, so a text index cannot be the offered row.
+        "text-index": [{"entPhysicalIndex": "5", "entPhysicalClass": "module", "entPhysicalSerialNum": module.serial}],
         # The number 123456 equals 123456.0, but its text is not the serial that the token signs.
         "number-serial": [
             {"entPhysicalIndex": 5, "entPhysicalClass": "module", "entPhysicalSerialNum": 123456},
             {"entPhysicalIndex": 6, "entPhysicalClass": "module", "entPhysicalSerialNum": "123456.0"},
         ],
     }.get(cached, [])
+    key = CacheMixin().get_cache_key(device, "inventory", server_key="default")
     if cached != "empty-cache-oob-controller":
-        payload = trusted_module_inventory_payload(device, inventory, oob_librenms_id=oob)
-        cache.set(CacheMixin().get_cache_key(device, "inventory", server_key="default"), payload, timeout=300)
+        cache.set(key, trusted_module_inventory_payload(device, inventory, oob_librenms_id=oob), timeout=300)
+    before = cached_module_inventory(cache.get(key)) or []
     incoming = 123456.0 if cached == "number-serial" else None
     client.force_login(make_superuser(f"move-helper-{cached}-user"))
 
+    fields = move_offer_fields(None, module, target_bay.pk, incoming=incoming)
+    after = cached_module_inventory(cache.get(key))
+    if cached == "number-serial":
+        assert fields["ent_index"] == "6"
+        assert after == before
+    else:
+        # A new row takes the next index after every index that the snapshot reports.
+        index = 6 if cached in ("oob-row", "text-index") else 1
+        assert fields["ent_index"] == str(index)
+        assert after[:-1] == before
+        assert (after[-1]["entPhysicalIndex"], after[-1]["entPhysicalSerialNum"]) == (index, module.serial)
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:move_module", kwargs={"pk": device.pk}),
-        {
-            "conflict_module_id": str(module.pk),
-            "target_bay_id": str(target_bay.pk),
-            **move_offer_fields(None, module, target_bay.pk, incoming=incoming),
-        },
+        {"conflict_module_id": str(module.pk), "target_bay_id": str(target_bay.pk), **fields},
     )
 
     assert response.status_code == 302
