@@ -5314,6 +5314,33 @@ def test_stack_inventory_refuses_a_placement_on_a_member_without_a_chassis_row(p
         stack_inventory([row], members, on_member={5: position})
 
 
+@pytest.mark.parametrize("key", [0, -1, "x"], ids=["zero", "negative", "text"])
+def test_stack_inventory_refuses_an_on_member_key_that_is_no_positive_index(key):
+    """Such a key normalizes to None, as a row without an index does, so it would move every such row."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    with pytest.raises(AssertionError, match="positive index"):
+        stack_inventory([row], members, on_member={key: 2})
+
+
+def test_stack_inventory_refuses_two_on_member_keys_of_one_index():
+    """The keys 5 and "5" name one row, so the placement would depend on the key order."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalIndex": 5, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    with pytest.raises(AssertionError, match="two on_member keys"):
+        stack_inventory([row], members, on_member={5: 2, "5": 1})
+
+
 @pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
 def test_stack_inventory_keeps_a_row_without_an_index(index):
     """The table skips a row without a positive int index, so the collision check skips it too."""

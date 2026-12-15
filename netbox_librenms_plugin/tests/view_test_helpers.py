@@ -632,6 +632,7 @@ def stack_inventory(rows, members, *, on_member=None):
     }
     placements = {coerce_positive_int(index): position for index, position in (on_member or {}).items()}
     assert None not in placements, "stack_inventory: each on_member key must be a positive index"
+    assert len(placements) == len(on_member or {}), "stack_inventory: two on_member keys name one index"
     for row in rows:
         if (index := coerce_positive_int(row.get("entPhysicalIndex"))) in placements:
             position = placements[index]
