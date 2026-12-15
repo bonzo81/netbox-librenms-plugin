@@ -51,7 +51,7 @@ class DeviceStatusTable(DeviceTable):
                     # The member page names the delegation without the hidden sync member.
                     return format_html(
                         '<a href="{}"><span class="text-info" data-delegated-sync>'
-                        '<i class="mdi mdi-server-network"></i> Synced by a chassis member</span></a>',
+                        '<i class="mdi mdi-server-network"></i> See the chassis sync member</span></a>',
                         sync_url,
                     )
                 sync_device_url = reverse(
