@@ -27,18 +27,18 @@
             <td><strong>Module Type</strong></td>
             <td{% if type_mismatch %} class="text-danger fw-semibold"{% endif %}>
                 {% if installed_module %}
-                    <a href="{{ installed_module.module_type.get_absolute_url }}">{{ installed_module.module_type.model }}</a>
+                    {% if installed_type_url %}<a href="{{ installed_type_url }}">{{ installed_type_name }}</a>{% else %}{{ installed_type_name }}{% endif %}
                 {% else %}-{% endif %}
             </td>
             <td{% if type_mismatch %} class="text-danger fw-semibold"{% endif %}>
                 {{ librenms_model }}
-                {% if type_matched %}<i class="mdi mdi-check-decagram text-success ms-1" role="img" title="Recognised as NetBox module type {{ installed_module.module_type.model }}" aria-label="Recognised as NetBox module type {{ installed_module.module_type.model }}"></i>{% endif %}
+                {% if type_matched %}<i class="mdi mdi-check-decagram text-success ms-1" role="img" title="Recognised as NetBox module type {{ installed_type_name }}" aria-label="Recognised as NetBox module type {{ installed_type_name }}"></i>{% endif %}
             </td>
         </tr>
         <tr>
             <td><strong>Serial</strong></td>
-            <td{% if serial_mismatch %} class="text-warning fw-semibold"{% endif %}>{{ installed_serial|default:"-" }}</td>
-            <td{% if serial_mismatch %} class="text-warning fw-semibold"{% endif %}>{{ librenms_serial|default:"-" }}</td>
+            <td class="text-break{% if serial_mismatch %} text-warning fw-semibold{% endif %}">{{ installed_serial|default:"-" }}</td>
+            <td class="text-break{% if serial_mismatch %} text-warning fw-semibold{% endif %}">{{ librenms_serial|default:"-" }}</td>
         </tr>
     </tbody>
 </table>
@@ -65,41 +65,54 @@
 </div>
 {% endif %}
 
+{% if serial_fit_refusal %}
+<div class="alert alert-warning py-2 mb-3" data-serial-fit-refusal>
+    <i class="mdi mdi-alert me-1"></i>
+    <div>{{ serial_fit_refusal }}</div>
+</div>
+{% endif %}
+
+{% if serial_note_refusal %}
+<div class="alert alert-warning py-2 mb-3" data-serial-refusal>
+    <i class="mdi mdi-alert me-1"></i>
+    <div><em>Update Serial Only</em> is not available: {{ serial_note_refusal }}</div>
+</div>
+{% endif %}
+
 {% if serial_conflict %}
 <div class="alert alert-danger py-2 mb-3">
     <i class="mdi mdi-alert-circle me-1"></i>
     <div>
         <strong>Serial conflict:</strong> <code>{{ librenms_serial }}</code> is currently installed at
         <strong>{{ serial_conflict.device.name }}</strong> /
-        Bay: <strong>{{ serial_conflict.module_bay.name }}</strong>.
+        Bay: <strong>{{ serial_conflict_bay }}</strong>.
         <br><small>
-            <em>Replace</em> will also remove it from that location.
+            {% if not replace_refusal %}
+            <span data-replace-also-removes><em>Replace</em> will also remove it from that location.</span>
+            {% endif %}
+            {% if can_move_from %}
             <em>Move</em> will update its location to this bay instead of creating a new entry.
+            <span data-move-removes="{{ move_removal.count }}">
+                It first deletes {{ move_removal.count }} module{{ move_removal.count|pluralize }}{% if move_removal.names %}: {{ move_removal.names|join:", " }}{% endif %}{% if move_removal.hidden %} and {{ move_removal.hidden }} that you cannot view{% endif %} from this bay.
+            </span>
+            {% endif %}
         </small>
     </div>
 </div>
-{% elif serial_conflict_hidden %}
-<div class="alert alert-warning py-2 mb-3">
+{% endif %}
+
+{# The fit alert above already names a serial that does not fit. #}
+{% if installed_module and replace_refusal and replace_refusal != serial_fit_refusal %}
+<div class="alert alert-warning py-2 mb-3" data-replace-refusal>
     <i class="mdi mdi-alert me-1"></i>
-    <div>
-        <strong>Serial conflict:</strong> This serial is assigned to a module you cannot view.
-        Ask an administrator to resolve the conflict.
-    </div>
-</div>
-{% elif serial_conflict_ambiguous %}
-<div class="alert alert-warning py-2 mb-3">
-    <i class="mdi mdi-alert me-1"></i>
-    <div>
-        <strong>Ambiguous serial conflict:</strong> Serial <code>{{ librenms_serial }}</code> is assigned to multiple
-        modules. Please resolve the conflict manually before proceeding.
-    </div>
+    <div><em>Replace</em> is not available: {{ replace_refusal }}</div>
 </div>
 {% endif %}
 
 <div class="d-flex gap-2 justify-content-end flex-wrap mt-3">
     <button type="button" class="btn btn-secondary" onclick="closeHtmxModal()">Cancel</button>
 
-    {% if serial_mismatch and not type_mismatch and not serial_conflict and not serial_conflict_hidden and not serial_conflict_ambiguous and installed_module %}
+    {% if installed_module and not serial_refusal %}
     {# Quick serial-only update — no delete/recreate needed #}
     <form method="post"
           action="{% url 'plugins:netbox_librenms_plugin:update_module_serial' pk=device_pk %}"
@@ -112,6 +125,7 @@
         {% csrf_token %}
         <input type="hidden" name="module_id" value="{{ installed_module.pk }}">
         <input type="hidden" name="ent_index" value="{{ ent_index }}">
+        <input type="hidden" name="holder_index" value="{{ holder_index }}">
         <input type="hidden" name="server_key" value="{{ server_key }}">
         <input type="hidden" name="selected_device_id" value="{{ selected_device_id }}">
         <input type="hidden" name="inventory_binding" value="{{ serial_inventory_binding }}">
@@ -121,7 +135,7 @@
     </form>
     {% endif %}
 
-    {% if serial_conflict %}
+    {% if can_move_from %}
     {# Move the existing module here rather than creating a new entry #}
     <form method="post"
           action="{% url 'plugins:netbox_librenms_plugin:move_module' pk=device_pk %}"
@@ -133,18 +147,25 @@
           style="display:inline">
         {% csrf_token %}
         <input type="hidden" name="module_id" value="{{ installed_module.pk|default:'' }}">
+        <input type="hidden" name="move_token" value="{{ move_token }}">
+        <input type="hidden" name="ent_index" value="{{ ent_index }}">
+        <input type="hidden" name="holder_index" value="{{ holder_index }}">
+        <input type="hidden" name="inventory_binding" value="{{ move_inventory_binding }}">
         <input type="hidden" name="conflict_module_id" value="{{ serial_conflict.pk }}">
         <input type="hidden" name="target_bay_id" value="{{ target_bay_id }}">
         <input type="hidden" name="server_key" value="{{ server_key }}">
         <input type="hidden" name="selected_device_id" value="{{ selected_device_id }}">
         <button type="submit" class="btn btn-info">
-            <i class="mdi mdi-arrow-right me-1"></i>Move from {{ serial_conflict.module_bay.name }}
+            <i class="mdi mdi-arrow-right me-1"></i>Move from {{ serial_conflict_bay }}
         </button>
     </form>
     {% endif %}
 
     {# Replace: delete current + install fresh from LibreNMS data #}
-    {% if installed_module and not serial_conflict_ambiguous and not serial_conflict_hidden %}
+    {% if installed_module and not replace_refusal %}
+    <span class="small text-muted w-100 text-end order-first" data-replace-removes="{{ replace_removal.count }}">
+        <em>Replace</em> deletes {{ replace_removal.count }} module{{ replace_removal.count|pluralize }}{% if replace_removal.names %}: {{ replace_removal.names|join:", " }}{% endif %}{% if replace_removal.hidden %} and {{ replace_removal.hidden }} that you cannot view{% endif %}.
+    </span>
     <form method="post"
           action="{% url 'plugins:netbox_librenms_plugin:replace_module' pk=device_pk %}"
           hx-post="{% url 'plugins:netbox_librenms_plugin:replace_module' pk=device_pk %}"
@@ -156,6 +177,7 @@
         {% csrf_token %}
         <input type="hidden" name="module_id" value="{{ installed_module.pk }}">
         <input type="hidden" name="ent_index" value="{{ ent_index }}">
+        <input type="hidden" name="holder_index" value="{{ holder_index }}">
         <input type="hidden" name="server_key" value="{{ server_key }}">
         <input type="hidden" name="selected_device_id" value="{{ selected_device_id }}">
         <input type="hidden" name="inventory_binding" value="{{ replace_inventory_binding }}">

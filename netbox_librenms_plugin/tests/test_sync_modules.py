@@ -35,16 +35,19 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     make_request,
     message_texts,
     post as view_post,
+    queued_events,
     render_module_tab,
     rendered_modal_form,
     rendered_module_form,
     rendered_preview_query,
     rendered_preview_url,
+    stack_inventory,
     trusted_module_inventory_payload,
 )
 from netbox_librenms_plugin.module_grants import GrantRefusal, module_inventory_snapshot_digest
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, classify_conflict
 from netbox_librenms_plugin.views.sync.modules import SELECTED_ROWS_REFUSED_MESSAGE
+from netbox_librenms_plugin.utils import netbox_constrains_module_bay_types
 
 
 @pytest.mark.django_db
@@ -52,13 +55,11 @@ class TestInstallSerialRulePreloading:
     """The install loop must not re-read the serial NormalizationRule rows per item."""
 
     def _install_two_items(self, device, bays, module_type, **kwargs):
-        # Calls the installer directly: the shared _run_install_single helper is rewritten
-        # further up the stack and its signature is not stable across branches.
-        from unittest.mock import patch
-
+        # Each row carries the bay that the table placed it in, so no bay matcher runs.
         from dcim.models import Interface, ModuleBay
 
-        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+        from netbox_librenms_plugin.module_grants import Placement
+        from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
 
         items = [
@@ -72,29 +73,33 @@ class TestInstallSerialRulePreloading:
             for index in (10, 11)
         ]
         index_map = {item["entPhysicalIndex"]: item for item in items}
-        remaining = list(bays)
-        with (
-            patch.object(InstallBranchView, "_find_parent_module_id", return_value=None),
-            patch.object(BaseModuleTableView, "_match_bay_for_item", side_effect=lambda *a, **kw: remaining.pop(0)),
-        ):
-            for item in items:
-                InstallBranchView._install_single(
-                    device,
-                    item,
-                    {module_type.model: module_type},
-                    naming_map=index_map,
-                    ancestry_map=index_map,
-                    module_bays=ModuleBay.objects.all(),
-                    allowed_module_type_ids={module_type.pk},
-                    changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
-                    changeable_interfaces=Interface.objects.all(),
-                    deletable_interfaces=Interface.objects.all(),
-                    exact_mappings=[],
-                    regex_mappings=[],
-                    manufacturer_id=device.device_type.manufacturer_id,
-                    norm_rules_bay={},
-                    **kwargs,
-                )
+        scope = lock_module_write(
+            observe_module_write(device_ids=[device.pk]),
+            incoming=[item["entPhysicalSerialNum"] for item in items],
+            rules=kwargs.get("serial_rules"),
+        ).lock_module_types([module_type.pk])
+        results = []
+        for item, bay in zip(items, bays, strict=True):
+            result = InstallBranchView._install_single(
+                device,
+                item,
+                module_type,
+                write_scope=scope,
+                placement=Placement(bay.pk),
+                installed_for={},
+                naming_map=index_map,
+                ancestry_map=index_map,
+                module_bays=ModuleBay.objects.all(),
+                changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
+                changeable_interfaces=Interface.objects.all(),
+                deletable_interfaces=Interface.objects.all(),
+                exact_mappings=[],
+                regex_mappings=[],
+                norm_rules_bay={},
+                **kwargs,
+            )
+            results.append(result["status"])
+        return results
 
     @staticmethod
     def _rule_queries(captured):
@@ -102,31 +107,37 @@ class TestInstallSerialRulePreloading:
 
     def test_preloaded_serial_rules_replace_the_per_item_rule_queries(self):
         """Without preloaded rules every installed item re-reads the serial rules."""
+        from dcim.models import Module
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
 
+        from netbox_librenms_plugin.serial_identity import SerialRules
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
-        from netbox_librenms_plugin.utils import preload_normalization_rules
 
         module_type = make_module_type("WS-X4748")
         device = make_device("install-serial-rules-dev")
         first_bays = [make_module_bay(device, "Slot 1"), make_module_bay(device, "Slot 2")]
 
         with CaptureQueriesContext(connection) as per_item:
-            self._install_two_items(device, first_bays, module_type)
+            installed = self._install_two_items(device, first_bays, module_type)
+
+        assert installed == ["installed", "installed"]
+        assert set(Module.objects.filter(device=device).values_list("serial", flat=True)) == {"S/N SN10", "S/N SN11"}
 
         # Two items, so the unpreloaded path reads the rule table more than once.
-        assert len(self._rule_queries(per_item)) > 2, self._rule_queries(per_item)
+        assert len(self._rule_queries(per_item)) >= 2, self._rule_queries(per_item)
 
         other = make_device("install-serial-rules-dev-2")
         second_bays = [make_module_bay(other, "Slot 1"), make_module_bay(other, "Slot 2")]
 
         with CaptureQueriesContext(connection) as preloaded:
-            rules = preload_normalization_rules("serial", manufacturer=other.device_type.manufacturer)
-            self._install_two_items(other, second_bays, module_type, norm_rules_serial=rules)
+            installed = self._install_two_items(other, second_bays, module_type, serial_rules=SerialRules.load())
 
-        # The preload itself reads both scopes once; the install loop then reads nothing.
-        assert len(self._rule_queries(preloaded)) == 2, self._rule_queries(preloaded)
+        assert installed == ["installed", "installed"]
+        assert set(Module.objects.filter(device=other).values_list("serial", flat=True)) == {"S/N SN10", "S/N SN11"}
+
+        # The preload itself reads the serial rules once; the install loop then reads nothing.
+        assert len(self._rule_queries(preloaded)) == 1, self._rule_queries(preloaded)
 
     def test_both_install_views_forward_the_serial_rules(self):
         """Every install loop must forward preloaded serial rules to the shared writer."""
@@ -152,7 +163,7 @@ class TestInstallSerialRulePreloading:
             ]
             assert installs, f"{view.name} must install its selected inventory"
             for install in installs:
-                assert "norm_rules_serial" in {keyword.arg for keyword in install.keywords}
+                assert "serial_rules" in {keyword.arg for keyword in install.keywords}
 
 
 pytestmark = pytest.mark.django_db
@@ -236,25 +247,37 @@ def _inventory_item(index, model, name, *, parent=0, serial="", phys_class="modu
 
 
 def _run_install_single(device, item, index_map, module_types):
-    """Run the shared installer against unrestricted real model querysets."""
+    """Run the shared installer against unrestricted real model querysets, placed in the bay named like the item."""
     from dcim.models import Interface, ModuleBay
 
-    from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
+    from netbox_librenms_plugin.module_grants import Placement
+    from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
+    from netbox_librenms_plugin.views.sync.modules import (
+        InstallBranchView,
+        _module_component_specs,
+        _resolve_install_module_type,
+    )
 
+    scope = lock_module_write(
+        observe_module_write(device_ids=[device.pk]), incoming=[item.get("entPhysicalSerialNum")]
+    ).lock_module_types(module_type.pk for module_type in module_types.values())
+    bay = ModuleBay.objects.filter(device=device, name=item["entPhysicalName"]).first()
+    allowed = {module_type.pk for module_type in module_types.values()}
     return InstallBranchView._install_single(
         device,
         item,
-        module_types,
+        _resolve_install_module_type(device, item, module_types, allowed),
+        write_scope=scope,
+        placement=Placement(bay.pk if bay else None),
+        installed_for={},
         naming_map=index_map,
         ancestry_map=index_map,
         module_bays=ModuleBay.objects.all(),
-        allowed_module_type_ids={module_type.pk for module_type in module_types.values()},
         changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
         changeable_interfaces=Interface.objects.all(),
         deletable_interfaces=Interface.objects.all(),
         exact_mappings=[],
         regex_mappings=[],
-        manufacturer_id=device.device_type.manufacturer_id,
         norm_rules_bay={},
     )
 
@@ -279,24 +302,26 @@ class TestInventoryCacheContract:
         assert cached_module_inventory(payload) == expected
 
     def test_current_fingerprint_returns_the_real_cached_rows(self, live_librenms):
-        from netbox_librenms_plugin.views.sync.modules import _get_cached_inventory_for_device
+        from netbox_librenms_plugin.sync_cache import cached_module_inventory
+        from netbox_librenms_plugin.views.sync.modules import _get_cached_module_snapshot
 
         device = make_device("module-current-cache", librenms_cf={"default": 41})
         view = _view(_cache_view_class(), _post_request({}), live_librenms)
         rows = [_inventory_item(1, "CARD", "Slot 1")]
         key = seed_inventory(view, device, rows, librenms_id=41)
 
-        assert _get_cached_inventory_for_device(device, "default", view.get_cache_key) == rows
+        assert cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key)) == rows
         assert cache.get(key)["librenms_id"] == 41
 
     def test_stale_fingerprint_is_rejected(self, live_librenms):
-        from netbox_librenms_plugin.views.sync.modules import _get_cached_inventory_for_device
+        from netbox_librenms_plugin.sync_cache import cached_module_inventory
+        from netbox_librenms_plugin.views.sync.modules import _get_cached_module_snapshot
 
         device = make_device("module-stale-cache", librenms_cf={"default": 42})
         view = _view(_cache_view_class(), _post_request({}), live_librenms)
         seed_inventory(view, device, [_inventory_item(1, "CARD", "Slot 1")], librenms_id=99)
 
-        assert _get_cached_inventory_for_device(device, "default", view.get_cache_key) is None
+        assert cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key)) is None
 
     def test_an_authorized_grant_hands_back_the_cached_row_itself(self, live_librenms):
         """The writer reads the row from the authenticated snapshot it checked the grant against."""
@@ -728,17 +753,19 @@ class TestBranchCollection:
     """The table builds each branch list from its own rows, parent first, in the order it renders them."""
 
     @staticmethod
-    def _rows(rows, tag):
+    def _rows(rows, tag, *, bays=()):
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
         from netbox_librenms_plugin.tests.test_modules_view import _make_view, _run_build_context_real
 
-        return _run_build_context_real(_make_view(), rows, make_device(tag))
+        return _run_build_context_real(_make_view(), rows, make_device_with_module_bays(tag, list(bays)))
 
     @staticmethod
     def _branch(rendered, index):
         (row,) = [row for row in rendered if row["ent_physical_index"] == index]
-        return [entry for entry, _target in row["branch_rows"]]
+        return [entry for entry, *_columns in row["branch_rows"]]
 
     def test_parent_and_nested_children_are_collected_depth_first(self):
+        """The children's bays come with the parent's module, so the parent's empty bay places all of them."""
         rows = [
             _inventory_item(1, "PARENT", "Slot 1"),
             _inventory_item(2, "CHILD", "Daughter 1", parent=1),
@@ -746,7 +773,7 @@ class TestBranchCollection:
             _inventory_item(4, "SIBLING", "Daughter 2", parent=1),
         ]
 
-        assert self._branch(self._rows(rows, "branch-depth-first"), 1) == [1, 2, 3, 4]
+        assert self._branch(self._rows(rows, "branch-depth-first", bays=["Slot 1"]), 1) == [1, 2, 3, 4]
 
     def test_a_cycle_renders_no_row_and_so_no_branch(self):
         rows = [
@@ -762,7 +789,7 @@ class TestBranchCollection:
             _inventory_item(2, "CHILD", "Child", parent=1),
         ]
 
-        rendered = self._rows(rows, "branch-holder")
+        rendered = self._rows(rows, "branch-holder", bays=["Container"])
 
         assert [row["ent_physical_index"] for row in rendered] == [2]
         assert self._branch(rendered, 2) == [2]
@@ -786,6 +813,28 @@ class TestSharedInstaller:
         assert module.module_bay == bay
         assert module.module_type == module_type
         assert module.serial == "INSTALL-SERIAL"
+
+    @pytest.mark.parametrize(
+        ("serial", "installed"), [("AB-12", False), ("OPTIC12345", True)], ids=["short-serial", "identity-serial"]
+    )
+    def test_an_unlinked_optic_with_a_short_serial_skips_without_creating_a_module(self, serial, installed):
+        """The installer refuses the row itself, so a selection that the table no longer offers installs nothing."""
+        from dcim.models import Module
+
+        from netbox_librenms_plugin.views.base.modules_view import UNLINKED_OPTIC_REFUSAL
+
+        device = make_device(f"installer-optic-{serial}")
+        make_module_bay(device, "Transceiver 99")
+        module_type = make_module_type("SFP-10G-SR")
+        item = _inventory_item(
+            99, module_type.model, "Transceiver 99", serial=serial, phys_class="port", _from_transceiver_api=True
+        )
+
+        result = _run_install_single(device, item, {99: item}, {module_type.model: module_type})
+
+        assert result["status"] == ("installed" if installed else "skipped")
+        assert (result.get("reason") == UNLINKED_OPTIC_REFUSAL) is (not installed)
+        assert Module.objects.filter(device=device).exists() is installed
 
     def test_missing_type_skips_without_creating_a_module(self):
         from dcim.models import Module
@@ -818,8 +867,8 @@ class TestSharedInstaller:
         device = make_device("installer-occupied")
         bay = make_module_bay(device, "Slot 1")
         module_type = make_module_type("OCCUPIED-CARD")
-        occupant = install_module(device, bay.name, module_type.model)
-        item = _inventory_item(1, module_type.model, bay.name)
+        occupant = install_module(device, bay.name, module_type.model, serial="OCCUPIED-1")
+        item = _inventory_item(1, module_type.model, bay.name, serial="OCCUPIED-1")
 
         result = _run_install_single(device, item, {1: item}, {module_type.model: module_type})
 
@@ -870,7 +919,8 @@ class TestInstallAndUpdateViews:
 
         from netbox_librenms_plugin.inventory_policy import load_inventory_policy
         from netbox_librenms_plugin.module_grants import ACTION_INSTALL_MODULE, RENDER_ATTRIBUTED, sign_module_grant
-        from netbox_librenms_plugin.views.sync.modules import InstallModuleView, _get_cached_inventory_for_device
+        from netbox_librenms_plugin.sync_cache import cached_module_inventory
+        from netbox_librenms_plugin.views.sync.modules import InstallModuleView, _get_cached_module_snapshot
 
         device = make_device(f"view-install-holder-{phys_class}", librenms_cf={"default": 52})
         bay = make_module_bay(device, "Holder Bay")
@@ -879,7 +929,7 @@ class TestInstallAndUpdateViews:
         view = InstallModuleView()
         view._librenms_api = live_librenms.api
         seed_inventory(view, device, [holder], librenms_id=52)
-        inventory = _get_cached_inventory_for_device(device, "default", view.get_cache_key)
+        inventory = cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key))
         grant = sign_module_grant(
             page_device_id=device.pk,
             device_id=device.pk,
@@ -1198,12 +1248,13 @@ class TestInstallAndUpdateViews:
 
         device = make_device("view-update-interface", librenms_cf={"default": 54})
         bay = make_module_bay(device, "Interface Bay")
-        module = install_module(device, bay.name, "INTERFACE-CARD")
+        module = install_module(device, bay.name, "INTERFACE-CARD", serial="SN-INTERFACE-CARD")
         interface = make_interface(device, "Ethernet54")
         item = _inventory_item(
             540,
             module.module_type.model,
             bay.name,
+            serial=module.serial,
             _librenms_port_id=5540,
             _librenms_ifname=interface.name,
         )
@@ -1211,13 +1262,17 @@ class TestInstallAndUpdateViews:
             UpdateModuleInterfaceView, device, [item], 54, live_librenms, "update-module-interface", 540
         )
 
-        response = view_post(view, request, pk=device.pk)
+        with queued_events(request.user) as queued:
+            response = view_post(view, request, pk=device.pk)
+            events = queued()
 
         interface.refresh_from_db()
         assert response.status_code == 302
         assert interface.module == module
         assert read_mapping(interface).own_id("default") == 5540
         assert any("Updated interface" in text for text in message_texts(request))
+        # The control: a bind that stays sends its event.
+        assert ("interface", interface.pk) in events
 
     def test_update_interface_refuses_a_reused_inventory_index(self, live_librenms):
         """A stale interface form must not bind identity from a replacement row."""
@@ -1225,13 +1280,14 @@ class TestInstallAndUpdateViews:
 
         device = make_device("view-interface-stale", librenms_cf={"default": 66})
         bay = make_module_bay(device, "Stale Interface Bay")
-        module = install_module(device, bay.name, "STALE-INTERFACE-CARD")
+        module = install_module(device, bay.name, "STALE-INTERFACE-CARD", serial="SN-STALE-INTERFACE-CARD")
         original = make_interface(device, "Ethernet66")
         replacement = make_interface(device, "Ethernet67")
         rendered_item = _inventory_item(
             660,
             module.module_type.model,
             bay.name,
+            serial=module.serial,
             _librenms_port_id=5660,
             _librenms_ifname=original.name,
         )
@@ -1265,7 +1321,7 @@ class TestInstallAndUpdateViews:
         device = make_device("view-interface-binding", librenms_cf={"default": 63})
         expected_bay = make_module_bay(device, "Expected Interface Bay")
         forged_bay = make_module_bay(device, "Forged Interface Bay")
-        expected = install_module(device, expected_bay.name, "BOUND-INTERFACE-CARD")
+        expected = install_module(device, expected_bay.name, "BOUND-INTERFACE-CARD", serial="SN-BOUND-INTERFACE-CARD")
         forged = Module.objects.create(
             device=device,
             module_bay=forged_bay,
@@ -1277,6 +1333,7 @@ class TestInstallAndUpdateViews:
             630,
             expected.module_type.model,
             expected_bay.name,
+            serial=expected.serial,
             _librenms_port_id=5630,
             _librenms_ifname=interface.name,
         )
@@ -1349,7 +1406,7 @@ class TestInstallAndUpdateViews:
 
         device = make_device("view-update-interface-oob", librenms_cf={"default": 59})
         bay = make_module_bay(device, "OOB Interface Bay")
-        module = install_module(device, bay.name, "OOB-INTERFACE-CARD")
+        module = install_module(device, bay.name, "OOB-INTERFACE-CARD", serial="SN-OOB-INTERFACE-CARD")
         interface = make_interface(device, "Ethernet59")
         user = make_user_with_perms(
             "view-update-interface-oob",
@@ -1357,7 +1414,12 @@ class TestInstallAndUpdateViews:
         )
         # The host row renders the update; the OOB row carries everything a successful bind needs.
         host = _inventory_item(
-            591, module.module_type.model, bay.name, _librenms_port_id=5591, _librenms_ifname=interface.name
+            591,
+            module.module_type.model,
+            bay.name,
+            serial=module.serial,
+            _librenms_port_id=5591,
+            _librenms_ifname=interface.name,
         )
         oob = _inventory_item(
             590,
@@ -1424,7 +1486,7 @@ class TestInstallAndUpdateViews:
         view, request = _rendered_post(
             InstallSelectedView,
             page,
-            [item],
+            stack_inventory([item], [page, member]),
             77,
             live_librenms,
             "install-selected",
@@ -1469,10 +1531,13 @@ class TestInstallAndUpdateViews:
             require_serial_match_parent=False,
             manufacturer=member_mfr,
         )
-        rows = [
-            _inventory_item(100, "ANCESTOR-PAGE-CARD", "Card A"),
-            _inventory_item(101, module_type.model, "Optic B", parent=100, serial="SN-MEMBER"),
-        ]
+        rows = stack_inventory(
+            [
+                _inventory_item(100, "ANCESTOR-PAGE-CARD", "Card A"),
+                _inventory_item(101, module_type.model, "Optic B", parent=100, serial="SN-MEMBER"),
+            ],
+            [page, member],
+        )
         table_indexes = {row["ent_physical_index"] for row in _run_build_context_real(_make_view(), rows, page)}
         view, request = _rendered_post(
             InstallSelectedView,
@@ -1675,7 +1740,7 @@ class TestInstallAndUpdateViews:
 
         device = make_device("module-interface-scope", librenms_cf={"default": 2})
         bay = make_module_bay(device, "Interface Scope Bay")
-        module = install_module(device, bay.name, "INTERFACE-SCOPE-CARD")
+        module = install_module(device, bay.name, "INTERFACE-SCOPE-CARD", serial="SN-INTERFACE-SCOPE-CARD")
         hidden = make_interface(device, "Te1/1/1")
         allowed = make_interface(device, "Te1/1/2")
         seed_mapping(hidden, own=42)
@@ -1686,6 +1751,7 @@ class TestInstallAndUpdateViews:
             77,
             module.module_type.model,
             bay.name,
+            serial=module.serial,
             _librenms_port_id=42,
             _librenms_ifname=hidden.name,
         )
@@ -1715,9 +1781,14 @@ class TestModuleBindLockConflicts:
     """
 
     @staticmethod
-    def _bound_item(index, module_type, bay, interface, port_id):
+    def _bound_item(index, module_type, bay, interface, port_id, serial=""):
         return _inventory_item(
-            index, module_type.model, bay.name, _librenms_port_id=port_id, _librenms_ifname=interface.name
+            index,
+            module_type.model,
+            bay.name,
+            serial=serial,
+            _librenms_port_id=port_id,
+            _librenms_ifname=interface.name,
         )
 
     def test_the_install_rolls_back_when_the_bind_meets_a_busy_port_claim(self, live_librenms):
@@ -1773,9 +1844,9 @@ class TestModuleBindLockConflicts:
 
         device = make_device("bind-busy-update", librenms_cf={"default": 83})
         bay = make_module_bay(device, "Busy Update Bay")
-        module = install_module(device, bay.name, "BUSY-UPDATE-CARD")
+        module = install_module(device, bay.name, "BUSY-UPDATE-CARD", serial="SN-BUSY-UPDATE-CARD")
         interface = make_interface(device, "Ethernet83")
-        item = self._bound_item(830, module.module_type, bay, interface, 8301)
+        item = self._bound_item(830, module.module_type, bay, interface, 8301, serial=module.serial)
         view, request = _rendered_post(
             UpdateModuleInterfaceView, device, [item], 83, live_librenms, "update-module-interface", 830
         )
@@ -1798,25 +1869,91 @@ class TestModuleBindLockConflicts:
 
         device = make_device("adopt-lock-update", librenms_cf={"default": 84})
         bay = make_module_bay(device, "Adopt Lock Bay")
-        module = install_module(device, bay.name, "ADOPT-LOCK-CARD")
+        module = install_module(device, bay.name, "ADOPT-LOCK-CARD", serial="SN-ADOPT-LOCK-CARD")
         InterfaceTemplate.objects.create(module_type=module.module_type, name="c2/1", type="other")
         primary = make_interface(device, "Ethernet84")
         standalone = make_interface(device, "c2/1")
-        item = self._bound_item(840, module.module_type, bay, primary, 8401)
+        item = self._bound_item(840, module.module_type, bay, primary, 8401, serial=module.serial)
         view, request = _rendered_post(
             UpdateModuleInterfaceView, device, [item], 84, live_librenms, "update-module-interface", 840
         )
 
         with second_connection() as other:
             lock_row(other, Interface, standalone.pk)
-            with lock_timeout(200), pytest.raises(OperationalError) as caught:
-                view_post(view, request, pk=device.pk)
+            with queued_events(request.user) as queued:
+                with lock_timeout(200), pytest.raises(OperationalError) as caught:
+                    view_post(view, request, pk=device.pk)
+                events = queued()
 
         primary.refresh_from_db()
         standalone.refresh_from_db()
         assert classify_conflict(caught.value)
         assert (primary.module_id, standalone.module_id) == (None, None)
         assert read_mapping(primary).own_id("default") is None
+        # The rolled-back bind must not send its event.
+        assert ("interface", primary.pk) not in events
+
+    def test_a_failed_adoption_sends_no_event_for_the_interfaces_it_rolled_back(self, live_librenms):
+        """The bind stays and the adoption rolls back, so only the bound interface sends an event."""
+        from dcim.models import InterfaceTemplate
+
+        from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
+
+        device = make_device("adopt-fail-update", librenms_cf={"default": 85})
+        bay = make_module_bay(device, "Adopt Fail Bay")
+        module = install_module(device, bay.name, "ADOPT-FAIL-CARD", serial="SN-ADOPT-FAIL-CARD")
+        for name in ("c2/1", "c2/2"):
+            InterfaceTemplate.objects.create(module_type=module.module_type, name=name, type="other")
+        primary = make_interface(device, "Ethernet85")
+        standalone_pks = {make_interface(device, name).pk for name in ("c2/1", "c2/2")}
+        item = self._bound_item(850, module.module_type, bay, primary, 8501, serial=module.serial)
+        view, request = _rendered_post(
+            UpdateModuleInterfaceView, device, [item], 85, live_librenms, "update-module-interface", 850
+        )
+        adoptions = []
+
+        def second_adoption(sql, params):
+            # Django puts the row pk last in the UPDATE of one interface.
+            if sql.startswith('UPDATE "dcim_interface"') and params and params[-1] in standalone_pks:
+                adoptions.append(params[-1])
+            return len(adoptions) == 2
+
+        with queued_events(request.user) as queued:
+            with failing_statement(second_adoption, "23514"):
+                response = view_post(view, request, pk=device.pk)
+            events = queued()
+
+        primary.refresh_from_db()
+        assert response.status_code == 302
+        assert primary.module_id == module.pk
+        assert len(adoptions) == 2
+        assert not module.interfaces.filter(pk__in=standalone_pks).exists()
+        assert ("interface", primary.pk) in events
+        assert not {("interface", pk) for pk in standalone_pks} & events
+
+
+@pytest.mark.parametrize("scope", ["in-scope", "out-of-scope"])
+def test_an_interface_type_update_sends_events_only_for_the_types_it_keeps(settings, scope):
+    """A saved type outside the change scope rolls the update back, so its event must not be sent."""
+    from dcim.models import Device, Interface, Module
+
+    from netbox_librenms_plugin.tests.test_module_interface_types import (
+        TestApplyModuleInterfaceTypes,
+        _vc_member_type_mismatch,
+    )
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    page_device, member, module, interface = _vc_member_type_mismatch(f"type-events-{scope}")
+    user = make_user_with_perms(f"type-events-{scope}-user", [("view", Device), ("view", Module)])
+    user = grant(user, "change", Interface, constraints={"type": "1000base-t"} if scope == "out-of-scope" else None)
+
+    with queued_events(user) as queued:
+        TestApplyModuleInterfaceTypes._post(settings, user, page_device, member, module, interface)
+        events = queued()
+
+    interface.refresh_from_db()
+    assert interface.type == ("10gbase-x-sfpp" if scope == "in-scope" else "1000base-t")
+    assert (("interface", interface.pk) in events) is (scope == "in-scope")
 
 
 class TestModulesRedirectResponse:
@@ -2121,18 +2258,37 @@ class TestModulesActionResponse:
             Module.objects.create(device=other, module_bay=other_bay, module_type=module_type, serial="ACTION-1")
         return device, module
 
+    def test_the_dialog_and_the_writer_update_a_serial_that_a_module_of_another_device_holds(self, client, settings):
+        """Serial identity is device-scoped, so the dialog offers the update that the writer runs."""
+        from dcim.models import Module
+
+        self._configure_server(settings)
+        device, module = self._seed_serial_mismatch("elsewhere", conflict=True, librenms_id=9213)
+        client.force_login(make_superuser())
+        preview = client.get(rendered_preview_url(render_module_tab(device, server_key=self.SERVER_KEY), 8201))
+        action, fields = rendered_module_form(preview.content.decode(), "update-module-serial", 8201)
+
+        response = client.post(action, fields)
+
+        assert response.status_code == 302
+        module.refresh_from_db()
+        assert module.serial == "ACTION-1"
+        assert Module.objects.exclude(device=device).get(serial="ACTION-1")
+
     @pytest.mark.parametrize(
         ("conflict", "expected_action"),
         [(False, "update-module-serial"), (True, "move-module")],
         ids=["update_serial_only", "move"],
     )
     def test_the_mismatch_preview_answers_a_whole_modal_of_bound_forms(
-        self, client, settings, conflict, expected_action
+        self, client, settings, monkeypatch, conflict, expected_action
     ):
         """The preview fills #htmx-modal-content, so it must carry the header the JS used to build."""
 
         from netbox_librenms_plugin.tests._html_helpers import open_tags
 
+        # The preview offers Move only from NetBox 4.7; CI also runs older NetBox versions.
+        monkeypatch.setattr("netbox_librenms_plugin.views.sync.modules.netbox_relocates_module_subtree", lambda: True)
         self._configure_server(settings)
         suffix = "move" if conflict else "serial"
         device, module = self._seed_serial_mismatch(suffix, conflict=conflict, librenms_id=9210 + int(conflict))
@@ -2148,9 +2304,10 @@ class TestModulesActionResponse:
         assert "closeHtmxModal()" in body
         assert 'class="modal-body"' in body
         forms = open_tags(body, "form")
-        # Both branches render the replace form plus the one the conflict state selects.
-        assert len(forms) == 2
+        # Both branches render the serial update and the replace form; a holder on another device adds the Move.
+        assert len(forms) == 2 + conflict
         assert any(expected_action in form["action"] for form in forms)
+        assert any("update-module-serial" in form["action"] for form in forms)
         assert any("replace-module" in form["action"] for form in forms)
         for form in forms:
             # The forms are swapped into the modal, so their own target must be the module tab.
@@ -2343,6 +2500,40 @@ class TestVirtualChassisInterfaceNormalization:
         assert result == {"renamed": 0, "adopted": 0, "removed": 0, "skipped": 1}
         interface.refresh_from_db()
         assert interface.name == "Te1/1/4"
+
+    def test_a_skipped_removal_queues_no_delete_event(self):
+        """NetBox queues a delete event before the DELETE runs; the skipped removal must not send it."""
+        from uuid import uuid4
+
+        from dcim.models import Interface
+        from netbox.context import current_request, events_queue
+
+        from netbox_librenms_plugin.views.sync.modules import _normalize_module_interface_names_for_vc_member
+
+        device, module, interface = self._member_module_interface("normalize-event", "Te1/1/5")
+        make_interface(device, "Te2/1/5")
+        request = make_request("post", user=make_superuser("normalize-event-user"))
+        request.id = uuid4()
+        request_token, queue_token = current_request.set(request), events_queue.set({})
+
+        def target_delete(sql, params):
+            return sql.startswith('DELETE FROM "dcim_interface"') and interface.pk in (params or ())
+
+        try:
+            with failing_statement(target_delete, "23503") as failed:
+                result = _normalize_module_interface_names_for_vc_member(
+                    device, module, Interface.objects.all(), Interface.objects.all()
+                )
+            queued = {(event["object_type"].model, event["object_id"]) for event in events_queue.get().values()}
+        finally:
+            current_request.reset(request_token)
+            events_queue.reset(queue_token)
+
+        # The removal reached the DELETE of the target interface; a skip before it also counts one.
+        assert len(failed) == 1
+        assert result["skipped"] == 1
+        assert Interface.objects.filter(pk=interface.pk).exists()
+        assert ("interface", interface.pk) not in queued
 
     @pytest.mark.parametrize(
         ("counts", "expected"),
@@ -2540,7 +2731,7 @@ def test_existing_bay_mapping_reuses_pattern_proposal_without_creating_bays(clie
     from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
     matcher = BaseModuleTableView()
-    matcher._current_manufacturer_id = device.device_type.manufacturer_id
+    matcher._current_manufacturer = device.device_type.manufacturer
     bays = {bay.name: bay for bay in device.modulebays.all()}
     for index in (0, 1):
         item = {
@@ -2548,7 +2739,7 @@ def test_existing_bay_mapping_reuses_pattern_proposal_without_creating_bays(clie
             "entPhysicalDescr": f"Routing Engine {index}",
             "entPhysicalClass": "other",
         }
-        matched = matcher._match_module_bay(item, {}, bays)
+        matched = matcher._match_module_bay(item, {}, bays).bay
         if index == 0 or mapping_kind == "regex":
             assert matched == bays[f"RE{index}"]
         else:
@@ -2901,9 +3092,8 @@ def test_existing_bay_mapping_rejects_unavailable_targets(client, target):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("raw_serial, expected", [("S/N SERIAL123", "SERIAL123"), ("00123", "0123")])
-def test_preview_and_replace_normalize_cached_serial_once(client, raw_serial, expected):
-    """Preview and replacement must interpret raw cached serials like installation."""
+def test_preview_and_replace_compare_under_the_rules_and_store_the_librenms_text(client):
+    """A legacy stored rule output names the hardware of the cached serial; the replacement stores the LibreNMS text."""
     from dcim.models import Module
     from django.core.cache import cache
 
@@ -2911,9 +3101,9 @@ def test_preview_and_replace_normalize_cached_serial_once(client, raw_serial, ex
     from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type, make_superuser
     from netbox_librenms_plugin.views.mixins import CacheMixin
 
+    raw_serial, legacy = "S/N SERIAL123", "SERIAL123"
     NormalizationRule.objects.filter(scope="serial").delete()
     NormalizationRule.objects.create(scope="serial", match_pattern=r"^S/N\s+(.+)$", replacement=r"\1")
-    NormalizationRule.objects.create(scope="serial", match_pattern=r"^0(.*)$", replacement=r"\1")
     device = make_device("serial-normalization")
     module_type = make_module_type("serial-card", manufacturer=device.device_type.manufacturer)
     bay = make_module_bay(device, "Slot 1")
@@ -2937,16 +3127,17 @@ def test_preview_and_replace_normalize_cached_serial_once(client, raw_serial, ex
     user = make_superuser()
     client.force_login(user)
     preview_url = rendered_preview_url(render_module_tab(device, user=user), 100)
-    # The row reads as installed once normalized, so the stored serial lands after the page renders.
-    Module.objects.filter(pk=installed.pk).update(serial=expected)
+    # An older release stored the rule output; it lands after the page renders, as an external edit does.
+    Module.objects.filter(pk=installed.pk).update(serial=legacy)
     preview = client.get(preview_url)
     assert preview.status_code == 200
-    assert preview.context["librenms_serial"] == expected
+    assert preview.context["librenms_serial"] == raw_serial
     assert preview.context["serial_mismatch"] is False
     replace_url, replace_fields = rendered_module_form(preview.content.decode(), "replace-module", 100)
     response = client.post(replace_url, replace_fields)
     assert response.status_code == 302
-    assert Module.objects.get(module_bay=bay).serial == expected
+    assert not Module.objects.filter(pk=installed.pk).exists()
+    assert Module.objects.get(module_bay=bay).serial == raw_serial
     assert cache.get(key)["inventory"][0]["entPhysicalSerialNum"] == raw_serial
 
 
@@ -2955,8 +3146,8 @@ def test_preview_and_replace_normalize_cached_serial_once(client, raw_serial, ex
     "endpoint,mixed_manufacturers",
     [("install_branch", False), ("install_selected", False), ("install_selected", True)],
 )
-def test_bulk_install_reads_serial_rules_once_per_manufacturer(client, endpoint, mixed_manufacturers):
-    """A batch must normalize every serial without querying rules for every item."""
+def test_bulk_install_reads_serial_rules_once_per_policy_phase(client, endpoint, mixed_manufacturers):
+    """A batch compares every serial without querying rules for every item, and stores the LibreNMS text."""
     from dcim.models import Manufacturer, Module, VirtualChassis
     from django.core.cache import cache
     from django.db import connection
@@ -2988,7 +3179,7 @@ def test_bulk_install_reads_serial_rules_once_per_manufacturer(client, endpoint,
         NormalizationRule.objects.create(
             scope="serial",
             manufacturer=member.device_type.manufacturer,
-            match_pattern=r"^S/N BATCH-(.+)$",
+            match_pattern=r"^S/N (.+)$",
             replacement=r"\1",
         )
     rows = [
@@ -3013,8 +3204,13 @@ def test_bulk_install_reads_serial_rules_once_per_manufacturer(client, endpoint,
         for number in (1, 2, 3)
     )
     if member is not None:
-        # The position attributes the slot to the member, so the table renders it there.
-        rows[2]["entPhysicalParentRelPos"] = member.vc_position
+        # The stack's member rows give Slot 2 to the member, so the table renders it there.
+        rows.extend(
+            {"entPhysicalIndex": index, "entPhysicalContainedIn": 1, "entPhysicalClass": "chassis", **position}
+            for index, position in ((10, {"entPhysicalParentRelPos": 1}), (11, {"entPhysicalParentRelPos": 2}))
+        )
+        for row, chassis_index in zip(rows[1:4], (10, 11, 10), strict=True):
+            row["entPhysicalContainedIn"] = chassis_index
     cache.set(
         CacheMixin().get_cache_key(device, "inventory", "default"), trusted_module_inventory_payload(device, rows)
     )
@@ -3029,20 +3225,19 @@ def test_bulk_install_reads_serial_rules_once_per_manufacturer(client, endpoint,
     with CaptureQueriesContext(connection) as queries:
         response = client.post(reverse(f"plugins:netbox_librenms_plugin:{endpoint}", args=[device.pk]), data)
     assert response.status_code == 302
-    expected = {"BATCH-1", "BATCH-3"}
+    expected = {"S/N BATCH-1", "S/N BATCH-3"}
     if member is None:
-        expected.add("BATCH-2")
+        expected.add("S/N BATCH-2")
     else:
-        assert Module.objects.get(device=member).serial == "2"
+        assert Module.objects.get(device=member).serial == "S/N BATCH-2"
     assert set(Module.objects.filter(device=device).values_list("serial", flat=True)) == expected
     serial_queries = [
         query["sql"]
         for query in queries
         if "SELECT" in query["sql"] and "normalizationrule" in query["sql"] and "'serial'" in query["sql"]
     ]
-    # A preload reads the manufacturer's rules and the global rules. A mixed install preloads up to three times:
-    # once for the stack's member attribution and once for each destination manufacturer.
-    assert len(serial_queries) <= (6 if mixed_manufacturers else 2), serial_queries
+    # Planning and the post-owner recheck each read the rules once. The install loop reuses them.
+    assert len(serial_queries) == 2, serial_queries
 
 
 def _install_selected(client, device, rows, select):
@@ -3148,9 +3343,8 @@ def test_replace_action_requires_a_source_inventory_index(index):
         device=device,
         server_key="default",
         has_write_permission=True,
-        can_add_module=True,
-        can_change_module=True,
-        can_delete_module=True,
+        can_open_comparison=True,
+        can_replace_module=True,
     )
     table.inventory_snapshot_digest = "replace-source-snapshot"
     table.policy_fingerprint = "replace-source-policy"
@@ -3310,6 +3504,7 @@ def test_a_selected_install_uses_each_members_destination_and_ignore_policy(clie
             "entPhysicalSerialNum": member.serial,
         },
     ]
+    rows = stack_inventory(rows, [page, member])
     policy_inputs = load_inventory_policy(page.pk)
     _default, contexts = BaseModuleTableView()._build_inventory_ignore_contexts(
         policy_inputs.page_device, rows, policy_inputs.vc_members, policy_inputs
@@ -3502,7 +3697,7 @@ def test_branch_install_cuts_parent_bay_lookup_at_a_member_boundary(client, tran
             require_serial_match_parent=False,
         )
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
     user = make_superuser("branch-boundary-user")
     client.force_login(user)
     try:
@@ -3513,14 +3708,13 @@ def test_branch_install_cuts_parent_bay_lookup_at_a_member_boundary(client, tran
     finally:
         cache.delete(key)
     assert response.status_code == 302
-    card = Module.objects.get(module_type=card_type)
-    assert card.device_id == member.pk
-    assert card.module_bay_id == member.modulebays.get(name="Card", module__isnull=True).pk
+    # The member's device-level "Card" bay and its carrier's "Card" bay leave the card without a placement.
+    assert not Module.objects.filter(module_type=card_type).exists()
     assert not Module.objects.filter(module_bay__module=unrelated).exists()
 
 
 def _member_card_under_page_carrier(*, card_on_member):
-    """Cache a page carrier row with a card row below it; the member holds another carrier with a Card bay."""
+    """Cache a carrier row with a card row below it; the member holds the carrier row's module, with a Card bay."""
     from dcim.models import Module
 
     from netbox_librenms_plugin.models import InventoryIgnoreRule
@@ -3542,7 +3736,8 @@ def _member_card_under_page_carrier(*, card_on_member):
         module_bay=member.modulebays.get(name="Carrier"),
         module_type=carrier_type,
         status="active",
-        serial="OTHER-CARRIER",
+        # The carrier row reports this serial, so a render that gives the row to the member reads it as the row's module.
+        serial=page.serial,
     )
     InventoryIgnoreRule.objects.all().delete()
     InventoryIgnoreRule.objects.create(name="Admit modules", match_type="class_is", pattern="module", action="include")
@@ -3566,7 +3761,7 @@ def _member_card_under_page_carrier(*, card_on_member):
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
     return page, member, unrelated, card_type, key
 
 
@@ -3603,7 +3798,7 @@ def _verified_selection_grant(client, content, page, device, index):
 
 @pytest.mark.django_db
 def test_table_names_no_member_bay_after_a_module_row_of_the_page():
-    """A page module above a member row does not name the member bay, so the card offers the member Card bay."""
+    """A page module above a member row names no member bay; the member's two "Card" bays leave the card ambiguous."""
     from netbox_librenms_plugin.tests.conftest import make_superuser
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
@@ -3618,8 +3813,8 @@ def test_table_names_no_member_bay_after_a_module_row_of_the_page():
         cache.delete(key)
     (card,) = [row for row in rows if row["ent_physical_index"] == 2]
     assert card["selected_device_id"] == member.pk
-    assert card["module_bay_id"] == member.modulebays.get(name="Card", module__isnull=True).pk
-    assert card["can_install"] is True
+    # The member has a device-level "Card" bay and a carrier with a "Card" bay, and nothing tells them apart.
+    assert (card["status"], card["module_bay_id"], card["can_install"]) == ("Ambiguous Bay", None, False)
 
 
 @pytest.mark.django_db
@@ -3672,7 +3867,7 @@ def test_table_counts_a_bay_position_only_under_a_module_of_the_target_member(an
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
     request = make_request("get", {"server_key": "default"}, user=make_superuser("position-boundary-user"), path="/m/")
     view = DeviceModuleTableView()
     view.setup(request, pk=page.pk)
@@ -3709,11 +3904,13 @@ def test_selected_install_walks_the_parent_chain_of_the_render_that_authorized_t
     finally:
         cache.delete(key)
     assert response.status_code == 302
+    if not override:
+        # The member's device-level "Card" bay and its carrier's "Card" bay leave the card without a placement.
+        assert not Module.objects.filter(module_type=card_type).exists()
+        return
     card = Module.objects.get(module_type=card_type)
-    assert card.device_id == member.pk
     # The pinned member render attributes the carrier row to the member too, so the card goes into its carrier.
-    expected = member.modulebays.get(name="Card", module=unrelated if override else None)
-    assert card.module_bay_id == expected.pk
+    assert card.module_bay_id == member.modulebays.get(name="Card", module=unrelated).pk
 
 
 @pytest.mark.django_db
@@ -3799,7 +3996,7 @@ def test_branch_install_runs_onto_the_signed_member_until_it_leaves_the_chassis(
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
     user = make_superuser("branch-moved-user")
     fields = _rendered_fields(page, "install-branch", 2, user=user)
     assert fields["selected_device_id"] == str(member.pk)
@@ -3943,7 +4140,7 @@ def test_single_module_refusal_releases_its_lock_before_rendering(client, refusa
     expected = {
         "occupied": "Module bay 'Target' already has a module installed.",
         "duplicate_serial": "Serial 'RENDER-CARD' is already installed on this device. Nothing was installed.",
-        "missing": "Module bay no longer exists.",
+        "missing": "Failed to install module: The modules or module bays changed. Refresh Modules and try again.",
     }
     assert response.status_code == 200
     assert [str(message) for message in response.wsgi_request._messages] == [expected[refusal]]
@@ -3953,27 +4150,283 @@ def test_single_module_refusal_releases_its_lock_before_rendering(client, refusa
     assert set(observed) == {(False, 0)}
 
 
-def test_module_advisory_lock_sections_do_not_render_responses():
-    """Keep response rendering out of the transactions that hold page advisory locks."""
+# The package's transaction helpers, as a with-statement context or a decorator.
+_TRANSACTION_HELPERS = {"transaction.atomic", "atomic_with_events", "row_savepoint"}
+# The names whose import alias the scans read as the name itself.
+_ALIASED_NAMES = {"transaction", "atomic_with_events", "row_savepoint", "lock_module_write", "_modules_action_response"}
+
+
+def _import_aliases(tree):
+    """Return {alias: name} of each "from ... import name as alias" in *tree* whose name the scans read."""
     import ast
-    import inspect
 
-    from netbox_librenms_plugin.views.sync import modules
+    return {
+        alias.asname: alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.asname and alias.name in _ALIASED_NAMES
+    }
 
-    tree = ast.parse(inspect.getsource(modules))
+
+def _called_name(expression, aliases):
+    """Return the dotted name that *expression* calls or names, with an import alias read as its name."""
+    import ast
+
+    helper = expression.func if isinstance(expression, ast.Call) else expression
+    head, _dot, rest = ast.unparse(helper).partition(".")
+    return ".".join(filter(None, [aliases.get(head, head), rest]))
+
+
+def _responses_under_module_owner_locks(source):
+    """Return the lines where a transaction that takes a Module owner lock renders a module response."""
+    import ast
+
+    tree = ast.parse(source)
+    # An import alias, as in "from ... import atomic_with_events as write_transaction", names the same helper.
+    aliases = _import_aliases(tree)
+
+    def named(call, name):
+        return _called_name(call, aliases) == name
+
     violations = set()
     for node in ast.walk(tree):
-        atomic = isinstance(node, ast.With) or (
+        atomic = (
+            isinstance(node, ast.With)
+            and any(_called_name(item.context_expr, aliases) in _TRANSACTION_HELPERS for item in node.items)
+        ) or (
             isinstance(node, ast.FunctionDef)
-            and any(ast.unparse(decorator) == "transaction.atomic" for decorator in node.decorator_list)
+            and any(_called_name(decorator, aliases) in _TRANSACTION_HELPERS for decorator in node.decorator_list)
         )
         if not atomic:
             continue
         calls = [item for item in ast.walk(node) if isinstance(item, ast.Call)]
-        if not any(ast.unparse(call.func) == "_lock_page_device_serials" for call in calls):
+        # A call runs after its arguments, so its end position orders it after a lock in an argument.
+        locks = [(call.end_lineno, call.end_col_offset) for call in calls if named(call, "lock_module_write")]
+        if not locks:
             continue
-        violations.update(call.lineno for call in calls if ast.unparse(call.func) == "_modules_action_response")
-    assert not violations, f"Response rendering holds a page advisory lock at lines {sorted(violations)}"
+        # A response that ends before the first lock is safe.
+        violations.update(
+            call.lineno
+            for call in calls
+            if named(call, "_modules_action_response") and (call.end_lineno, call.end_col_offset) > min(locks)
+        )
+        # A later loop iteration renders under the lock of an earlier iteration.
+        for loop in ast.walk(node):
+            if isinstance(loop, (ast.For, ast.AsyncFor, ast.While)):
+                inner = [item for item in ast.walk(loop) if isinstance(item, ast.Call)]
+                if any(named(call, "lock_module_write") for call in inner):
+                    violations.update(call.lineno for call in inner if named(call, "_modules_action_response"))
+    return violations
+
+
+def test_module_owner_lock_sections_do_not_render_responses():
+    """Keep response rendering out of the transactions that hold Module owner locks."""
+    import inspect
+
+    from netbox_librenms_plugin.views.sync import modules
+
+    violations = _responses_under_module_owner_locks(inspect.getsource(modules))
+    assert not violations, f"Response rendering holds a Module owner lock at lines {sorted(violations)}"
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner", "found"),
+    [
+        ("connection.execute_wrapper(record)", "transaction.atomic()", set()),
+        ("transaction.atomic()", "connection.execute_wrapper(record)", {5}),
+    ],
+    ids=["render-after-the-transaction", "render-inside-the-transaction"],
+)
+def test_the_owner_lock_scan_reads_only_transaction_blocks(outer, inner, found):
+    """The control: only a transaction block holds the owner lock, so a response after it exits is safe."""
+    source = (
+        "def _install(self, request, page_device):\n"
+        f"    with {outer}:\n"
+        f"        with {inner}:\n"
+        "            scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
+        "        return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == found
+
+
+@pytest.mark.parametrize(("inside", "found"), [(True, {6}), (False, set())], ids=["inside", "after"])
+def test_the_owner_lock_scan_reads_an_aliased_transaction_helper(inside, found):
+    """An import alias of atomic_with_events opens the same transaction, so a response inside it holds the lock."""
+    indent = "        " if inside else "    "
+    source = (
+        "from netbox_librenms_plugin.transactions import atomic_with_events as write_transaction\n"
+        "def _install(self, request, page_device):\n"
+        "    with write_transaction():\n"
+        "        scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
+        "        assert scope\n"
+        f"{indent}return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == found
+
+
+@pytest.mark.parametrize(("inside", "found"), [(True, {6}), (False, set())], ids=["inside", "after"])
+def test_the_owner_lock_scan_reads_an_aliased_owner_lock(inside, found):
+    """An import alias of lock_module_write takes the same owner lock, so a response inside the block holds it."""
+    indent = "        " if inside else "    "
+    source = (
+        "from netbox_librenms_plugin.module_writes import lock_module_write as take_owner_locks\n"
+        "def _install(self, request, page_device):\n"
+        "    with atomic_with_events():\n"
+        "        scope = take_owner_locks(observe_module_write(device_ids=[page_device.pk]))\n"
+        "        assert scope\n"
+        f"{indent}return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == found
+
+
+@pytest.mark.parametrize(("inside", "found"), [(True, {6}), (False, set())], ids=["inside", "after"])
+def test_the_owner_lock_scan_reads_an_aliased_transaction_module(inside, found):
+    """A module alias of django.db.transaction opens the same transaction, so a response inside it holds the lock."""
+    indent = "        " if inside else "    "
+    source = (
+        "from django.db import transaction as db_transaction\n"
+        "def _install(self, request, page_device):\n"
+        "    with db_transaction.atomic():\n"
+        "        scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
+        "        assert scope\n"
+        f"{indent}return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == found
+
+
+def test_the_owner_lock_scan_allows_an_early_refusal_before_the_lock():
+    """The control: a response that returns before the transaction takes the owner lock holds no lock."""
+    source = (
+        "def _install(self, request, page_device):\n"
+        "    with transaction.atomic():\n"
+        "        if not page_device:\n"
+        "            return _modules_action_response(request, page_device)\n"
+        "        scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
+        "        if not scope:\n"
+        "            return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == {7}
+
+
+def test_the_owner_lock_scan_finds_a_response_after_a_lock_on_an_earlier_loop_iteration():
+    """The second iteration renders under the owner lock that the first iteration took."""
+    source = (
+        "def _install(self, request, page_device):\n"
+        "    with transaction.atomic():\n"
+        "        for index in (0, 1):\n"
+        "            if index == 1:\n"
+        "                return _modules_action_response(request, page_device)\n"
+        "            scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == {5}
+
+
+def test_the_owner_lock_scan_finds_a_lock_in_a_response_argument():
+    """Python runs the arguments before the call, so the response renders under the lock it takes."""
+    source = (
+        "def _install(self, request, page_device):\n"
+        "    with transaction.atomic():\n"
+        "        if not page_device:\n"
+        "            return _modules_action_response(request, page_device)\n"
+        "        return _modules_action_response(request, lock_module_write(observed).devices[page_device.pk])\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == {5}
+
+
+def _plain_transactions(source):
+    """Return the lines that open a plain transaction.atomic() block, by a with-statement or a decorator."""
+    import ast
+
+    tree = ast.parse(source)
+    # The names that a direct import from django.db.transaction binds to its atomic.
+    direct = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "django.db.transaction"
+        for alias in node.names
+        if alias.name == "atomic"
+    }
+    # An import alias of the transaction module, as in "from django.db import transaction as db_transaction".
+    aliases = _import_aliases(tree)
+    return sorted(
+        node.lineno
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Attribute) and _called_name(node, aliases) == "transaction.atomic")
+        or (isinstance(node, ast.Name) and node.id in direct)
+    )
+
+
+def test_the_module_writers_open_no_plain_transaction():
+    """A plain block keeps the NetBox events of a write that it rolls back, also through a helper or a caught error."""
+    import inspect
+
+    from netbox_librenms_plugin.views.sync import modules
+
+    violations = _plain_transactions(inspect.getsource(modules))
+    assert not violations, f"Use atomic_with_events() or row_savepoint() at lines {violations}"
+
+
+def test_the_plain_transaction_scan_finds_each_form_and_passes_the_event_aware_helpers():
+    """The control: each plain form is found, and the event-aware helpers pass."""
+    source = (
+        "@transaction.atomic\n"
+        "def _write(self):\n"
+        "    with transaction.atomic(savepoint=True):\n"
+        "        with atomic_with_events(), row_savepoint():\n"
+        "            save()\n"
+        "@atomic_with_events()\n"
+        "def _adopt(self):\n"
+        "    save()\n"
+    )
+
+    assert _plain_transactions(source) == [1, 3]
+
+
+def test_the_plain_transaction_scan_finds_a_directly_imported_atomic():
+    """The control: a plain atomic that the module imports by name, also under an alias, is a plain transaction."""
+    source = (
+        "from django.db.transaction import atomic\n"
+        "from django.db.transaction import atomic as plain\n"
+        "def _write(self):\n"
+        "    with atomic():\n"
+        "        with plain(), atomic_with_events():\n"
+        "            save()\n"
+    )
+
+    assert _plain_transactions(source) == [4, 5]
+
+
+def test_the_plain_transaction_scan_finds_an_aliased_transaction_module():
+    """The control: atomic of an aliased django.db.transaction module is a plain transaction."""
+    source = (
+        "from django.db import transaction as db_transaction\n"
+        "def _write(self):\n"
+        "    with db_transaction.atomic():\n"
+        "        save()\n"
+    )
+
+    assert _plain_transactions(source) == [3]
+
+
+@pytest.mark.parametrize("decorator", ["atomic_with_events()", "transaction.atomic"])
+def test_the_owner_lock_scan_finds_a_response_in_a_decorated_writer(decorator):
+    """The control: a writer that one decorator makes atomic renders under its owner lock."""
+    source = (
+        f"@{decorator}\n"
+        "def _install_branch(self, request, page_device):\n"
+        "    scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
+        "    return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == {4}
 
 
 @pytest.mark.django_db(transaction=True)
@@ -4039,9 +4492,16 @@ def test_selected_install_refreshes_target_serial_after_waiting_for_its_lock(
         )
         selected_index = 2
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(
+        key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, target]) if selected_member else rows)
+    )
     user = make_superuser("selected-fresh-page-user")
     fields = _rendered_fields(page, "install-selected", user=user)
+    client.force_login(user)
+    if selected_member:
+        fields[f"selection_grant_{selected_index}"] = _verified_selection_grant(
+            client, render_module_tab(page, user=user), page, target, selected_index
+        )
     changed = []
 
     def change_serial():
@@ -4057,7 +4517,7 @@ def test_selected_install_refreshes_target_serial_after_waiting_for_its_lock(
             close_old_connections()
 
     def edit_before_lock(execute, sql, params, many, context):
-        if "pg_advisory_xact_lock" in sql and not changed:
+        if '"dcim_device"' in sql and "FOR NO KEY UPDATE" in sql and not changed:
             with bounded_executor(max_workers=1) as executor:
                 executor.submit(change_serial).result(timeout=5)
             changed.append(True)
@@ -4076,36 +4536,53 @@ def test_selected_install_refreshes_target_serial_after_waiting_for_its_lock(
     assert response.status_code == 302
     assert not Module.objects.filter(device__in=[page, target]).exists()
     # The edit lands before the page lock, so the policy the writer loads is no longer the rendered one.
-    assert [str(message) for message in response.wsgi_request._messages] == [GrantRefusal.POLICY.message]
+    expected = (
+        "Install failed: The modules or module bays changed. Refresh Modules and try again."
+        if deleted
+        else GrantRefusal.POLICY.message
+    )
+    assert [str(message) for message in response.wsgi_request._messages] == [expected]
 
 
 def _backends_blocked_by(observer, holder_pid):
-    """Return how many backends wait for an advisory lock that *holder_pid* holds; *observer* is any other connection."""
+    """Return how many backends wait for a lock that *holder_pid* holds; *observer* is any other connection."""
     with observer.cursor() as cursor:
         cursor.execute(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
-            " AND %s = ANY(pg_blocking_pids(pid))",
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND %s = ANY(pg_blocking_pids(pid))",
             [holder_pid],
         )
         return cursor.fetchone()[0]
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("change", ["device-serial", "rule-added"])
-@pytest.mark.parametrize("writer", ["install", "selected", "branch"])
-def test_a_writer_waiting_for_the_page_lock_refuses_a_change_committed_during_the_wait(client, writer, change):
-    """Another session holds the page lock; a change commits while the writer waits, so the writer refuses it."""
+@pytest.mark.parametrize(
+    "writer, lock_phase, change",
+    [
+        (writer, "owner", change)
+        for writer in ("install", "selected", "branch")
+        for change in ("device-serial", "rule-added")
+    ]
+    + [
+        (writer, "type", change)
+        for writer in ("install", "selected", "branch", "replace")
+        for change in ("rule-added", "serial-rule-added")
+    ],
+)
+def test_a_writer_waiting_for_its_write_locks_refuses_a_change_committed_during_the_wait(
+    client, writer, lock_phase, change
+):
+    """The final grant check follows both Device and type waits before any write."""
     import time
 
-    from dcim.models import Device, Module
+    from dcim.models import Module
     from django.core.cache import cache
     from django.db import close_old_connections
 
-    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.models import InventoryIgnoreRule, NormalizationRule
     from netbox_librenms_plugin.module_grants import GrantRefusal
+    from netbox_librenms_plugin.module_writes import template_type_lock_key
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type, make_superuser
     from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form
-    from netbox_librenms_plugin.utils import advisory_lock_key
     from netbox_librenms_plugin.views.mixins import CacheMixin
 
     page = make_device_with_module_bays(f"lock-wait-{writer}-{change}", ["Carrier"], serial="LOCK-WAIT-PAGE")
@@ -4135,6 +4612,13 @@ def test_a_writer_waiting_for_the_page_lock_refuses_a_change_committed_during_th
             "entPhysicalSerialNum": "SN-CARD",
         },
     ]
+    user = make_superuser(f"lock-wait-{writer}-{change}")
+    client.force_login(user)
+    if writer == "replace":
+        Module.objects.create(
+            device=page, module_bay=page.modulebays.get(name="Carrier"), module_type=carrier, serial="OLD-CARRIER"
+        )
+    before = tuple(Module.objects.filter(device=page).values_list("pk", "serial"))
     key = CacheMixin().get_cache_key(page, "inventory", "default")
     cache.set(key, trusted_module_inventory_payload(page, rows))
     content = render_module_tab(page)
@@ -4142,10 +4626,12 @@ def test_a_writer_waiting_for_the_page_lock_refuses_a_change_committed_during_th
         action, fields = rendered_module_form(content, "install-module", 2)
     elif writer == "branch":
         action, fields = rendered_module_form(content, "install-branch", 2)
+    elif writer == "replace":
+        preview = client.get(rendered_preview_url(content, 2))
+        action, fields = rendered_module_form(preview.content.decode(), "replace-module", 2)
     else:
         action, fields = rendered_module_form(content, "install-selected")
         fields = {**fields, "select": ["2"]}
-    user = make_superuser(f"lock-wait-{writer}-{change}")
 
     def post_while_the_lock_is_held():
         close_old_connections()
@@ -4158,42 +4644,48 @@ def test_a_writer_waiting_for_the_page_lock_refuses_a_change_committed_during_th
     try:
         with second_connection() as holder, second_connection() as observer, bounded_executor(1) as executor:
             with holder.cursor() as cursor:
-                cursor.execute(
-                    "SELECT pg_advisory_xact_lock(%s)",
-                    [advisory_lock_key(f"netbox-librenms-plugin:module-serial:{page.pk}")],
-                )
+                if lock_phase == "owner":
+                    cursor.execute('SELECT id FROM "dcim_device" WHERE id = %s FOR NO KEY UPDATE', [page.pk])
+                else:
+                    cursor.execute(
+                        "SELECT pg_advisory_xact_lock(%s)", [template_type_lock_key("module_type", carrier.pk)]
+                    )
                 cursor.execute("SELECT pg_backend_pid()")
                 holder_pid = cursor.fetchone()[0]
             posted = executor.submit(post_while_the_lock_is_held)
             deadline = time.monotonic() + 5
             while not _backends_blocked_by(observer, holder_pid):
-                assert time.monotonic() < deadline, "the writer never waited for the page lock"
+                assert time.monotonic() < deadline, "the writer never waited for its write lock"
                 time.sleep(0.02)
             # The change commits while the writer waits; this connection is in autocommit.
             if change == "device-serial":
-                Device.objects.filter(pk=page.pk).update(serial="LOCK-WAIT-CHANGED")
+                with holder.cursor() as cursor:
+                    cursor.execute('UPDATE "dcim_device" SET serial = %s WHERE id = %s', ["LOCK-WAIT-CHANGED", page.pk])
+            elif change == "serial-rule-added":
+                NormalizationRule.objects.create(scope="serial", match_pattern=r"^SN-(.+)$", replacement=r"\1")
             else:
                 InventoryIgnoreRule.objects.create(
                     name="Lock wait rule", match_type="contains", pattern="no-such-entity", action="skip"
                 )
-            holder.rollback()
+            holder.commit()
             response = posted.result(timeout=10)
     finally:
         cache.delete(key)
 
     assert response.status_code == 302
     assert [str(message) for message in response.wsgi_request._messages] == [GrantRefusal.POLICY.message]
-    assert not Module.objects.filter(device=page).exists()
+    assert tuple(Module.objects.filter(device=page).values_list("pk", "serial")) == before
 
 
 @pytest.mark.django_db(transaction=True)
-def test_an_install_waits_for_the_serial_lock_of_another_member_page_of_its_chassis(client):
-    """A writer on one member page may install onto another member, so both pages take one serial lock."""
+def test_an_install_waits_for_its_destination_owner_held_from_another_member_page(client):
+    """A writer on one member page may install onto another member, so both writers lock the actual destination."""
     import time
     from threading import Event
 
-    from dcim.models import Device, Module
+    from dcim.models import Module
     from django.db import close_old_connections, connection, transaction
+    from django.urls import reverse
 
     from netbox_librenms_plugin.tests.conftest import (
         make_device_with_module_bays,
@@ -4203,14 +4695,21 @@ def test_an_install_waits_for_the_serial_lock_of_another_member_page_of_its_chas
     )
     from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form
     from netbox_librenms_plugin.views.mixins import CacheMixin
-    from netbox_librenms_plugin.views.sync.modules import _lock_page_device_serials
+    from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
 
-    page = make_device_with_module_bays("chassis-lock-page", ["Slot 1"])
-    member = make_device_with_module_bays("chassis-lock-member", ["Slot 1"])
+    page = make_device_with_module_bays("chassis-lock-page", ["Slot 1"], serial="CHASSIS-LOCK-PAGE")
+    member = make_device_with_module_bays("chassis-lock-member", ["Slot 1"], serial="CHASSIS-LOCK-MEMBER")
     make_virtual_chassis("chassis-lock", page, member)
+    bay = page.modulebays.get(name="Slot 1")
     card = make_module_type("Chassis Lock Card", manufacturer=page.device_type.manufacturer)
+    # The chassis serial attributes the card to the bay of page, although the tab renders for member.
     rows = [
-        {"entPhysicalIndex": 1, "entPhysicalContainedIn": 0, "entPhysicalClass": "chassis"},
+        {
+            "entPhysicalIndex": 1,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalClass": "chassis",
+            "entPhysicalSerialNum": page.serial,
+        },
         {
             "entPhysicalIndex": 2,
             "entPhysicalContainedIn": 1,
@@ -4220,17 +4719,21 @@ def test_an_install_waits_for_the_serial_lock_of_another_member_page_of_its_chas
             "entPhysicalSerialNum": "SN-CHASSIS-LOCK",
         },
     ]
-    key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
-    action, fields = rendered_module_form(render_module_tab(page), "install-module", 2)
+    key = CacheMixin().get_cache_key(member, "inventory", "default")
+    cache.set(key, trusted_module_inventory_payload(member, stack_inventory(rows, [page, member])))
+    action, fields = rendered_module_form(render_module_tab(member), "install-module", 2)
+    assert (action, fields["selected_device_id"]) == (
+        reverse("plugins:netbox_librenms_plugin:install_module", args=[member.pk]),
+        str(page.pk),
+    )
     user = make_superuser("chassis-lock-user")
     held, release, holder = Event(), Event(), {}
 
-    def hold_the_member_page_lock():
+    def hold_the_destination_owner_lock():
         close_old_connections()
         try:
             with transaction.atomic():
-                _lock_page_device_serials(Device.objects.get(pk=member.pk))
+                lock_module_write(observe_module_write(device_ids=[page.pk]))
                 with connection.cursor() as cursor:
                     cursor.execute("SELECT pg_backend_pid()")
                     holder["pid"] = cursor.fetchone()[0]
@@ -4239,7 +4742,7 @@ def test_an_install_waits_for_the_serial_lock_of_another_member_page_of_its_chas
         finally:
             close_old_connections()
 
-    def install_from_the_page():
+    def install_from_the_member_page():
         close_old_connections()
         try:
             client.force_login(user)
@@ -4249,15 +4752,19 @@ def test_an_install_waits_for_the_serial_lock_of_another_member_page_of_its_chas
 
     try:
         with second_connection() as observer, bounded_executor(2) as executor:
-            holding = executor.submit(hold_the_member_page_lock)
+            holding = executor.submit(hold_the_destination_owner_lock)
             assert held.wait(5)
-            posted = executor.submit(install_from_the_page)
+            posted = executor.submit(install_from_the_member_page)
             deadline = time.monotonic() + 5
             try:
                 while not _backends_blocked_by(observer, holder["pid"]):
-                    assert time.monotonic() < deadline, "the install never waited for the member page lock"
-                    assert not posted.done(), "the install finished while the member page lock was held"
+                    assert time.monotonic() < deadline, "the install never waited for the destination owner lock"
+                    assert not posted.done(), "the install finished while the destination owner lock was held"
                     time.sleep(0.02)
+                # The owner lock comes first, so the waiting install holds no lock on the destination bay yet.
+                with observer.cursor() as cursor:
+                    cursor.execute('SELECT id FROM "dcim_modulebay" WHERE id = %s FOR UPDATE NOWAIT', [bay.pk])
+                observer.rollback()
             finally:
                 release.set()
             holding.result(timeout=10)
@@ -4267,6 +4774,7 @@ def test_an_install_waits_for_the_serial_lock_of_another_member_page_of_its_chas
 
     assert response.status_code == 302
     assert list(Module.objects.filter(device=page).values_list("serial", flat=True)) == ["SN-CHASSIS-LOCK"]
+    assert not Module.objects.filter(device=member).exists()
 
 
 @pytest.mark.parametrize(
@@ -4406,3 +4914,1537 @@ class TestGenericModuleTypeFallback:
         assert response.status_code == 200
         # The badge marks a LibreNMS model that resolved to the installed module's type.
         assert b"mdi-check-decagram" in response.content
+
+
+def _chassis_card_tab(settings, tag, *, in_chassis):
+    """Return ``(page, member, card row)``: two devices with a "Slot 1" bay each, in one chassis when *in_chassis*."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    page = make_device_with_module_bays(f"{tag}-page", ["Slot 1"])
+    member = make_device_with_module_bays(f"{tag}-member", ["Slot 1"])
+    if in_chassis:
+        make_virtual_chassis(f"{tag}-vc", page, member)
+    card = make_module_type(f"{tag} card", manufacturer=page.device_type.manufacturer)
+    # The card reports position 2, which names no member outside a stack.
+    row = {
+        "entPhysicalIndex": 2,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Slot 1",
+        "entPhysicalModelName": card.model,
+        "entPhysicalSerialNum": f"SN-{tag.upper()}",
+        "entPhysicalParentRelPos": 2,
+    }
+    return page, member, row
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("shape", ["not-a-stack", "stack", "standalone"])
+def test_the_modules_tab_refuses_only_a_chassis_inventory_that_is_not_a_stack(client, settings, shape):
+    """A chassis inventory without stack positions shows the alert and no row or action; other shapes keep rows."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    page, member, row = _chassis_card_tab(settings, f"tab-{shape}", in_chassis=shape != "standalone")
+    rows = stack_inventory([row], [page, member], on_member={2: member.vc_position}) if shape == "stack" else [row]
+    librenms_id = {"not-a-stack": 9361, "stack": 9362, "standalone": 9363}[shape]
+    payload = trusted_module_inventory_payload(page, rows, librenms_id=librenms_id)
+    cache.set(DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"), payload, 300)
+    cache.set(f"librenms_device_info_default_{librenms_id}", (True, {"device_id": librenms_id}), 300)
+    client.force_login(make_superuser(f"tab-{shape}-user"))
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[page.pk]),
+        {"tab": "modules", "server_key": "default"},
+    )
+
+    assert response.status_code == 200
+    module_sync = response.context["module_sync"]
+    content = response.content.decode()
+    if shape == "not-a-stack":
+        assert (module_sync["table"], module_sync["vc_numbering_error"]) == (None, VC_NUMBERING_UNRECOGNIZED)
+        assert 'id="module-vc-numbering-error"' in content
+        assert VC_NUMBERING_UNRECOGNIZED in content
+        assert "data-ent-index" not in content
+        assert [form["action"] for form in module_tab_forms(content).forms if "module" in form["action"]] == []
+        return
+    owner = member if shape == "stack" else page
+    shown = {item["ent_physical_index"]: item for item in module_sync["table"].data}
+    assert shown[2]["selected_device_id"] == owner.pk
+    _action, fields = rendered_module_form(content, "install-module", 2)
+    assert fields["selected_device_id"] == str(owner.pk)
+    assert 'id="module-vc-numbering-error"' not in content
+
+
+@pytest.mark.django_db
+def test_a_module_write_for_an_inventory_that_is_not_a_stack_is_refused(client, settings):
+    """The tab signs no action for such an inventory, so a form from an earlier stack render writes nothing."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    page, member, row = _chassis_card_tab(settings, "write-not-a-stack", in_chassis=True)
+    key = DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default")
+    # Under a recognized stack the card belongs to the member, so the tab signs its install there.
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory([row], [page, member], on_member={2: 2})))
+    action, fields = rendered_module_form(render_module_tab(page), "install-module", 2)
+    assert fields["selected_device_id"] == str(member.pk)
+    # LibreNMS now reports the same card without the stack rows.
+    cache.set(key, trusted_module_inventory_payload(page, [row]))
+    assert "data-ent-index" not in render_module_tab(page)
+    client.force_login(make_superuser("write-not-a-stack-user"))
+
+    response = client.post(action, fields)
+
+    assert not Module.objects.filter(device__in=[page, member]).exists()
+    assert GrantRefusal.SNAPSHOT.message in [str(message.message) for message in get_messages(response.wsgi_request)]
+
+
+def _install_tab(settings, tag, *, held_optic=False):
+    """Return ``(device, rows)``: an empty "Slot 1" for a card whose "Cage 1" holds an optic, and an empty "Slot 3"."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"{tag}-device", ["Slot 1", "Slot 2", "Slot 3"])
+    manufacturer = device.device_type.manufacturer
+    make_module_type_with_bays(f"{tag}-CARD", manufacturer=manufacturer, bay_names=["Cage 1"])
+    make_module_type_with_bays(f"{tag}-OPTIC", manufacturer=manufacturer)
+    if held_optic:
+        # Another module on the device stores the optic's serial.
+        install_module(device, "Slot 2", f"{tag}-OTHER", serial=f"{tag.upper()}-OPTIC-SN", manufacturer=manufacturer)
+
+    def row(index, parent, name, model, serial):
+        return {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": parent,
+            "entPhysicalClass": "module",
+            "entPhysicalName": name,
+            "entPhysicalModelName": model,
+            "entPhysicalSerialNum": serial,
+        }
+
+    rows = [
+        row(1, 0, "Slot 1", f"{tag}-CARD", f"{tag.upper()}-CARD-SN"),
+        row(2, 1, "Cage 1", f"{tag}-OPTIC", f"{tag.upper()}-OPTIC-SN"),
+        row(3, 0, "Slot 3", f"{tag}-CARD", f"{tag.upper()}-THIRD-SN"),
+    ]
+    return device, rows
+
+
+def _install_user(name, *, missing=None, type_scope=None):
+    """Create a user with the install permissions but *missing*, an ``(action, model)`` pair; *type_scope* limits types."""
+    from dcim.models import ModuleType
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    user = make_user_with_perms(name, [])
+    for action, model in install_permissions():
+        if (action, model) != missing:
+            constraints = type_scope if model is ModuleType else None
+            user = grant(user, action, model, constraints=constraints)
+    return user
+
+
+def _rendered_tab(device, rows, user):
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        return render_module_tab(device, user=user)
+    finally:
+        cache.delete(key)
+
+
+def _checkbox(html, index):
+    (checkbox,) = re.findall(rf'<input type="checkbox" name="select" value="{index}"[^>]*>', html)
+    return checkbox
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("missing", [None, ("change", "Interface"), ("view", "ModuleBay")], ids=str)
+def test_the_table_offers_an_install_only_with_every_permission_of_its_writers(settings, missing):
+    """The install writers also change interfaces, so the table offers no Install, Branch or selection without that."""
+    from dcim.models import Interface, ModuleBay
+
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    models = {"Interface": Interface, "ModuleBay": ModuleBay}
+    device, rows = _install_tab(settings, f"install-perm-{missing[0] if missing else 'all'}")
+    user = _install_user(
+        f"install-perm-user-{missing[1] if missing else 'all'}",
+        missing=(missing[0], models[missing[1]]) if missing else None,
+    )
+
+    html = _rendered_tab(device, rows, user)
+
+    actions = {form["action"].rstrip("/").rsplit("/", 1)[-1] for form in module_tab_forms(html).forms}
+    offered = missing is None
+    assert ("install-module" in actions, "install-branch" in actions) == (offered, offered)
+    assert ('name="select"' in html) is offered
+
+
+@pytest.mark.django_db
+def test_the_table_offers_no_install_of_a_type_outside_the_users_view(settings):
+    """The install writers install only a type that the user may view, so the table offers none of the others."""
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    device, rows = _install_tab(settings, "install-type-scope")
+    # The user may view the optic type only, so the card of Slot 1 and Slot 3 is outside the scope.
+    user = _install_user("install-type-scope-user", type_scope={"model": "install-type-scope-OPTIC"})
+
+    html = _rendered_tab(device, rows, user)
+
+    installs = [form for form in module_tab_forms(html).forms if "install-module" in form["action"]]
+    assert installs == []
+    assert " disabled" in _checkbox(html, 1)
+    assert " disabled" in _checkbox(html, 3)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("held", [False, True], ids=["free", "held"])
+def test_a_branch_row_whose_serial_the_device_holds_is_not_selectable(settings, held):
+    """The optic's bay comes with the card; a held optic leaves the card's branch without a child to install."""
+    from netbox_librenms_plugin.tests.view_test_helpers import make_superuser, module_tab_forms
+
+    device, rows = _install_tab(settings, f"install-branch-{held}", held_optic=held)
+
+    html = _rendered_tab(device, rows, make_superuser())
+
+    assert (" disabled" in _checkbox(html, 2)) is held
+    branches = [form for form in module_tab_forms(html).forms if "install-branch" in form["action"]]
+    assert [form["fields"]["parent_index"] for form in branches] == ([] if held else ["1"])
+
+
+@pytest.mark.django_db
+def test_a_row_whose_bay_comes_with_a_withheld_parent_is_withheld(settings):
+    """The optic's bay comes with the card, whose type the user may not view, so the optic is withheld too."""
+    device, rows = _install_tab(settings, "install-provider-withheld")
+    user = _install_user("install-provider-withheld-user", type_scope={"model": "install-provider-withheld-OPTIC"})
+
+    html = _rendered_tab(device, rows, user)
+
+    assert " disabled" in _checkbox(html, 1)
+    assert " disabled" in _checkbox(html, 2)
+
+
+@pytest.mark.django_db
+def test_a_selected_row_whose_parent_is_not_installed_goes_into_no_other_module(client, settings):
+    """Only the optic is selected; its card is not installed, so the optic must not take another card's cage."""
+    from dcim.models import Module
+
+    device, rows = _install_tab(settings, "install-provider-missing")
+    # Another card on the device already brings the one "Cage 1" bay.
+    other = install_module(
+        device,
+        "Slot 2",
+        "install-provider-missing-CARD",
+        serial="OTHER-CARD-SN",
+        manufacturer=device.device_type.manufacturer,
+    )
+    user = make_superuser("install-provider-missing-user")
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    action, fields = rendered_module_form(render_module_tab(device, user=user), "install-selected")
+    client.force_login(user)
+
+    client.post(action, {**fields, "select": ["2"]})
+
+    assert not Module.objects.filter(module_bay__module=other).exists()
+    assert list(Module.objects.filter(device=device).values_list("pk", flat=True)) == [other.pk]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("carrier_visible", [True, False], ids=["visible", "hidden"])
+def test_install_carrier_names_and_offers_only_a_carrier_type_the_user_can_view(settings, carrier_visible):
+    """The carrier install posts the rule's carrier type, which the writer looks up in the user's view scope."""
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"carrier-scope-{carrier_visible}"
+    device = make_device_with_module_bays(f"{tag}-device", ["Carrier Bay"])
+    carrier = make_module_type_with_bays(f"{tag}-CARRIER", manufacturer=device.device_type.manufacturer)
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="port",
+        librenms_child_name_pattern=r"Transceiver \d+",
+        netbox_bay_name_pattern="Carrier Bay",
+        carrier_module_type=carrier,
+    )
+    rows = [
+        {
+            "entPhysicalIndex": 7,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "Transceiver 1",
+            "entPhysicalModelName": f"{tag}-OPTIC",
+            "entPhysicalSerialNum": f"{tag.upper()}-SN",
+        }
+    ]
+    scope = None if carrier_visible else {"model": "SOME-OTHER-TYPE"}
+    user = _install_user(f"{tag}-user", type_scope=scope)
+
+    html = _rendered_tab(device, rows, user)
+
+    carriers = [
+        form
+        for form in module_tab_forms(html).forms
+        if "/install-module/" in form["action"] and "ent_index" not in form["fields"]
+    ]
+    assert [form["fields"]["module_type_id"] for form in carriers] == ([str(carrier.pk)] if carrier_visible else [])
+    assert (carrier.model in html) is carrier_visible
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("mapping_added", [True, False], ids=["broken-mapping-added", "no-mapping-change"])
+def test_an_install_form_signed_before_a_bay_mapping_change_is_refused(client, settings, mapping_added):
+    """A refresh keeps the snapshot when a bay mapping breaks, so only the policy fingerprint refuses the open form."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    device, rows = _install_tab(settings, f"bay-mapping-edit-{mapping_added}")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows))
+    action, fields = rendered_module_form(render_module_tab(device), "install-module", 3)
+    if mapping_added:
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 3", is_regex=True)]
+        )
+    client.force_login(make_superuser(f"bay-mapping-edit-user-{mapping_added}"))
+
+    response = client.post(action, fields)
+
+    assert Module.objects.filter(device=device, module_bay__name="Slot 3").exists() is (not mapping_added)
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    # The policy load checks the bay mappings, so a broken one refuses before the fingerprint is compared.
+    assert (GrantRefusal.RULE_ERROR.message in texts) is mapping_added
+
+
+def test_stack_inventory_gives_a_member_to_the_row_of_its_serial_before_a_serial_less_row():
+    """The serial-less row comes first, but the row that carries a member's serial still takes that member."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="", vc_position=2)]
+    rows = [
+        {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalClass": "chassis",
+            "entPhysicalSerialNum": serial,
+        }
+        for index, serial in ((1, ""), (2, "AAA123"))
+    ]
+
+    stacked = stack_inventory(rows, members)
+
+    positions = {
+        row["entPhysicalIndex"]: row["entPhysicalParentRelPos"]
+        for row in stacked
+        if row.get("entPhysicalContainedIn") == STACK_ROOT_INDEX
+    }
+    assert positions == {1: 2, 2: 1}
+
+
+@pytest.mark.parametrize("index", [9000, "9000", 9004, "9004"], ids=["root", "root-text", "member", "member-text"])
+def test_stack_inventory_refuses_a_row_index_that_it_generates(index):
+    """The page reads each index as an int, so a text index is the same index as the generated one."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    assert int(index) in (STACK_ROOT_INDEX, STACK_ROOT_INDEX + 1 + 3)
+    members = [SimpleNamespace(serial="AAA123", vc_position=3)]
+    row = {"entPhysicalIndex": index, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    with pytest.raises(AssertionError, match="stack_inventory needs a free index"):
+        stack_inventory([row], members)
+
+
+@pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
+def test_stack_inventory_keeps_a_row_without_an_index(index):
+    """The table skips a row without a positive int index, so the collision check skips it too."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1)]
+    row = {"entPhysicalContainedIn": 0, "entPhysicalClass": "module", "entPhysicalName": "no-index"}
+    if index != "missing":
+        row["entPhysicalIndex"] = index
+
+    stacked = stack_inventory([row], members)
+
+    assert [r for r in stacked if r.get("entPhysicalName") == "no-index"] == [row]
+
+
+@pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
+def test_stack_inventory_moves_a_chassis_row_without_an_index_under_the_stack_root(index):
+    """A chassis row without an index takes its member, and the other member gets a generated chassis row."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalContainedIn": 0, "entPhysicalClass": "chassis", "entPhysicalSerialNum": "AAA123"}
+    if index != "missing":
+        row["entPhysicalIndex"] = index
+    module = {"entPhysicalIndex": 5, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    stacked = stack_inventory([row, module], members, on_member={5: 2})
+
+    below_root = [r for r in stacked if r.get("entPhysicalContainedIn") == STACK_ROOT_INDEX]
+    assert [(r.get("entPhysicalIndex", "missing"), r["entPhysicalParentRelPos"]) for r in below_root] == [
+        (index, 1),
+        (STACK_ROOT_INDEX + 1 + 2, 2),
+    ]
+    assert next(r for r in stacked if r.get("entPhysicalIndex") == 5)["entPhysicalContainedIn"] == STACK_ROOT_INDEX + 3
+
+
+@pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
+def test_stack_inventory_refuses_a_row_on_a_member_whose_chassis_row_has_no_index(index):
+    """A row cannot sit under a chassis row without an index, so the helper refuses that input."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalContainedIn": 0, "entPhysicalClass": "chassis", "entPhysicalSerialNum": "AAA123"}
+    if index != "missing":
+        row["entPhysicalIndex"] = index
+    module = {"entPhysicalIndex": 5, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    with pytest.raises(AssertionError, match="member 1 has no chassis row with an index"):
+        stack_inventory([row, module], members, on_member={5: 1})
+
+
+@pytest.mark.parametrize("position", ["missing", 1], ids=["no-position", "member-position"])
+def test_stack_inventory_keeps_another_root_child_out_of_the_member_rows(position):
+    """A fan under the stack root is no member row, so a row on a member still moves under the chassis row."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1)]
+    chassis = {"entPhysicalIndex": 1, "entPhysicalContainedIn": 0, "entPhysicalClass": "chassis"}
+    fan = {"entPhysicalIndex": 2, "entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalClass": "fan"}
+    if position != "missing":
+        fan["entPhysicalParentRelPos"] = position
+    module = {"entPhysicalIndex": 5, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    stacked = stack_inventory([chassis, fan, module], members, on_member={5: 1})
+
+    parents = {row["entPhysicalIndex"]: row["entPhysicalContainedIn"] for row in stacked}
+    assert parents[2] == STACK_ROOT_INDEX
+    assert parents[5] == 1
+
+
+def test_stack_inventory_gives_a_serial_less_chassis_row_to_a_serial_less_member():
+    """The helper reads only the serial and the position of a member, so plain values stand in for the devices."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    members = [SimpleNamespace(serial="", vc_position=1), SimpleNamespace(serial="", vc_position=2)]
+    chassis = {
+        "entPhysicalIndex": 1,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "chassis",
+        "entPhysicalSerialNum": "",
+    }
+
+    rows = stack_inventory([chassis], members)
+
+    positions = {
+        row["entPhysicalIndex"]: row["entPhysicalParentRelPos"]
+        for row in rows
+        if row.get("entPhysicalContainedIn") == STACK_ROOT_INDEX
+    }
+    assert positions == {1: 1, STACK_ROOT_INDEX + 3: 2}
+
+
+def _placement_row(index, parent, name, model, serial, phys_class="module"):
+    return {
+        "entPhysicalIndex": index,
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": phys_class,
+        "entPhysicalName": name,
+        "entPhysicalModelName": model,
+        "entPhysicalSerialNum": serial,
+    }
+
+
+def _post_selected(client, device, rows, user, selected, *, extra=None):
+    """Render the cached Modules tab of *device*, check that it offers *selected*, and post Install Selected."""
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device, user=user)
+        for index in selected:
+            assert " disabled" not in _checkbox(html, index), f"the table does not offer row {index}"
+        action, fields = rendered_module_form(html, "install-selected")
+        client.force_login(user)
+        return client.post(action, {**fields, "select": [str(index) for index in selected], **(extra or {})}), html
+    finally:
+        cache.delete(key)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("selected", [(2,), (1, 2)], ids=["optic-alone", "card-and-optic"])
+def test_an_optic_whose_card_takes_its_bay_through_a_hidden_holder_goes_only_into_that_card(client, settings, selected):
+    """A holder that the table hides gives the card "Slot 1"; the optic's bay comes only with the card it shows."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"hidden-holder-{len(selected)}"
+    device = make_device_with_module_bays(f"{tag}-device", ["Slot 1", "Slot 2"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"{tag}-CARD", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays(f"{tag}-OPTIC", manufacturer=manufacturer)
+    other = install_module(device, "Slot 2", card.model, serial=f"{tag.upper()}-OTHER-SN", manufacturer=manufacturer)
+    rows = [
+        _placement_row(10, 0, "Slot 1", "", "", phys_class="container"),
+        _placement_row(1, 10, "Line card", card.model, f"{tag.upper()}-CARD-SN"),
+        _placement_row(2, 1, "Cage 1", optic.model, f"{tag.upper()}-OPTIC-SN"),
+    ]
+
+    _post_selected(client, device, rows, make_superuser(f"{tag}-user"), selected)
+
+    assert not Module.objects.filter(module_bay__module=other).exists()
+    if selected == (2,):
+        assert list(Module.objects.filter(device=device).values_list("pk", flat=True)) == [other.pk]
+    else:
+        new_card = Module.objects.get(device=device, module_bay__name="Slot 1")
+        assert Module.objects.get(module_type=optic).module_bay.module_id == new_card.pk
+
+
+@pytest.mark.django_db
+def test_an_optic_below_an_integrated_row_named_like_an_empty_bay_installs_into_the_offered_cage(client, settings):
+    """The Integrated row keeps the installed card's bays for the optic, whatever bay name the row carries."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("integrated-name-device", ["Slot 1", "Slot 3"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays("INTEGRATED-NAME-CARD", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("INTEGRATED-NAME-OPTIC", manufacturer=manufacturer)
+    installed = install_module(
+        device, "Slot 1", card.model, serial="INTEGRATED-NAME-CARD-SN", manufacturer=manufacturer
+    )
+    rows = [
+        _placement_row(1, 0, "Slot 1", card.model, "INTEGRATED-NAME-CARD-SN"),
+        # The same model and serial as its parent make this row Integrated; its name is the empty "Slot 3".
+        _placement_row(5, 1, "Slot 3", card.model, "INTEGRATED-NAME-CARD-SN"),
+        _placement_row(2, 5, "Cage 1", optic.model, "INTEGRATED-NAME-OPTIC-SN"),
+    ]
+
+    _response, html = _post_selected(client, device, rows, make_superuser("integrated-name-user"), (2,))
+
+    (integrated,) = re.findall(r'<tr[^>]*data-ent-index="5"[^>]*>', html)
+    assert 'data-status="Integrated"' in integrated
+    assert Module.objects.get(module_type=optic).module_bay == installed.modulebays.get(name="Cage 1")
+
+
+@pytest.mark.django_db
+def test_a_verified_optic_whose_card_shows_only_on_the_verified_member_goes_into_no_other_card(client, settings):
+    """A rule hides the card on the page member; the verified member shows it, and the optic's bay comes with it."""
+    from dcim.models import Manufacturer, Module
+
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    page = make_device_with_module_bays("pinned-provider-page", ["Slot 1"], serial="PINNED-PAGE-SN")
+    vendor = Manufacturer.objects.create(name="Pinned Provider Vendor", slug="pinned-provider-vendor")
+    member = make_device_with_module_bays(
+        "pinned-provider-member", ["Slot 1", "Slot 2"], manufacturer=vendor, serial="PINNED-MEMBER-SN"
+    )
+    make_virtual_chassis("pinned-provider-vc", page, member)
+    card = make_module_type_with_bays("PINNED-PROVIDER-CARD", manufacturer=vendor, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("PINNED-PROVIDER-OPTIC", manufacturer=vendor)
+    other = install_module(member, "Slot 2", card.model, serial="PINNED-OTHER-SN", manufacturer=vendor)
+    InventoryIgnoreRule.objects.all().delete()
+    InventoryIgnoreRule.objects.create(name="Admit modules", match_type="class_is", pattern="module", action="include")
+    InventoryIgnoreRule.objects.create(
+        name="Page cards are transparent",
+        manufacturer=page.device_type.manufacturer,
+        match_type="contains",
+        pattern="Slot 1",
+        action="transparent",
+        require_serial_match_parent=False,
+    )
+    rows = stack_inventory(
+        [
+            _placement_row(1, 0, "Slot 1", card.model, "PINNED-CARD-SN"),
+            _placement_row(2, 1, "Cage 1", optic.model, "PINNED-OPTIC-SN"),
+        ],
+        [page, member],
+        on_member={1: page.vc_position},
+    )
+    user = make_superuser("pinned-provider-user")
+    key = DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(page, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(page, user=user)
+        assert 'data-ent-index="1"' not in html
+        action, fields = rendered_module_form(html, "install-selected")
+        grant = _verified_selection_grant(client, html, page, member, 2)
+        client.post(
+            action,
+            {**fields, "select": ["2"], "device_selection_2": str(member.pk), "selection_grant_2": grant},
+        )
+    finally:
+        cache.delete(key)
+
+    assert not Module.objects.filter(module_bay__module=other).exists()
+    assert list(Module.objects.filter(device=member).values_list("pk", flat=True)) == [other.pk]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("edit", ["none", "type-mapping", "carrier-rule"])
+def test_an_install_form_signed_before_a_module_rule_edit_is_refused(client, settings, edit):
+    """The table reads the type mappings and the carrier rules, so an edit to either refuses an open Install form."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule, ModuleTypeMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"module-rule-edit-{edit}", ["Slot 3"])
+    manufacturer = device.device_type.manufacturer
+    first = make_module_type(f"MODULE-RULE-EDIT-{edit}-A", manufacturer=manufacturer)
+    second = make_module_type(f"MODULE-RULE-EDIT-{edit}-B", manufacturer=manufacturer)
+    mapping = ModuleTypeMapping.objects.create(librenms_model=f"REPORTED-{edit}", netbox_module_type=first)
+    rows = [_placement_row(3, 0, "Slot 3", f"REPORTED-{edit}", f"MODULE-RULE-EDIT-{edit.upper()}-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows))
+    action, fields = rendered_module_form(render_module_tab(device), "install-module", 3)
+    assert fields["module_type_id"] == str(first.pk)
+    if edit == "type-mapping":
+        mapping.netbox_module_type = second
+        mapping.save()
+    elif edit == "carrier-rule":
+        CarrierAutoInstallRule.objects.create(
+            librenms_child_class="port",
+            librenms_child_name_pattern=r"Transceiver \d+",
+            netbox_bay_name_pattern="Carrier Bay",
+            carrier_module_type=second,
+        )
+    client.force_login(make_superuser(f"module-rule-edit-user-{edit}"))
+
+    response = client.post(action, fields)
+
+    installed = Module.objects.filter(device=device, module_bay__name="Slot 3")
+    assert installed.exists() is (edit == "none")
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert (GrantRefusal.POLICY.message in texts) is (edit != "none")
+
+
+@pytest.mark.django_db
+def test_two_nested_cards_that_share_a_serial_without_an_identity_are_two_rows(client, settings):
+    """Equal text "AB-12" names no shared hardware, so the inner card is a row and its optic goes into its cage."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("nested-short-serial", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays("NESTED-SHORT-CARD", manufacturer=manufacturer, bay_names=["Slot 2", "Cage 1"])
+    optic = make_module_type_with_bays("NESTED-SHORT-OPTIC", manufacturer=manufacturer)
+    rows = [
+        _placement_row(1, 0, "Slot 1", card.model, "AB-12"),
+        _placement_row(2, 1, "Slot 2", card.model, "AB-12"),
+        _placement_row(3, 2, "Cage 1", optic.model, "NESTED-SHORT-OPTIC-SN"),
+    ]
+
+    _response, html = _post_selected(client, device, rows, make_superuser("nested-short-serial-user"), (1, 2, 3))
+
+    (inner_row,) = re.findall(r'<tr[^>]*data-ent-index="2"[^>]*>', html)
+    assert 'data-status="Integrated"' not in inner_row
+    outer = Module.objects.get(device=device, module_bay__name="Slot 1")
+    inner = Module.objects.get(device=device, module_bay__module=outer, module_bay__name="Slot 2")
+    assert Module.objects.get(module_type=optic).module_bay.module_id == inner.pk
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("selected", [(1, 3), (1, 2, 3)], ids=["card-and-optic", "card-daughter-and-optic"])
+def test_an_optic_goes_only_into_the_module_of_its_parent_row(client, settings, selected):
+    """The optic's bay comes with the daughtercard; without it the optic takes no other bay of the outer card."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"parent-row-{len(selected)}"
+    device = make_device_with_module_bays(f"{tag}-device", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    outer = make_module_type_with_bays(f"{tag}-OUTER", manufacturer=manufacturer, bay_names=["Daughter 1", "Cage 9"])
+    daughter = make_module_type_with_bays(f"{tag}-DAUGHTER", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays(f"{tag}-OPTIC", manufacturer=manufacturer)
+    rows = [
+        _placement_row(1, 0, "Slot 1", outer.model, f"{tag.upper()}-OUTER-SN"),
+        _placement_row(2, 1, "Daughter 1", daughter.model, f"{tag.upper()}-DAUGHTER-SN"),
+        _placement_row(3, 2, "Cage 1", optic.model, f"{tag.upper()}-OPTIC-SN"),
+    ]
+
+    _post_selected(client, device, rows, make_superuser(f"{tag}-user"), selected)
+
+    new_outer = Module.objects.get(device=device, module_bay__name="Slot 1")
+    if selected == (1, 3):
+        assert not Module.objects.filter(module_type=optic).exists()
+        assert not Module.objects.filter(module_bay__module=new_outer).exists()
+    else:
+        new_daughter = Module.objects.get(module_bay__module=new_outer, module_bay__name="Daughter 1")
+        assert Module.objects.get(module_type=optic).module_bay.module_id == new_daughter.pk
+
+
+@pytest.mark.django_db
+def test_a_verified_optic_whose_provider_is_not_installed_takes_no_bay_of_a_selected_daughtercard(client, settings):
+    """The verified render signs the outer card as provider; a daughtercard that the page placed cannot stand in."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    page = make_device_with_module_bays("provider-stand-in-page", ["Slot 1"], serial="STAND-IN-PAGE-SN")
+    member = make_device_with_module_bays("provider-stand-in-member", ["Slot 1", "Slot 2"], serial="STAND-IN-MEMBER-SN")
+    make_virtual_chassis("provider-stand-in-vc", page, member)
+    manufacturer = page.device_type.manufacturer
+    outer = make_module_type_with_bays("STAND-IN-OUTER", manufacturer=manufacturer, bay_names=["Slot 2"])
+    daughter = make_module_type_with_bays("STAND-IN-DAUGHTER", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("STAND-IN-OPTIC", manufacturer=manufacturer)
+    InventoryIgnoreRule.objects.all().delete()
+    InventoryIgnoreRule.objects.create(name="Admit modules", match_type="class_is", pattern="module", action="include")
+    rows = stack_inventory(
+        [
+            _placement_row(1, 0, "Slot 1", outer.model, "STAND-IN-OUTER-SN"),
+            # The member's serial gives the daughtercard and its optic to the member on the page.
+            _placement_row(2, 1, "Slot 2", daughter.model, member.serial),
+            _placement_row(3, 2, "Cage 1", optic.model, "STAND-IN-OPTIC-SN"),
+        ],
+        [page, member],
+        on_member={1: page.vc_position},
+    )
+    user = make_superuser("provider-stand-in-user")
+    key = DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(page, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(page, user=user)
+        assert " disabled" not in _checkbox(html, 2)
+        action, fields = rendered_module_form(html, "install-selected")
+        grant = _verified_selection_grant(client, html, page, member, 3)
+        client.post(
+            action,
+            {**fields, "select": ["2", "3"], "device_selection_3": str(member.pk), "selection_grant_3": grant},
+        )
+    finally:
+        cache.delete(key)
+
+    new_daughter = Module.objects.get(device=member, module_type=daughter)
+    assert new_daughter.module_bay.name == "Slot 2"
+    assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+def test_a_row_that_matches_a_bay_name_of_two_cards_gets_no_placement(client, settings):
+    """Two installed cards carry "Cage 1", and the top-level optic has no parent that tells them apart."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_BAY_NAME_WARNING
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("ambiguous-cage", ["Slot 1", "Slot 2"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays("AMBIGUOUS-CAGE-CARD", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("AMBIGUOUS-CAGE-OPTIC", manufacturer=manufacturer)
+    for slot, serial in (("Slot 1", "AMBIGUOUS-CARD-A"), ("Slot 2", "AMBIGUOUS-CARD-B")):
+        install_module(device, slot, card.model, serial=serial, manufacturer=manufacturer)
+    rows = [_placement_row(3, 0, "Cage 1", optic.model, "AMBIGUOUS-OPTIC-SN")]
+    user = make_superuser("ambiguous-cage-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["3"]})
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    # The row says why, as the table does for its other rows without a bay.
+    assert AMBIGUOUS_BAY_NAME_WARNING in row
+    assert " disabled" in _checkbox(html, 3)
+    assert not [form for form in module_tab_forms(row).forms if "install-module" in form["action"]]
+    assert not Module.objects.filter(module_type=optic).exists()
+
+
+def _power_supply_bay_rule(manufacturer):
+    """Store a module bay rule of *manufacturer* that turns "Power Supply 2" into the bay name "PSU2"."""
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    return NormalizationRule.objects.create(
+        scope="module_bay", manufacturer=manufacturer, match_pattern=r"^Power Supply (\d+)$", replacement=r"PSU\1"
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("rule_owner", ["device", "other"])
+def test_a_module_bay_rule_of_the_device_manufacturer_places_the_install(client, settings, rule_owner):
+    """The table matches the bay with the rules of the device's manufacturer; the Install writer uses that bay."""
+    from dcim.models import Manufacturer, Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"mfr-bay-rule-{rule_owner}"
+    device = make_device_with_module_bays(tag, ["PSU1", "PSU2"])
+    manufacturer = device.device_type.manufacturer
+    psu = make_module_type_with_bays(f"{tag.upper()}-PSU", manufacturer=manufacturer)
+    other = Manufacturer.objects.create(name=f"{tag}-other", slug=f"{tag}-other")
+    _power_supply_bay_rule(manufacturer if rule_owner == "device" else other)
+    rows = [_placement_row(1, 0, "Power Supply 2", psu.model, f"{tag.upper()}-SN")]
+    user = make_superuser(f"{tag}-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        installs = [form for form in module_tab_forms(html).forms if "install-module" in form["action"]]
+        if rule_owner == "device":
+            (form,) = installs
+            client.post(form["action"], form["fields"])
+    finally:
+        cache.delete(key)
+
+    if rule_owner == "device":
+        assert Module.objects.get(device=device, module_type=psu).module_bay.name == "PSU2"
+    else:
+        assert installs == []
+        assert not Module.objects.filter(device=device).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("action", ["install-branch", "install-selected"])
+def test_a_module_bay_rule_of_the_device_manufacturer_places_a_row_in_its_parent_rows_module(client, settings, action):
+    """The power supply's bay comes with the card; the table and the batch writer find it with the vendor rule."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"mfr-bay-rule-{action}"
+    device = make_device_with_module_bays(tag, ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"{tag.upper()}-CARD", manufacturer=manufacturer, bay_names=["PSU2"])
+    psu = make_module_type_with_bays(f"{tag.upper()}-PSU", manufacturer=manufacturer)
+    _power_supply_bay_rule(manufacturer)
+    rows = [
+        _placement_row(1, 0, "Slot 1", card.model, f"{tag.upper()}-CARD-SN"),
+        _placement_row(2, 1, "Power Supply 2", psu.model, f"{tag.upper()}-PSU-SN"),
+    ]
+    user = make_superuser(f"{tag}-user")
+
+    if action == "install-selected":
+        _post_selected(client, device, rows, user, (1, 2))
+    else:
+        key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+        cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+        client.force_login(user)
+        try:
+            client.post(*rendered_module_form(render_module_tab(device, user=user), "install-branch", 1))
+        finally:
+            cache.delete(key)
+
+    new_card = Module.objects.get(device=device, module_bay__name="Slot 1")
+    assert Module.objects.get(module_type=psu).module_bay.module_id == new_card.pk
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["module-type-rule", "carrier-rule"])
+@pytest.mark.parametrize("stored", ["before-render", "after-render"])
+def test_a_module_type_rule_that_does_not_work_refuses_the_tab_and_the_writer(client, settings, stored, kind):
+    """The rows resolve their type by its exact name and match no carrier rule, so only the policy load meets it."""
+    from dcim.models import Module, ModuleType
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule, NormalizationRule
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    device, rows = _install_tab(settings, f"broken-type-rule-{stored}")
+
+    def store_the_rule():
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        if kind == "carrier-rule":
+            carrier = make_module_type(f"BROKEN-CARRIER-{stored}")
+            return CarrierAutoInstallRule.objects.bulk_create(
+                [
+                    CarrierAutoInstallRule(
+                        librenms_child_class="port",
+                        librenms_child_name_pattern="(",
+                        netbox_bay_name_pattern="Carrier Bay",
+                        carrier_module_type=carrier,
+                    )
+                ]
+            )[0]
+        return NormalizationRule.objects.bulk_create(
+            [NormalizationRule(scope="module_type", match_pattern="(", replacement="x")]
+        )[0]
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows))
+    rule = store_the_rule() if stored == "before-render" else None
+    html = render_module_tab(device)
+    client.force_login(make_superuser(f"broken-type-rule-user-{stored}"))
+    if rule is not None:
+        assert f"(ID {rule.pk})" in html
+        assert 'name="select"' not in html
+        return
+    action, fields = rendered_module_form(html, "install-selected")
+    store_the_rule()
+    # A renamed type makes the writer normalize the reported model.
+    ModuleType.objects.filter(model=f"broken-type-rule-{stored}-CARD").update(model="RENAMED-CARD")
+
+    response = client.post(action, {**fields, "select": ["3"]})
+
+    assert response.status_code == 302
+    assert GrantRefusal.RULE_ERROR.message in [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert not Module.objects.filter(device=device).exists()
+
+
+def _two_cards_with_a_cage(tag, *, extra_bays=()):
+    """Return ``(device, card type)``: two installed cards that each expose "Cage", and the device bays *extra_bays*."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    device = make_device_with_module_bays(f"{tag}-device", ["Slot 1", "Slot 2", *extra_bays])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"{tag}-CARD", manufacturer=manufacturer, bay_names=["Cage"])
+    for slot in ("Slot 1", "Slot 2"):
+        install_module(device, slot, card.model, serial=f"{tag.upper()}-{slot[-1]}", manufacturer=manufacturer)
+    return device, card
+
+
+@pytest.mark.django_db
+def test_a_mapping_to_an_ambiguous_bay_name_falls_back_to_no_other_bay(client, settings):
+    """An exact mapping sends "Front" to "Cage", which two cards carry; the empty device bay "Front" stays empty."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device, _card = _two_cards_with_a_cage("mapped-ambiguous", extra_bays=["Front"])
+    optic = make_module_type_with_bays("MAPPED-AMBIGUOUS-OPTIC", manufacturer=device.device_type.manufacturer)
+    ModuleBayMapping.objects.create(librenms_name="Front", librenms_class="", netbox_bay_name="Cage")
+    rows = [_placement_row(3, 0, "Front", optic.model, "MAPPED-AMBIGUOUS-OPTIC-SN")]
+    user = make_superuser("mapped-ambiguous-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["3"]})
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
+    assert 'data-status="Ambiguous Bay"' in row
+    assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.skipif(not netbox_constrains_module_bay_types(), reason="NetBox constrains module bays by type from 4.7")
+@pytest.mark.django_db
+def test_a_bay_name_of_two_cards_is_ambiguous_whatever_bay_types_they_accept(settings):
+    """Only the second card's "Cage" accepts the optic, but two bays carry the name, so the row is ambiguous."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_module_bay_type, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device, _card = _two_cards_with_a_cage("typed-ambiguous")
+    optic = make_module_type_with_bays("TYPED-AMBIGUOUS-OPTIC", manufacturer=device.device_type.manufacturer)
+    optic.module_bay_types.set([make_module_bay_type("sfp-plus")])
+    first, second = ModuleBay.objects.filter(device=device, name="Cage").order_by("pk")
+    first.module_bay_types.set([make_module_bay_type("psu")])
+    second.module_bay_types.set([make_module_bay_type("sfp-plus")])
+    rows = [_placement_row(3, 0, "Cage", optic.model, "TYPED-AMBIGUOUS-OPTIC-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
+    assert 'data-status="Ambiguous Bay"' in row
+
+
+@pytest.mark.django_db
+def test_an_ambiguous_row_offers_no_install_carrier_and_no_device_type_fix(settings):
+    """The hardware is there twice, so a carrier rule or a missing bay template is no fix for the row."""
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device, _card = _two_cards_with_a_cage("carrier-ambiguous", extra_bays=["Carrier Bay"])
+    optic = make_module_type_with_bays("CARRIER-AMBIGUOUS-OPTIC", manufacturer=device.device_type.manufacturer)
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="module",
+        librenms_child_name_pattern="Cage",
+        netbox_bay_name_pattern="Carrier Bay",
+        carrier_module_type=make_module_type_with_bays("CARRIER-AMBIGUOUS-CARRIER"),
+    )
+    rows = [_placement_row(3, 0, "Cage", optic.model, "CARRIER-AMBIGUOUS-OPTIC-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    assert 'data-status="Ambiguous Bay"' in row
+    assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
+    assert "device_type_incomplete" not in row and 'data-action="fix-device-type"' not in row
+
+
+@pytest.mark.django_db
+def test_a_provider_install_decides_the_bay_over_every_bay_of_the_new_module(client, settings):
+    """A fresh table sends "Front" to "Cage" by its mapping; the hidden "Cage" refuses the request, not "Front"."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+    from netbox_librenms_plugin.views.sync.modules import CHILD_BAY_HIDDEN
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("provider-view-device", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays("PROVIDER-VIEW-CARD", manufacturer=manufacturer, bay_names=["Cage", "Front"])
+    optic = make_module_type_with_bays("PROVIDER-VIEW-OPTIC", manufacturer=manufacturer)
+    ModuleBayMapping.objects.create(librenms_name="Front", librenms_class="", netbox_bay_name="Cage")
+    rows = [
+        _placement_row(1, 0, "Slot 1", card.model, "PROVIDER-VIEW-CARD-SN"),
+        _placement_row(2, 1, "Front", optic.model, "PROVIDER-VIEW-OPTIC-SN"),
+    ]
+    user = make_user_with_perms("provider-view-user", [])
+    for action, model in install_permissions():
+        constraints = {"name__in": ["Slot 1", "Front"]} if model is ModuleBay else None
+        user = grant(user, action, model, constraints=constraints)
+    assert {Device, Interface, Module, ModuleType} <= {model for _action, model in install_permissions()}
+
+    response, _html = _post_selected(client, device, rows, user, (1, 2))
+
+    assert CHILD_BAY_HIDDEN.format(row="Front") in message_texts(response.wsgi_request)
+    assert not Module.objects.filter(device=device).exists()
+
+
+@pytest.mark.django_db
+def test_the_children_of_an_integrated_row_take_the_parent_of_its_integrating_card(client, settings):
+    """The row under the daughtercard repeats the outer card's serial and model, so its optic belongs to the outer card."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("integrated-parent-device", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    outer = make_module_type_with_bays(
+        "INTEGRATED-PARENT-OUTER", manufacturer=manufacturer, bay_names=["Daughter 1", "Cage 1"]
+    )
+    daughter = make_module_type_with_bays("INTEGRATED-PARENT-DAUGHTER", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("INTEGRATED-PARENT-OPTIC", manufacturer=manufacturer)
+    rows = [
+        _placement_row(1, 0, "Slot 1", outer.model, "INTEGRATED-OUTER-SN"),
+        _placement_row(2, 1, "Daughter 1", daughter.model, "INTEGRATED-DAUGHTER-SN"),
+        # The same model and serial as the outer card make this row a part of it.
+        _placement_row(3, 2, "Outer part", outer.model, "INTEGRATED-OUTER-SN"),
+        _placement_row(4, 3, "Cage 1", optic.model, "INTEGRATED-OPTIC-SN"),
+    ]
+
+    _response, html = _post_selected(client, device, rows, make_superuser("integrated-parent-user"), (1, 2, 4))
+
+    (part,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
+    assert 'data-status="Integrated"' in part
+    new_outer = Module.objects.get(device=device, module_bay__name="Slot 1")
+    assert Module.objects.get(module_type=optic).module_bay.module_id == new_outer.pk
+
+
+@pytest.mark.django_db
+def test_the_children_of_a_row_placed_by_position_use_the_bay_that_was_decided(client, settings):
+    """Two carriers carry "Cage"; the card takes the empty one at its position, not the first one of that name."""
+    from dcim.models import Module, ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("decided-bay-device", ["Carrier A", "Carrier B"])
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays("DECIDED-BAY-CARRIER", manufacturer=manufacturer, bay_names=["Cage"])
+    occupant = make_module_type_with_bays("DECIDED-BAY-OCCUPANT", manufacturer=manufacturer, bay_names=["Port 1"])
+    card = make_module_type_with_bays("DECIDED-BAY-CARD", manufacturer=manufacturer, bay_names=["Port 1"])
+    optic = make_module_type_with_bays("DECIDED-BAY-OPTIC", manufacturer=manufacturer)
+    first = install_module(device, "Carrier A", carrier.model, serial="DECIDED-CARRIER-A", manufacturer=manufacturer)
+    install_module(device, "Carrier B", carrier.model, serial="DECIDED-CARRIER-B", manufacturer=manufacturer)
+    ModuleBay.objects.filter(device=device, name="Cage", module=first).update(position="1")
+    ModuleBay.objects.filter(device=device, name="Cage").exclude(module=first).update(position="2")
+    other = install_module(
+        device, "Cage", occupant.model, serial="DECIDED-OCCUPANT", manufacturer=manufacturer, parent_module=first
+    )
+    rows = [
+        _placement_row(1, 0, "Chassis", "DECIDED-CHASSIS", "DECIDED-CHASSIS-SN", phys_class="chassis"),
+        {**_placement_row(10, 1, "", "", "", phys_class="container"), "entPhysicalParentRelPos": 1},
+        {**_placement_row(11, 1, "", "", "", phys_class="container"), "entPhysicalParentRelPos": 2},
+        # The card in the second slot has no name that a bay carries, so its position decides the bay.
+        _placement_row(20, 11, "Line card", card.model, "DECIDED-CARD-SN"),
+        _placement_row(30, 20, "Port 1", optic.model, "DECIDED-OPTIC-SN"),
+    ]
+
+    _post_selected(client, device, rows, make_superuser("decided-bay-user"), (20, 30))
+
+    new_card = Module.objects.get(module_type=card)
+    assert new_card.module_bay.module_id != first.pk
+    assert not Module.objects.filter(module_bay__module=other).exists()
+    assert Module.objects.get(module_type=optic).module_bay.module_id == new_card.pk
+
+
+@pytest.mark.django_db
+def test_the_child_of_a_row_with_an_ambiguous_bay_gets_no_bay(client, settings):
+    """The device and a carrier both carry "Card"; the optic below the ambiguous card goes into neither."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("ambiguous-parent-device", ["Card", "Carrier"])
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays("AMBIGUOUS-PARENT-CARRIER", manufacturer=manufacturer, bay_names=["Card"])
+    card = make_module_type_with_bays("AMBIGUOUS-PARENT-CARD", manufacturer=manufacturer, bay_names=["Cage"])
+    optic = make_module_type_with_bays("AMBIGUOUS-PARENT-OPTIC", manufacturer=manufacturer)
+    install_module(device, "Carrier", carrier.model, serial="AMBIGUOUS-PARENT-CARRIER-SN", manufacturer=manufacturer)
+    rows = [
+        _placement_row(1, 0, "Card", card.model, "AMBIGUOUS-PARENT-CARD-SN"),
+        _placement_row(2, 1, "Cage", optic.model, "AMBIGUOUS-PARENT-OPTIC-SN"),
+    ]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    user = make_superuser("ambiguous-parent-user")
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["2"]})
+    finally:
+        cache.delete(key)
+
+    (parent,) = re.findall(r'<tr[^>]*data-ent-index="1"[^>]*>', html)
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="2".*?</tr>', html, flags=re.S)
+    assert 'data-status="Ambiguous Bay"' in parent
+    assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
+    assert " disabled" in _checkbox(html, 2)
+    assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("cards", [1, 2])
+def test_add_mapping_suggests_no_bay_name_that_two_bays_carry(settings, cards):
+    """With two cards, "Port 7" names two bays, so a mapping to it would leave the row ambiguous."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"suggest-unique-{cards}", ["Slot 1", "Slot 2"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"SUGGEST-UNIQUE-{cards}-CARD", manufacturer=manufacturer, bay_names=["Port 7"])
+    optic = make_module_type_with_bays(f"SUGGEST-UNIQUE-{cards}-OPTIC", manufacturer=manufacturer)
+    for slot in ("Slot 1", "Slot 2")[:cards]:
+        install_module(device, slot, card.model, serial=f"SUGGEST-{cards}-{slot[-1]}", manufacturer=manufacturer)
+    rows = [_placement_row(3, 0, "0/7", optic.model, f"SUGGEST-UNIQUE-{cards}-OPTIC-SN", phys_class="port")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    assert ('data-action="add-bay-mapping"' in row) is (cards == 1)
+
+
+@pytest.mark.skipif(not netbox_constrains_module_bay_types(), reason="NetBox constrains module bays by type from 4.7")
+@pytest.mark.django_db
+def test_a_mapping_to_one_bay_that_refuses_the_module_places_the_row_nowhere_else(client, settings):
+    """The mapping sends "Front" to the one "Cage", which refuses the optic, so the fitting "Front" stays empty."""
+    from dcim.models import Module, ModuleBay
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import (
+        make_device_with_module_bays,
+        make_module_bay_type,
+        make_module_type_with_bays,
+    )
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("mapped-refused-device", ["Front", "Cage"])
+    ModuleBay.objects.get(device=device, name="Front").module_bay_types.set([make_module_bay_type("sfp-plus")])
+    ModuleBay.objects.get(device=device, name="Cage").module_bay_types.set([make_module_bay_type("psu")])
+    optic = make_module_type_with_bays("MAPPED-REFUSED-OPTIC", manufacturer=device.device_type.manufacturer)
+    optic.module_bay_types.set([make_module_bay_type("sfp-plus")])
+    ModuleBayMapping.objects.create(librenms_name="Front", librenms_class="", netbox_bay_name="Cage")
+    rows = [_placement_row(3, 0, "Front", optic.model, "MAPPED-REFUSED-OPTIC-SN")]
+    user = make_superuser("mapped-refused-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["3"]})
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
+    assert 'data-status="No Bay"' in row
+    assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+def test_an_open_form_without_a_snapshot_names_a_broken_rule(client, settings):
+    """Without a snapshot, the open form tells the user to fix the rule, not to refresh."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    device, rows = _install_tab(settings, "rule-after-refresh")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows))
+    action, fields = rendered_module_form(render_module_tab(device), "install-module", 3)
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    ModuleBayMapping.objects.bulk_create(
+        [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 3", is_regex=True)]
+    )
+    # The snapshot expires, as its cache timeout makes it.
+    cache.delete(key)
+    client.force_login(make_superuser("rule-after-refresh-user"))
+
+    response = client.post(action, fields)
+
+    assert not Module.objects.filter(device=device).exists()
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert texts == [GrantRefusal.RULE_ERROR.message]
+
+
+@pytest.mark.django_db
+def test_the_child_of_a_row_with_an_ambiguous_bay_says_why_and_offers_no_carrier(settings):
+    """A carrier rule matches the optic and an empty bay, but no carrier resolves the ambiguous card above it."""
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_PARENT_WARNING
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("ambiguous-parent-carrier", ["Card", "Carrier", "Spare"])
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays("AMBIGUOUS-CARRIER-HOLDER", manufacturer=manufacturer, bay_names=["Card"])
+    card = make_module_type_with_bays("AMBIGUOUS-CARRIER-CARD", manufacturer=manufacturer, bay_names=["Cage"])
+    optic = make_module_type_with_bays("AMBIGUOUS-CARRIER-OPTIC", manufacturer=manufacturer)
+    install_module(device, "Carrier", carrier.model, serial="AMBIGUOUS-CARRIER-HOLDER-SN", manufacturer=manufacturer)
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="module",
+        librenms_child_name_pattern="Cage",
+        netbox_bay_name_pattern="Spare",
+        carrier_module_type=make_module_type_with_bays("AMBIGUOUS-CARRIER-SPARE", manufacturer=manufacturer),
+    )
+    rows = [
+        _placement_row(1, 0, "Card", card.model, "AMBIGUOUS-CARRIER-CARD-SN"),
+        _placement_row(2, 1, "Cage", optic.model, "AMBIGUOUS-CARRIER-OPTIC-SN"),
+    ]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="2".*?</tr>', html, flags=re.S)
+    assert AMBIGUOUS_PARENT_WARNING in row
+    assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("riser", [False, True], ids=["optic-in-the-card", "optic-in-an-unplaced-riser"])
+def test_the_child_of_a_nested_row_with_an_ambiguous_bay_gets_no_bay(client, settings, riser):
+    """The card in the installed outer module shares a bay position; its optic takes no other bay of that module."""
+    from dcim.models import Module, ModuleBay
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_PARENT_WARNING
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("nested-ambiguous-device", ["Slot 1", "Spare"])
+    manufacturer = device.device_type.manufacturer
+    # The rule matches the optic and the empty "Spare", but no carrier resolves the ambiguous card above the optic.
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="module",
+        librenms_child_name_pattern="Cage 7",
+        netbox_bay_name_pattern="Spare",
+        carrier_module_type=make_module_type_with_bays("NESTED-AMBIGUOUS-SPARE", manufacturer=manufacturer),
+    )
+    outer = make_module_type_with_bays(
+        "NESTED-AMBIGUOUS-OUTER", manufacturer=manufacturer, bay_names=["Sub A", "Sub B", "Cage 7"]
+    )
+    card = make_module_type_with_bays("NESTED-AMBIGUOUS-CARD", manufacturer=manufacturer, bay_names=["Cage 7"])
+    optic = make_module_type_with_bays("NESTED-AMBIGUOUS-OPTIC", manufacturer=manufacturer)
+    installed = install_module(device, "Slot 1", outer.model, serial="NESTED-OUTER-SN", manufacturer=manufacturer)
+    ModuleBay.objects.filter(module=installed, name__in=["Sub A", "Sub B"]).update(position="1")
+    rows = [
+        _placement_row(1, 0, "Slot 1", outer.model, "NESTED-OUTER-SN"),
+        {**_placement_row(5, 1, "", "", "", phys_class="container"), "entPhysicalParentRelPos": 1},
+        _placement_row(6, 5, "Daughter", card.model, "NESTED-CARD-SN"),
+    ]
+    if riser:
+        # A row without a bay between the card and the optic passes the ambiguous scope on.
+        riser_type = make_module_type_with_bays("NESTED-AMBIGUOUS-RISER", manufacturer=manufacturer)
+        rows.append(_placement_row(8, 6, "Riser", riser_type.model, "NESTED-RISER-SN"))
+    rows.append(_placement_row(7, 8 if riser else 6, "Cage 7", optic.model, "NESTED-OPTIC-SN"))
+    user = make_superuser("nested-ambiguous-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["7"]})
+    finally:
+        cache.delete(key)
+
+    (card_row,) = re.findall(r'<tr[^>]*data-ent-index="6"[^>]*>', html)
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="7".*?</tr>', html, flags=re.S)
+    assert 'data-status="Ambiguous Bay"' in card_row
+    assert "Ambiguous Parent" in row
+    assert AMBIGUOUS_PARENT_WARNING in row
+    assert 'data-action="install-carrier"' not in row
+    assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
+    assert " disabled" in _checkbox(html, 7)
+    assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("spare", [True, False], ids=["with-a-unique-bay", "only-the-shared-bay"])
+def test_map_existing_bay_offers_no_bay_name_that_a_module_bay_also_carries(client, settings, spare):
+    """The device's empty "Port 7" and a carrier's "Port 7" share the name, so a mapping to it would be ambiguous."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    bays = ["Port 7", "Carrier", *(["Spare 3"] if spare else [])]
+    device = make_device_with_module_bays(f"map-existing-ambiguous-{spare}", bays)
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays("MAP-EXISTING-CARRIER", manufacturer=manufacturer, bay_names=["Port 7"])
+    card = make_module_type_with_bays("MAP-EXISTING-CARD", manufacturer=manufacturer)
+    install_module(device, "Carrier", carrier.model, serial="MAP-EXISTING-CARRIER-SN", manufacturer=manufacturer)
+    rows = [_placement_row(3, 0, "0/7", card.model, "MAP-EXISTING-CARD-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    user = make_superuser(f"map-existing-ambiguous-user-{spare}")
+    try:
+        html = render_module_tab(device, user=user)
+    finally:
+        cache.delete(key)
+    client.force_login(user)
+    url = reverse("plugins:netbox_librenms_plugin:add_bay_template", kwargs={"pk": device.pk})
+    inputs = {"mode": "map_existing", "librenms_name": "0/7", "librenms_class": "module"}
+
+    dialog = client.get(url, inputs)
+    saved = client.post(url, {**inputs, "name": "Port 7", "mapping_kind": "exact"})
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    assert ('data-action="map-existing-bay"' in row) is spare
+    assert dialog.context["available_bay_names"] == (["Spare 3"] if spare else [])
+    assert saved.status_code == 400
+    assert not ModuleBayMapping.objects.filter(librenms_name="0/7").exists()
+
+
+@pytest.mark.skipif(not netbox_constrains_module_bay_types(), reason="NetBox constrains module bays by type from 4.7")
+@pytest.mark.django_db
+@pytest.mark.parametrize("bay_type", ["sfp-plus", "psu"])
+def test_add_mapping_suggests_no_bay_that_refuses_the_row_module_type(settings, bay_type):
+    """A mapping to "Port 7" that refuses the optic's bay type would leave the row without a bay."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import (
+        make_device_with_module_bays,
+        make_module_bay_type,
+        make_module_type_with_bays,
+    )
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"suggest-fit-{bay_type}", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"SUGGEST-FIT-{bay_type}-CARD", manufacturer=manufacturer, bay_names=["Port 7"])
+    optic = make_module_type_with_bays(f"SUGGEST-FIT-{bay_type}-OPTIC", manufacturer=manufacturer)
+    optic.module_bay_types.set([make_module_bay_type("sfp-plus")])
+    install_module(device, "Slot 1", card.model, serial=f"SUGGEST-FIT-{bay_type}-CARD-SN", manufacturer=manufacturer)
+    ModuleBay.objects.get(device=device, name="Port 7").module_bay_types.set([make_module_bay_type(bay_type)])
+    rows = [_placement_row(3, 0, "0/7", optic.model, f"SUGGEST-FIT-{bay_type}-OPTIC-SN", phys_class="port")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    assert ('data-action="add-bay-mapping"' in row) is (bay_type == "sfp-plus")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("broken", [False, True], ids=["working-rules", "broken-mapping"])
+def test_an_open_carrier_form_refuses_under_a_broken_rule(client, settings, broken):
+    """Install Carrier signs no row, but a bay mapping that breaks after the render still stops it."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule, ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"carrier-rule-{broken}", ["Spare"])
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays(f"CARRIER-RULE-{broken}-HOLDER", manufacturer=manufacturer)
+    optic = make_module_type_with_bays(f"CARRIER-RULE-{broken}-OPTIC", manufacturer=manufacturer)
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="module",
+        librenms_child_name_pattern="Cage",
+        netbox_bay_name_pattern="Spare",
+        carrier_module_type=carrier,
+    )
+    rows = [_placement_row(2, 0, "Cage", optic.model, f"CARRIER-RULE-{broken}-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    user = make_superuser(f"carrier-rule-{broken}-user")
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="2".*?</tr>', render_module_tab(device, user=user), flags=re.S)
+    (form,) = [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
+    if broken:
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Spare", is_regex=True)]
+        )
+    client.force_login(user)
+
+    response = client.post(form["action"], form["fields"])
+
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert "ent_index" not in form["fields"]
+    assert Module.objects.filter(device=device, module_type=carrier).exists() is (not broken)
+    assert (GrantRefusal.RULE_ERROR.message in texts) is broken

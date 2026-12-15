@@ -709,9 +709,9 @@ def test_each_rule_applies_to_its_declared_paths(tmp_path):
         # Flagged: a serial comparison anywhere in the package goes through serial_identity.
         "netbox_librenms_plugin/views/sync/device_seed.py": serial_compare,
         "netbox_librenms_plugin/import_utils/seed.py": serial_compare,
-        "netbox_librenms_plugin/sync_seed.py": serial_compare,
-        # Clean: the owner itself, migrations, tests, and the Modules tab until it moves to the owner.
         "netbox_librenms_plugin/views/sync/modules.py": serial_compare,
+        "netbox_librenms_plugin/sync_seed.py": serial_compare,
+        # Clean: the owner itself, migrations and tests.
         "netbox_librenms_plugin/serial_identity.py": serial_compare,
         "netbox_librenms_plugin/migrations/0098_serial_seed.py": serial_compare,
         "netbox_librenms_plugin/tests/test_serial_seed.py": serial_compare,
@@ -739,5 +739,6 @@ def test_each_rule_applies_to_its_declared_paths(tmp_path):
         ("netbox_librenms_plugin/static/netbox_librenms_plugin/js/page.js", "sync-script-reads-page-server-key"),
         ("netbox_librenms_plugin/views/sync/device_seed.py", "serial-identity-through-owner"),
         ("netbox_librenms_plugin/import_utils/seed.py", "serial-identity-through-owner"),
+        ("netbox_librenms_plugin/views/sync/modules.py", "serial-identity-through-owner"),
         ("netbox_librenms_plugin/sync_seed.py", "serial-identity-through-owner"),
     }, found

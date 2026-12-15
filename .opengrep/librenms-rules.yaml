@@ -1523,8 +1523,8 @@ rules:
     message: >-
       This code compares, groups, looks up or keys a hardware serial outside serial_identity.py.
       A stored serial is the raw LibreNMS text, and two texts name one part only under the serial
-      rules of the right context. Call compare(), group(), is_identity() or resolve_devices() from
-      netbox_librenms_plugin.serial_identity instead.
+      rules of the right context. Call compare(), group(), is_identity(), resolve_devices() or
+      resolve_modules() from netbox_librenms_plugin.serial_identity instead.
     metadata:
       category: correctness
       references:
@@ -1534,10 +1534,6 @@ rules:
         - "**/tests/**"
         - "**/migrations/**"
         - "**/serial_identity.py"
-        # The Modules tab keeps its develop serial keys until it moves to serial_identity.
-        - "**/inventory_policy.py"
-        - "**/views/base/modules_view.py"
-        - "**/views/sync/modules.py"
     pattern-either:
       # A comparison of a serial value: an attribute, a local named for a serial, or an inventory serial field.
       - patterns:
@@ -1596,20 +1592,11 @@ rules:
               metavariable: $KEY
               regex: ^["'](\w+__)?(serial|trimmed_serial)(__\w+)?["']$
       # The serial rules applied outside the owner.
-      - patterns:
-          - pattern-either:
-              - pattern: apply_normalization_rules(..., "serial", ...)
-              - pattern: apply_normalization_rules(..., scope="serial", ...)
-              - pattern: apply_normalization_rules(..., $N.SCOPE_SERIAL, ...)
-              - pattern: preload_normalization_rules("serial", ...)
-              - pattern: preload_normalization_rules($N.SCOPE_SERIAL, ...)
-          # The serial keys of the Modules tab, until the tab moves to serial_identity.
-          - pattern-not-inside: |
-              def normalize_inventory_serial(...):
-                  ...
-          - pattern-not-inside: |
-              def vc_serial_key(...):
-                  ...
+      - pattern: apply_normalization_rules(..., "serial", ...)
+      - pattern: apply_normalization_rules(..., scope="serial", ...)
+      - pattern: apply_normalization_rules(..., $N.SCOPE_SERIAL, ...)
+      - pattern: preload_normalization_rules("serial", ...)
+      - pattern: preload_normalization_rules($N.SCOPE_SERIAL, ...)
       - pattern: $R.serial_group
       # A helper that the owner replaced.
       - patterns:
@@ -1620,9 +1607,6 @@ rules:
           - metavariable-regex:
               metavariable: $NAME
               regex: ^(normalize_serial|normalize_stack_serial|normalize_inventory_serial|vc_serial_key|serials_match|chassis_serial_key|devices_with_serial|find_devices_by_serial|candidate_vc_serial_keys|members_by_serial_key)$
-          - pattern-not-inside: |
-              def vc_serial_key(...):
-                  ...
 
   - id: netbox-only-controls-use-replaceable-handlers
     languages: [javascript]
@@ -2001,6 +1985,148 @@ rules:
           # A load inside the call reads the rules again for each device.
           - pattern: validate_device_for_import(..., serial_rules=SerialRules.load(...), ...)
           - pattern: validate_device_for_import(..., serial_rules=$M.SerialRules.load(...), ...)
+
+  - id: module-writer-claims-released-identities
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This module writer claims only its incoming or moved identities. It must also claim the
+      current identities of modules it changes or deletes, before it locks their rows.
+    metadata:
+      category: correctness
+    paths:
+      include: ["**/netbox_librenms_plugin/views/sync/modules.py"]
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  class UpdateModuleSerialView(...):
+                      ...
+              - pattern-inside: |
+                  class ReplaceModuleView(...):
+                      ...
+          - pattern: assignment_lock([$INCOMING], model=Module, ...)
+      - patterns:
+          - pattern-inside: |
+              class MoveModuleView(...):
+                  ...
+          - pattern: assignment_lock([$SERIAL for $PAIR in moving], model=Module, ...)
+      - patterns:
+          - pattern-inside: |
+              class MoveModuleView(...):
+                  ...
+          - pattern-either:
+              - pattern: lock_module_write(observe_module_write(..., subtree_roots=[conflict_module_id], ...), ...)
+              - pattern: lock_module_write(observe_module_write(..., subtree_roots=$SAME if same_device_move else [conflict_module_id], ...), ...)
+      # The production helper: an observation without the changed modules claims only the incoming serial.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  class UpdateModuleSerialView(...):
+                      ...
+              - pattern-inside: |
+                  class ReplaceModuleView(...):
+                      ...
+              - pattern-inside: |
+                  class MoveModuleView(...):
+                      ...
+          - pattern-either:
+              - patterns:
+                  - pattern: lock_module_write(observe_module_write(...), ...)
+                  - pattern-not: lock_module_write(observe_module_write(..., module_ids=$MODULES, ...), ...)
+              # An empty module list or tuple releases no serial.
+              - pattern: lock_module_write(observe_module_write(..., module_ids=[], ...), ...)
+              - pattern: lock_module_write(observe_module_write(..., module_ids=(), ...), ...)
+          - pattern-not: lock_module_write(observe_module_write(..., subtree_roots=$ROOTS, ...), ...)
+      # In Update Serial and Replace, an empty literal root list releases no serial, as a missing one does.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  class UpdateModuleSerialView(...):
+                      ...
+              - pattern-inside: |
+                  class ReplaceModuleView(...):
+                      ...
+          - pattern-either:
+              - pattern: lock_module_write(observe_module_write(..., subtree_roots=(), ...), ...)
+              - pattern: lock_module_write(observe_module_write(..., subtree_roots=[], ...), ...)
+          - pattern-not: lock_module_write(observe_module_write(..., module_ids=[$FIRST, ...], ...), ...)
+
+  - id: module-writer-keeps-observed-serials
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This module writer keeps the serial of the Module that it observes. Pass that Module in
+      observed_ids: module_ids claims its serial identity, so every serial rule is read.
+    metadata:
+      category: correctness
+    paths:
+      include: ["**/netbox_librenms_plugin/views/sync/modules.py"]
+    patterns:
+      - pattern: observe_module_write(..., module_ids=$IDS, ...)
+      - pattern-not-inside: |
+          class UpdateModuleSerialView(...):
+              ...
+
+  - id: module-snapshot-reader-keeps-the-snapshot
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A reader of the module inventory snapshot deletes the snapshot that it rejected. Another
+      request can store a fresh snapshot under the key after this read, and the delete removes it.
+      Return the empty result and leave the key alone. Limits: the key must be the same variable or
+      expression as in the cache.get() of the same function; the stale-snapshot handler has no read
+      in scope, so every delete in its body matches, and a delete in the try body does not.
+    metadata:
+      category: correctness
+    paths:
+      include: ["**/netbox_librenms_plugin/views/**/*.py", "**/netbox_librenms_plugin/sync_cache.py"]
+    pattern-either:
+      - patterns:
+          - pattern-inside: |
+              $PAYLOAD = cache.get($KEY)
+              ...
+          - pattern-either:
+              - pattern-inside: |
+                  $INVENTORY = cached_module_inventory($PAYLOAD)
+                  ...
+              - pattern-inside: |
+                  if <... cached_module_inventory($PAYLOAD) ...>:
+                      ...
+                  ...
+          - pattern: cache.delete($KEY)
+      - patterns:
+          - pattern-inside: |
+              try:
+                  ...
+              except _StaleInventorySnapshot:
+                  $...HANDLER
+          - focus-metavariable: $...HANDLER
+          - pattern: cache.delete(...)
+
+  - id: event-aware-block-inside-plain-atomic
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A plain transaction.atomic() encloses an event-aware block. The inner block keeps its NetBox
+      events when it releases its savepoint, so a rollback of the plain block still sends them. Use
+      atomic_with_events() for the outer block. Limits: it finds direct nesting only, not a helper call.
+    metadata:
+      category: correctness
+    paths:
+      include: ["**/netbox_librenms_plugin/views/**/*.py"]
+    patterns:
+      - pattern-inside: |
+          with transaction.atomic(...):
+              ...
+      - pattern-either:
+          - pattern: update_existing_row(...)
+          - pattern: |
+              with atomic_with_events():
+                  ...
+          - pattern: |
+              with row_savepoint():
+                  ...
 
   - id: member-serials-under-own-context
     languages: [python]

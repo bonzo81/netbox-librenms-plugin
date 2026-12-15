@@ -288,8 +288,8 @@ class TestEmptyPolicy:
         assert 'id="module-no-inventory-class"' not in response.content.decode()
 
     @staticmethod
-    def _render_vc_modules_tab(client, settings, tag, inventory, admitted_manufacturer_of):
-        """Render a mixed-vendor VC's Modules tab with one include rule scoped to one member's vendor."""
+    def _render_vc_modules_tab(client, settings, tag, stack_of, admitted_manufacturer_of):
+        """Render a mixed-vendor VC's Modules tab, whose inventory *stack_of* returns, with one vendor's include rule."""
         from django.core.cache import cache
         from django.urls import reverse
 
@@ -313,7 +313,7 @@ class TestEmptyPolicy:
             require_serial_match_parent=False,
             manufacturer=admitting.device_type.manufacturer,
         )
-        payload = trusted_module_inventory_payload(page, inventory, librenms_id=9304)
+        payload = trusted_module_inventory_payload(page, stack_of(page, member), librenms_id=9304)
         cache.set(DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"), payload, 300)
         cache.set("librenms_device_info_default_9304", (True, {"device_id": 9304, "hostname": page.name}), 300)
         client.force_login(make_superuser(f"{tag}-user"))
@@ -331,13 +331,18 @@ class TestEmptyPolicy:
     @pytest.mark.parametrize("admitted_manufacturer_of", ["page", "member"])
     def test_a_vc_alert_names_the_member_whose_rows_no_rule_admits(self, client, settings, admitted_manufacturer_of):
         """VC rows follow their member's policy, so the alert reads every policy that a row uses."""
-        # Position 2 attributes a row to the member; a row without a position stays on the page.
+        from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
         member_row = _entity(161, "module", "Member card", "Member card", contained_in=0, position=2)
         page_row = _entity(163, "module", "Page card", "Page card", contained_in=0)
         del page_row["entPhysicalParentRelPos"]
 
+        def stack_of(page, member):
+            # A row below the member's stack row belongs to the member; a row outside the stack stays on the page.
+            return stack_inventory([member_row, page_row], [page, member], on_member={161: member.vc_position})
+
         page, member, rows, alert = self._render_vc_modules_tab(
-            client, settings, f"vc-alert-{admitted_manufacturer_of}", [member_row, page_row], admitted_manufacturer_of
+            client, settings, f"vc-alert-{admitted_manufacturer_of}", stack_of, admitted_manufacturer_of
         )
 
         admitting, refused = (page, member) if admitted_manufacturer_of == "page" else (member, page)
@@ -347,14 +352,22 @@ class TestEmptyPolicy:
         assert admitting.name not in alert.group(0)
 
     def test_a_vc_shows_no_alert_when_no_row_uses_the_refusing_policy(self, client, settings):
-        """The page policy alone must not raise the alert when every row belongs to an admitted member."""
-        member_row = _entity(161, "module", "Member card", "Member card", contained_in=0, position=2)
+        """The member policy alone must not raise the alert when no row belongs to that member."""
+        from types import SimpleNamespace
 
-        _page, member, rows, alert = self._render_vc_modules_tab(
-            client, settings, "vc-alert-member-only", [member_row], "member"
+        from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+        page_row = _entity(163, "module", "Page card", "Page card", contained_in=0)
+
+        def stack_of(page, _member):
+            # The stack names the page and a member that NetBox does not hold, so no row belongs to the member.
+            return stack_inventory([page_row], [page, SimpleNamespace(serial="", vc_position=3)])
+
+        page, _member, rows, alert = self._render_vc_modules_tab(
+            client, settings, "vc-alert-page-only", stack_of, "page"
         )
 
-        assert [row["selected_device_id"] for row in rows] == [member.pk]
+        assert [row["selected_device_id"] for row in rows] == [page.pk]
         assert alert is None
 
 
@@ -389,10 +402,12 @@ class TestInvalidStoredFilter:
         assert "No inventory data loaded" not in content
         assert "Inventory data refreshed successfully." not in content
         from django.core.cache import cache
-        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState
+        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState, sync_snapshot_key
 
+        # The snapshot holds LibreNMS facts, so the refresh keeps it and the ready state; the tab names the rule.
         state = cache.get(SyncCacheConsistency(device).state_key(SyncTab.MODULES, server_key))
-        assert state["state"] == SyncTabState.REFRESH_FAILED.value
+        assert state["state"] == SyncTabState.READY.value
+        assert cache.get(sync_snapshot_key(device, "inventory", server_key)) is not None
 
     def test_the_rule_loader_raises_a_typed_error_naming_rule_and_field(self):
         from netbox_librenms_plugin.inventory_policy import load_inventory_policy

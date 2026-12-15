@@ -227,7 +227,7 @@ class TestModuleTableInstalledModulePrefetch:
             rows.append({"installed_module_id": module.pk, "status": "Matched", "name": f"Slot{i}"})
 
         # Build OUTSIDE the capture so the one-time batch prefetch isn't counted.
-        table = VCModuleTable(rows, device=member, has_write_permission=True, can_add_module=True)
+        table = VCModuleTable(rows, device=member, has_write_permission=True, can_install_module=True)
 
         with CaptureQueriesContext(connection) as ctx:
             for row in rows:

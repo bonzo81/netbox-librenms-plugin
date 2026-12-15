@@ -954,7 +954,6 @@ class TestEverySchedulingViewTakesTheClaim:
         expected = {
             "AddBayTemplateView",
             "DeleteNetBoxInterfacesView",
-            "MoveModuleView",
             "UpdateModuleSerialView",
         }
         guarded_names = {cls.__qualname__ for cls in guarded}

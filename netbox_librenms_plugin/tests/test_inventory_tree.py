@@ -86,9 +86,9 @@ def _cached_inventory(device, server_key):
     return {row["entPhysicalIndex"]: row for row in cached_module_inventory(cache.get(key))}
 
 
-def _render(recording, librenms_server, server_key, tag):
+def _render(recording, librenms_server, server_key, tag, bay_names=()):
     librenms_server.load_recording(recording)
-    device = _mapped_device(f"dangling-{tag}", recording, server_key)
+    device = _mapped_device(f"dangling-{tag}", recording, server_key, bay_names)
     response, module_sync = _refresh(device, server_key)
     return device, response.content.decode(), list(module_sync["table"].data)
 
@@ -208,7 +208,14 @@ class TestBranchInstall:
         librenms_server.load_recording(recording)
         device = _mapped_device("dangling-branch", recording, server_key)
         make_module_bay(device, "FPC1", position="1")
-        fpc_module = install_module(device, "FPC1", fpc["entPhysicalModelName"], child_bays=("Port 2", "Port 5"))
+        # The FPC 1 row reports this serial, so the installed module is that row's module.
+        fpc_module = install_module(
+            device,
+            "FPC1",
+            fpc["entPhysicalModelName"],
+            serial=fpc["entPhysicalSerialNum"],
+            child_bays=("Port 2", "Port 5"),
+        )
         response, _module_sync = _refresh(device, server_key)
         # The holder PIC is no row, so its optics sit in the branch of the FPC 1 row.
         _action, fields = rendered_module_form(response.content.decode(), "install-branch", fpc["entPhysicalIndex"])
@@ -626,7 +633,10 @@ class TestEvoPicRepair:
         entities[EVO_PIC]["entPhysicalContainedIn"] = mic
         optics = _evo_optics(_recording(EVO_RECORDING))
 
-        device, _content, rendered = _render(recording, librenms_server, server_key, "evo-mic")
+        # The FPC's bay places the FPC, and the bays of the MIC and of its optics come with the FPC.
+        device, _content, rendered = _render(
+            recording, librenms_server, server_key, "evo-mic", [entities[EVO_FPC]["entPhysicalName"]]
+        )
 
         cached = _cached_inventory(device, server_key)
         assert cached[EVO_PIC]["entPhysicalContainedIn"] == mic
@@ -635,7 +645,7 @@ class TestEvoPicRepair:
         assert placed[mic] == (placed[EVO_FPC][0] + 1, EVO_FPC)
         assert {idx: placed[idx] for idx in optics} == dict.fromkeys(optics, (placed[mic][0] + 1, mic))
         # The top-level row above the MIC signs a branch list that holds the MIC and its optics.
-        branches = [{index for index, _target in row["branch_rows"]} for row in rendered if row["depth"] == 0]
+        branches = [{index for index, *_columns in row["branch_rows"]} for row in rendered if row["depth"] == 0]
         assert any(branch >= {mic, *optics} for branch in branches)
 
 

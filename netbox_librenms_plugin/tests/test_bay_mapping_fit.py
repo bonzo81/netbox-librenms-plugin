@@ -1,5 +1,7 @@
 """A bay mapping result must fit the module type: the Juniper MX Routing Engine and CB bay mappings."""
 
+import re
+
 import pytest
 
 from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_bay, map_device_to_librenms
@@ -121,18 +123,21 @@ def test_the_class_scoped_mapping_still_wins_when_its_bay_fits(librenms_server, 
 
 
 def test_the_installer_skips_the_bay_that_the_table_refuses(librenms_server, server_key):
-    """The installer runs the same matcher, so a typed CB bay never receives the typed Routing Engine."""
+    """The table places no typed Routing Engine into a typed CB bay, so a selected install of it installs nothing."""
     from dcim.models import Module
 
     from netbox_librenms_plugin.tests.conftest import make_superuser
     from netbox_librenms_plugin.tests.view_test_helpers import make_request, message_texts, post, rendered_module_form
-    from netbox_librenms_plugin.views.sync.modules import InstallSelectedView
+    from netbox_librenms_plugin.views.sync.modules import SELECTED_ROWS_REFUSED_MESSAGE, InstallSelectedView
 
+    recording = _mx_recording()
+    (re_row,) = (row for row in _inventory(recording) if row["entPhysicalIndex"] == RE_ROWS[0])
     device = _setup(
-        "installer", _mx_recording(), server_key, librenms_server, re_bay_types=("mx-re",), cb_bay_types=("mx-scb",)
+        "installer", recording, server_key, librenms_server, re_bay_types=("mx-re",), cb_bay_types=("mx-scb",)
     )
     response, _module_sync = _refresh(device, server_key)
-    _action, fields = rendered_module_form(response.content.decode(), "install-selected")
+    content = response.content.decode()
+    _action, fields = rendered_module_form(content, "install-selected")
     request = make_request(
         "post",
         {**fields, "select": [str(RE_ROWS[0])]},
@@ -142,8 +147,10 @@ def test_the_installer_skips_the_bay_that_the_table_refuses(librenms_server, ser
 
     post(InstallSelectedView(), request, pk=device.pk)
 
+    (checkbox,) = re.findall(rf'<input type="checkbox" name="select" value="{RE_ROWS[0]}"[^>]*>', content)
+    assert " disabled" in checkbox
     assert not Module.objects.filter(device=device).exists()
-    assert any("no matching bay" in text for text in message_texts(request)), message_texts(request)
+    assert message_texts(request, "error") == [SELECTED_ROWS_REFUSED_MESSAGE.format(rows=re_row["entPhysicalName"])]
 
 
 @pytest.mark.parametrize("entity_class", ["other", ""], ids=["class-scoped", "classless"])

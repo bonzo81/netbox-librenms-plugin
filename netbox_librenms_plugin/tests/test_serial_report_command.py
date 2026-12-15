@@ -31,21 +31,24 @@ class TestSerialReportCommand:
     """The legacy stored serials and the report of the rows that a rule changes."""
 
     def test_legacy_rule_output_keeps_matching_the_librenms_text_under_the_seeded_rule(self):
-        """An older release stored "MEMBER-SN1" for "S/N MEMBER-SN1" on chassis members; the migrated rule matches."""
+        """An older release stored "LEGACY-SN1" for "S/N LEGACY-SN1" on Modules and members; the seeded rule matches."""
         import importlib
         from types import SimpleNamespace
 
         from django.apps import apps as global_apps
 
-        from netbox_librenms_plugin.serial_identity import resolve_device
-        from netbox_librenms_plugin.tests.conftest import make_device
+        from netbox_librenms_plugin.serial_identity import resolve_device, resolve_module
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device, make_device_with_module_bays
 
         # The rules of a fresh install: the forward step of migration 0017 seeds them into an empty rule table.
         _rules_only()
         migration = importlib.import_module("netbox_librenms_plugin.migrations.0017_inventory_class_include_rule")
         migration.add_default_rule(global_apps, SimpleNamespace(connection=SimpleNamespace(alias="default")))
+        device = make_device_with_module_bays("legacy-module-holder", ["Slot 1"])
+        module = install_module(device, "Slot 1", "LEGACY-CARD", serial="LEGACY-SN1")
         member = make_device("legacy-keyed-member", serial="MEMBER-SN1")
 
+        assert resolve_module("S/N LEGACY-SN1").object == module
         assert resolve_device("S/N MEMBER-SN1").object == member
 
     def test_the_report_lists_the_rows_whose_stored_text_the_rules_change(self):
