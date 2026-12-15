@@ -1632,7 +1632,7 @@
                 }
                 cacheInfoDisplay.classList.remove('text-muted');
                 cacheInfoDisplay.classList.add('text-danger');
-                cacheInfoDisplay.title = 'Cache expired - refresh page to reload data';
+                cacheInfoDisplay.title = 'Cache expired - apply the filters again to reload data';
             },
             iconElement
         );

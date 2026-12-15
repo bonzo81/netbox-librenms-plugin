@@ -15,6 +15,7 @@ from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, Discovery, Reason, checked_host_row
 from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT, fetch_time
 from netbox_librenms_plugin.models import PlatformMapping
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
@@ -376,23 +377,26 @@ class TestImportReadsItsRowLive:
 @pytest.mark.django_db
 def test_a_cached_search_row_gets_and_loses_the_refusal_with_its_match(api, librenms_server):
     """A row that lost its cached match is a new import again; a row that found one is not."""
-    from netbox_librenms_plugin.import_utils import validate_device_for_import
-    from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
+    from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
 
-    seed = _prerequisites()
-    row = _serve(librenms_server, seed)
+    def search():
+        (shown,) = process_device_filters(api, {}, vc_detection_enabled=False, clear_cache=False, show_disabled=True)
+        return shown["_validation"]
+
+    row = _serve(librenms_server, _prerequisites())
+    librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
     device = make_device("identity-import-cached-match", librenms_cf={SERVER: ROW_ID})
-    validation = validate_device_for_import(row, server_key=SERVER)
+    validation = search()
     assert validation["existing_device"] == device
     assert CONTROLLER_TEXT not in validation["issues"]
 
     delete_keeping_pk(device)
-    _refresh_existing_device(validation, row, SERVER)
+    validation = search()
     assert validation["existing_device"] is None
     assert validation["issues"].count(CONTROLLER_TEXT) == 1
 
     make_device("identity-import-second-match", librenms_cf={SERVER: ROW_ID})
-    _refresh_existing_device(validation, row, SERVER)
+    validation = search()
     assert validation["existing_device"] is not None
     assert CONTROLLER_TEXT not in validation["issues"]
 
@@ -749,7 +753,8 @@ class TestAnswerForAnotherDevice:
         assert cache.get(self.CACHE_KEY) is None
 
     def test_a_cached_row_of_another_device_is_read_again(self, client, librenms_server, target):
-        cache.set(self.CACHE_KEY, {"device_id": self.OTHER_ID, "hostname": "other.example.net"}, 300)
+        other = {"device_id": self.OTHER_ID, "hostname": "other.example.net", DEVICE_ROW_FETCHED_AT: fetch_time()}
+        cache.set(self.CACHE_KEY, other, 300)
         librenms_server.register_device_row(ROW_ID, ROW_ID, ip=ADDRESS, hostname=NAME, sysName=NAME)
 
         assert NAME in unescape(_update_row(client).content.decode())

@@ -70,11 +70,11 @@
             {% badge filter_form.changed_data|length bg_color="primary" %}
           {% endif %}
         </h5>
-        <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#filter-collapse" aria-expanded="{% if filter_form.changed_data %}false{% else %}true{% endif %}" aria-controls="filter-collapse">
+        <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#filter-collapse" aria-expanded="{% if filter_form.changed_data and not show_filter_warning %}false{% else %}true{% endif %}" aria-controls="filter-collapse">
           <i class="mdi mdi-filter"></i> Toggle Filters
         </button>
       </div>
-      <div class="collapse {% if not filter_form.changed_data %}show{% endif %}" id="filter-collapse">
+      <div class="collapse {% if not filter_form.changed_data or show_filter_warning %}show{% endif %}" id="filter-collapse">
         <div class="card-body">
           <div class="row">
             {# Instructions column #}
@@ -276,11 +276,14 @@
 
   {# Applied filters #}
   {% if filter_form %}
-    {% applied_filters model filter_form request.GET %}
+    {% applied_filters model filter_form applied_filter_params %}
   {% endif %}
 
+  {# The job cancel and the import requests read this token, also on a page without results. #}
+  {% csrf_token %}
+
   {# Results Section #}
-  {% if table.page.paginator.count == 0 %}
+  {% if no_results %}
     <div class="alert alert-warning mb-3">
         <div>
             <h6 class="alert-heading">
@@ -291,9 +294,8 @@
             </p>
         </div>
     </div>
-  {% else %}
+  {% elif result_read %}
     <form method="post" class="form form-horizontal" id="import-selection-form">
-    {% csrf_token %}
     <input type="hidden" name="return_url" value="{% if return_url %}{{ return_url }}{% else %}{{ request.path }}{% if request.GET %}?{{ request.GET.urlencode }}{% endif %}{% endif %}" />
       {% if server_key %}
       <input type="hidden" name="server_key" value="{{ server_key }}" />
@@ -305,15 +307,12 @@
       <div class="card-header d-flex justify-content-between align-items-center gap-2 flex-wrap">
         <div>
           <h2 class="card-title mb-0">Import results</h2>
-          <span class="text-secondary small">{{ table.page.paginator.count }} device{{ table.page.paginator.count|pluralize }} from LibreNMS</span>
+          {% with count=table.rows|length %}
+          <span class="text-secondary small">{{ count }} device{{ count|pluralize }} from LibreNMS</span>
+          {% endwith %}
         </div>
         {% if filters_submitted and table.rows %}
-          {% if cache_metadata_missing %}
-          <div class="d-flex align-items-center gap-1 text-warning small" title="Cache metadata not found. This may indicate a cache synchronization issue.">
-            <i class="mdi mdi-alert"></i>
-            <span>Cache status: <strong>unavailable</strong></span>
-          </div>
-          {% elif cache_timestamp and cache_timeout %}
+          {% if cache_timestamp and cache_timeout %}
           <div class="d-flex align-items-center gap-1 text-secondary small" id="cache-info-display"
                data-cache-timestamp="{{ cache_timestamp }}" data-cache-timeout="{{ cache_timeout }}">
             <i class="mdi mdi-clock-outline"></i>

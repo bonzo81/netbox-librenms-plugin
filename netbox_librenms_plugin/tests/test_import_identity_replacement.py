@@ -485,6 +485,31 @@ def test_a_database_failure_leaves_the_confirmed_replacement_unwritten(client, s
     assert device.serial == "SN-ORIGINAL"
 
 
+@pytest.mark.django_db
+def test_an_overlong_serial_gets_no_replacement_confirmation(client, secondary_server):
+    """The offer refuses a serial longer than the field, so no confirmation leads to a write."""
+    from html import unescape
+
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.serial_identity import stored_form_refusal
+
+    device = make_device("replace-overlong-device", serial="SN-ORIGINAL", librenms_cf={"secondary": 54101})
+    client.force_login(make_superuser("identity-replacement-overlong"))
+    overlong_serial = "S" * (Device._meta.get_field("serial").max_length + 1)
+    server = _serve_secondary(secondary_server, 54201, device.name, serial=overlong_serial)
+
+    response = _post_action(client, 54201, device, "update_serial", server=server)
+
+    refusal = stored_form_refusal(overlong_serial, Device)
+    assert response.status_code == 200
+    assert refusal
+    assert refusal in unescape(response.content.decode())
+    device.refresh_from_db()
+    assert stored_mapping_for_test(device) == {"secondary": 54101}
+    assert device.serial == "SN-ORIGINAL"
+
+
 def _overlong_serial_in_the_update(execute, sql, params, many, context):
     """Let PostgreSQL refuse the statement that writes the serial."""
     if sql.startswith('UPDATE "dcim_device"'):

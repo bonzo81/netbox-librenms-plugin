@@ -9,7 +9,7 @@ import pytest
 from netbox_librenms_plugin.tests.conftest import make_cluster, make_device, transactional_db_with_all_apps
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.test_modules_view import configure_servers
-from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, queued_request
+from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, queued_request
 
 
 def _plugin_url(view_name, *, kwargs=None):
@@ -83,8 +83,11 @@ def test_confirmation_preserves_site_placed_vm_intent(client, monkeypatch, setti
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
     source_device_id = 7302
+    from dcim.models import Site
+    from virtualization.models import VirtualMachine
+
     placement_source = make_device("vm-confirm-placement-source")
-    user = make_user_with_perms("vm-confirm-placement-user", [])
+    user = make_user_with_perms("vm-confirm-placement-user", [("view", Site), ("add", VirtualMachine)])
 
     with librenms_mock_server() as server:
         configure_servers(
@@ -127,13 +130,182 @@ def test_confirmation_preserves_site_placed_vm_intent(client, monkeypatch, setti
 
 
 @pytest.mark.django_db
+def test_confirmation_refuses_a_site_placed_vm_on_a_site_outside_the_view_scope(client, monkeypatch, settings):
+    """The import places a VM only on a Site that the user can view, so the confirmation does not offer the row."""
+    from dcim.models import Site
+    from virtualization.models import VirtualMachine
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    source_device_id = 7303
+    placement_source = make_device("vm-confirm-hidden-site-source")
+    user = make_user_with_perms("vm-confirm-hidden-site-user", [("add", VirtualMachine)])
+    user = grant(user, "view", Site, constraints={"name": "another site"})
+
+    with librenms_mock_server() as server:
+        configure_servers(
+            settings,
+            {"vm-hidden-site": {"librenms_url": server.url, "api_token": "test-token", "verify_ssl": False}},
+        )
+        server.device_info_response(
+            device_id=source_device_id,
+            hostname="vm-confirm-hidden-site.example.test",
+            hardware="VM hardware",
+            serial="",
+            ip="198.18.7.33",
+            location=placement_source.site.name,
+        )
+        server.vc_inventory_callable(source_device_id, [], {})
+        client.force_login(user)
+
+        response = client.post(
+            _plugin_url("bulk_import_confirm"),
+            {
+                "server_key": "vm-hidden-site",
+                "select": [str(source_device_id)],
+                f"object_type_{source_device_id}": "virtualmachine",
+                f"vm_placement_{source_device_id}": "site",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+
+    assert response.status_code == 200
+    assert f'name="select" value="{source_device_id}"'.encode() not in response.content
+    assert placement_source.site.name.encode() not in response.content
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("surface", ["dialog", "row"])
+@pytest.mark.parametrize("site_visible", [True, False], ids=["visible-site", "hidden-site"])
+def test_vm_row_names_a_mapped_site_only_inside_the_view_scope(client, monkeypatch, settings, surface, site_visible):
+    """A LocationMapping can match a differently named Site; a viewer who cannot see it reads no name and no ready row."""
+    from dcim.models import Site
+    from virtualization.models import VirtualMachine
+
+    from netbox_librenms_plugin.models import LocationMapping
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    source_device_id = 7310
+    private_site = Site.objects.create(name="vm-private-placement-site", slug="vm-private-placement-site")
+    LocationMapping.objects.create(field_type="site", librenms_value="vm-alias-location", netbox_object=private_site)
+    user = make_user_with_perms(f"vm-mapped-site-{surface}-{site_visible}", [("add", VirtualMachine)])
+    user = grant(user, "view", Site, constraints=None if site_visible else {"name": "another site"})
+
+    with librenms_mock_server() as server:
+        configure_servers(
+            settings,
+            {"vm-mapped-site": {"librenms_url": server.url, "api_token": "test-token", "verify_ssl": False}},
+        )
+        server.device_info_response(
+            device_id=source_device_id,
+            hostname="vm-mapped-site.example.test",
+            hardware="VM hardware",
+            serial="",
+            ip="198.18.7.40",
+            location="vm-alias-location",
+        )
+        client.force_login(user)
+        row_state = {
+            "server_key": "vm-mapped-site",
+            f"object_type_{source_device_id}": "virtualmachine",
+            f"vm_placement_{source_device_id}": "site",
+        }
+        if surface == "dialog":
+            response = client.get(
+                _plugin_url("device_validation_details", kwargs={"device_id": source_device_id}),
+                row_state,
+                HTTP_HX_REQUEST="true",
+            )
+        else:
+            response = client.post(
+                _plugin_url("device_import_plan_update", kwargs={"device_id": source_device_id}),
+                row_state,
+                HTTP_HX_REQUEST="true",
+            )
+
+    assert response.status_code == 200
+    assert (private_site.name.encode() in response.content) is site_visible
+    if surface == "row":
+        assert (b"device-ready" in response.content) is site_visible
+    else:
+        assert response.context["validation"]["vm_placement"]["found"] is site_visible
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("surface", ["dialog", "row"])
+def test_vm_row_whose_matched_vm_is_hidden_names_no_hidden_site(client, monkeypatch, settings, surface):
+    """The row matches a VM that the viewer cannot see; its VM placement must not name a Site outside the view scope."""
+    from dcim.models import Site
+    from virtualization.models import VirtualMachine
+
+    from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MATCH_MESSAGE
+    from netbox_librenms_plugin.models import LocationMapping
+    from netbox_librenms_plugin.tests.conftest import make_vm
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    source_device_id = 7311
+    hostname = f"vm-hidden-match-{surface}.example.test"
+    private_site = Site.objects.create(name=f"vm-hidden-match-site-{surface}", slug=f"vm-hidden-match-site-{surface}")
+    LocationMapping.objects.create(
+        field_type="site", librenms_value="vm-hidden-match-location", netbox_object=private_site
+    )
+    make_vm(hostname)
+    user = make_user_with_perms(f"vm-hidden-match-{surface}", [("add", VirtualMachine)])
+    user = grant(user, "view", Site, constraints={"name": "another site"})
+
+    with librenms_mock_server() as server:
+        configure_servers(
+            settings,
+            {"vm-hidden-match": {"librenms_url": server.url, "api_token": "test-token", "verify_ssl": False}},
+        )
+        server.device_info_response(
+            device_id=source_device_id,
+            hostname=hostname,
+            hardware="VM hardware",
+            serial="",
+            ip="198.18.7.41",
+            location="vm-hidden-match-location",
+        )
+        client.force_login(user)
+        row_state = {
+            "server_key": "vm-hidden-match",
+            f"object_type_{source_device_id}": "virtualmachine",
+            f"vm_placement_{source_device_id}": "site",
+        }
+        if surface == "dialog":
+            response = client.get(
+                _plugin_url("device_validation_details", kwargs={"device_id": source_device_id}),
+                row_state,
+                HTTP_HX_REQUEST="true",
+            )
+        else:
+            response = client.post(
+                _plugin_url("device_import_plan_update", kwargs={"device_id": source_device_id}),
+                row_state,
+                HTTP_HX_REQUEST="true",
+            )
+
+    validation = response.context["validation"] if surface == "dialog" else response.context["record"]["_validation"]
+    assert response.status_code == 200
+    assert validation["existing_device"] is None
+    # The validation matched the VM and withheld it; without a match the row has no such warning.
+    assert OUT_OF_SCOPE_MATCH_MESSAGE in validation["warnings"]
+    assert validation["site"]["site"] is None
+    assert private_site.name.encode() not in response.content
+
+
+@pytest.mark.django_db
 def test_search_row_switches_to_ready_site_placed_vm(client, monkeypatch, settings):
     """An HTMX row refresh must show a cluster-less VM as ready when its site matches."""
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
     source_device_id = 7303
+    from dcim.models import Site
+
     placement_source = make_device("vm-row-placement-source")
-    user = make_user_with_perms("vm-row-placement-user", [])
+    user = make_user_with_perms("vm-row-placement-user", [("view", Site)])
 
     with librenms_mock_server() as server:
         configure_servers(
@@ -350,12 +522,13 @@ def test_sync_import_post_creates_host_placed_vm(
 def test_confirmation_preserves_host_placement(client, monkeypatch, settings):
     """The confirmation step must show and resubmit the selected host Device."""
     from dcim.models import Device
+    from virtualization.models import VirtualMachine
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
     source_device_id = 7310
     host = make_device("vm-confirm-host")
-    user = make_user_with_perms("vm-confirm-host-user", [("view", Device)])
+    user = make_user_with_perms("vm-confirm-host-user", [("view", Device), ("add", VirtualMachine)])
 
     with librenms_mock_server() as server:
         configure_servers(

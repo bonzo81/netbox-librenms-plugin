@@ -23,13 +23,13 @@ from .bulk_import import (
     process_device_filters,
 )
 from .cache import (
+    forget_device_row,
     get_active_cached_searches,
     get_active_cached_searches_for_servers,
     get_cache_index_key,
     get_cache_metadata_key,
     get_import_device_cache_key,
     get_import_search_cache_key,
-    get_validated_device_cache_key,
 )
 from .collisions import detect_bulk_collisions, scope_bulk_collisions
 from .device_operations import (

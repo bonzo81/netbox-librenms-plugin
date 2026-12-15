@@ -100,6 +100,21 @@ def test_serials_pseudonymized_and_deterministic():
     assert len(set(serials1)) == 3  # distinct originals stay distinct
 
 
+@pytest.mark.parametrize("serial", ["12", 12, "A-1"])
+def test_offline_anonymization_does_not_give_identity_to_an_unadmitted_serial(serial):
+    from netbox_librenms_plugin.serial_identity import display, is_identity, plain_context
+
+    recording = _ports({"entPhysicalSerialNum": serial})
+
+    anonymized = anonymize_recording(recording)
+
+    stored = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]["entPhysicalSerialNum"]
+    assert not is_identity(serial, plain_context())
+    # The serial stays reported, so a reader still tells it apart from a blank one.
+    assert display(stored) and display(stored) != display(serial)
+    assert not is_identity(stored, plain_context())
+
+
 def test_cross_reference_serial_preserved():
     """A device serial that equals a stack-member serial must map to the SAME pseudonym."""
     rec = load_recording("cisco-stackwise-3member")
@@ -117,6 +132,8 @@ def test_cross_reference_serial_preserved():
 
 
 def test_numeric_serials_are_masked_and_share_string_identity():
+    from netbox_librenms_plugin.serial_identity import display, is_identity, plain_context
+
     recording = {
         "schema_version": 1,
         "name": "numeric-serials",
@@ -137,7 +154,9 @@ def test_numeric_serials_are_masked_and_share_string_identity():
     expected_serials = anon["expected"]["virtual_chassis"]["member_serials"]
     assert device_serial == inventory_serial == expected_serials[0] == expected_serials[1]
     assert transceiver_serial == expected_serials[2] == expected_serials[3]
-    assert device_serial.startswith("SN-") and transceiver_serial.startswith("SN-")
+    assert device_serial.startswith("SN-")
+    assert isinstance(transceiver_serial, str) and transceiver_serial != "0"
+    assert display(transceiver_serial) and not is_identity(transceiver_serial, plain_context())
     assert device_serial != transceiver_serial
     assert expected_serials[4:] == [None, "-"]
     assert find_pii(anon) == []
@@ -921,6 +940,8 @@ def test_entity_descr_keeps_a_terminal_locator_after_the_junos_markers():
         "inventory": [
             {"entPhysicalIndex": 4, "entPhysicalDescr": "FPC 1 Port 1/2/3"},
             {"entPhysicalIndex": 5, "entPhysicalDescr": "FPC slot 2/1"},
+            {"entPhysicalIndex": 6, "entPhysicalDescr": "FPC 2 "},
+            {"entPhysicalIndex": 7, "entPhysicalDescr": "FPC 3"},
         ],
     }
 
@@ -929,6 +950,8 @@ def test_entity_descr_keeps_a_terminal_locator_after_the_junos_markers():
     token = "entity-[0-9a-f]{6}"
     assert re.fullmatch(f"FPC 1 {token} 1/2/3", rows[0]["entPhysicalDescr"])
     assert re.fullmatch(f"FPC {token} 2/1", rows[1]["entPhysicalDescr"])
+    # A description that is only the FPC slot keeps it, as module sync reads it.
+    assert [row["entPhysicalDescr"] for row in rows[2:]] == ["FPC 2", "FPC 3"]
     assert _response(anonymize_recording(first), key)["inventory"] == rows
     assert find_pii(first) == []
 

@@ -1,14 +1,14 @@
 """Virtual chassis detection, creation, and management."""
 
-import functools
-import heapq
 import logging
 import re
+from contextlib import nullcontext
+from string import Formatter
 from typing import List, NamedTuple
 
-from dcim.models import Device, VirtualChassis
+from dcim.models import Device, DeviceType, VirtualChassis
 from django.core.cache import cache
-from django.db import transaction
+from django.db import DatabaseError, connection, transaction
 from redis.exceptions import RedisError
 
 from ..constants import (
@@ -18,15 +18,26 @@ from ..constants import (
     JUNOS_VC_ROOT_DESCR_MARKER,
 )
 from ..librenms_api import LibreNMSAPI
-from ..utils import (
-    exception_text_for,
-    find_devices_by_serial,
-    is_vc_position,
-    normalize_inventory_serial,
-    normalize_serial,
-    normalize_stack_serial,
-    preload_normalization_rules,
+from ..models import RuleConfigurationError
+from ..serial_identity import (
+    UNAVAILABLE_MASTER_LINK,
+    Comparison,
+    ResolutionKind,
+    SerialGroups,
+    SerialRules,
+    assignment_lock,
+    compare,
+    display,
+    group,
+    message_text,
+    naming_token,
+    plain_context,
+    resolve_devices_write,
+    stored_form,
+    stored_form_refusal,
 )
+from ..transactions import atomic_with_events
+from ..utils import exception_text_for, is_vc_position, librenms_text
 
 logger = logging.getLogger(__name__)
 
@@ -57,43 +68,72 @@ def _clone_virtual_chassis_data(data: dict) -> dict:
     }
 
 
-def _failed_virtual_chassis_data(error: str) -> dict:
-    """Return a VC payload that distinguishes a failed read from a non-stack device."""
+def _failed_virtual_chassis_data(error: str, *, netbox_failed: bool = False) -> dict:
+    """Return a VC payload that tells a failed read from a non-stack device; *netbox_failed* marks a NetBox read."""
     data = empty_virtual_chassis_data()
     data["detection_failed"] = True
     data["detection_error"] = error
+    if netbox_failed:
+        data["netbox_failed"] = True
     return data
 
 
-_VC_CACHE_VERSION = "v5"
+def _vc_cache_key_prefix(api: LibreNMSAPI, device_id: int | str) -> str:
+    """Return the start of the cache keys of every detection of *device_id* on the server of *api*."""
+    # The server key holds no "_" here, so the prefix of one device never starts the key of another server.
+    server = str(getattr(api, "server_key", "default")).replace("%", "%25").replace("_", "%5F")
+    return f"librenms_vc_detection_{server}_{device_id}_"
 
 
-def _vc_cache_key(api: LibreNMSAPI, device_id: int | str) -> str:
-    server_key = getattr(api, "server_key", "default")
-    return f"librenms_vc_detection_{_VC_CACHE_VERSION}_{server_key}_{device_id}"
+def _vc_cache_key(api: LibreNMSAPI, device_id: int | str, serial_rules: SerialRules | None = None) -> str:
+    """Return the cache key of one detection; the serial rules decide the result, so a rule edit changes the key."""
+    return f"{_vc_cache_key_prefix(api, device_id)}{(serial_rules or SerialRules.load()).digest[:16]}"
+
+
+def _forget_detections(api: LibreNMSAPI, device_id: int | str) -> None:
+    """Delete the cached detections of *device_id* under every serial rule set; a rule revert must not find one."""
+    # Escape every Redis pattern character of the prefix, the backslash too.
+    cache.delete_pattern(re.sub(r"([*?\[\]\\^])", r"\\\1", _vc_cache_key_prefix(api, device_id)) + "*")
+
+
+def _publish_detection(api: LibreNMSAPI, device_id, cache_key: str, value: dict, timeout: int) -> None:
+    """Cache *value* as the detection of *device_id*; when the write fails, no older detection stays readable."""
+    try:
+        cache.set(cache_key, value, timeout=timeout)
+    except RedisError:
+        _forget_detections(api, device_id)
+        raise
 
 
 def get_virtual_chassis_data(
-    api: LibreNMSAPI, device_id: int | str, *, force_refresh: bool = False, candidate_keys=None
+    api: LibreNMSAPI, device_id: int | str, *, force_refresh: bool = False, serial_rules=None
 ) -> dict:
     """
     Fetch (and cache) virtual chassis data for a LibreNMS device.
 
-    *candidate_keys* returns :func:`candidate_vc_serial_keys`; a batch passes one memoized callable.
+    *serial_rules* are the batch's :class:`SerialRules`; None reads them.
     """
     if not api or device_id is None:
         return empty_virtual_chassis_data()
     try:
-        return _cached_virtual_chassis_data(api, device_id, force_refresh, candidate_keys)
+        return _cached_virtual_chassis_data(api, device_id, force_refresh, serial_rules)
     except RedisError as e:
         # A Redis outage fails only this device, as one does inside detection.
         logger.exception("Virtual chassis cache unavailable for device %s: %s", device_id, e)
         return _failed_virtual_chassis_data(exception_text_for(e, VirtualChassis, None) or type(e).__name__)
 
 
-def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: bool, candidate_keys) -> dict:
+def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: bool, serial_rules) -> dict:
     """Return the cached detection data of *device_id*, and detect and cache it on a miss."""
-    cache_key = _vc_cache_key(api, device_id)
+    serial_rules = serial_rules or SerialRules.load()
+    try:
+        with transaction.atomic() if connection.in_atomic_block else nullcontext():
+            cache_key = _vc_cache_key(api, device_id, serial_rules)
+    except DatabaseError as e:
+        logger.exception("Could not read serial rules for virtual chassis detection on device %s", device_id)
+        # Without the rule digest no key is known, so no detection of the device may stay readable.
+        _forget_detections(api, device_id)
+        return _failed_virtual_chassis_data(exception_text_for(e, VirtualChassis, None), netbox_failed=True)
     _cache_timeout = getattr(api, "cache_timeout", None)
     cache_timeout = 300 if _cache_timeout is None else _cache_timeout
     if not force_refresh and cache_timeout != 0:
@@ -101,24 +141,29 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
         if cached is not None:
             return _clone_virtual_chassis_data(cached)
 
-    detection_data = detect_virtual_chassis_from_inventory(api, device_id, candidate_keys=candidate_keys)
+    detection_data = detect_virtual_chassis_from_inventory(api, device_id, serial_rules=serial_rules)
     if detection_data is None:
         # Cache a confirmed non-stack result so subsequent renders skip repeated reads.
         empty = empty_virtual_chassis_data()
         if cache_timeout != 0:
-            cache.set(cache_key, empty, timeout=cache_timeout)
+            _publish_detection(api, device_id, cache_key, empty, cache_timeout)
         return _clone_virtual_chassis_data(empty)
 
     if detection_data.get("detection_failed"):
-        return _clone_virtual_chassis_data(detection_data)
+        # A failed read must not leave an older detection for the later readers.
+        _forget_detections(api, device_id)
+        # A fresh payload that is never cached; it keeps netbox_failed, which the clone drops.
+        return detection_data
 
     cache_value = _clone_virtual_chassis_data(detection_data)
     if cache_timeout != 0:
-        cache.set(cache_key, cache_value, timeout=cache_timeout)
+        _publish_detection(api, device_id, cache_key, cache_value, cache_timeout)
     return _clone_virtual_chassis_data(cache_value)
 
 
-def prefetch_vc_data_for_devices(api: LibreNMSAPI, device_ids: List[int], *, force_refresh: bool = False) -> None:
+def prefetch_vc_data_for_devices(
+    api: LibreNMSAPI, device_ids: List[int], *, force_refresh: bool = False, serial_rules: SerialRules | None = None
+) -> None:
     """
     Pre-warm the virtual chassis cache for multiple devices.
 
@@ -129,6 +174,7 @@ def prefetch_vc_data_for_devices(api: LibreNMSAPI, device_ids: List[int], *, for
         api: LibreNMSAPI instance
         device_ids: List of LibreNMS device IDs to prefetch VC data for
         force_refresh: When True, bypass cache and fetch fresh data
+        serial_rules: The rule snapshot of the search that validates the devices; None reads the rules.
 
     Example:
         >>> # Before rendering import table
@@ -141,12 +187,12 @@ def prefetch_vc_data_for_devices(api: LibreNMSAPI, device_ids: List[int], *, for
 
     logger.debug(f"Pre-warming VC cache for {len(device_ids)} devices")
     # Batch-local: a rule change shows in the next batch.
-    candidate_keys = functools.cache(candidate_vc_serial_keys)
+    serial_rules = serial_rules or SerialRules.load()
 
     for idx, device_id in enumerate(device_ids):
         # This populates the cache if empty, or skips if already cached
         try:
-            get_virtual_chassis_data(api, device_id, force_refresh=force_refresh, candidate_keys=candidate_keys)
+            get_virtual_chassis_data(api, device_id, force_refresh=force_refresh, serial_rules=serial_rules)
         except (BrokenPipeError, ConnectionError, IOError, OSError) as e:
             logger.warning("Connection error during VC prefetch at device %s: %s", idx, e)
             # Stop processing if connection is broken
@@ -180,262 +226,92 @@ def _is_junos_vc_root(row: dict) -> bool:
     )
 
 
+# Tabs and repeated spaces in a description read as one space.
+_HORIZONTAL_BLANKS_RE = re.compile(r"[^\S\r\n]+")
+
+
+def junos_fpc_slot(text: str) -> tuple[str, str] | None:
+    """Return the slot number of an "FPC <n> ..." description and the trimmed text after it, or None."""
+    # The appended space lets the shared pattern match "FPC <n>" at the end of the text.
+    spaced = f"{_HORIZONTAL_BLANKS_RE.sub(' ', text.strip())} "
+    named = JUNOS_FPC_MEMBER_DESCR_RE.match(spaced)
+    return (named.group("member"), spaced[named.end() :].strip()) if named else None
+
+
+def junos_fpc_named_slot(descr) -> int | None:
+    """Return n when *descr* is "FPC <n>" and more text, which names FPC n; a bare "FPC <n>" is the FPC itself."""
+    slot = junos_fpc_slot(librenms_text(descr))
+    return int(slot[0]) if slot and slot[1] else None
+
+
 def _is_junos_fpc(row: dict) -> bool:
-    """Return whether *row* is a Junos FPC container row."""
-    descr = row.get("entPhysicalDescr")
+    """Return whether *row* is a Junos FPC container row; an "FPC <n> ..." row names FPC n instead."""
+    # The anonymizer reads the trimmed description, so live inventory and replay agree.
+    descr = librenms_text(row.get("entPhysicalDescr"))
     return (
         row.get("entPhysicalClass") == "container"
-        and isinstance(descr, str)
         and descr.startswith(JUNOS_FPC_DESCR_PREFIX)
+        and junos_fpc_named_slot(descr) is None
     )
 
 
-def _junos_fpc_serials_hold(root_serial, fpc_serials: list, serial_key) -> bool:
+def _junos_fpc_serials_hold(root_serial, fpc_serials: list, context) -> bool:
     """Return whether two or more FPCs each have their own real serial and the root serial matches exactly one."""
-    serials = [serial_key(serial) for serial in fpc_serials]
+    groups = group(fpc_serials, context)
     return (
-        len(serials) >= 2
-        and all(serials)
-        and len(set(serials)) == len(serials)
-        and serials.count(serial_key(root_serial)) == 1
+        len(fpc_serials) >= 2
+        and not groups.absent
+        and all(len(fpcs) == 1 for fpcs in groups)
+        and len(groups.find(root_serial)) == 1
     )
 
 
-def _junos_fpc_rows(root: dict, children: list, serial_keys) -> list:
-    """Return the FPC member rows of a Junos Virtual Chassis root, or [] when no serial key meets every condition."""
+def _junos_fpc_rows(root: dict, children: list, contexts) -> list:
+    """Return the FPC member rows of a Junos Virtual Chassis root, or [] when no serial context meets every condition."""
     if not _is_junos_vc_root(root):
         return []
     fpcs = [row for row in children if _is_junos_fpc(row)]
+    # Fewer than two FPCs is no stack, so no serial context decides it.
+    if len(fpcs) < 2:
+        return []
     fpc_serials = [row.get("entPhysicalSerialNum") for row in fpcs]
-    # A false stack creates bogus member devices on import, so one serial key must meet every condition.
-    if any(_junos_fpc_serials_hold(root.get("entPhysicalSerialNum"), fpc_serials, key) for key in serial_keys):
+    # A false stack creates bogus member devices on import, so one serial context must meet every condition.
+    if any(_junos_fpc_serials_hold(root.get("entPhysicalSerialNum"), fpc_serials, context) for context in contexts):
         return fpcs
     return []
 
 
-def vc_serial_key(manufacturer=None, *, preloaded_rules=None):
-    """
-    Return the function that turns a serial into the form that stack member matching compares.
-
-    This is the one member-serial equality: the serial rules of *manufacturer* and the global
-    rules (Juniper's "S/N " mark, for example). A placeholder gives an empty key, before and
-    after the rules. The master decision, module attribution, the serials modal and
-    :func:`serials_match` all compare serials through it.
-
-    Args:
-        manufacturer: The Manufacturer whose serial rules apply, or None for global rules only.
-        preloaded_rules (dict | None): Serial rules already loaded, as ``preload_normalization_rules`` returns them.
-
-    """
-    if preloaded_rules is None:
-        preloaded_rules = preload_normalization_rules("serial", manufacturer=manufacturer)
-    rules = preloaded_rules
-
-    def key(value) -> str:
-        # A rule such as ^(.+)$ -> X\1 must not turn a placeholder into a real serial.
-        if not normalize_stack_serial(value):
-            return ""
-        return normalize_stack_serial(
-            normalize_inventory_serial(value, manufacturer=manufacturer, preloaded_rules=rules)
-        )
-
-    return key
-
-
-def serials_match(stored, incoming, serial_key) -> bool:
-    """
-    Return whether a stored ``Device.serial`` and a LibreNMS serial name the same hardware.
-
-    Both sides go through *serial_key*, so a rule change applies to both at once. An empty
-    key matches nothing.
-
-    Args:
-        stored: The serial that NetBox stores.
-        incoming: The serial that LibreNMS reports.
-        serial_key: From :func:`vc_serial_key` or :func:`chassis_serial_key`.
-
-    """
-    stored_key = serial_key(stored)
-    return bool(stored_key) and stored_key == serial_key(incoming)
-
-
-def chassis_serial_key(device):
-    """Return :func:`vc_serial_key` for the manufacturer of *device*'s Virtual Chassis master, or of *device*."""
-    chassis = getattr(device, "virtual_chassis", None)
-    master = getattr(chassis, "master", None) or device
-    return vc_serial_key(getattr(getattr(master, "device_type", None), "manufacturer", None))
-
-
-class DeviceSerialLookup:
-    """Find current holders and provide comparison keys from one batch's serial rule snapshot."""
-
-    def __init__(self):
-        self.rules = _serial_lookup_rules()
-        self._keys = {}
-
-    def key_for(self, manufacturer=None):
-        """Return the cached comparison key function of one manufacturer in this snapshot."""
-        manufacturer_id = None if manufacturer is None else manufacturer.pk
-        if manufacturer_id not in self._keys:
-            self.rules.setdefault(("serial", manufacturer_id), [])
-            self._keys[manufacturer_id] = vc_serial_key(manufacturer, preloaded_rules=self.rules)
-        return self._keys[manufacturer_id]
-
-    def __call__(self, serial, *, exclude_pk=None, limit=2):
-        return devices_with_serial(serial, exclude_pk=exclude_pk, limit=limit, preloaded_rules=self.rules)
-
-    def prefetch(self, serials):
-        """Return a lazy read-only lookup for these serials.
-
-        Regex rules need one candidate scan, using each holder's own or chassis-master context.
-        Aliases share ordered holder lists. Without rules, keep the indexed lookup. Writers keep
-        the live lookup, so earlier creates remain visible.
-        """
-        if not any(self.rules.values()):
-            return self
-        requested = dict.fromkeys(serials)
-
-        @functools.cache
-        def index():
-            contexts = {}
-            if not any(normalize_stack_serial(serial) for serial in requested):
-                return contexts
-            candidates = Device.objects.select_related(
-                "device_type__manufacturer", "virtual_chassis__master__device_type__manufacturer"
-            ).order_by("pk")
-            for device in candidates.iterator(chunk_size=2000):
-                chassis = device.virtual_chassis
-                owner = chassis.master if chassis is not None and chassis.master is not None else device
-                manufacturer = owner.device_type.manufacturer
-                if manufacturer.pk not in contexts:
-                    key = self.key_for(manufacturer)
-                    incoming = {serial: key(serial) for serial in requested}
-                    holders = {value: [] for value in incoming.values() if value}
-                    contexts[manufacturer.pk] = key, incoming, holders
-                key, _incoming, holders = contexts[manufacturer.pk]
-                stored = key(device.serial)
-                if stored in holders:
-                    holders[stored].append(device)
-            return contexts
-
-        def lookup(serial, *, exclude_pk=None, limit=2):
-            if serial not in requested:
-                raise KeyError(serial)
-            if exclude_pk is not None:
-                exclude_pk = Device._meta.pk.to_python(exclude_pk)
-            ordered = heapq.merge(
-                *(holders.get(incoming[serial], ()) for _key, incoming, holders in index().values()),
-                key=lambda device: device.pk,
-            )
-            matches = []
-            for device in ordered:
-                if device.pk == exclude_pk:
-                    continue
-                matches.append(device)
-                if limit is not None and len(matches) >= limit:
-                    break
-            return matches
-
-        return lookup
-
-
-def _serial_lookup_rules():
-    from netbox_librenms_plugin.models import NormalizationRule
-
-    rules = {("serial", None): []}
-    for rule in NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).order_by("priority", "pk"):
-        rules.setdefault(("serial", rule.manufacturer_id), []).append(rule)
-    return rules
-
-
-def devices_with_serial(serial, *, exclude_pk=None, limit: int = 2, preloaded_rules=None) -> list:
-    """Return confirmed holders under their own serial rules, applying the limit after confirmation."""
-    rules = _serial_lookup_rules() if preloaded_rules is None else preloaded_rules
-    # General regex rewrites cannot be inverted to retrieve only an incoming raw value or key.
-    # With no rules, the existing indexed lookup provides the complete candidate set.
-    candidates = (
-        Device.objects.all()
-        if any(rules.values())
-        else Device.objects.filter(pk__in=[device.pk for device in find_devices_by_serial(serial, limit=None)])
-    )
-    candidates = (
-        candidates.exclude(pk=exclude_pk)
-        .select_related("device_type__manufacturer", "virtual_chassis__master__device_type__manufacturer")
-        .order_by("pk")
-    )
-    contexts = {}
-    matches = []
-    for device in candidates.iterator(chunk_size=2000):
-        chassis = device.virtual_chassis
-        owner = chassis.master if chassis is not None and chassis.master is not None else device
-        manufacturer = owner.device_type.manufacturer
-        if manufacturer.pk not in contexts:
-            rules.setdefault(("serial", manufacturer.pk), [])
-            contexts[manufacturer.pk] = vc_serial_key(manufacturer, preloaded_rules=rules)
-        if serials_match(device.serial, serial, contexts[manufacturer.pk]):
-            matches.append(device)
-            if limit is not None and len(matches) >= limit:
-                break
-    return matches
-
-
-def candidate_vc_serial_keys() -> tuple:
-    """
-    Return each :func:`vc_serial_key` that an import can compare members with, before its DeviceType is known.
-
-    These are the global key and the key of each manufacturer that has serial rules. Detection accepts a
-    shape that one of them explains, and :func:`identify_vc_master` then uses the key of the DeviceType.
-    """
-    from dcim.models import Manufacturer
-
-    from ..models import NormalizationRule
-
-    scoped_rules = NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL, manufacturer__isnull=False)
-    manufacturers = Manufacturer.objects.filter(pk__in=scoped_rules.values("manufacturer")).order_by("pk")
-    return (vc_serial_key(), *(vc_serial_key(manufacturer) for manufacturer in manufacturers))
-
-
-def members_by_serial_key(vc_members, serial_key) -> dict:
-    """Return ``{serial key: member}``; a key that two members share names neither, so it is left out."""
-    by_key = {}
-    for member in vc_members:
-        if key := serial_key(member.serial):
-            by_key.setdefault(key, []).append(member)
-    return {key: members[0] for key, members in by_key.items() if len(members) == 1}
-
-
-def identify_vc_master(members: list, device_serial, serial_key) -> dict | None:
+def identify_vc_master(members: list, device_serial, context) -> dict | None:
     """
     Return the stack member that is the imported device, or None when no single member is.
 
     This is the one master decision, for import and for the pages that preview it. The master is
     returned only when exactly one member matches: none or several mean that the stack is
     imported as a single device, because a guess splits it into more devices than switches.
-    Junos FPC members must also meet the FPC serial checks under *serial_key*, because detection
+    Junos FPC members must also meet the FPC serial checks under *context*, because detection
     accepts a shape that the serial rules of any manufacturer explain.
 
     Args:
         members: Detected members, as :func:`extract_vc_members` returns them.
         device_serial: The serial of the device that becomes the master.
-        serial_key: From :func:`vc_serial_key`, for the DeviceType the device imports as.
+        context: The serial context of the DeviceType the device imports as.
 
     """
     root_serials = [member["root_serial"] for member in members if "root_serial" in member]
     if root_serials and (
         len(root_serials) != len(members)
         or len(set(root_serials)) != 1
-        or not _junos_fpc_serials_hold(root_serials[0], [member.get("serial") for member in members], serial_key)
+        or not _junos_fpc_serials_hold(root_serials[0], [member.get("serial") for member in members], context)
     ):
         return None
-    target = serial_key(device_serial)
-    matches = [member for member in members if target and serial_key(member.get("serial")) == target]
+    matches = [member for member in members if compare(device_serial, member.get("serial"), context) is Comparison.SAME]
     return matches[0] if len(matches) == 1 else None
 
 
-def vc_master_view(vc_data: dict, device_serial, serial_key) -> dict:
+def vc_master_view(vc_data: dict, device_serial, context) -> dict:
     """Return a display copy of detection data that marks the master the way import will identify it."""
     members = vc_data.get("members", [])
-    master = identify_vc_master(members, device_serial, serial_key) if vc_data.get("is_stack") else None
+    master = identify_vc_master(members, device_serial, context) if vc_data.get("is_stack") else None
     return {
         **vc_data,
         "members": [{**member, "is_master": member is master} for member in members],
@@ -475,7 +351,7 @@ class VcStack(NamedTuple):
     shape: str | None
 
 
-def extract_vc_members(rows: list, serial_keys) -> list[dict]:
+def extract_vc_members(rows: list, contexts) -> list[dict]:
     """
     Return the Virtual Chassis members that ENTITY-MIB inventory rows describe.
 
@@ -485,7 +361,7 @@ def extract_vc_members(rows: list, serial_keys) -> list[dict]:
     * Two or more ``chassis`` children of the stack (or chassis) root.
     * Junos: a ``chassis`` root whose description names the Virtual Chassis, with two or more
       ``container`` children whose description starts with "FPC". Each FPC needs its own real
-      serial, and the root serial must match exactly one FPC, all under one of *serial_keys*. The
+      serial, and the root serial must match exactly one FPC, all under one of *contexts*. The
       model is the FPC name, and the position is the FPC's parent-relative position (the member id).
 
     Which member is the master is not part of this shape: :func:`identify_vc_master` decides it.
@@ -493,16 +369,16 @@ def extract_vc_members(rows: list, serial_keys) -> list[dict]:
     Args:
         rows: Inventory rows. They must hold the root rows and at least their direct children;
             deeper rows are ignored.
-        serial_keys: The :func:`vc_serial_key` functions that may compare the Junos FPC serials.
+        contexts: The serial contexts that may compare the Junos FPC serials.
 
     Returns:
         list[dict]: The members in position order, or [] when the rows describe no stack.
 
     """
-    return extract_vc_stack(rows, serial_keys).members
+    return extract_vc_stack(rows, contexts).members
 
 
-def extract_vc_stack(rows: list, serial_keys) -> VcStack:
+def extract_vc_stack(rows: list, contexts) -> VcStack:
     """Return the stack that :func:`extract_vc_members` reads, with the member shape that matched."""
     rows = [row for row in rows if isinstance(row, dict)]
     roots = [row for row in rows if _as_int(row.get("entPhysicalContainedIn")) == 0]
@@ -516,15 +392,103 @@ def extract_vc_stack(rows: list, serial_keys) -> VcStack:
     if len(chassis) >= 2:
         members = _member_entries(chassis, model_field="entPhysicalModelName")
         return VcStack(root, chassis, members, VC_MEMBER_SHAPE_CHASSIS)
-    fpcs = _junos_fpc_rows(root, children, serial_keys)
+    fpcs = _junos_fpc_rows(root, children, contexts)
     if fpcs:
-        # The master decision checks the FPC serials again under the key of the imported DeviceType.
+        # The master decision checks the FPC serials again under the context of the imported DeviceType.
         members = [
             {**member, "root_serial": root.get("entPhysicalSerialNum")}
             for member in _member_entries(fpcs, model_field="entPhysicalName")
         ]
         return VcStack(root, fpcs, members, VC_MEMBER_SHAPE_JUNOS_FPC)
     return VcStack(None, [], [], None)
+
+
+def vc_serial_key(manufacturer=None, *, preloaded_rules=None):
+    """
+    Return the function that turns a serial into the form that the Modules tab compares.
+
+    It applies the serial rules of *manufacturer* and the global rules (Juniper's "S/N " mark, for
+    example). A placeholder gives an empty key, before and after the rules. Module attribution and
+    :func:`serials_match` compare serials through it; the import side uses ``serial_identity``.
+
+    Args:
+        manufacturer: The Manufacturer whose serial rules apply, or None for global rules only.
+        preloaded_rules (dict | None): Serial rules already loaded, as ``preload_normalization_rules`` returns them.
+
+    """
+    # The Modules tab keeps these develop serial keys until it moves to serial_identity.
+    from ..utils import normalize_inventory_serial, normalize_stack_serial, preload_normalization_rules
+
+    if preloaded_rules is None:
+        preloaded_rules = preload_normalization_rules("serial", manufacturer=manufacturer)
+    rules = preloaded_rules
+
+    def key(value) -> str:
+        # A rule such as ^(.+)$ -> X\1 must not turn a placeholder into a real serial.
+        if not normalize_stack_serial(value):
+            return ""
+        return normalize_stack_serial(
+            normalize_inventory_serial(value, manufacturer=manufacturer, preloaded_rules=rules)
+        )
+
+    return key
+
+
+def serials_match(stored, incoming, serial_key) -> bool:
+    """
+    Return whether a stored serial and a LibreNMS serial name the same hardware on the Modules tab.
+
+    Both sides go through *serial_key*, so a rule change applies to both at once. An empty
+    key matches nothing.
+
+    Args:
+        stored: The serial that NetBox stores.
+        incoming: The serial that LibreNMS reports.
+        serial_key: From :func:`vc_serial_key` or :func:`chassis_serial_key`.
+
+    """
+    stored_key = serial_key(stored)
+    return bool(stored_key) and stored_key == serial_key(incoming)
+
+
+def chassis_serial_key(device):
+    """Return :func:`vc_serial_key` for the manufacturer of *device*'s Virtual Chassis master, or of *device*."""
+    chassis = getattr(device, "virtual_chassis", None)
+    master = getattr(chassis, "master", None) or device
+    return vc_serial_key(getattr(getattr(master, "device_type", None), "manufacturer", None))
+
+
+def members_by_serial_key(vc_members, serial_key) -> dict:
+    """Return ``{serial key: member}``; a key that two members share names neither, so it is left out."""
+    by_key = {}
+    for member in vc_members:
+        if key := serial_key(member.serial):
+            by_key.setdefault(key, []).append(member)
+    return {key: members[0] for key, members in by_key.items() if len(members) == 1}
+
+
+def _keyed_vc_stack(rows: list, serial_key) -> VcStack:
+    """Return the stack that :func:`extract_vc_stack` reads, with the Junos FPC serials compared under *serial_key*."""
+    # Without a context the FPC shape never holds, so this reads the chassis shape.
+    stack = extract_vc_stack(rows, ())
+    rows = [row for row in rows if isinstance(row, dict)]
+    roots = [row for row in rows if _as_int(row.get("entPhysicalContainedIn")) == 0]
+    parent_index = select_vc_parent_index(roots)
+    if stack.root is not None or parent_index is None:
+        return stack
+    root = next(row for row in roots if _as_int(row.get("entPhysicalIndex")) == parent_index)
+    if not _is_junos_vc_root(root):
+        return stack
+    fpcs = [row for row in rows if _as_int(row.get("entPhysicalContainedIn")) == parent_index and _is_junos_fpc(row)]
+    serials = [serial_key(row.get("entPhysicalSerialNum")) for row in fpcs]
+    root_key = serial_key(root.get("entPhysicalSerialNum"))
+    if len(serials) < 2 or not all(serials) or len(set(serials)) != len(serials) or serials.count(root_key) != 1:
+        return stack
+    members = [
+        {**member, "root_serial": root.get("entPhysicalSerialNum")}
+        for member in _member_entries(fpcs, model_field="entPhysicalName")
+    ]
+    return VcStack(root, fpcs, members, VC_MEMBER_SHAPE_JUNOS_FPC)
 
 
 class _StackRows(NamedTuple):
@@ -539,14 +503,13 @@ class _StackRows(NamedTuple):
         """Return the index of the FPC row that a Junos "FPC <n> ..." row directly under the root names."""
         if row.get("entPhysicalContainedIn") != self.root_index or row.get("entPhysicalIndex") in self.positions:
             return None
-        descr = row.get("entPhysicalDescr")
-        named = JUNOS_FPC_MEMBER_DESCR_RE.match(descr) if isinstance(descr, str) else None
-        return self.fpc_slots.get(int(named.group("member"))) if named else None
+        slot = junos_fpc_named_slot(row.get("entPhysicalDescr"))
+        return self.fpc_slots.get(slot) if slot is not None else None
 
 
-def _stack_rows(rows, serial_keys) -> _StackRows:
+def _stack_rows(rows, serial_key) -> _StackRows:
     """Return the stack root, the member rows' positions and the Junos FPC slots of an inventory."""
-    stack = extract_vc_stack(rows, serial_keys)
+    stack = _keyed_vc_stack(rows, serial_key)
     if stack.root is None:
         return _StackRows(None, {}, {})
     fpc_slots = {}
@@ -577,7 +540,7 @@ class _Attribution:
         self.by_serial = members_by_serial_key(vc_members, serial_key)
         self.by_index = {index: row for row in rows if (index := row.get("entPhysicalIndex")) is not None}
         # Without members every row stays on the page, and serial_key can be None.
-        self.stack = _stack_rows(rows, (serial_key,)) if vc_members else _StackRows(None, {}, {})
+        self.stack = _stack_rows(rows, serial_key) if vc_members else _StackRows(None, {}, {})
         self.results = {}
 
     def member_at(self, position):
@@ -643,8 +606,8 @@ class _Attribution:
         if parent is None or id(parent) in resolving:
             return False, None
         member, source = self.resolve(parent, resolving)
-        parent_class = normalize_serial(parent.get("entPhysicalClass"))
-        parent_model = normalize_serial(parent.get("entPhysicalModelName")).lower()
+        parent_class = librenms_text(parent.get("entPhysicalClass"))
+        parent_model = librenms_text(parent.get("entPhysicalModelName")).lower()
         generic_root = source == "default" and (
             parent_class == "stack" or (parent_class == "container" and parent_model in GENERIC_CONTAINER_MODELS)
         )
@@ -668,7 +631,7 @@ class _Attribution:
         if (member := self.member_at(_from_one(row.get("entPhysicalParentRelPos")))) is not None:
             return member, "position"
         for field in ("entPhysicalName", "entPhysicalDescr", "entPhysicalModelName"):
-            match = _NAME_HINT_RE.match(normalize_serial(row.get(field)))
+            match = _NAME_HINT_RE.match(librenms_text(row.get(field)))
             if match and (member := self.member_at(match.group(1))) is not None:
                 return member, "name-hint"
         return None, "default"
@@ -704,7 +667,7 @@ def attribute_inventory(rows: list, vc_members: list, serial_key) -> list[tuple]
     return [attribution.resolve(row) for row in rows]
 
 
-def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, candidate_keys=None) -> dict | None:
+def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, serial_rules=None) -> dict | None:
     """
     Detect a stack or Virtual Chassis from ENTITY-MIB inventory.
 
@@ -714,7 +677,7 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, c
     Args:
         api: LibreNMSAPI instance
         device_id: LibreNMS device ID
-        candidate_keys: Returns :func:`candidate_vc_serial_keys`; None calls it directly.
+        serial_rules: The batch's :class:`SerialRules`; None reads them.
 
     Returns:
         dict | None: ``{is_stack, member_count, members, detection_failed, detection_error}``.
@@ -751,36 +714,36 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, c
             logger.warning(f"Could not read child inventory for device {device_id}")
             return _failed_virtual_chassis_data("LibreNMS child inventory request failed")
 
-        serial_keys = (candidate_keys or candidate_vc_serial_keys)()
-        members = extract_vc_members([*root_items, *(child_items or [])], serial_keys)
+        # The DeviceType is not known yet, so every candidate context may explain the stack.
+        # They are read lazily: only a Junos FPC shape compares serials, so a broken rule refuses only that decision.
+        serial_rules = serial_rules or SerialRules.load()
+        members = extract_vc_members([*root_items, *(child_items or [])], serial_rules.iter_candidates())
         if not members:
             return None
 
-        # Load naming pattern once to avoid a DB query per member.
-        vc_name_pattern = _load_vc_member_name_pattern() if master_name else None
-        for member in members:
-            if master_name:
-                # The DeviceType is not known yet, so the global key (the first candidate) names the members.
-                member["suggested_name"] = _member_name(
-                    master_name, member["position"], member["serial"], vc_name_pattern, serial_keys[0]
-                )
-            else:
-                member["suggested_name"] = f"Member-{member['position']}"
-
-        logger.info(f"Detected stack with {len(members)} members for device {device_id}")
-
-        return {
+        result = {
             "is_stack": True,
             "member_count": len(members),
             "members": members,
             "detection_failed": False,
             "detection_error": None,
         }
+        if master_name:
+            update_vc_member_suggested_names(result, master_name, serial_rules=serial_rules)
+        else:
+            for member in members:
+                member["suggested_name"] = f"Member-{member['position']}"
+
+        logger.info(f"Detected stack with {len(members)} members for device {device_id}")
+        return result
 
     except Exception as e:
         logger.exception("Error detecting virtual chassis for device %s: %s", device_id, e)
         # The detection result has no viewer: it is cached and shown to any import user.
-        return _failed_virtual_chassis_data(exception_text_for(e, VirtualChassis, None) or type(e).__name__)
+        return _failed_virtual_chassis_data(
+            exception_text_for(e, VirtualChassis, None) or type(e).__name__,
+            netbox_failed=isinstance(e, (DatabaseError, RuleConfigurationError)),
+        )
 
 
 def _load_vc_member_name_pattern() -> str:
@@ -840,12 +803,93 @@ def _generate_vc_member_name(master_name: str, position: int, serial: str = None
         return f"{master_name}-M{position}"
 
 
-def _member_name(master_name: str, position: int, serial, pattern: str, serial_key) -> str:
+def _member_name(master_name: str, position: int, serial, pattern: str, context) -> str:
     """Return the name of the stack member; the import preview and member creation both name members here."""
-    return _generate_vc_member_name(master_name, position, serial=serial_key(serial), pattern=pattern)
+    return _generate_vc_member_name(master_name, position, serial=naming_token(serial, context), pattern=pattern)
 
 
-def update_vc_member_suggested_names(vc_data: dict, master_name: str, serial_key=None) -> dict:
+def unnamed_members(members_info, pattern, context) -> list[tuple]:
+    """Return ``(member, position)`` for each stack member that *pattern* gives no name; the import refuses the stack."""
+    if not _vc_name_uses_serial(pattern):
+        return []
+    positions = _member_positions([member.get("position") for member in members_info])
+    return [
+        (member, position)
+        for member, position in zip(members_info, positions, strict=True)
+        if not naming_token(member.get("serial"), context)
+    ]
+
+
+class StackRefused(ValueError):
+    """The import refuses the whole stack; the text names only LibreNMS data, so every viewer and job log reads it."""
+
+
+# The master check under the locks: the device type of the master changed after the import read it.
+STACK_MASTER_CHANGED = "The stack master does not match under the current device type; no chassis was created."
+
+
+def unnamed_member_refusal(position, serial, pattern) -> str:
+    """Return the issue of a stack member at *position* that *pattern* gives no name."""
+    reported = message_text(serial)
+    reason = f"its serial '{reported}' has no identity" if reported else "it reports no serial"
+    return f"Stack member {position}: {reason}, so the member name pattern '{pattern}' gives it no name."
+
+
+def _vc_name_fields(pattern):
+    for _, field, format_spec, _ in Formatter().parse(pattern):
+        if field:
+            yield field
+        if format_spec:
+            yield from _vc_name_fields(format_spec)
+
+
+def _vc_name_uses_serial(pattern):
+    try:
+        fields = list(_vc_name_fields(pattern))
+    except ValueError:
+        return False
+    return any(field == "serial" or field.startswith(("serial[", "serial.")) for field in fields)
+
+
+def _existing_member_name(master_name, device, rules) -> str | None:
+    """Return the name to use for an existing member, or None when its suffix needs unavailable rules or gets no serial."""
+    if not master_name or not getattr(device, "virtual_chassis_id", None) or not is_vc_position(device.vc_position):
+        return master_name
+
+    pattern = _load_vc_member_name_pattern()
+    if not _vc_name_uses_serial(pattern):
+        return _member_name(master_name, device.vc_position, None, pattern, plain_context())
+
+    context = _existing_member_context(device, rules)
+    if context is None or not naming_token(device.serial, context):
+        return None
+    return _member_name(master_name, device.vc_position, device.serial, pattern, context)
+
+
+def existing_member_name_refusal(device, rules) -> str:
+    """Return why an existing member gets no name: its serial gives the ``{serial}`` pattern no text; else ""."""
+    if not getattr(device, "virtual_chassis_id", None) or not is_vc_position(device.vc_position):
+        return ""
+    pattern = _load_vc_member_name_pattern()
+    context = _existing_member_context(device, rules) if _vc_name_uses_serial(pattern) else None
+    if context is None or naming_token(device.serial, context):
+        return ""
+    return unnamed_member_refusal(device.vc_position, device.serial, pattern)
+
+
+def _existing_member_context(device, rules):
+    """
+    Return the serial context of an existing member, or None when its chassis master link is broken.
+
+    Raises:
+        RuleConfigurationError: A serial rule of the member's chain does not work; the caller shows the rule.
+
+    """
+    context = rules.for_device(device)
+    return None if context.unavailable else context
+
+
+def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_rules, device_type=None) -> dict:
     """
     Regenerate suggested VC member names using the actual master device name.
 
@@ -855,7 +899,8 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, serial_key
     Args:
         vc_data: Virtual chassis detection data dict
         master_name: The actual name that will be used for master device in NetBox
-        serial_key: From :func:`vc_serial_key`, for the DeviceType the device imports as; None applies global rules.
+        serial_rules: The batch's serial rules.
+        device_type: The DeviceType the device imports as. None uses global rules.
 
     Returns:
         Updated vc_data dict with corrected suggested_name for each member
@@ -866,11 +911,17 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, serial_key
 
     # Load naming pattern once to avoid a DB query per member
     vc_pattern = _load_vc_member_name_pattern()
-    serial_key = serial_key or vc_serial_key()
+    context = serial_rules.for_device_type(device_type) if _vc_name_uses_serial(vc_pattern) else plain_context()
     members = vc_data.get("members", [])
+    # A member that the pattern gives no name gets no suggestion; validation reports why.
+    unnamed = {id(member) for member, _position in unnamed_members(members, vc_pattern, context)}
     for member, position in zip(members, _member_positions([m.get("position") for m in members]), strict=True):
         member["position"] = position
-        member["suggested_name"] = _member_name(master_name, position, member.get("serial"), vc_pattern, serial_key)
+        member["suggested_name"] = (
+            ""
+            if id(member) in unnamed
+            else _member_name(master_name, position, member.get("serial"), vc_pattern, context)
+        )
 
     return vc_data
 
@@ -916,7 +967,7 @@ def create_virtual_chassis_with_members(
     server_key: str | None = None,
     *,
     master_member: dict,
-    serial_lookup=None,
+    serial_rules: SerialRules | None = None,
 ) -> VirtualChassis:
     """
     Create Virtual Chassis and member devices from detection info.
@@ -929,15 +980,17 @@ def create_virtual_chassis_with_members(
         members_info: List of member dicts from VC detection, the master included
         libre_device: Original LibreNMS device data
         server_key: LibreNMS server key stored with the created members.
-        serial_lookup: A batch lookup whose rule snapshot also supplies member comparison keys.
         master_member: The entry of *members_info* that is *master_device*, as the caller decided
             it with :func:`identify_vc_master`.
+        serial_rules: The batch's :class:`SerialRules`; None reads them.
 
     Returns:
         VirtualChassis: The created virtual chassis instance
 
     Raises:
         ValueError: If *master_member* is not one of the *members_info* entries
+        StackRefused: If *master_member* is not the master under the device type that the locked master
+            row holds, a member gets no name, or a member serial refuses the stack
         IntegrityError: If duplicate serials/names are detected
         Exception: For other creation errors
 
@@ -948,9 +1001,8 @@ def create_virtual_chassis_with_members(
         ]
 
     """
-    # Members store the raw serial; names and the duplicate check use the key of the master.
-    serial_lookup = serial_lookup or DeviceSerialLookup()
-    member_serial = serial_lookup.key_for(getattr(getattr(master_device, "device_type", None), "manufacturer", None))
+    # Members store the raw serial; names and the duplicate check use the serial context of the master.
+    serial_rules = serial_rules or SerialRules.load()
     # Caller-supplied members can lack positions; the stack rule then numbers them in row order.
     positions = _member_positions([member.get("position") for member in members_info])
     master_pos = next(
@@ -966,17 +1018,61 @@ def create_virtual_chassis_with_members(
     original_vc_position = master_device.vc_position
 
     try:
-        with transaction.atomic():
-            master_device.snapshot()
+        with atomic_with_events():
+            # The serial identity locks of every member come before any row lock.
+            assignment_lock(
+                [display(member.get("serial")) for member in members_info if member is not master_member],
+                model=Device,
+                rules=serial_rules,
+            )
+            # The master row decides the member context: a type change of the master is waited for, then read.
+            # The master decision and the member type follow the type that the locked row holds now.
+            locked_master = Device.objects.select_for_update(no_key=True).get(pk=master_device.pk)
+            # The member inserts write the type row's device count anyway; lock it now, so the context is its maker.
+            member_type = DeviceType.objects.select_for_update(no_key=True).get(pk=locked_master.device_type_id)
+            context = serial_rules.for_device_type(member_type)
+            if identify_vc_master(members_info, locked_master.serial, context) is not master_member:
+                raise StackRefused(STACK_MASTER_CHANGED)
             # Load naming pattern once to avoid a DB query per member
             vc_pattern = _load_vc_member_name_pattern()
-            # Rename the master device with its own position, from its member entry like every other member
-            master_device_new_name = _member_name(
-                original_master_name, master_pos, master_member.get("serial"), vc_pattern, member_serial
+            others = stack_members(members_info, master_member)
+            # One lookup for the whole stack, after the serial identity locks. A holder's own rules can admit a serial
+            # that the master's rules blank. The master holds its own entry's serial, apart from every other member.
+            taken = resolve_devices_write(
+                [serial for _member, _position, serial in others],
+                context,
+                rules=serial_rules,
+                exclude_pks=[master_device.pk],
             )
 
-            # Check if renamed master conflicts with existing device
-            rename_master = not Device.objects.filter(name=master_device_new_name).exclude(pk=master_device.pk).exists()
+            def named(_member, position, serial):
+                return _member_name(original_master_name, position, serial, vc_pattern, context)
+
+            # Rename the master device with its own position, from its member entry like every other member
+            master_device_new_name = _member_name(
+                original_master_name, master_pos, master_member.get("serial"), vc_pattern, context
+            )
+            rename_master = (
+                not Device.objects.filter(name__iexact=master_device_new_name).exclude(pk=master_device.pk).exists()
+            )
+            # A renamed master vacates its name for a member; the planned names are checked against its new name.
+            vacated = [master_device.pk] if rename_master else []
+            created = list(members_to_create(others, taken, named))
+            # The import validation reads the same decision, so the form shows this text before the import.
+            if refusal := stack_refusal(
+                members_info,
+                master_member,
+                pattern=vc_pattern,
+                context=context,
+                taken=taken,
+                planned=created,
+                master_name=master_device_new_name,
+                exclude_pks=vacated,
+            ):
+                raise StackRefused(refusal)
+            master_device.device_type = member_type
+            master_device.snapshot()
+
             if rename_master:
                 master_device.name = master_device_new_name
             else:
@@ -1001,17 +1097,7 @@ def create_virtual_chassis_with_members(
                 save_fields.append("name")
             master_device.save(update_fields=save_fields)
 
-            members_created = _create_member_devices(
-                master_device,
-                original_master_name,
-                members_info,
-                positions,
-                master_member,
-                vc,
-                vc_pattern,
-                member_serial,
-                serial_lookup,
-            )
+            members_created = _create_member_devices(master_device, created, vc)
             expected_members = len(members_info) - 1
             if members_created < expected_members:
                 logger.warning(
@@ -1041,28 +1127,11 @@ def create_virtual_chassis_with_members(
         raise
 
 
-def _create_member_devices(
-    master_device, base_name, members_info, positions, master_member, vc, vc_pattern, member_serial, serial_lookup
-) -> int:
-    """Create a device for each non-master member at its stack position; return how many were created."""
+def _create_member_devices(master_device, created, vc) -> int:
+    """Create a device for each stack member of *created* at its stack position; return how many were created."""
     member_rack = master_device.rack
     member_location = master_device.location or (member_rack.location if member_rack and member_rack.location else None)
-    created = 0
-    created_keys = set()
-    for member, position in zip(members_info, positions, strict=True):
-        if member is master_member:
-            continue
-        raw_serial = member.get("serial")
-        serial = normalize_serial(raw_serial) if normalize_stack_serial(raw_serial) else ""
-        serial_key = member_serial(raw_serial)
-        if serial_key and _member_serial_taken(
-            serial, serial_key, created_keys, member_serial, serial_lookup=serial_lookup
-        ):
-            continue
-        member_name = _member_name(base_name, position, raw_serial, vc_pattern, member_serial)
-        if Device.objects.filter(name=member_name).exists():
-            logger.warning(f"Device with name '{member_name}' already exists, skipping VC member creation")
-            continue
+    for member, position, serial, member_name in created:
         Device.objects.create(
             name=member_name,
             device_type=master_device.device_type,
@@ -1071,44 +1140,167 @@ def _create_member_devices(
             location=member_location,
             rack=member_rack,
             platform=master_device.platform,
-            serial=serial,
+            serial=stored_form(serial, Device),
             virtual_chassis=vc,
             vc_position=position,
             comments=f"VC member (LibreNMS: {member.get('name', 'Unknown')})\nAuto-created from stack inventory",
         )
-        if serial_key:
-            created_keys.add(serial_key)
-        created += 1
-    return created
+    return len(created)
 
 
-def _member_serial_taken(serial, serial_key, created_keys, member_serial, *, serial_lookup=devices_with_serial) -> bool:
+def stack_members(members_info, master_member) -> list[tuple]:
+    """Return ``(member, position, serial text)`` for each stack member apart from *master_member*, in order."""
+    # Caller-supplied members can lack positions; the stack rule then numbers them in row order.
+    positions = _member_positions([member.get("position") for member in members_info])
+    # Text keys: the JSON numbers 123 and 123.0 are one dict key, but two serials.
+    return [
+        (member, position, display(member.get("serial")))
+        for member, position in zip(members_info, positions, strict=True)
+        if member is not master_member
+    ]
+
+
+def members_to_create(members, taken, name_of):
     """
-    Return whether a stack member with *serial* exists already, and log why it is skipped.
+    Yield ``(member, position, serial, name)`` for each stack member that the import creates, in order.
 
-    Holders are checked under their serial rules before the legacy stored-key check. A device
-    stored as the key that does not key to it again can be an earlier keyed member or another raw serial.
-    The two cannot be told apart, so the member is skipped and the warning names the device.
+    A member whose serial one existing Device holds is that Device, so the import skips it. The import creates every
+    other member or refuses the whole stack in :func:`stack_refusal`.
 
     Args:
-        serial: The trimmed raw member serial.
-        serial_key: The key of *serial* under *member_serial*; not empty.
-        created_keys: The keys of the members that this batch created.
-        member_serial: The serial key of the chassis master.
-        serial_lookup: Find current holders with the member batch's rule snapshot.
+        members: The :func:`stack_members` triples.
+        taken: The ``resolve_devices_write`` result of their serials.
+        name_of: Return the name of a member from its ``(member, position, serial)``.
 
     """
-    if serial_key in created_keys or serial_lookup(serial, limit=1):
-        logger.warning(f"Device with serial '{serial}' already exists, skipping VC member creation")
-        return True
-    candidates = find_devices_by_serial(serial_key, limit=1) if serial_key != serial else []
-    if not candidates:
-        return False
-    if member_serial(candidates[0].serial) == serial_key:
-        logger.warning(f"Device with serial '{serial}' already exists, skipping VC member creation")
-    else:
-        logger.warning(
-            f"Skipped VC member with serial '{serial}': device '{candidates[0].name}' stores serial "
-            f"'{serial_key}', which can be the same member. Check the two serials manually."
+    for member, position, serial in members:
+        if taken[serial].kind is ResolutionKind.UNIQUE:
+            logger.warning(f"Device with serial '{serial}' already exists, skipping VC member creation")
+            continue
+        yield member, position, serial, name_of(member, position, serial)
+
+
+def member_name_taken_refusal(position) -> str:
+    """Return the issue of a stack member whose name a NetBox device has; it names no device."""
+    return f"Stack member {position}: a NetBox device already has the name that the import gives this member."
+
+
+def member_serial_twin_refusal(position, serial, other) -> str:
+    """Return the issue of a stack member whose serial names the hardware of stack member *other* too."""
+    return (
+        f"Stack member {position}: its serial '{message_text(serial)}' names the same hardware as stack member {other}."
+    )
+
+
+def stack_refusal(members_info, master_member, *, pattern, context, taken, planned, master_name, exclude_pks=()) -> str:
+    """
+    Return why the import refuses the whole stack, else ""; the import validation and the stack writer call it.
+
+    Args:
+        members_info: The stack members, the master included.
+        master_member: The entry of *members_info* that the import creates as the chassis master.
+        pattern: The member name pattern.
+        context: The serial context of the chassis master.
+        taken: The ``resolve_devices_write`` result of the :func:`stack_members` serials.
+        planned: The ``(member, position, serial, name)`` rows that :func:`members_to_create` yields.
+        master_name: The name that the import gives the chassis master.
+        exclude_pks: The Devices whose current names a member may take, because the write renames them.
+
+    """
+    created = {id(member) for member, *_rest in planned}
+    unnamed = unnamed_members(members_info, pattern, context)
+    # A member that the writer skips gets no row, so its name does not refuse the stack; the master is renamed.
+    refusals = [
+        unnamed_member_refusal(position, member.get("serial"), pattern)
+        for member, position in unnamed
+        if member is master_member or id(member) in created
+    ]
+    # An unnamed member has its own refusal; the fallback name of the pattern is no name to compare.
+    unnamed_ids = {id(member) for member, _position in unnamed}
+    named_rows = [row for row in planned if id(row[0]) not in unnamed_ids]
+    master_name = "" if id(master_member) in unnamed_ids else master_name
+    others = stack_members(members_info, master_member)
+    # A member serial that the writer cannot create safely refuses the stack, whatever the member creation skips.
+    serial_refusals = [
+        f"Stack member {position}: {refusal}"
+        for _member, position, serial in others
+        if (refusal := member_serial_refusal(serial, taken[serial]))
+    ]
+    # The text comes from the LibreNMS members only: the lookup is unrestricted, so it selects and names nothing.
+    fit_refusals = [
+        f"Stack member {position}: {refusal}"
+        for member, position, serial in others
+        if not serial_refusals and id(member) in created and (refusal := stored_form_refusal(serial, Device))
+    ]
+    return " ".join(
+        [
+            *refusals,
+            *serial_refusals,
+            *fit_refusals,
+            *_serial_twins(others, context, taken),
+            *_taken_names(named_rows, exclude_pks),
+            *_shared_names(members_info, master_member, named_rows, master_name, pattern),
+        ]
+    )
+
+
+def _serial_twins(members, context, taken) -> list:
+    """Return a refusal for each stack member whose serial names the hardware of an earlier member, also a held one."""
+    seen = SerialGroups(context)
+    # A serial that the master's rules give no identity can still resolve to one existing Device under its rules.
+    holders = {}
+    refusals = []
+    for _member, position, serial in members:
+        holder = taken[serial].object
+        if earlier := seen.find(serial):
+            refusals.append(member_serial_twin_refusal(position, serial, earlier[0]))
+        elif holder is not None and (held_by := holders.setdefault(holder.pk, position)) != position:
+            refusals.append(member_serial_twin_refusal(position, serial, held_by))
+        seen.add(serial, position)
+    return refusals
+
+
+def _taken_names(planned, exclude_pks) -> list:
+    """Return a refusal for each planned member whose name a NetBox device has; NetBox compares names without case."""
+    others = Device.objects.exclude(pk__in=exclude_pks)
+    return [
+        member_name_taken_refusal(position)
+        for _member, position, _serial, name in planned
+        if others.filter(name__iexact=name).exists()
+    ]
+
+
+def _shared_names(members_info, master_member, planned, master_name, pattern) -> list:
+    """Return a refusal for each planned member whose name the master or an earlier planned member has too."""
+    positions = _member_positions([member.get("position") for member in members_info])
+    master_position = next(pos for member, pos in zip(members_info, positions, strict=True) if member is master_member)
+    # NetBox compares device names without case.
+    named = {master_name.casefold(): master_position} if master_name else {}
+    refusals = []
+    for _member, position, _serial, name in planned:
+        if not name:
+            continue
+        if (other := named.setdefault(name.casefold(), position)) != position:
+            refusals.append(
+                f"Stack member {position}: the member name pattern '{pattern}' gives it the name of stack member {other}."
+            )
+    return refusals
+
+
+def member_serial_refusal(serial, resolution) -> str:
+    """Return why the member writer refuses the whole stack for a member *serial*, else ""; validation reports it too."""
+    reported = message_text(serial)
+    if resolution.kind is ResolutionKind.UNAVAILABLE:
+        # The constant, not the lookup's reason: a Device lookup is Unavailable only for a broken master link.
+        return f"Cannot check VC member serial '{reported}': {UNAVAILABLE_MASTER_LINK}"
+    # The text names no holder: the lookup is unrestricted.
+    if resolution.kind is ResolutionKind.AMBIGUOUS:
+        return f"Cannot create VC member with serial '{reported}': several NetBox devices already hold this serial."
+    # An uncertain row refuses a Unique outcome too: the writer cannot tell which row is the member.
+    if resolution.uncertain:
+        return (
+            f"Cannot create VC member with serial '{reported}': a NetBox device stores a serial that can be "
+            "the same member. Check the serials manually."
         )
-    return True
+    # A Unique holder without an uncertain row is the member itself, so the writer skips it.
+    return ""

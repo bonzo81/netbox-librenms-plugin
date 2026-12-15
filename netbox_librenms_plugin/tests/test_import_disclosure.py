@@ -251,6 +251,64 @@ def test_the_serial_write_guard_names_its_conflict_only_within_the_view_scope(
 
 
 @pytest.mark.django_db
+def test_the_serial_write_guard_labels_a_visible_holder_without_a_name(client, librenms_server, settings):
+    """A NetBox Device can have no name; the refusal shows the unnamed label and the pk, not 'None'."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.disclosure import UNNAMED_OBJECT_LABEL
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    target = make_device("disclosure-import-host.example.net", serial="AAA-VISIBLE")
+    owner = make_device("disclosure-unnamed-serial-owner", serial=HIDDEN_SERIAL)
+    Device.objects.filter(pk=owner.pk).update(name=None)
+    _register_device(librenms_server, serial=HIDDEN_SERIAL)
+    client.force_login(make_superuser("disclosure-unnamed-owner-superuser"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[IMPORT_DEVICE_ID]),
+        with_shown(
+            client,
+            IMPORT_DEVICE_ID,
+            {
+                "action": "update_serial",
+                "existing_device_id": target.pk,
+                "existing_device_type": "device",
+                "server_key": server_key,
+            },
+        ),
+        headers={"HX-Request": "true"},
+    )
+    body = unescape(response.content.decode())
+
+    target.refresh_from_db()
+    assert target.serial == "AAA-VISIBLE"
+    assert f"'{UNNAMED_OBJECT_LABEL}' (ID: {owner.pk})" in body
+    assert "'None'" not in body
+
+
+@pytest.mark.django_db
+def test_a_conflict_names_its_holder_by_the_row_that_passed_the_scope_check():
+    """Another request renames the holder after the unrestricted lookup; the grant admits only the new name."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text, visible_object_label
+    from netbox_librenms_plugin.serial_identity import Resolution, ResolutionKind
+
+    holder = make_device("disclosure-private-edge", serial=HIDDEN_SERIAL)
+    Device.objects.filter(pk=holder.pk).update(name="disclosure-public-edge")
+    viewer = make_user_with_perms(
+        "disclosure-renamed-holder-viewer", [("view", Device)], constraints={"name": "disclosure-public-edge"}
+    )
+
+    text = serial_conflict_text(Resolution(ResolutionKind.UNIQUE, (holder,)), HIDDEN_SERIAL, viewer)
+
+    assert holder.name == "disclosure-private-edge"
+    assert "disclosure-private-edge" not in text
+    assert f"'disclosure-public-edge' (ID: {holder.pk})" in text
+    assert visible_object_label(holder, viewer) == ("device", "disclosure-public-edge")
+
+
+@pytest.mark.django_db
 def test_a_second_viewers_request_is_unaffected_by_the_first_ones_redaction(client, librenms_server, settings):
     """
     Redaction must stay per-request, because the row data behind it is cached with no user in its key.
@@ -445,6 +503,8 @@ def test_the_shared_device_cache_never_stores_validation(client, librenms_server
     from django.core.cache import cache
 
     from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+    from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 
     server_key = _point_plugin_at(settings, librenms_server.url)
     make_device("disclosure-cache-infra")  # seeds the shared site / device type / role
@@ -459,8 +519,11 @@ def test_the_shared_device_cache_never_stores_validation(client, librenms_server
         headers={"HX-Request": "true"},
     )
 
-    # Precondition: the import really ran, so the re-render path that writes the cache was reached.
+    # Precondition: the import really ran and rendered its row with a validation.
     assert Device.objects.filter(name=name).exists(), "the row did not import"
+    # The import response stores no row; the next dialog read stores the row that the import rendered.
+    assert cache.get(get_import_device_cache_key(IMPORT_DEVICE_ID, server_key)) is None
+    fetch_device_with_cache(IMPORT_DEVICE_ID, LibreNMSAPI(server_key=server_key))
     cached = cache.get(get_import_device_cache_key(IMPORT_DEVICE_ID, server_key))
     assert cached is not None, "the raw device payload was not cached"
     assert "_validation" not in cached
@@ -643,12 +706,15 @@ def test_each_rule_applies_to_its_declared_paths(tmp_path):
         # Flagged: a page script looks up the server key in the whole document. Clean: vendored code.
         "netbox_librenms_plugin/static/netbox_librenms_plugin/js/page.js": server_key_lookup,
         "netbox_librenms_plugin/static/netbox_librenms_plugin/js/vendor/lib.js": server_key_lookup,
-        # Flagged: a stored Device serial in a view or import path compares through serials_match().
+        # Flagged: a serial comparison anywhere in the package goes through serial_identity.
         "netbox_librenms_plugin/views/sync/device_seed.py": serial_compare,
         "netbox_librenms_plugin/import_utils/seed.py": serial_compare,
-        # Clean: Module writers store a normalized serial, and the rest of the package is out of scope.
-        "netbox_librenms_plugin/views/sync/modules.py": serial_compare,
         "netbox_librenms_plugin/sync_seed.py": serial_compare,
+        # Clean: the owner itself, migrations, tests, and the Modules tab until it moves to the owner.
+        "netbox_librenms_plugin/views/sync/modules.py": serial_compare,
+        "netbox_librenms_plugin/serial_identity.py": serial_compare,
+        "netbox_librenms_plugin/migrations/0098_serial_seed.py": serial_compare,
+        "netbox_librenms_plugin/tests/test_serial_seed.py": serial_compare,
     }
     for name, source in sources.items():
         staged = tmp_path / name
@@ -671,6 +737,7 @@ def test_each_rule_applies_to_its_declared_paths(tmp_path):
         ("netbox_librenms_plugin/views/base/modules_view.py", "metadata-ports-skip-vlan-associations"),
         ("netbox_librenms_plugin/views/base/cables_view.py", "metadata-ports-skip-vlan-associations"),
         ("netbox_librenms_plugin/static/netbox_librenms_plugin/js/page.js", "sync-script-reads-page-server-key"),
-        ("netbox_librenms_plugin/views/sync/device_seed.py", "device-serial-compare-through-serials-match"),
-        ("netbox_librenms_plugin/import_utils/seed.py", "device-serial-compare-through-serials-match"),
+        ("netbox_librenms_plugin/views/sync/device_seed.py", "serial-identity-through-owner"),
+        ("netbox_librenms_plugin/import_utils/seed.py", "serial-identity-through-owner"),
+        ("netbox_librenms_plugin/sync_seed.py", "serial-identity-through-owner"),
     }, found

@@ -73,6 +73,8 @@ def test_cached_search_aggregation_omits_expired_stale_and_removed_server_metada
         get_active_cached_searches_for_servers,
         get_cache_metadata_key,
     )
+    from netbox_librenms_plugin.import_utils.cache import serial_rules_version
+    from netbox_librenms_plugin.serial_identity import SerialRules
 
     now = datetime.now(timezone.utc)
 
@@ -86,6 +88,7 @@ def test_cached_search_aggregation_omits_expired_stale_and_removed_server_metada
             "use_sysname": True,
             "strip_domain": False,
             "device_count": 1,
+            "serial_rules": serial_rules_version(SerialRules(())),
         }
 
     primary_key = get_cache_metadata_key("primary", {"hostname": "shared-edge"}, False)
@@ -123,7 +126,7 @@ def test_cached_search_aggregation_omits_expired_stale_and_removed_server_metada
         cache.set(retired_key, metadata("retired", now), timeout=300)
 
         searches = get_active_cached_searches_for_servers(
-            {"primary": "Primary LibreNMS", "secondary": "Secondary LibreNMS"}
+            {"primary": "Primary LibreNMS", "secondary": "Secondary LibreNMS"}, SerialRules(())
         )
 
         assert [(search["server_key"], search["cache_key"]) for search in searches] == [("primary", primary_key)]
@@ -382,11 +385,7 @@ def test_completed_filter_job_rejects_invalid_server_without_querying_a_fallback
         user=user,
         job_id=uuid4(),
         status="completed",
-        data={
-            "device_ids": [46191],
-            "filters": {"hostname": "invalid-job-server"},
-            "server_key": server_key,
-        },
+        data={"filters": {"hostname": "invalid-job-server"}, "server_key": server_key},
     )
 
     response = client.get(import_url, {"job_id": job.pk})
@@ -436,8 +435,12 @@ def test_synchronous_import_search_and_cache_are_scoped_to_the_active_server(cli
         "plugins:netbox_librenms_plugin:device_validation_details",
         kwargs={"device_id": 46102},
     )
+    from netbox_librenms_plugin.tests.conftest import _shared_infra
+
+    site, _manufacturer, device_type, role = _shared_infra()
     primary = librenms_device(46101, "primary-edge")
-    secondary = librenms_device(46102, "secondary-edge")
+    # The confirmation offers a row that the import can create: its site and DeviceType match NetBox.
+    secondary = {**librenms_device(46102, "secondary-edge"), "location": site.name, "hardware": device_type.model}
     _register_device(servers.primary, primary)
     _register_device(servers.secondary, secondary)
     for server in (servers.primary, servers.secondary):
@@ -462,6 +465,7 @@ def test_synchronous_import_search_and_cache_are_scoped_to_the_active_server(cli
         {
             "server_key": "secondary",
             "select": ["46102"],
+            "role_46102": str(role.pk),
             "use_sysname": "true",
             "strip_domain": "false",
         },
@@ -563,7 +567,11 @@ def test_cached_search_navigation_restores_its_server_and_naming_namespace(clien
     assert b"secondary-shared-edge" not in restored_response.content
     assert restored_response.context["use_sysname"] is True
     assert restored_response.context["strip_domain"] is False
-    assert _requests_by_server(servers) == []
+    # The device list comes from the cache; only the device type fallback reads the chassis inventory again.
+    assert [(key, request["path"]) for key, request in _requests_by_server(servers)] == [
+        ("primary", "/api/v0/inventory/46111"),
+        ("primary", "/api/v0/inventory/46111/all"),
+    ]
 
 
 @pytest.mark.django_db
@@ -672,14 +680,26 @@ def test_import_clear_controls_preserve_other_server_cache_namespaces(client, se
     assert {key for key, _request in requests} == {"primary"}
 
 
+def _filter_job_data(filters):
+    """Return the job data that a filter job on the secondary server writes."""
+    return {
+        "total_processed": 1,
+        "filters": filters,
+        "server_key": "secondary",
+        "vc_detection_enabled": False,
+        "exclude_existing": False,
+        "use_sysname": True,
+        "strip_domain": False,
+    }
+
+
 @pytest.mark.django_db
 def test_completed_filter_job_results_are_private_to_the_job_owner(client, settings, servers):
     """A superuser cannot load another user's cached import results by job ID."""
     from core.models import Job
     from django.contrib.auth import get_user_model
-    from django.core.cache import cache
 
-    from netbox_librenms_plugin.import_utils import get_validated_device_cache_key
+    from netbox_librenms_plugin.import_utils.cache import fetch_time, store_filter_job_rows
 
     LibreNMSSettings.objects.update_or_create(pk=1, defaults={"selected_server": "primary"})
     user_model = get_user_model()
@@ -687,43 +707,24 @@ def test_completed_filter_job_results_are_private_to_the_job_owner(client, setti
     requester = user_model.objects.create(username="private-job-requester", is_superuser=True, is_active=True)
     import_url = reverse("plugins:netbox_librenms_plugin:librenms_import")
     device_id = 46105
-    filters = {"hostname": "private-job-result"}
-    cached_device = librenms_device(device_id, "private-job-result")
-    cache_key = get_validated_device_cache_key(
-        server_key="secondary",
-        filters=filters,
-        device_id=device_id,
-        vc_enabled=False,
-        use_sysname=True,
-        strip_domain=False,
-    )
-    cache.set(cache_key, cached_device, timeout=300)
     job = Job.objects.create(
         name="Private transient server filter job",
         user=owner,
         job_id=uuid4(),
         status="completed",
-        data={
-            "device_ids": [device_id],
-            "filters": filters,
-            "server_key": "secondary",
-            "vc_detection_enabled": False,
-            "use_sysname": True,
-            "strip_domain": False,
-        },
+        data=_filter_job_data({"hostname": "private-job-result"}),
     )
-    client.force_login(requester)
+    store_filter_job_rows(job.pk, [librenms_device(device_id, "private-job-result")], {}, fetch_time(), 300)
+    client.force_login(owner)
+    owner_response = client.get(import_url, {"job_id": job.pk})
+    assert owner_response.status_code == 200
+    assert [row.record["device_id"] for row in owner_response.context["table"].rows] == [device_id]
 
-    try:
-        response = client.get(import_url, {"job_id": job.pk})
-    finally:
-        cache.delete(cache_key)
+    client.force_login(requester)
+    response = client.get(import_url, {"job_id": job.pk})
 
     assert response.status_code == 200
-    html = response.content.decode()
-    marker = "private-job-result"
-    marker_index = html.find(marker)
-    assert marker_index == -1, html[max(0, marker_index - 200) : marker_index + 200]
+    assert [row.record["device_id"] for row in response.context["table"].rows] == []
 
 
 @pytest.mark.django_db
@@ -731,68 +732,80 @@ def test_non_superuser_job_url_falls_back_to_synchronous_server_search(client, s
     """A non-superuser cannot load job data and can still run a server-scoped search."""
     from core.models import Job
     from dcim.models import Device
-    from django.core.cache import cache
 
-    from netbox_librenms_plugin.import_utils import get_validated_device_cache_key
+    from netbox_librenms_plugin.import_utils.cache import fetch_time, store_filter_job_rows
     from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
     LibreNMSSettings.objects.update_or_create(pk=1, defaults={"selected_server": "primary"})
     user = make_user_with_perms("non-superuser-job-requester", [("view", Device)])
     import_url = reverse("plugins:netbox_librenms_plugin:librenms_import")
-    job_device_id = 46106
-    filters = {"hostname": "private-non-superuser-job-result"}
-    cache_key = get_validated_device_cache_key(
-        server_key="secondary",
-        filters=filters,
-        device_id=job_device_id,
-        vc_enabled=False,
-        use_sysname=True,
-        strip_domain=False,
-    )
-    cache.set(cache_key, librenms_device(job_device_id, "private-non-superuser-job-result"), timeout=300)
     job = Job.objects.create(
         name="Non-superuser transient server filter job",
         user=user,
         job_id=uuid4(),
         status="completed",
-        data={
-            "device_ids": [job_device_id],
-            "filters": filters,
-            "server_key": "secondary",
-            "vc_detection_enabled": False,
-            "use_sysname": True,
-            "strip_domain": False,
-        },
+        data=_filter_job_data({"hostname": "private-non-superuser-job-result"}),
     )
+    store_filter_job_rows(job.pk, [librenms_device(46106, "private-non-superuser-job-result")], {}, fetch_time(), 300)
     client.force_login(user)
     _register_device(servers.primary, librenms_device(46107, "non-superuser-sync-result"))
 
-    try:
-        job_response = client.get(import_url, {"job_id": job.pk})
-        search_response = client.get(
-            import_url,
-            {
-                "server_key": "primary",
-                "apply_filters": "1",
-                "librenms_hostname": "sync-result",
-                "use_background_job": "1",
-            },
-        )
-    finally:
-        cache.delete(cache_key)
+    job_response = client.get(import_url, {"job_id": job.pk})
+    search_response = client.get(
+        import_url,
+        {
+            "server_key": "primary",
+            "apply_filters": "1",
+            "librenms_hostname": "sync-result",
+            "use_background_job": "1",
+            # A job URL carries the search filters too; a non-superuser gets the search, not the job.
+            "job_id": job.pk,
+        },
+    )
 
     assert job_response.status_code == 200
     assert b"private-non-superuser-job-result" not in job_response.content
     assert search_response.status_code == 200
     assert b"non-superuser-sync-result" in search_response.content
+    assert b"private-non-superuser-job-result" not in search_response.content
     assert search_response.context["can_use_background_jobs"] is False
     assert ("primary", "/api/v0/devices") in [(key, request["path"]) for key, request in _requests_by_server(servers)]
+
+
+@pytest.mark.django_db
+def test_an_expired_job_url_searches_the_server_that_the_url_names(client, servers):
+    """Without the job rows the job does not decide the server: the URL search runs on its own server."""
+    from core.models import Job
+
+    user = make_superuser("expired-job-url-server")
+    client.force_login(user)
+    _register_device(servers.primary, librenms_device(46108, "primary-expired-job-edge"))
+    _register_device(servers.secondary, librenms_device(46109, "secondary-expired-job-edge"))
+    job = Job.objects.create(
+        name="Expired secondary filter job",
+        user=user,
+        job_id=uuid4(),
+        status="completed",
+        data=_filter_job_data({"hostname": "expired-job-edge"}),
+    )
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:librenms_import"),
+        {"server_key": "primary", "apply_filters": "1", "librenms_hostname": "expired-job-edge", "job_id": job.pk},
+    )
+
+    assert response.status_code == 200
+    assert [row["device_id"] for row in response.context["table"].data] == [46108]
+    assert response.context["server_key"] == "primary"
+    assert {key for key, request in _requests_by_server(servers) if request["path"] == "/api/v0/devices"} == {"primary"}
 
 
 @pytest.mark.django_db
 def test_completed_filter_job_rebinds_results_and_follow_up_forms_to_its_server(client, settings, servers):
     """A completed job remains authoritative when its result URL omits server_key."""
     from core.models import Job
+
+    from netbox_librenms_plugin.jobs import FilterDevicesJob
 
     LibreNMSSettings.objects.update_or_create(pk=1, defaults={"selected_server": "primary"})
     user = make_superuser("import-job-server-owner")
@@ -810,20 +823,15 @@ def test_completed_filter_job_rebinds_results_and_follow_up_forms_to_its_server(
     )
 
     assert search_response.status_code == 200
-    job = Job.objects.create(
-        name="Transient server filter job",
-        user=user,
-        job_id=uuid4(),
-        status="completed",
-        data={
-            "device_ids": [46103],
-            "filters": {"hostname": "job-edge"},
-            "server_key": "secondary",
-            "vc_detection_enabled": False,
-            "use_sysname": True,
-            "strip_domain": False,
-        },
+    job = Job.objects.create(name="Transient server filter job", user=user, job_id=uuid4(), data={})
+    FilterDevicesJob(job).run(
+        filters={"hostname": "job-edge"},
+        vc_detection_enabled=False,
+        clear_cache=False,
+        show_disabled=False,
+        server_key="secondary",
     )
+    Job.objects.filter(pk=job.pk).update(status="completed")
     plugin_config = deepcopy(settings.PLUGINS_CONFIG)
     plugin_config["netbox_librenms_plugin"]["servers"]["primary"]["api_token"] = ""
     settings.PLUGINS_CONFIG = plugin_config
@@ -832,8 +840,9 @@ def test_completed_filter_job_rebinds_results_and_follow_up_forms_to_its_server(
     job_response = client.get(import_url, {"job_id": job.pk})
 
     assert job_response.status_code == 200
+    # The page reads its form choices from the job's server; the device type fallback reads the chassis of the job.
     assert [(key, request["path"]) for key, request in _requests_by_server(servers)] == [
-        ("secondary", "/api/v0/resources/locations")
+        ("secondary", "/api/v0/resources/locations"),
     ]
     html = job_response.content.decode()
     assert b"secondary-job-edge" in job_response.content
@@ -847,10 +856,8 @@ def test_background_filter_job_uses_and_records_its_transient_server(settings, s
     from core.models import Job
     from django.core.cache import cache
 
-    from netbox_librenms_plugin.import_utils import (
-        get_import_device_cache_key,
-        get_validated_device_cache_key,
-    )
+    from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+    from netbox_librenms_plugin.import_utils.cache import filter_job_rows
     from netbox_librenms_plugin.jobs import FilterDevicesJob
 
     LibreNMSSettings.objects.update_or_create(pk=1, defaults={"selected_server": "primary"})
@@ -875,17 +882,7 @@ def test_background_filter_job_uses_and_records_its_transient_server(settings, s
 
     job.refresh_from_db()
     assert job.data["server_key"] == "secondary"
-    assert job.data["device_ids"] == [46104]
-    # _load_job_results reads the validated key, so only this one proves the results page can load.
-    validated_key = get_validated_device_cache_key(
-        server_key=job.data["server_key"],
-        filters=job.data["filters"],
-        device_id=46104,
-        vc_enabled=job.data["vc_detection_enabled"],
-        use_sysname=job.data["use_sysname"],
-        strip_domain=job.data["strip_domain"],
-    )
-    assert cache.get(validated_key)["hostname"] == "secondary-background-edge"
+    assert [row["hostname"] for row in filter_job_rows(job.pk)["devices"]] == ["secondary-background-edge"]
     assert cache.get(get_import_device_cache_key(46104, "secondary"))["hostname"] == "secondary-background-edge"
     assert cache.get(get_import_device_cache_key(46104, "primary")) is None
     requests = _requests_by_server(servers)

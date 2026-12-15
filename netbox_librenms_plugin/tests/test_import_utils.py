@@ -71,22 +71,6 @@ class TestCacheKeyGeneration:
         assert "librenms_filter_cache_metadata" in key
         assert "True" in key or "true" in key.lower()
 
-    def test_get_validated_device_cache_key(self):
-        """Generate validated device cache key."""
-        from netbox_librenms_plugin.import_utils import get_validated_device_cache_key
-
-        key = get_validated_device_cache_key(
-            server_key="default",
-            filters={"location": "NYC"},
-            device_id=123,
-            vc_enabled=True,
-        )
-
-        assert "validated_device" in key
-        assert "default" in key
-        assert "123" in key
-        assert "vc" in key
-
     def test_get_import_device_cache_key(self):
         """Generate raw device data cache key."""
         from netbox_librenms_plugin.import_utils import get_import_device_cache_key
@@ -96,19 +80,6 @@ class TestCacheKeyGeneration:
         assert "import_device_data" in key
         assert "secondary" in key
         assert "456" in key
-
-    def test_validated_device_cache_key_unique_per_naming_mode(self):
-        """Different naming preferences produce different cache keys."""
-        from netbox_librenms_plugin.import_utils import get_validated_device_cache_key
-
-        base_args = dict(server_key="default", filters={}, device_id=123, vc_enabled=False)
-        key_default = get_validated_device_cache_key(**base_args)
-        key_no_sysname = get_validated_device_cache_key(**base_args, use_sysname=False)
-        key_strip = get_validated_device_cache_key(**base_args, strip_domain=True)
-
-        assert key_default != key_no_sysname
-        assert key_default != key_strip
-        assert key_no_sysname != key_strip
 
     def test_cache_metadata_key_unique_per_naming_mode(self):
         """Different naming preferences produce different metadata cache keys."""
@@ -381,24 +352,6 @@ class TestDeviceRetrieval:
 
         assert "default" in key
         assert "123" in key
-
-    def test_get_validated_device_cache_key_no_vc(self):
-        """Generate cache key without VC enabled."""
-        from netbox_librenms_plugin.import_utils import get_validated_device_cache_key
-
-        key = get_validated_device_cache_key(server_key="default", filters={}, device_id=100, vc_enabled=False)
-
-        assert "novc" in key
-
-    def test_get_validated_device_cache_key_with_vc(self):
-        """Generate cache key with VC enabled."""
-        from netbox_librenms_plugin.import_utils import get_validated_device_cache_key
-
-        key_vc = get_validated_device_cache_key(server_key="default", filters={}, device_id=100, vc_enabled=True)
-        key_novc = get_validated_device_cache_key(server_key="default", filters={}, device_id=100, vc_enabled=False)
-
-        # Keys should be different based on VC setting
-        assert key_vc != key_novc
 
     def test_empty_virtual_chassis_data(self):
         """Empty VC data helper returns correct structure."""
@@ -676,43 +629,6 @@ class TestSerialNumberMatchingRealDB:
         assert result["existing_match_type"] == "serial"
         assert result["can_import"] is False
 
-    def test_the_cached_row_refresh_binds_a_padded_stored_serial_too(self):
-        """
-        The refresh re-check keeps the breadth of validate_device_for_import, padding included.
-
-        _refresh_existing_device lives in import_utils/bulk_import.py, whose primary home is
-        test_coverage_bulk_import.py; it is exercised here so both serial lookups stay in step.
-        """
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-
-        padded = self._make_device("padded-refresh-101", "  PADR123  ")
-        validation = {
-            "device_id": 99996,
-            "hostname": "new-host-101d",
-            "import_as_vm": False,
-            "existing_device": None,
-            "existing_match_type": None,
-            "existing_librenms_link": None,
-            "is_ready": True,
-            "can_import": True,
-            "issues": [],
-            "warnings": [],
-            "device_role": {"found": True, "role": padded.role, "available_roles": []},
-            "cluster": {"found": False, "cluster": None, "available_clusters": []},
-            "site": {"found": True, "site": padded.site},
-            "device_type": {"found": True, "device_type": padded.device_type},
-        }
-
-        _refresh_existing_device(
-            validation,
-            libre_device={"device_id": 99996, "hostname": "new-host-101d", "serial": "PADR123"},
-            server_key="default",
-        )
-
-        assert validation["existing_device"] == padded
-        assert validation["existing_match_type"] == "serial"
-        assert validation["can_import"] is False
-
     def test_unique_serial_still_binds(self):
         """A single device with the serial still binds via the serial path (guards against the unique guard over-rejecting)."""
         from netbox_librenms_plugin.import_utils import validate_device_for_import
@@ -828,7 +744,13 @@ class TestSerialNumberMatching:
         assert result["existing_match_type"] == "hostname"
         # The owner's identity travels as structured data, never in a warning: only the display
         # gate may name it, and only to a viewer who may see it.
-        assert result["serial_conflict"] == {"pk": owner.pk, "serial": "CONFLICTING_SERIAL", "phase": "importing"}
+        assert result["serial_conflict"] == {
+            "pk": owner.pk,
+            "serial": "CONFLICTING_SERIAL",
+            "phase": "importing",
+            "ambiguous": False,
+            "unavailable": "",
+        }
         assert not any("Serial conflict" in warning for warning in result["warnings"])
 
     def test_librenms_id_match_shows_serial_confirmed(self):
@@ -1405,6 +1327,7 @@ class TestVCPositionHandling:
         expected_names,
     ):
         from netbox_librenms_plugin.import_utils.virtual_chassis import update_vc_member_suggested_names
+        from netbox_librenms_plugin.serial_identity import SerialRules
         from netbox_librenms_plugin.models import LibreNMSSettings
 
         settings_row = LibreNMSSettings.objects.order_by("pk").first()
@@ -1420,7 +1343,7 @@ class TestVCPositionHandling:
             ],
         }
 
-        result = update_vc_member_suggested_names(vc_data, master_name)
+        result = update_vc_member_suggested_names(vc_data, master_name, serial_rules=SerialRules())
 
         assert [member["suggested_name"] for member in result["members"]] == expected_names
         # One invalid position numbers the whole stack in row order from 1.
@@ -1520,8 +1443,9 @@ class TestVCCacheKey:
         from types import SimpleNamespace
 
         from netbox_librenms_plugin.import_utils.virtual_chassis import _vc_cache_key
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
-        key = _vc_cache_key(SimpleNamespace(server_key=server_key), device_id)
+        key = _vc_cache_key(SimpleNamespace(server_key=server_key), device_id, SerialRules(()))
 
         assert "librenms_vc_detection" in key
         assert all(part in key for part in expected_parts)
@@ -1530,13 +1454,15 @@ class TestVCCacheKey:
         from types import SimpleNamespace
 
         from netbox_librenms_plugin.import_utils.virtual_chassis import _vc_cache_key
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
         server_a = SimpleNamespace(server_key="server-a")
         server_b = SimpleNamespace(server_key="server-b")
+        rules = SerialRules(())
 
-        assert _vc_cache_key(server_a, 1) != _vc_cache_key(server_b, 1)
-        assert _vc_cache_key(server_a, 1) != _vc_cache_key(server_a, 2)
-        assert "default" in _vc_cache_key(object(), 1)
+        assert _vc_cache_key(server_a, 1, rules) != _vc_cache_key(server_b, 1, rules)
+        assert _vc_cache_key(server_a, 1, rules) != _vc_cache_key(server_a, 2, rules)
+        assert "default" in _vc_cache_key(object(), 1, rules)
 
 
 @pytest.mark.django_db
@@ -1588,8 +1514,8 @@ class TestVirtualChassisHTTPIntegration:
         from netbox_librenms_plugin.import_utils.virtual_chassis import (
             get_virtual_chassis_data,
             identify_vc_master,
-            vc_serial_key,
         )
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
         device_id = 42
         librenms_server.device_info_response(device_id=device_id, hostname="stack-master", serial="MEMBER-1")
@@ -1601,7 +1527,9 @@ class TestVirtualChassisHTTPIntegration:
         assert result["is_stack"] is True
         assert result["member_count"] == 2
         assert [member["position"] for member in result["members"]] == [1, 2]
-        assert identify_vc_master(result["members"], "MEMBER-1", vc_serial_key()) is result["members"][0]
+        assert (
+            identify_vc_master(result["members"], "MEMBER-1", SerialRules.load().context(None)) is result["members"][0]
+        )
         assert result["members"][0]["suggested_name"] == "stack-master-M1"
 
     def test_negative_result_is_cached_until_forced_refresh(self, settings, librenms_server):
@@ -1711,28 +1639,31 @@ class TestUpdateVCMemberSuggestedNamesAdditional:
     def test_not_stack_returns_vc_data_unchanged(self):
         """When is_stack=False, the function returns immediately without modifying members."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import update_vc_member_suggested_names
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
         vc_data = {
             "is_stack": False,
             "members": [{"serial": "S1", "position": 1, "suggested_name": "old-name"}],
         }
-        result = update_vc_member_suggested_names(vc_data, "sw")
+        result = update_vc_member_suggested_names(vc_data, "sw", serial_rules=SerialRules())
         # suggested_name must not be regenerated
         assert result["members"][0]["suggested_name"] == "old-name"
 
     def test_none_vc_data_returns_none(self):
         """None input is returned as-is (falsy guard)."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import update_vc_member_suggested_names
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
-        result = update_vc_member_suggested_names(None, "sw")
+        result = update_vc_member_suggested_names(None, "sw", serial_rules=SerialRules())
         assert result is None
 
     def test_no_members_returns_empty_members(self):
         """is_stack=True with empty members list processes without error."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import update_vc_member_suggested_names
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
         vc_data = {"is_stack": True, "members": []}
-        result = update_vc_member_suggested_names(vc_data, "sw")
+        result = update_vc_member_suggested_names(vc_data, "sw", serial_rules=SerialRules())
 
         assert result["members"] == []
 
@@ -1784,11 +1715,12 @@ class TestCreateVirtualChassisWithMembers:
 
     def test_a_stack_without_a_matching_member_names_no_master(self):
         """Guessing the master's slot splits the stack into more devices than switches, so none is named."""
-        from netbox_librenms_plugin.import_utils.virtual_chassis import identify_vc_master, vc_serial_key
+        from netbox_librenms_plugin.import_utils.virtual_chassis import identify_vc_master
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
         members = [{"serial": "UNMATCHED-A", "position": 1}, {"serial": "", "position": 2}]
 
-        assert identify_vc_master(members, "ROOT", vc_serial_key()) is None
+        assert identify_vc_master(members, "ROOT", SerialRules.load().context(None)) is None
 
 
 @pytest.mark.django_db
@@ -1875,369 +1807,6 @@ class TestBuildIdServerInfo:
         device = self._make_device({})
         result = DeviceValidationDetailsView._build_id_server_info(device)
         assert result is None
-
-
-# ---------------------------------------------------------------------------
-# Tests for _refresh_existing_device sys_name fallback fix
-# ---------------------------------------------------------------------------
-
-
-class TestRefreshExistingDeviceSysNameFallback:
-    """Test that _refresh_existing_device tries sys_name even when hostname is empty."""
-
-    @pytest.mark.django_db
-    def test_sysname_used_when_hostname_empty(self):
-        """When hostname is empty but sysName matches a REAL Device, the refresh binds to it."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        device = make_device("router-01")  # no librenms_id CF → find_by_librenms_id misses for real
-        libre_device = {
-            "device_id": 55,
-            "hostname": "",  # empty hostname → falls through to sysName
-            "sysName": "router-01",
-            "serial": "SN-MATCH",
-        }
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,
-            "is_ready": False,
-            "can_import": False,
-            "issues": [],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        assert validation["existing_device"] == device
-
-    @pytest.mark.django_db
-    def test_hostname_lookup_succeeds_without_sysname(self):
-        """When hostname matches a REAL Device, it binds before the (different) sysName is tried."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        device = make_device("sw-01")
-        libre_device = {
-            "device_id": 10,
-            "hostname": "sw-01",
-            "sysName": "sw-01-sysname",  # differs from hostname; hostname must win first
-            "serial": "",
-        }
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,
-            "is_ready": False,
-            "can_import": False,
-            "issues": [],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        assert validation["existing_device"] == device
-
-
-@pytest.mark.django_db
-class TestRefreshExistingDeviceCrossModelIdWins:
-    """An exact cross-model librenms_id owner must win over a same-named preferred-model object."""
-
-    def test_cross_model_id_match_beats_same_name_device(self):
-        """librenms_id belongs to a VM only (no Device owns it), but a same-named Device exists: the refresh must bind to the VM (the true id owner), not name-match the Device and silently re-home the row."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device, make_vm
-
-        libre_id = 778899
-        # The id's true owner is a VirtualMachine (the cross model for a device import).
-        vm = make_vm("b3-shared-name")
-        seed_mapping(vm, "default", own=libre_id)
-        # A *different* Device shares the same name but holds no librenms_id link.
-        device = make_device("b3-shared-name")
-
-        libre_device = {"device_id": libre_id, "hostname": "b3-shared-name", "sysName": "b3-shared-name"}
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,  # Model=Device, CrossModel=VirtualMachine
-            "is_ready": False,
-            "can_import": False,
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        # The exact id owner (the VM) must win over the same-named Device matched by hostname.
-        # Compare objects, not .pk: VirtualMachine and Device IDs are table-local and can
-        # legitimately coincide, so a pk equality check could pass/fail by accident.
-        assert validation["existing_device"] == vm
-        assert validation["existing_device"] != device
-        # found_as_cross_model flips import_as_vm so future refreshes query the right model.
-        assert validation["import_as_vm"] is True
-
-    def test_cross_model_name_match_in_both_models_binds_neither(self):
-        """When the name resolves to BOTH a Device and a VM (no id link, no serial/IP), the refresh binds neither and warns, mirroring the validator's cross-model hostname branch."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device, make_vm
-
-        # Same name in both models, neither carrying a librenms_id link, no serial/IP identity.
-        device = make_device("twin-name-host")
-        make_vm("twin-name-host")
-        libre_device = {"device_id": 4242, "hostname": "twin-name-host", "sysName": "twin-name-host"}
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,  # Model=Device, CrossModel=VirtualMachine
-            "is_ready": False,
-            "can_import": False,
-            "issues": [],
-            "warnings": [],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        # Pre-fix the preferred model (Device) was pinned by name; now neither is bound.
-        assert validation["existing_device"] is None
-        assert validation["existing_device"] != device
-        assert any("Both a VM and Device exist with hostname" in w for w in validation.get("warnings", []))
-
-    def test_cross_model_warning_not_duplicated_across_refreshes(self):
-        """Repeated in-place refreshes keep only one cross-model ambiguity warning."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device, make_vm
-
-        make_device("stack-warn-host")
-        make_vm("stack-warn-host")
-        libre_device = {"device_id": 4243, "hostname": "stack-warn-host", "sysName": "stack-warn-host"}
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,
-            "is_ready": False,
-            "can_import": False,
-            "issues": [],
-            "warnings": [],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        cross_model = [w for w in validation["warnings"] if "Both a VM and Device exist with hostname" in w]
-        assert len(cross_model) == 1
-
-    def test_cross_model_warning_cleared_once_collision_resolved(self):
-        """Resolving the VM/Device name collision must drop the cached warning on the next refresh."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device, make_vm
-
-        device = make_device("resolved-warn-host")
-        vm = make_vm("resolved-warn-host")
-        libre_device = {"device_id": 4244, "hostname": "resolved-warn-host", "sysName": "resolved-warn-host"}
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,
-            "is_ready": False,
-            "can_import": False,
-            "issues": [],
-            "warnings": [],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-        assert any("Both a VM and Device exist with hostname" in w for w in validation["warnings"])
-
-        vm.delete()
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        # The collision is gone: the stale warning must not survive the refresh, and the
-        # remaining Device binds by name as usual.
-        assert not any("Both a VM and Device exist with hostname" in w for w in validation["warnings"])
-        assert validation["existing_device"] == device
-
-    def test_vm_fresh_match_populates_cluster_display(self):
-        """A newly matched VM exposes its actual cluster for the validation details template."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_cluster, make_vm
-
-        cluster = make_cluster("fresh-vm-cluster")
-        vm = make_vm("fresh-vm-clustered", cluster=cluster)
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": True,  # Model=VirtualMachine
-            "is_ready": False,
-            "can_import": False,
-            "issues": [],
-            "warnings": [],
-            "cluster": {"found": False, "cluster": None, "available_clusters": []},
-        }
-
-        _refresh_existing_device(
-            validation, libre_device={"device_id": 4245, "hostname": "fresh-vm-clustered"}, server_key="default"
-        )
-
-        assert validation["existing_device"] == vm
-        assert validation["cluster"]["found"] is True
-        assert validation["cluster"]["cluster"] == cluster
-        # Existing-match gating stays force-blocked either way.
-        assert validation["can_import"] is False
-        assert validation["is_ready"] is False
-
-    def test_vm_fresh_match_without_cluster_resets_stale_display(self):
-        """A newly matched clusterless VM clears stale cluster and placement selections."""
-        from virtualization.models import VirtualMachine
-
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-
-        vm = VirtualMachine.objects.create(name="fresh-vm-clusterless")
-        stale = object()
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": True,
-            "is_ready": False,
-            "can_import": False,
-            "issues": [],
-            "warnings": [],
-            "cluster": {"found": True, "cluster": stale, "available_clusters": ["keep-me"]},
-            "site": {"found": True},
-            "vm_placement": {"method": "host", "found": True, "host_device": stale},
-        }
-
-        _refresh_existing_device(
-            validation, libre_device={"device_id": 4246, "hostname": "fresh-vm-clusterless"}, server_key="default"
-        )
-
-        assert validation["existing_device"] == vm
-        assert validation["cluster"]["found"] is False
-        assert validation["cluster"]["cluster"] is None
-        assert validation["cluster"]["available_clusters"] == ["keep-me"]
-        assert validation["vm_placement"] == {
-            "method": "site",
-            "found": True,
-            "host_device": None,
-        }
-
-    def test_serial_fallback_ambiguity_fails_closed(self):
-        """When the serial fallback resolves more than one NetBox device, the refresh re-check must fail closed (ambiguous match + can_import False), not bind to an arbitrary duplicate."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        make_device("dup-serial-a", serial="DUPSERIAL1")
-        make_device("dup-serial-b", serial="DUPSERIAL1")  # same serial, different device
-        libre_device = {
-            "device_id": 555,
-            "hostname": "no-name-match",  # matches no device name → falls to serial fallback
-            "sysName": "no-name-match",
-            "serial": "DUPSERIAL1",
-        }
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,
-            "is_ready": True,
-            "can_import": True,
-            "issues": [],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        assert validation["can_import"] is False
-        assert validation["existing_match_type"] == "ambiguous_hostname_or_serial"
-        assert any("Multiple NetBox devices match" in i for i in validation.get("issues", []))
-
-    def test_serial_fallback_ignores_a_serial_that_the_rules_make_a_placeholder(self):
-        """A stored serial that the serial rules turn into N/A binds no device on the refresh re-check."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.models import NormalizationRule
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        # clean() refuses a substitution template on a serial rule, so this rule is a legacy row.
-        NormalizationRule.objects.bulk_create(
-            [NormalizationRule(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER$", replacement="N/A")]
-        )
-        make_device("rule-placeholder-host", serial="VENDOR-PLACEHOLDER")
-        libre_device = {
-            "device_id": 556,
-            "hostname": "no-name-match",
-            "sysName": "no-name-match",
-            "serial": "VENDOR-PLACEHOLDER",
-        }
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,
-            "is_ready": True,
-            "can_import": True,
-            "issues": [],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        assert validation["existing_device"] is None
-        assert validation.get("existing_match_type") != "serial"
-
-    def test_stale_serial_ip_ambiguity_blocker_cleared_on_refresh(self):
-        """A cached serial/IP ambiguity blocker must be cleared on refresh re-check once the duplicate is resolved (now a single match), so the row isn't stuck blocked on the stale issue until cache expiry."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        make_device("now-unique-host", serial="UNIQSERIAL9")  # only ONE device has this serial now
-        libre_device = {
-            "device_id": 321,
-            "hostname": "no-name-match",
-            "sysName": "no-name-match",
-            "serial": "UNIQSERIAL9",
-        }
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,
-            "is_ready": False,
-            "can_import": False,
-            # Stale ambiguity state cached from a prior refresh when the serial was duplicated.
-            "existing_match_type": "ambiguous_hostname_or_serial",
-            "issues": [
-                "Multiple NetBox devices match this device's serial or management IP; resolve the duplicate before importing."
-            ],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        # The stale ambiguity blocker is purged (the duplicate is gone — now a clean single match).
-        assert not any("serial or management IP" in i for i in validation.get("issues", []))
-        assert validation["existing_match_type"] != "ambiguous_hostname_or_serial"
-
-    def test_stale_hostname_serial_ambiguity_blocker_cleared_on_refresh(self):
-        """A cached 'hostname/serial' ambiguity blocker must also be cleared on refresh once resolved."""
-        from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        make_device("now-unique-host2", serial="UNIQSERIALX")  # only ONE device has this serial now
-        libre_device = {
-            "device_id": 654,
-            "hostname": "no-name-match2",
-            "sysName": "no-name-match2",
-            "serial": "UNIQSERIALX",
-        }
-        validation = {
-            "existing_device": None,
-            "existing_vm": None,
-            "import_as_vm": False,
-            "is_ready": False,
-            "can_import": False,
-            # Stale ambiguity state cached when the name/serial was duplicated — this wording is
-            # emitted by validate_device_for_import's duplicate-name/serial guard, NOT the refresh
-            # serial/IP fallback, so it does not contain the "serial or management IP" substring.
-            "existing_match_type": "ambiguous_hostname_or_serial",
-            "issues": [
-                "Multiple NetBox devices share this device's hostname/serial; resolve the duplicate before importing or linking."
-            ],
-        }
-
-        _refresh_existing_device(validation, libre_device=libre_device, server_key="default")
-
-        # The broadened marker set must strip the hostname/serial blocker too (the duplicate is gone).
-        assert not any("hostname/serial" in i for i in validation.get("issues", []))
-        assert validation["existing_match_type"] != "ambiguous_hostname_or_serial"
 
 
 # ---------------------------------------------------------------------------
@@ -2407,6 +1976,7 @@ def test_a_device_import_that_meets_a_held_claim_reports_the_fixed_busy_text(set
         "device_role": {"found": True, "role": role},
         "platform": {"found": False, "platform": None},
         "rack": {"rack": None},
+        "write_refusals": [],
     }
     libre_device = {"device_id": 61004, "hostname": "held-claim-import-device", "serial": "-", "status": 1}
 
@@ -2451,6 +2021,7 @@ def test_device_and_vm_imports_serialize_one_librenms_id_claim(settings):
             "device_role": {"found": True, "role": role},
             "platform": {"found": False, "platform": None},
             "rack": {"rack": None},
+            "write_refusals": [],
         }
         libre_device = {
             "device_id": librenms_id,

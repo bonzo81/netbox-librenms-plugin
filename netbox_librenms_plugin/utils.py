@@ -3076,39 +3076,6 @@ def normalize_stack_serial(value) -> str:
     return "" if is_librenms_placeholder(serial) else serial
 
 
-def find_devices_by_serial(serial: str, limit: int | None = 2) -> list:
-    """
-    Return up to *limit* Devices whose stored serial matches an already-normalized *serial*.
-
-    The exact lookup uses the serial index that migration 0012 creates. That migration also
-    canonicalizes existing rows, but a row written afterwards by another tool can hold padding
-    again, so a miss re-checks the trimmed column.
-
-    Args:
-        serial: The incoming serial, already passed through ``normalize_serial``.
-        limit: How many rows to read, enough to tell a unique match from a duplicate; None reads all.
-
-    """
-    from dcim.models import Device
-    from django.db.models import CharField, F, Func, Value
-
-    matches = list(Device.objects.filter(serial=serial)[:limit])
-    if limit is not None and len(matches) >= limit:
-        return matches
-    # An exact hit does not mean a unique one: a row written with padding normalizes to the same
-    # serial, and the caller uses len(matches) > 1 to refuse a duplicate. Returning early on the
-    # first exact match would hide that twin and let the import bind an arbitrary row.
-    # Django's Trim() strips spaces only; normalize_serial() uses str.strip(), so name the same set.
-    trimmed = Func(F("serial"), Value(" \t\n\r\v\f"), function="BTRIM", output_field=CharField())
-    remaining = None if limit is None else limit - len(matches)
-    matches.extend(
-        Device.objects.annotate(trimmed_serial=trimmed)
-        .filter(trimmed_serial=serial)
-        .exclude(pk__in=[device.pk for device in matches])[:remaining]
-    )
-    return matches
-
-
 def normalize_inventory_serial(value, manufacturer=None, preloaded_rules=None) -> str:
     """
     Trim a LibreNMS serial, then apply the serial-scope NormalizationRule chain.
@@ -3730,6 +3697,8 @@ def hidden_refusal_text(model, fields) -> str:
 
 # The one text of a database error: PostgreSQL's own text can name rows and values outside the viewer's scope.
 DATABASE_ERROR_MESSAGE = "The database refused the operation. Refresh the data and try again."
+# A post names a LibreNMS server that the settings no longer configure.
+LIBRENMS_SERVER_UNCONFIGURED = "Selected LibreNMS server is no longer configured."
 
 
 # This is the rule that caught-error-text trusts.

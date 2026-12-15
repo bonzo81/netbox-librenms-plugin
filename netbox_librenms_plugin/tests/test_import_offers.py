@@ -1738,11 +1738,11 @@ def test_a_merge_candidate_that_disappears_gives_a_refusal(client, server, gone,
     """The device goes after each of the queries that read the pair."""
     case = MergeCase(server)
     serve(server, **case.row)
-    pair, reads = {case.target.pk, case.donor.pk}, []
+    pair, reads = (case.target.pk, case.donor.pk), []
 
     def delete(execute, sql, params, many, context):
         result = execute(sql, params, many, context)
-        if '"dcim_device"."id" IN (' in sql and pair <= set(params or ()):
+        if '"dcim_device"."id" IN (' in sql and all(pk in (params or ()) for pk in pair):
             reads.append(sql)
             if len(reads) == read:
                 Device.objects.filter(pk=getattr(case, gone).pk).delete()
