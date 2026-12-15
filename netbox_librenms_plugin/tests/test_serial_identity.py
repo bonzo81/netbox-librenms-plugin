@@ -693,6 +693,19 @@ class TestWriters:
 
         assert conflict.kind is ResolutionKind.AMBIGUOUS
 
+    def test_a_serial_swap_inside_one_write_set_skips_the_peer_that_the_same_write_changes(self):
+        """Two devices swap their serials; each first assignment must not count the peer's old serial."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        first = make_device("swap-first", serial="SWAP-AAA111")
+        second = make_device("swap-second", serial="SWAP-BBB222")
+        rules = SerialRules.load()
+
+        assert device_assignment(first, "SWAP-BBB222", rules=rules, write_set_pks=[second.pk]).value == "SWAP-BBB222"
+        assert device_assignment(first, "SWAP-BBB222", rules=rules).conflict.object == second
+
     @pytest.mark.parametrize("incoming", ["0", "", None])
     def test_an_incoming_serial_without_an_identity_keeps_the_stored_serial(self, incoming):
         from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment

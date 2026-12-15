@@ -1492,6 +1492,18 @@ def test_a_failing_commit_callback_is_not_retried_and_keeps_the_committed_events
 
 
 @transactional_db_with_all_apps()
+def test_a_committed_attempt_keeps_its_payload_when_the_instance_changes_after_the_commit():
+    """An unsaved change after run_transaction returns must not reach the payload of the committed event."""
+    with _netbox_request_context():
+        site = _site("runner-frozen-payload")
+        run_transaction(lambda: _write_site(site, "committed"))
+        site.description = "not saved"
+
+        payload = _the_one_event(site)["data"]
+    assert payload["description"] == "committed"
+
+
+@transactional_db_with_all_apps()
 def test_a_committed_attempt_coalesces_its_event_with_the_event_that_the_request_already_queued():
     """The object was created before the runner and changed in it: the request sends one created event."""
     from core.events import OBJECT_CREATED
