@@ -62,7 +62,7 @@ class DeviceStatusTable(DeviceTable):
                     '<a href="{}"><span class="text-info" data-delegated-sync>'
                     '<i class="mdi mdi-server-network"></i> See {}</span></a>',
                     sync_device_url,
-                    sync_device.name,
+                    sync_device,
                 )
         if value:
             status = '<span class="text-success"><i class="mdi mdi-check-circle"></i> Found</span>'

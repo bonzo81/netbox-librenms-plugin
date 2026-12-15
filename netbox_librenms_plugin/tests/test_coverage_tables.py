@@ -139,6 +139,29 @@ class TestDeviceStatusTable:
         assert delegated == (sync_url if grant_action else own_url)
         assert '<span class="text-danger"><i class="mdi mdi-close-circle"></i>' not in body
 
+    def test_the_status_list_labels_an_unnamed_sync_member_as_netbox_does(self, client, settings, librenms_server):
+        """NetBox allows a device without a name; the link shows the device label, not an empty name."""
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
+
+        configure_librenms_servers(
+            settings, {"default": {"librenms_url": librenms_server.url, "api_token": "t", "verify_ssl": False}}
+        )
+        viewed = make_device("status-vc-unnamed-viewed")
+        sync_member = make_device("status-vc-unnamed-sync")
+        make_virtual_chassis("status-vc-unnamed", viewed, sync_member)
+        type(sync_member).objects.filter(pk=sync_member.pk).update(name=None)
+        sync_member.refresh_from_db()
+        seed_mapping(sync_member, own=4103, save=False)
+        sync_member.save()
+        client.force_login(make_superuser("status-vc-unnamed-user"))
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:device_status_list"), {"id": viewed.pk})
+
+        (label,) = re.findall(r"data-delegated-sync><i [^>]*></i> See ([^<]*)</span>", response.content.decode())
+        assert label == escape(str(sync_member))
+
 
 @pytest.mark.django_db
 class TestDeviceImportTable:
