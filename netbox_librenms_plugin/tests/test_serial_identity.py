@@ -679,6 +679,20 @@ class TestWriters:
             conflict = written_device_conflict(devices[written], rules=rules)
             assert (conflict.kind, conflict.object) == (ResolutionKind.UNIQUE, devices[other])
 
+    def test_the_check_after_a_write_refuses_an_identity_that_two_other_rows_hold(self):
+        """Three rows of one write set hold one identity; each check after the write sees two holders."""
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, written_device_conflict
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        written = make_device("written-three-a", serial="S/N THREE-ABC123")
+        make_device("written-three-b", serial="THREE-ABC123")
+        make_device("written-three-c", serial="S/N THREE-ABC123")
+
+        conflict = written_device_conflict(written, rules=SerialRules.load())
+
+        assert conflict.kind is ResolutionKind.AMBIGUOUS
+
     @pytest.mark.parametrize("incoming", ["0", "", None])
     def test_an_incoming_serial_without_an_identity_keeps_the_stored_serial(self, incoming):
         from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment
@@ -809,6 +823,18 @@ class TestWriters:
         assert retype_conflict(master, new_type, rules=rules, scope=scope) is True
         assert retype_conflict(master, same_rules_type, rules=rules, scope=scope) is False
         assert retype_scope(member).devices == ()
+
+    def test_a_type_change_refuses_a_holder_whose_own_rule_gives_the_new_identity(self):
+        """The new maker strips "A-" and the holder's maker strips "B-"; only the holder's own rule names ABC123."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_conflict, retype_scope
+
+        old_maker, new_maker, holder_maker = (_manufacturer(f"retype-own-{tag}") for tag in ("old", "new", "holder"))
+        _rules_only((r"^A-(.+)$", r"\1", new_maker), (r"^B-(.+)$", r"\1", holder_maker))
+        device = _device_of(old_maker, "retype-own-device", "A-ABC123")
+        _device_of(holder_maker, "retype-own-holder", "B-ABC123")
+        new_type = _device_of(new_maker, "retype-own-new-type", "OTHER-SN3").device_type
+
+        assert retype_conflict(device, new_type, rules=SerialRules.load(), scope=retype_scope(device)) is True
 
     @pytest.mark.parametrize("writes_serial", [False, True], ids=["type-only", "serial-in-the-same-write"])
     def test_a_type_change_with_the_same_rules_refuses_only_a_serial_that_the_same_write_sets(self, writes_serial):
