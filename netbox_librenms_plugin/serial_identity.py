@@ -634,6 +634,10 @@ def resolve_devices_write(
     """
     from dcim.models import Device
 
+    if context.unavailable:
+        # No key is decided under this context, so no write under it may pass.
+        refused = Resolution(ResolutionKind.UNAVAILABLE, reason=context.unavailable)
+        return {_text(serial): refused for serial in serials}
     queryset = Device.objects.select_related("device_type", "virtual_chassis__master__device_type")
     if exclude_pks:
         queryset = queryset.exclude(pk__in=list(exclude_pks))

@@ -163,6 +163,7 @@ class TestKeyAdmission:
             ("ABC", True),
             ("ABC++", True),
             ("abc", True),
+            ("A_B", False),
             ("A1B2C3", True),
             ("123", True),
             (12345, True),
@@ -204,10 +205,11 @@ class TestKeyAdmission:
         from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
         from netbox_librenms_plugin.tests.conftest import make_device
 
-        _rules_only((r"^VENDOR-(N/A)$", r"\1", None))
-        make_device("rule-output-placeholder", serial="VENDOR-N/A")
+        # "unknown" has a run of three letters, so only the placeholder check after the rules refuses it.
+        _rules_only((r"^VENDOR-(unknown)$", r"\1", None))
+        make_device("rule-output-placeholder", serial="VENDOR-unknown")
 
-        assert resolve_device("VENDOR-N/A").kind is ResolutionKind.ABSENT
+        assert resolve_device("VENDOR-unknown").kind is ResolutionKind.ABSENT
 
     def test_every_admitted_contains_pattern_holds_a_three_character_run(self):
         """The admission rule guarantees a trigram: assert the run in the escaped pattern, not with show_trgm()."""
@@ -759,6 +761,21 @@ class TestWriters:
 
         assert assignment.value is None
         assert assignment.conflict.kind is ResolutionKind(holder)
+
+    def test_the_write_lookup_refuses_an_unavailable_writer_context(self):
+        from netbox_librenms_plugin.serial_identity import (
+            ResolutionKind,
+            SerialContext,
+            SerialRules,
+            resolve_device_write,
+        )
+
+        _rules_only((SEEDED, r"\1", None))
+        context = SerialContext(None, (), unavailable="The chassis master is outside the chassis.")
+
+        found = resolve_device_write("ABC123", context, rules=SerialRules.load())
+
+        assert found.kind is ResolutionKind.UNAVAILABLE
 
     def test_the_check_after_a_write_refuses_a_member_whose_master_left_the_chassis(self):
         """The writer refuses an unavailable context, so the check after the write refuses it too."""
