@@ -135,9 +135,9 @@ from netbox_librenms_plugin.server_mappings import (
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device, parse_configured_server_key
 from netbox_librenms_plugin.tables.device_status import DeviceImportTable
 from netbox_librenms_plugin.transactions import (
+    atomic_with_events,
     classify_conflict,
     lock_and_snapshot,
-    savepoint_with_events,
     update_existing_row,
 )
 from netbox_librenms_plugin.utils import (
@@ -2920,7 +2920,7 @@ class AddAsOOBView(
         refusal = decision.text
         if decision.reason is None:
             try:
-                with savepoint_with_events():
+                with atomic_with_events():
                     interface, reason = self._resolve_oob_interface(request, device)
                     if interface is None and reason is None:
                         text = "OOB linked. Choose an interface in the OOB form to also set the device's OOB IP."
