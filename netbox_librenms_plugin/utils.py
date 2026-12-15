@@ -3036,6 +3036,21 @@ def check_vlan_group_matches(
     return True
 
 
+def librenms_text(value) -> str:
+    """
+    Return a LibreNMS text value (a model, class or name) as trimmed text; only None means missing.
+
+    LibreNMS returns an all-digit value as a JSON number, so the value is coerced before it is
+    trimmed, and ``str(value or "")`` would drop the real value ``0``. A hardware serial goes
+    through ``serial_identity`` instead.
+
+    Args:
+        value: The raw value as returned by LibreNMS (str, number, or None).
+
+    """
+    return "" if value is None else str(value).strip()
+
+
 def normalize_serial(value) -> str:
     """
     Return the trimmed str form of a LibreNMS serial; only None means missing.
@@ -4380,7 +4395,7 @@ def module_type_lookup_candidates(item):
     """
     candidates = []
     for key in ("entPhysicalModelName", "entPhysicalDescr"):
-        value = normalize_serial(item.get(key))
+        value = librenms_text(item.get(key))
         if not is_librenms_placeholder(value) and value not in candidates:
             candidates.append(value)
     return candidates
