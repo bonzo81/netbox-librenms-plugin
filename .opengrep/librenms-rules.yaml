@@ -2018,6 +2018,9 @@ rules:
           - pattern-either:
               - pattern: lock_module_write(observe_module_write(..., subtree_roots=[conflict_module_id], ...), ...)
               - pattern: lock_module_write(observe_module_write(..., subtree_roots=$SAME if same_device_move else [conflict_module_id], ...), ...)
+              # An empty branch in the Move roots releases no serial of the occupant or the moved module.
+              - pattern: lock_module_write(observe_module_write(..., subtree_roots=[] if $C else $OTHER, ...), ...)
+              - pattern: lock_module_write(observe_module_write(..., subtree_roots=$OTHER if $C else [], ...), ...)
       # The production helper: an observation without the changed modules claims only the incoming serial.
       - patterns:
           - pattern-either:
@@ -2051,6 +2054,7 @@ rules:
               - pattern: lock_module_write(observe_module_write(..., subtree_roots=(), ...), ...)
               - pattern: lock_module_write(observe_module_write(..., subtree_roots=[], ...), ...)
           - pattern-not: lock_module_write(observe_module_write(..., module_ids=[$FIRST, ...], ...), ...)
+          - pattern-not: lock_module_write(observe_module_write(..., module_ids=($FIRST, ...), ...), ...)
 
   - id: module-writer-keeps-observed-serials
     languages: [python]
