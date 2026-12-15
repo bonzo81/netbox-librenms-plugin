@@ -732,7 +732,15 @@ def test_a_broken_serial_rule_refuses_the_interface_types_but_not_a_bay_template
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     "cached",
-    ["oob-controller", "row-without-index", "oob-row", "number-serial", "text-index", "empty-cache-oob-controller"],
+    [
+        "oob-controller",
+        "row-without-index",
+        "oob-row",
+        "number-serial",
+        "text-index",
+        "out-of-range-index",
+        "empty-cache-oob-controller",
+    ],
 )
 def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(client, cached):
     """The helper reuses an eligible cached row or adds one; the Move accepts the grant and moves the module."""
@@ -765,6 +773,11 @@ def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(c
         # The Move writer looks up the int index, so a text index cannot be the offered row.
         "text-index": [{"entPhysicalIndex": "5", "entPhysicalClass": "module", "entPhysicalSerialNum": module.serial}],
         # The number 123456 equals 123456.0, but its text is not the serial that the token signs.
+        # A grant signs no index above the largest bigint, so the helper reuses the next eligible row.
+        "out-of-range-index": [
+            {"entPhysicalIndex": 2**63, "entPhysicalClass": "module", "entPhysicalSerialNum": module.serial},
+            {"entPhysicalIndex": 6, "entPhysicalClass": "module", "entPhysicalSerialNum": module.serial},
+        ],
         "number-serial": [
             {"entPhysicalIndex": 5, "entPhysicalClass": "module", "entPhysicalSerialNum": 123456},
             {"entPhysicalIndex": 6, "entPhysicalClass": "module", "entPhysicalSerialNum": "123456.0"},
@@ -779,7 +792,7 @@ def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(c
 
     fields = move_offer_fields(None, module, target_bay.pk, incoming=incoming)
     after = cached_module_inventory(cache.get(key))
-    if cached == "number-serial":
+    if cached in ("number-serial", "out-of-range-index"):
         assert fields["ent_index"] == "6"
         assert after == before
     else:

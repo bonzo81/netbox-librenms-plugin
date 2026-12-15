@@ -417,7 +417,7 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
             if display(item.get("entPhysicalSerialNum")) == display(serial)
             and _never_installable_reason(item) is None
             and type(row_index := item.get("entPhysicalIndex")) is int
-            and row_index > 0
+            and coerce_positive_int(row_index) == row_index
         ),
         None,
     )
@@ -633,8 +633,8 @@ def stack_inventory(rows, members, *, on_member=None):
     placements = {coerce_positive_int(index): position for index, position in (on_member or {}).items()}
     assert None not in placements, "stack_inventory: each on_member key must be a positive index"
     for row in rows:
-        position = placements.get(coerce_positive_int(row.get("entPhysicalIndex")))
-        if position is not None:
+        if (index := coerce_positive_int(row.get("entPhysicalIndex"))) in placements:
+            position = placements[index]
             assert position in member_rows, f"stack_inventory: member {position} has no chassis row with an index"
             row["entPhysicalContainedIn"] = member_rows[position]
     return [stack_root_row(), *rows, *extra]
