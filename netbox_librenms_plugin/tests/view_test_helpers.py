@@ -630,9 +630,11 @@ def stack_inventory(rows, members, *, on_member=None):
         for row in [*chassis, *extra]
         if coerce_positive_int(row.get("entPhysicalIndex")) is not None
     }
+    placements = {coerce_positive_int(index): position for index, position in (on_member or {}).items()}
+    assert None not in placements, "stack_inventory: each on_member key must be a positive index"
     for row in rows:
-        if row.get("entPhysicalIndex") in (on_member or {}):
-            position = on_member[row["entPhysicalIndex"]]
+        position = placements.get(coerce_positive_int(row.get("entPhysicalIndex")))
+        if position is not None:
             assert position in member_rows, f"stack_inventory: member {position} has no chassis row with an index"
             row["entPhysicalContainedIn"] = member_rows[position]
     return [stack_root_row(), *rows, *extra]
