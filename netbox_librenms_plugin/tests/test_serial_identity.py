@@ -1,0 +1,677 @@
+"""Hardware serial identity: the rule language, key admission, lookups, grouping, storage and writers."""
+
+import re
+
+import pytest
+from django.core.exceptions import ValidationError
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
+SEEDED = r"^S/N\s+(.+)$"
+
+
+def _rules_only(*rules):
+    """Replace every serial rule with *rules*: ``(pattern, replacement, manufacturer)`` tuples."""
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).delete()
+    return [
+        NormalizationRule.objects.create(
+            scope=NormalizationRule.SCOPE_SERIAL, match_pattern=pattern, replacement=replacement, manufacturer=owner
+        )
+        for pattern, replacement, owner in rules
+    ]
+
+
+def _manufacturer(tag):
+    from dcim.models import Manufacturer
+
+    return Manufacturer.objects.create(name=f"Serial maker {tag}", slug=f"serial-maker-{tag}")
+
+
+def _device_of(manufacturer, name, serial):
+    from dcim.models import DeviceType
+
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    device = make_device(name, serial=serial)
+    device.device_type = DeviceType.objects.create(
+        manufacturer=manufacturer, model=f"Serial model {name}", slug=f"serial-model-{name}"
+    )
+    device.save()
+    return device
+
+
+@pytest.mark.django_db
+class TestSerialRuleLanguage:
+    """A serial rule extracts one capture group of a full match; other scopes keep substitution."""
+
+    @pytest.mark.parametrize(
+        ("pattern", "replacement"),
+        [
+            (SEEDED, r"\1"),
+            (SEEDED, r"\g<1>"),
+            (r"^S/N\s+(?P<serial>.+)$", r"\g<serial>"),
+            ("^S/N\\s+(?P<a\u0301>.+)$", "\\g<a\u0301>"),
+        ],
+    )
+    def test_clean_accepts_one_group_reference(self, pattern, replacement):
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import SerialRules, naming_token
+
+        NormalizationRule(scope="serial", match_pattern=pattern, replacement=replacement).full_clean()
+        _rules_only((pattern, replacement, None))
+
+        assert naming_token("S/N ABC123", SerialRules.load().context(None)) == "ABC123"
+
+    def test_another_scope_keeps_a_substitution_template(self):
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        rule = NormalizationRule(scope="module_type", match_pattern=r"^(.+)-AA$", replacement=r"X\1")
+        rule.full_clean()
+
+        assert rule.apply("ABC-AA") == "XABC"
+
+    @pytest.mark.parametrize(
+        ("pattern", "value"),
+        [(r"^(A)?(BCDEF)$", "BCDEF"), (r"^(A)|(BCDEF)$", "BCDEF"), (r"^BCDEF()$", "BCDEF")],
+        ids=["optional", "alternation", "empty"],
+    )
+    def test_a_group_that_takes_no_part_or_is_empty_ends_the_chain_without_an_identity(self, pattern, value):
+        from netbox_librenms_plugin.serial_identity import Comparison, SerialRules, compare, is_identity
+
+        _rules_only((pattern, r"\1", None), (r"^(.+)$", r"\1", None))
+        context = SerialRules.load().context(None)
+
+        assert not is_identity(value, context)
+        assert compare(value, value, context) is Comparison.ABSENT
+
+    def test_a_rule_that_does_not_fullmatch_leaves_the_value(self):
+        from netbox_librenms_plugin.serial_identity import SerialRules, naming_token
+
+        _rules_only((r"S/N\s+(.+)", r"\1", None))
+        context = SerialRules.load().context(None)
+
+        # A search would find "S/N ABC" inside the value; a full match does not.
+        assert naming_token("X S/N ABC", context) == "X S/N ABC"
+        assert naming_token("S/N ABC", context) == "ABC"
+
+    def test_manufacturer_rules_run_before_the_global_rules(self):
+        from netbox_librenms_plugin.serial_identity import SerialRules, naming_token
+
+        maker = _manufacturer("order")
+        _rules_only((r"^G-(.+)$", r"\1", None), (r"^M-(.+)$", r"\1", maker))
+        rules = SerialRules.load()
+
+        assert naming_token("M-G-ABC", rules.context(maker.pk)) == "ABC"
+        assert naming_token("M-G-ABC", rules.context(None)) == "M-G-ABC"
+
+    def test_a_stored_rule_that_does_not_conform_fails_every_decision_of_its_chain(self):
+        from netbox_librenms_plugin.models import NormalizationRule, RuleConfigurationError
+        from netbox_librenms_plugin.serial_identity import SerialRules, resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        (rule,) = _rules_only((SEEDED, r"\1", None))
+        # A QuerySet.update() skips clean(), so the stored rule can still be non-conforming.
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+        make_device("non-conforming-rule-holder", serial="ABC-123")
+
+        with pytest.raises(RuleConfigurationError) as broken:
+            resolve_device("ABC-123")
+        assert broken.value.rule_pk == rule.pk
+        with pytest.raises(RuleConfigurationError):
+            SerialRules.load().context(None)
+
+
+@pytest.mark.django_db
+class TestKeyAdmission:
+    """A placeholder, before or after the rules, and a key without three letters or digits are no identity."""
+
+    @pytest.mark.parametrize(
+        ("value", "identity"),
+        [
+            ("A++", False),
+            ("S/N-12", False),
+            ("AB-1", False),
+            ("12", False),
+            (0, False),
+            ("ABC", True),
+            ("ABC++", True),
+            ("abc", True),
+            ("A1B2C3", True),
+            ("123", True),
+            (12345, True),
+            ("", False),
+            ("  ", False),
+            (None, False),
+            ("n/a", False),
+            (" Unknown ", False),
+            ("S/N unknown", False),
+            ("S/N ABC", True),
+            ("S/N AB", False),
+            # Only an ASCII run gives a trigram, so a run of other letters or digits is no identity.
+            ("ééé", False),
+            ("١٢٣", False),
+        ],
+    )
+    def test_the_admission_rule(self, value, identity):
+        from netbox_librenms_plugin.serial_identity import SerialRules, is_identity
+
+        _rules_only((SEEDED, r"\1", None))
+
+        assert is_identity(value, SerialRules.load().context(None)) is identity
+
+    @pytest.mark.parametrize("stored", ["unknown", "AB", "S/N N/A", "1"])
+    def test_a_value_without_an_identity_binds_no_device_and_costs_no_lookup(self, stored):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        make_device(f"no-identity-{len(stored)}-{stored.replace('/', '')}", serial=stored)
+        rules = SerialRules.load()
+        rules.candidates()
+
+        with CaptureQueriesContext(connection) as queries:
+            assert resolve_device(stored, rules=rules).kind is ResolutionKind.ABSENT
+        assert len(queries) == 0
+
+    def test_a_rule_whose_output_is_a_placeholder_leaves_no_identity(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((r"^VENDOR-(N/A)$", r"\1", None))
+        make_device("rule-output-placeholder", serial="VENDOR-N/A")
+
+        assert resolve_device("VENDOR-N/A").kind is ResolutionKind.ABSENT
+
+    def test_every_admitted_contains_pattern_holds_a_three_character_run(self):
+        """The admission rule guarantees a trigram: assert the run in the escaped pattern, not with show_trgm()."""
+        from netbox_librenms_plugin.serial_identity import contains_pattern
+
+        for key in ["ABC", "ABC++", "S/N-ABC", "a%b_c\\ABC", "1-2-345"]:
+            pattern = contains_pattern(key)
+            assert re.search(r"[A-Za-z0-9]{3}", pattern), pattern
+
+
+def _member_with_broken_rule(tag, *, broken, with_module):
+    """Return a non-master chassis member and a new DeviceType; the rule of the *broken* side does not conform."""
+    from dcim.models import VirtualChassis
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay, make_virtual_chassis
+
+    master_maker, member_maker, new_maker = (_manufacturer(f"{tag}-{part}") for part in ("m", "s", "n"))
+    (rule,) = _rules_only((SEEDED, r"\1", {"master": master_maker, "member": member_maker, "new": new_maker}[broken]))
+    # A QuerySet.update() skips clean(), as a rule stored before the replacement check did.
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+    master = _device_of(master_maker, f"{tag}-master", "MASTER-RETYPE")
+    member = _device_of(member_maker, f"{tag}-member", "MEMBER-RETYPE")
+    chassis = make_virtual_chassis(tag, master, member)
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+    if with_module:
+        make_module_bay(member, "Slot 1", position="1")
+        install_module(member, "Slot 1", f"{tag}-card", serial="CARD-RETYPE")
+    member.refresh_from_db()
+    return member, _device_of(new_maker, f"{tag}-new", "OTHER-RETYPE").device_type
+
+
+@pytest.mark.django_db
+class TestLookup:
+    """One query finds every row whose key equals the incoming key under the row's own context."""
+
+    @pytest.mark.parametrize(("stored", "incoming"), [("S/N ABC-LOOK", "ABC-LOOK"), ("ABC-LOOK", "S/N ABC-LOOK")])
+    def test_a_decorated_serial_and_its_bare_form_find_each_other(self, stored, incoming):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        device = make_device("lookup-both-ways", serial=stored)
+
+        found = resolve_device(incoming)
+
+        assert found.kind is ResolutionKind.UNIQUE
+        assert found.object == device
+
+    def test_a_manufacturer_rule_confirms_only_rows_of_that_manufacturer(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
+
+        scoped = _manufacturer("scoped")
+        other = _manufacturer("other")
+        _rules_only((r"^X(.+)$", r"\1", scoped))
+        with_rule = _device_of(scoped, "lookup-scoped", "XABC-1")
+        _device_of(other, "lookup-unscoped", "XDEF-1")
+
+        assert resolve_device("ABC-1").object == with_rule
+        assert resolve_device("DEF-1").kind is ResolutionKind.NO_MATCH
+
+    @pytest.mark.parametrize(
+        ("stored", "incoming"),
+        [("XMEMBER-SN2", "MEMBER-SN2"), ("MEMBER-SN2", "XMEMBER-SN2")],
+        ids=["decorated-storage", "legacy-storage"],
+    )
+    def test_a_chassis_member_uses_the_rules_of_its_masters_manufacturer(self, stored, incoming):
+        from netbox_librenms_plugin.serial_identity import resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+        master_maker = _manufacturer("master")
+        member_maker = _manufacturer("member")
+        _rules_only((r"^X(.+)$", r"\1", master_maker))
+        master = _device_of(master_maker, "lookup-master", "MASTER-SN1")
+        member = _device_of(member_maker, "lookup-member", stored)
+        chassis = make_virtual_chassis("lookup-chassis", master, member)
+        chassis.master = master
+        chassis.save()
+
+        assert resolve_device(incoming).object == member
+
+    def test_a_master_outside_its_chassis_makes_a_probed_match_unavailable(self):
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis
+
+        master = make_device("lookup-stray-master", serial="STRAY-SN1")
+        member = make_device("lookup-stray-member", serial="STRAY-SN2")
+        chassis = make_virtual_chassis("lookup-stray-chassis", member)
+        other = VirtualChassis.objects.create(name="lookup-stray-other")
+        Device.objects.filter(pk=master.pk).update(virtual_chassis=other, vc_position=1)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+
+        found = resolve_device("STRAY-SN2")
+
+        assert found.kind is ResolutionKind.UNAVAILABLE
+        assert found.object is None
+
+    @pytest.mark.parametrize(("stored", "incoming"), [("ABCXDEF", "ABC_DEF"), ("ABC-DEF", "ABC%DEF")])
+    def test_like_wildcards_in_a_key_stay_literal(self, stored, incoming):
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.serial_identity import (
+            ResolutionKind,
+            _SerialCandidates,
+            contains_pattern,
+            resolve_device,
+        )
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        tag = incoming.replace("%", "p")
+        make_device(f"lookup-wildcard-{tag}", serial=stored)
+        literal = make_device(f"lookup-wildcard-literal-{tag}", serial=f"Z{incoming}Z")
+        # The SQL candidate read itself, not only the confirmed result: a confirmation drops a wildcard row too.
+        candidates = Device.objects.filter(_SerialCandidates([incoming], [contains_pattern(incoming)]))
+
+        assert list(candidates.values_list("pk", flat=True)) == [literal.pk]
+        assert resolve_device(incoming).kind is ResolutionKind.NO_MATCH
+
+    def test_a_backslash_in_a_serial_matches_literally(self):
+        # A decorated stored value is found only by the LIKE candidate read, not by the exact match.
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        device = make_device("lookup-backslash", serial="S/N ABC\\DEF")
+
+        assert resolve_device("ABC\\DEF").object == device
+        assert resolve_device("ABCXDEF").kind is ResolutionKind.NO_MATCH
+
+    def test_unicode_padding_that_the_index_keeps_is_still_found(self):
+        from netbox_librenms_plugin.serial_identity import resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        device = make_device("lookup-nbsp", serial=" NBSP-SERIAL ")
+
+        assert resolve_device("NBSP-SERIAL").object == device
+
+    def test_an_external_queryset_update_is_seen_by_the_next_lookup(self):
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        device = make_device("lookup-external-edit", serial="OLD-EXTERNAL")
+        Device.objects.filter(pk=device.pk).update(serial="S/N NEW-EXTERNAL")
+
+        assert resolve_device("NEW-EXTERNAL").object == device
+        assert resolve_device("OLD-EXTERNAL").kind is ResolutionKind.NO_MATCH
+
+    def test_one_query_reads_the_candidates_of_a_whole_batch(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, resolve_devices
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        serials = [f"BATCH-SN{number:03}" for number in range(20)]
+        for number, serial in enumerate(serials[:10]):
+            make_device(f"lookup-batch-{number}", serial=f"S/N {serial}")
+        rules = SerialRules.load()
+        rules.candidates()
+
+        with CaptureQueriesContext(connection) as queries:
+            found = resolve_devices(serials, rules=rules)
+
+        assert len(queries) == 1
+        assert [found[serial].kind for serial in serials] == [ResolutionKind.UNIQUE] * 10 + [
+            ResolutionKind.NO_MATCH
+        ] * 10
+
+    @pytest.mark.parametrize("serials", [(123, 123.0), (123.0, 123)])
+    def test_batches_resolve_integer_and_float_serials_as_distinct_text(self, serials):
+        from netbox_librenms_plugin.serial_identity import (
+            SerialRules,
+            resolve_device,
+            resolve_device_write,
+            resolve_devices,
+            resolve_devices_write,
+        )
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only()
+        device = make_device("lookup-numeric-context")
+        devices = {text: make_device(f"lookup-numeric-{text}", serial=text) for text in ("123", "123.0")}
+        rules = SerialRules.load()
+        context = rules.for_device(device)
+
+        reads = resolve_devices(serials, rules=rules)
+        writes = resolve_devices_write(serials, context, rules=rules)
+        assert {key: result.object for key, result in reads.items()} == devices
+        assert {key: result.object for key, result in writes.items()} == devices
+
+        for value, key in [(123, "123"), (123.0, "123.0"), (" 123 ", "123")]:
+            assert resolve_device(value, rules=rules) == reads[key]
+            assert resolve_device_write(value, context, rules=rules) == writes[key]
+
+    @pytest.mark.parametrize("lock", [False, True], ids=["read", "locked"])
+    def test_a_large_batch_confirms_each_row_only_against_the_values_of_its_key(self, monkeypatch, lock):
+        from dcim.models import Device
+
+        from netbox_librenms_plugin import serial_identity
+        from netbox_librenms_plugin.serial_identity import resolve_devices
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        serials = [f"SCALE-SN{number:03}" for number in range(300)]
+        template = make_device("lookup-scale-template")
+        devices = Device.objects.bulk_create(
+            Device(
+                name=f"lookup-scale-{number}",
+                device_type_id=template.device_type_id,
+                role_id=template.role_id,
+                site_id=template.site_id,
+                status="active",
+                serial=f"S/N {serial}" if number % 2 else serial,
+            )
+            for number, serial in enumerate(serials)
+        )
+        compared = []
+        original = serial_identity._matches_serial
+
+        def counting(*args):
+            compared.append(args)
+            return original(*args)
+
+        monkeypatch.setattr(serial_identity, "_matches_serial", counting)
+
+        found = resolve_devices(serials, lock=lock)
+
+        assert {serial: found[serial].object.pk for serial in serials} == {
+            serial: device.pk for serial, device in zip(serials, devices, strict=True)
+        }
+        assert len(compared) <= 2 * len(serials), len(compared)
+
+    def test_the_query_and_every_trigram_index_use_one_trimmed_expression(self):
+        """The ORM sends the expression that the indexes store; the catalog is read, never a query plan."""
+        from netbox_librenms_plugin.serial_identity import TRIM_CHARACTERS, resolve_device
+
+        expected = f"btrim((serial)::text, '{TRIM_CHARACTERS}'::text)"
+        sent = []
+
+        def capture(execute, sql, params, many, context):
+            sent.append(sql)
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(capture):
+            resolve_device("EXPRESSION-SN1")
+        (lookup,) = [sql for sql in sent if "LIKE ANY" in sql]
+        trim_literal = "'" + TRIM_CHARACTERS + "'"
+        assert lookup.count(f'BTRIM("dcim_device"."serial", {trim_literal})') == 2
+
+        with connection.cursor() as cursor:
+            cursor.execute("SET LOCAL quote_all_identifiers = off")
+            cursor.execute(
+                """
+                SELECT index_class.relname, access_method.amname, operator_class.opcname,
+                       pg_get_expr(index_state.indexprs, index_state.indrelid), index_state.indisvalid
+                FROM pg_index AS index_state
+                JOIN pg_class AS index_class ON index_class.oid = index_state.indexrelid
+                JOIN pg_am AS access_method ON access_method.oid = index_class.relam
+                JOIN pg_opclass AS operator_class ON operator_class.oid = index_state.indclass[0]
+                WHERE index_class.relname = ANY(%s)
+                ORDER BY index_class.relname
+                """,
+                [
+                    [
+                        "nblp_dcim_device_serial_trgm_idx",
+                        "nblp_dcim_module_serial_trgm_idx",
+                        "nblp_dcim_device_serial_trim_idx",
+                    ]
+                ],
+            )
+            indexes = cursor.fetchall()
+
+        assert indexes == [
+            ("nblp_dcim_device_serial_trgm_idx", "gin", "gin_trgm_ops", expected, True),
+            ("nblp_dcim_device_serial_trim_idx", "btree", "text_ops", expected, True),
+            ("nblp_dcim_module_serial_trgm_idx", "gin", "gin_trgm_ops", expected, True),
+        ]
+
+    def test_the_migration_trims_the_characters_that_the_owner_trims(self):
+        import importlib
+
+        from netbox_librenms_plugin.serial_identity import TRIM_CHARACTERS
+
+        module = importlib.import_module("netbox_librenms_plugin.migrations.0030_serial_trigram_indexes")
+
+        assert module._SERIAL_TRIM_CHARACTERS == TRIM_CHARACTERS
+
+
+@pytest.mark.django_db
+class TestAmbiguity:
+    """Two or more equivalent rows are Ambiguous, also when the user cannot see one of them."""
+
+    def test_two_forms_of_one_serial_are_ambiguous_from_either_side(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        decorated = make_device("ambiguous-decorated", serial="S/N TWIN-SN1")
+        bare = make_device("ambiguous-bare", serial="TWIN-SN1")
+
+        for incoming in ("TWIN-SN1", "S/N TWIN-SN1"):
+            found = resolve_device(incoming)
+            assert found.kind is ResolutionKind.AMBIGUOUS
+            assert found.object is None
+            assert {device.pk for device in found.matches} == {decorated.pk, bare.pk}
+
+    def test_a_batch_records_at_most_two_holders_of_each_value(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_devices
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        holders = {make_device(f"ambiguous-cap-{number}", serial="CAP-SN1").pk for number in range(4)}
+
+        # The unmatched value keeps the batch read open after CAP-SN1 has two holders.
+        found = resolve_devices(["CAP-SN1", "S/N CAP-SN1", "CAP-OPEN-SN2"])
+
+        for value in ("CAP-SN1", "S/N CAP-SN1"):
+            assert found[value].kind is ResolutionKind.AMBIGUOUS
+            assert len(found[value].matches) == 2
+            assert {row.pk for row in found[value].matches} <= holders
+            assert found[value].complete is False
+            assert found[value].uncertain == ()
+        assert found["CAP-OPEN-SN2"].kind is ResolutionKind.NO_MATCH
+
+    def test_excluding_one_of_two_rows_leaves_a_unique_match(self):
+        from netbox_librenms_plugin.serial_identity import resolve_device
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        first = make_device("ambiguous-exclude-a", serial="EXCL-SN1")
+        second = make_device("ambiguous-exclude-b", serial=" EXCL-SN1 ")
+
+        assert resolve_device("EXCL-SN1", exclude_pks=[first.pk]).object == second
+
+
+@pytest.mark.django_db
+class TestGroupingAndPresentation:
+    def test_a_group_of_two_equivalent_observations_is_kept_whole(self):
+        from netbox_librenms_plugin.serial_identity import SerialRules, group
+
+        _rules_only((SEEDED, r"\1", None))
+        groups = group(["S/N GRP-SN1", "GRP-SN1", "GRP-SN2", "n/a"], SerialRules.load().context(None))
+
+        assert sorted(len(items) for items in groups) == [1, 2]
+        assert groups.find("GRP-SN1") == ("S/N GRP-SN1", "GRP-SN1")
+        assert groups.absent == ["n/a"]
+        assert groups.find("unknown") == ()
+
+    def test_the_stored_form_is_the_trimmed_text_and_refuses_an_overlong_serial(self):
+        from dcim.models import Device, Module
+
+        from netbox_librenms_plugin.serial_identity import stored_form
+
+        assert stored_form("  S/N RAW-SN1 ", Device) == "S/N RAW-SN1"
+        assert stored_form(" n/a ", Module) == ""
+        assert stored_form(0, Device) == "0"
+        with pytest.raises(ValidationError) as refused:
+            stored_form("S" * 51, Device)
+        assert "serial" in refused.value.message_dict
+
+    def test_a_legacy_stored_form_is_same_hardware_in_another_form(self):
+        from netbox_librenms_plugin.serial_identity import SerialRules, display, stored_form_differs
+
+        _rules_only((SEEDED, r"\1", None))
+        context = SerialRules.load().context(None)
+
+        assert stored_form_differs("LEGACY-SN1", "S/N LEGACY-SN1", context)
+        assert not stored_form_differs("S/N LEGACY-SN1", " S/N LEGACY-SN1 ", context)
+        assert not stored_form_differs("OTHER-SN1", "S/N LEGACY-SN1", context)
+        assert display(" S/N LEGACY-SN1 ") == "S/N LEGACY-SN1"
+
+    def test_padding_around_a_matching_stored_serial_is_another_form_that_the_writers_heal(self):
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment, stored_form_differs
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only()
+        rules = SerialRules.load()
+        assert stored_form_differs(" PAD12345 ", "PAD12345", rules.context(None))
+        assert not stored_form_differs("PAD12345", " PAD12345 ", rules.context(None))
+        device = make_device("padded-serial")
+        Device.objects.filter(pk=device.pk).update(serial=" PAD12345 ")
+        device.refresh_from_db()
+
+        assert device_assignment(device, "PAD12345", rules=rules).value == "PAD12345"
+        Device.objects.filter(pk=device.pk).update(serial="PAD12345")
+        device.refresh_from_db()
+        assert device_assignment(device, " PAD12345 ", rules=rules).value is None
+
+
+@pytest.mark.django_db
+class TestWriters:
+    """Every refusing outcome blocks a write; an absent incoming serial never clears a stored one."""
+
+    def test_the_refusing_outcomes(self):
+        from netbox_librenms_plugin.serial_identity import REFUSING, ResolutionKind
+
+        assert REFUSING == {ResolutionKind.UNIQUE, ResolutionKind.AMBIGUOUS, ResolutionKind.UNAVAILABLE}
+
+    @pytest.mark.parametrize("first", ["global", "scoped"])
+    def test_both_write_orders_of_two_rule_equivalent_serials_refuse_the_second(self, first):
+        """A global device reports "PREFIX-ABC123"; a device of a maker whose rule strips "PREFIX-" reports "ABC123"."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        maker = _manufacturer("write-order")
+        _rules_only((r"^PREFIX-(.+)$", r"\1", maker))
+        devices = {"global": make_device("write-order-global"), "scoped": _device_of(maker, "write-order-scoped", "")}
+        reported = {"global": "PREFIX-ABC123", "scoped": "ABC123"}
+        second = "scoped" if first == "global" else "global"
+        devices[first].serial = reported[first]
+        devices[first].save()
+        rules = SerialRules.load()
+
+        assignment = device_assignment(devices[second], reported[second], rules=rules)
+
+        assert assignment.value is None
+        assert assignment.conflict.object == devices[first]
+
+    def test_a_chassis_master_type_change_checks_the_serial_of_every_member(self):
+        """A member keeps the master's context: a new master type decides the member serials too."""
+        from dcim.models import VirtualChassis
+
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_conflict, retype_scope
+        from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis
+
+        old_maker, new_maker = _manufacturer("retype-old"), _manufacturer("retype-new")
+        _rules_only((SEEDED, r"\1", None), (r"^X(AB)C$", r"\1", old_maker))
+        master = _device_of(old_maker, "retype-master", "MASTER-SN1")
+        member = make_device("retype-member", serial="XABC")
+        chassis = make_virtual_chassis("retype-chassis", master, member)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+        master.refresh_from_db()
+        _device_of(new_maker, "retype-holder", "XABC")
+        same_rules_type = _device_of(old_maker, "retype-same-maker", "OTHER-SN1").device_type
+        new_type = _device_of(new_maker, "retype-new-type", "OTHER-SN2").device_type
+        rules = SerialRules.load()
+
+        scope = retype_scope(master)
+
+        assert sorted(serial for _pk, serial in scope.devices) == ["MASTER-SN1", "XABC"]
+        assert retype_conflict(master, new_type, rules=rules, scope=scope) is True
+        assert retype_conflict(master, same_rules_type, rules=rules, scope=scope) is False
+        assert retype_scope(member).devices == ()
+
+    @pytest.mark.parametrize("writes_serial", [False, True], ids=["type-only", "serial-in-the-same-write"])
+    def test_a_type_change_with_the_same_rules_refuses_only_a_serial_that_the_same_write_sets(self, writes_serial):
+        """Two devices store "SHARED-SN1"; the type alone gives it no new holder, a write of the held serial does."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_conflict, retype_scope
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        device = make_device(f"same-rules-retype-{writes_serial}", serial="OWN-SN1" if writes_serial else "SHARED-SN1")
+        make_device(f"same-rules-retype-holder-{writes_serial}", serial="SHARED-SN1")
+        scope = retype_scope(device)
+        maker = _manufacturer(f"same-rules-{writes_serial}")
+        new_type = _device_of(maker, f"same-rules-type-{writes_serial}", "").device_type
+        if writes_serial:
+            device.serial = "SHARED-SN1"
+
+        assert retype_conflict(device, new_type, rules=SerialRules.load(), scope=scope) is writes_serial
+
+    @pytest.mark.parametrize("broken", ["master", "member", "new"])
+    def test_a_member_type_change_without_modules_reads_no_serial_rule(self, broken):
+        """A member keeps the master's context and has no Module serials, so the change decides no serial."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_conflict, retype_held, retype_scope
+
+        member, new_type = _member_with_broken_rule(f"member-retype-{broken}", broken=broken, with_module=False)
+        rules = SerialRules.load()
+
+        assert retype_held(member, new_type, rules=rules) is False
+        assert retype_conflict(member, new_type, rules=rules, scope=retype_scope(member)) is False
+
+    def test_a_member_type_change_reads_the_broken_rule_of_its_module_serials(self):
+        from netbox_librenms_plugin.models import RuleConfigurationError
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_held
+
+        member, new_type = _member_with_broken_rule("member-retype-module", broken="member", with_module=True)
+
+        with pytest.raises(RuleConfigurationError):
+            retype_held(member, new_type, rules=SerialRules.load())
+
+    def test_a_member_type_change_with_modules_reads_no_master_rule(self):
+        """Only the Module serials change context: the member's Device serial keeps the master's context."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_held
+
+        member, new_type = _member_with_broken_rule("member-retype-module-master", broken="master", with_module=True)
+
+        assert retype_held(member, new_type, rules=SerialRules.load()) is False
