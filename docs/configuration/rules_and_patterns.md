@@ -118,14 +118,14 @@ Migration 0025 cannot be reversed. To go back to an earlier release, restore a d
 
 ## Normalization Rules
 
-Normalization Rules apply regular-expression substitutions before a value is matched or stored. Rules run in priority order, from the lowest number to the highest, and each rule receives the output of the previous rule.
+Normalization Rules apply regular expressions before a value is matched or stored. The rules of the manufacturer run first, then the global rules. In each of these two chains, rules run in priority order, from the lowest number to the highest, and each rule receives the output of the previous rule. So a manufacturer rule with priority 100 runs before a global rule with priority 1. A `serial` rule extracts part of a value instead of substituting it; see [Serials](#serials).
 
 The available scopes are:
 
 - `module_type` normalizes `entPhysicalModelName` before Module Type Mapping lookup.
 - `device_type` normalizes the LibreNMS hardware string before Device Type Mapping, part-number, or model lookup.
 - `module_bay` normalizes `entPhysicalName` before Module Bay Mapping lookup.
-- `serial` normalizes serial numbers before comparison. See [Serials](#serials).
+- `serial` extracts the part of a serial number that identifies the hardware, for each comparison. See [Serials](#serials).
 - `vlan_name` changes the VLAN name that the VLANs tab compares with NetBox and saves.
 
 Rules can optionally be limited to a manufacturer. Regular-expression matching is case-sensitive unless the pattern enables case-insensitive matching, for example with `(?i)`.
@@ -145,11 +145,43 @@ For this rule, `3HE16474AARA01` becomes `3HE16474AA`.
 
 ### Serials
 
-A `serial` rule applies only when the plugin compares two serials. The plugin stores each device serial as LibreNMS reports it, with the spaces at the start and end removed, and does not store a placeholder such as `-`, `N/A` or `unknown`. Each comparison applies the current rules to both serials: the serial that NetBox stores and the serial that LibreNMS reports. This includes the serial row of the LibreNMS Sync page, the import checks, virtual chassis members and the **Serial matches device** inventory rule. A rule change thus applies to both sides at once. A serial that is a placeholder before or after the rules matches nothing.
+A `serial` rule decides which part of a serial identifies the hardware. When its match pattern matches the whole serial, the serial becomes one capture group of the match; otherwise the serial does not change. The replacement must be exactly one reference to a group that the pattern defines: `\1` to `\99`, `\g<1>` or `\g<name>`. The plugin refuses any other replacement for a serial rule, such as `X\1`. The rules of the manufacturer run first, then the global rules, each in priority order. The result is the serial key.
 
-The plugin seeds a global rule that removes Juniper's `S/N ` mark. With this rule, a stored `BCFB9793` matches a LibreNMS serial `S/N BCFB9793`, and a device that the plugin imports or syncs shows `S/N BCFB9793`.
+These serial keys apply to device import, to virtual chassis members and to the device serial on the LibreNMS Sync page. In this release, the Modules tab keeps its earlier behavior: it applies each `serial` rule as a substitution, also when the pattern matches only part of the serial, and it stores and compares the result.
 
-Virtual chassis members that an earlier plugin version created store the serial after the rules. A rule that changes its own output again, such as `^X(.+)$` to `\1`, can make such a member stop matching. See [Virtual Chassis Support](../device_sync/virtual_chassis.md#member-serials).
+A serial key never identifies hardware when:
+
+- the serial is a placeholder, such as `-`, `N/A` or `unknown`, before or after the rules
+- a rule extracts a group that is empty or that does not take part in the match
+- the key has no three ASCII letters or digits in a row, for example `0`, `AB-1` or `A++`
+
+The plugin stores each device serial as LibreNMS reports it, with the spaces at the start and end removed, and does not store a placeholder. Each comparison applies the current rules to both serials: the serial that NetBox stores and the serial that LibreNMS reports. A virtual chassis member uses the rules of the manufacturer of its chassis master. So a rule change applies on the next request.
+
+To find a device by serial, the plugin keys the LibreNMS serial with the global rules and with the rules of each manufacturer that has serial rules. It then reads every device whose stored serial contains one of these keys, through a trigram index, and keys each stored serial with its own rules. When two or more devices match, the plugin binds none of them, also when you cannot see one of them. A conflict on the primary device stops its import. A serial update also stops on a conflict. If the plugin can check all candidates and confirms that one device holds a non-master member's serial, it skips that member and continues the import. Check the plugin server log for a warning about the skipped member. If more than one device holds the serial, if a device stores a serial that can be the same member, or if the plugin cannot check a candidate, the import refuses the stack and creates no device and no virtual chassis. See [Member Serials](../device_sync/virtual_chassis.md#member-serials).
+
+A device type selects the rules for the serials of the device's modules. It also selects the rules for the serial of the device itself, when the device is not in a virtual chassis, or is the master or a member of a chassis without a master. For a virtual chassis master, it also selects the rules for the serial of each member. A member of a chassis with a master uses the rules of the master for its own serial, so a device type change of that member changes only the rules of its modules. When the plugin changes a device type, for example with **Update Device Type** or an import action, it refuses the change if the new rules give one identity to two of these serials that the old rules kept apart, or if another device holds one of these serials under the new rules. A serial write of the plugin to a member waits for a device type change that has not committed, and then uses the new rules. After a serial rule change, the plugin does not use the cached data that the old rules decided. A new import search uses the current rules, and virtual chassis detection runs again. When you open the results of a completed import search job, the plugin validates the LibreNMS rows of that job again with the current rules. It does not read the device list from LibreNMS again. When virtual chassis detection is on and a rule change made the cached stack detection of a row obsolete, the page reads the inventory of that device from LibreNMS again and detects the stack under the current rules. When the rows of the job have expired, the page that the finished job opens runs the search of the filters in its URL again, as a new search does, and shows no notice. Only a job link without search filters tells you that the job results have expired. Apply the filters again to run the search.
+
+The plugin seeds a global rule that removes Juniper's `S/N ` mark: `^S/N\s+(.+)$` with the replacement `\1`. With this rule, a stored `BCFB9793` matches a LibreNMS serial `S/N BCFB9793`, and the reverse.
+
+An earlier plugin version stored the serial after the rules for virtual chassis members for a while. Such a row keeps its match under the seeded rule. When the plugin writes the serial of such a row, it stores the LibreNMS text. The LibreNMS Sync page shows **stored form differs** for such a row and offers the update of the serial. Three cases can make such a row stop matching until you update its serial: a doubled mark, such as `S/N S/N ABC` stored as `S/N ABC`; a rule that matches its own output again, such as `^0(.+)$`; and a deleted rule that produced the stored serial. The update works only when the LibreNMS serial fits the NetBox serial field, which holds at most 50 characters. The plugin refuses a longer serial, so another update does not fix the row. In that case, check the LibreNMS value and the rule before you update the serial again. To list the rows whose stored serial the current rules change, run:
+
+```bash
+python manage.py librenms_serial_report
+```
+
+The report also lists a stored serial with spaces at the start or end, and a stored placeholder such as `N/A`, because the plugin stores neither. The report lists a row whose serial rules do not work, such as a rule with the replacement `X\1`, with the rule error instead of a key, and then scans the other rows. Correct the rule, then run the report again.
+
+The report checks only the rules that the scanned rows use. It does not check the rules of a manufacturer that has no Devices or Modules. A lookup by serial uses the rules of all manufacturers. So a broken rule of such a manufacturer stops each import lookup with a serial, also for a device of another manufacturer. When you upgrade, examine all serial rules, also the rules of manufacturers that have no devices or modules. Correct each replacement that is not one group reference. An empty report does not show that these rules work.
+
+The report cannot find a row that a deleted rule produced. For example, a deleted rule turned `ID-ABC123` into `ABC123`: NetBox stores `ABC123`, LibreNMS reports `ID-ABC123`, and the current rules do not change `ABC123`. An empty report does not show that no such row exists. After you delete a serial rule, compare the serials in NetBox with LibreNMS.
+
+When you upgrade, check rules that matched only part of a serial. A rule with a valid group reference can still stop matching. For example, the pattern `^ID-([A-Z0-9]+)` with the replacement `\1` used to turn `ID-ABC123-REV` into `ABC123-REV`. To keep that result for this serial format, use the full-match pattern `^ID-([A-Z0-9]+-REV)$` with the replacement `\1`.
+
+Before you correct that rule, the report omits the stored `ABC123-REV` because the rule leaves it unchanged. After you upgrade, compare the serials in NetBox with LibreNMS to confirm they match, even when the report is empty.
+
+The report keys Module serials with the full-match rules too. In this release, the Modules tab still applies each `serial` rule as a substitution. So for Modules, the report shows what the full-match rules change, not what the Modules tab compares. For example, with the pattern `^ID-([A-Z0-9]+)` and the replacement `\1`, the Modules tab compares a Module that stores `ID-ABC123-REV` as `ABC123-REV`, but the report omits that Module, because the full-match rule leaves its serial unchanged.
+
+The plugin does not coordinate a serial rule change with serial writes that run at the same time. A rule change that commits during an import or a serial update can let two rows store serials that the new rules key to one value. A later lookup whose serial matches both rows then reports a conflict and binds neither. The plugin also does not check a device type change or a serial change that is made outside the plugin, for example in the NetBox UI.
 
 ### VLAN names
 
