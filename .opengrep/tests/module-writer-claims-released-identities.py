@@ -20,6 +20,10 @@ class UpdateModuleSerialView(View):
         lock_module_write(observe_module_write(device_ids=[device_id], subtree_roots=[]), incoming=[incoming])
         # ok: module-writer-claims-released-identities
         lock_module_write(observe_module_write(device_ids=[device_id], module_ids=[module_id], subtree_roots=()))
+        # ok: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], module_ids=(module_id,), subtree_roots=[]))
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], module_ids=(), subtree_roots=[]))
 
 
 class ReplaceModuleView(View):
@@ -74,6 +78,15 @@ class MoveModuleView(View):
         # ok: module-writer-claims-released-identities
         lock_module_write(
             observe_module_write(device_ids=[target_device.pk], subtree_roots=[], observed_ids=[conflict_module_id])
+        )
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(
+            observe_module_write(
+                device_ids=[target_device.pk],
+                subtree_roots=[] if same_device_move else [conflict_module_id, occupant_id],
+                observed_ids=[conflict_module_id] if same_device_move else [],
+            ),
+            rules=rules,
         )
 
 
