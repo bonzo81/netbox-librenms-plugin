@@ -622,6 +622,23 @@ class TestWriters:
         assert assignment.value is None
         assert assignment.conflict.object == devices[first]
 
+    @pytest.mark.parametrize("first", ["a", "b"])
+    def test_two_manufacturer_rules_that_give_one_identity_refuse_the_second_write(self, first):
+        """Maker A strips "A-" and maker B strips "B-": "A-ABC123" and "B-ABC123" are one identity."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment
+
+        makers = {tag: _manufacturer(f"two-rules-{first}-{tag}") for tag in ("a", "b")}
+        _rules_only(*((rf"^{tag.upper()}-(.+)$", r"\1", maker) for tag, maker in makers.items()))
+        devices = {tag: _device_of(maker, f"two-rules-{first}-{tag}", "") for tag, maker in makers.items()}
+        second = "b" if first == "a" else "a"
+        devices[first].serial = f"{first.upper()}-ABC123"
+        devices[first].save()
+
+        assignment = device_assignment(devices[second], f"{second.upper()}-ABC123", rules=SerialRules.load())
+
+        assert assignment.value is None
+        assert assignment.conflict.object == devices[first]
+
     @pytest.mark.parametrize("incoming", ["0", "", None])
     def test_an_incoming_serial_without_an_identity_keeps_the_stored_serial(self, incoming):
         from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment
