@@ -805,6 +805,9 @@ def other_device_holder(device, incoming, *, rules: SerialRules) -> Resolution |
 def written_device_conflict(device, *, rules: SerialRules, exclude_pks=()) -> Resolution | None:
     """Return the refusing Resolution of the serial that the locked *device* now stores; *exclude_pks* do not count."""
     context = locked_context(device, rules=rules)
+    if context.unavailable:
+        # The writer refuses a write under this context; the check after the write refuses it the same way.
+        return Resolution(ResolutionKind.UNAVAILABLE, reason=context.unavailable)
     conflict = resolve_device_write(
         device.serial, context, rules=rules, exclude_pks=[device.pk, *exclude_pks], master=device
     )

@@ -605,6 +605,83 @@ class TestWriters:
         assert assignment.value is None
         assert assignment.conflict.object == devices[first]
 
+    @pytest.mark.parametrize("holder", ["ambiguous", "unavailable"])
+    def test_a_device_write_refuses_an_ambiguous_or_unavailable_holder(self, holder):
+        """Two holders, or a holder whose chassis context is unavailable, refuse the write as one holder does."""
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, device_assignment
+        from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis
+
+        _rules_only((SEEDED, r"\1", None))
+        if holder == "ambiguous":
+            make_device("write-holder-a", serial="HELD-ABC123")
+            make_device("write-holder-b", serial="HELD-ABC123")
+        else:
+            master = make_device("write-stray-master", serial="STRAY-MASTER1")
+            member = make_device("write-stray-member", serial="HELD-ABC123")
+            chassis = make_virtual_chassis("write-stray-chassis", member)
+            other = VirtualChassis.objects.create(name="write-stray-other")
+            Device.objects.filter(pk=master.pk).update(virtual_chassis=other, vc_position=1)
+            VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+        writer = make_device(f"write-{holder}-writer")
+
+        assignment = device_assignment(writer, "HELD-ABC123", rules=SerialRules.load())
+
+        assert assignment.value is None
+        assert assignment.conflict.kind is ResolutionKind(holder)
+
+    def test_the_check_after_a_write_refuses_a_member_whose_master_left_the_chassis(self):
+        """The writer refuses an unavailable context, so the check after the write refuses it too."""
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, written_device_conflict
+        from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis
+
+        _rules_only((SEEDED, r"\1", None))
+        master = make_device("written-stray-master", serial="WRITTEN-MASTER1")
+        member = make_device("written-stray-member", serial="WRITTEN-ABC123")
+        chassis = make_virtual_chassis("written-stray-chassis", member)
+        other = VirtualChassis.objects.create(name="written-stray-other")
+        Device.objects.filter(pk=master.pk).update(virtual_chassis=other, vc_position=1)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+        member.refresh_from_db()
+
+        conflict = written_device_conflict(member, rules=SerialRules.load())
+
+        assert conflict is not None
+        assert conflict.kind is ResolutionKind.UNAVAILABLE
+
+    @pytest.mark.parametrize("rows", ["modules", "members"])
+    def test_a_type_change_that_gives_two_serials_of_its_scope_one_identity_refuses(self, rows):
+        """No other device holds the serials; the new rules alone key "XABC123" and "ABC123" to one identity."""
+        from dcim.models import VirtualChassis
+
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_conflict, retype_scope
+        from netbox_librenms_plugin.tests.conftest import (
+            install_module,
+            make_device,
+            make_module_bay,
+            make_virtual_chassis,
+        )
+
+        old_maker, new_maker = _manufacturer(f"merge-old-{rows}"), _manufacturer(f"merge-new-{rows}")
+        _rules_only((r"^X(.+)$", r"\1", new_maker))
+        device = _device_of(old_maker, f"merge-{rows}", "MERGE-OWN1")
+        if rows == "modules":
+            for slot, serial in (("Slot 1", "XABC123"), ("Slot 2", "ABC123")):
+                make_module_bay(device, slot, position=slot[-1])
+                install_module(device, slot, f"merge-card-{slot[-1]}", serial=serial)
+        else:
+            members = [make_device(f"merge-member-{serial}", serial=serial) for serial in ("XABC123", "ABC123")]
+            chassis = make_virtual_chassis(f"merge-chassis-{rows}", device, *members)
+            VirtualChassis.objects.filter(pk=chassis.pk).update(master=device)
+            device.refresh_from_db()
+        new_type = _device_of(new_maker, f"merge-new-type-{rows}", "MERGE-OTHER1").device_type
+        rules = SerialRules.load()
+
+        assert retype_conflict(device, new_type, rules=rules, scope=retype_scope(device)) is True
+
     def test_a_chassis_master_type_change_checks_the_serial_of_every_member(self):
         """A member keeps the master's context: a new master type decides the member serials too."""
         from dcim.models import VirtualChassis
