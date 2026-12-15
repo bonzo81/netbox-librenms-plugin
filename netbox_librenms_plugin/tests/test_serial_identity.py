@@ -113,6 +113,14 @@ class TestSerialRuleLanguage:
 
         assert naming_token(value, SerialRules.load().context(None)) == token
 
+    def test_a_placeholder_has_no_identity_before_any_rule_runs(self):
+        """A rule could turn "unknown" into "known", which has an identity; the placeholder check comes first."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, is_identity
+
+        _rules_only((r"^un(known)$", r"\1", None))
+
+        assert not is_identity("unknown", SerialRules.load().context(None))
+
     def test_manufacturer_rules_run_before_the_global_rules(self):
         from netbox_librenms_plugin.serial_identity import SerialRules, naming_token
 
@@ -638,6 +646,38 @@ class TestWriters:
 
         assert assignment.value is None
         assert assignment.conflict.object == devices[first]
+
+    def test_a_manufacturer_with_pk_zero_is_a_candidate_context(self):
+        """PostgreSQL accepts an explicit pk of 0, so the lookup probes that manufacturer's rules too."""
+        from dcim.models import Manufacturer
+
+        from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        maker = Manufacturer.objects.create(pk=0, name="Serial maker zero", slug="serial-maker-zero")
+        _rules_only((r"^X(.+)$", r"\1", maker))
+        holder = _device_of(maker, "pk-zero-holder", "ABC123")
+        writer = make_device("pk-zero-writer")
+
+        assignment = device_assignment(writer, "XABC123", rules=SerialRules.load())
+
+        assert assignment.value is None
+        assert assignment.conflict.object == holder
+
+    def test_the_check_after_a_write_reads_the_writer_rule_of_each_peer(self):
+        """Maker A strips "A-" and maker B strips "B-"; the stored rows of one write set name one identity."""
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, written_device_conflict
+
+        makers = {tag: _manufacturer(f"written-peers-{tag}") for tag in ("a", "b")}
+        _rules_only(*((rf"^{tag.upper()}-(.+)$", r"\1", maker) for tag, maker in makers.items()))
+        devices = {
+            tag: _device_of(maker, f"written-peers-{tag}", f"{tag.upper()}-ABC123") for tag, maker in makers.items()
+        }
+        rules = SerialRules.load()
+
+        for written, other in (("a", "b"), ("b", "a")):
+            conflict = written_device_conflict(devices[written], rules=rules)
+            assert (conflict.kind, conflict.object) == (ResolutionKind.UNIQUE, devices[other])
 
     @pytest.mark.parametrize("incoming", ["0", "", None])
     def test_an_incoming_serial_without_an_identity_keeps_the_stored_serial(self, incoming):

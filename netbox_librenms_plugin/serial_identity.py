@@ -241,7 +241,9 @@ class SerialRules:
     def iter_candidates(self) -> Iterable[SerialContext]:
         """Read each candidate context when the caller needs it."""
         yield self.context(None)
-        scoped = sorted(manufacturer_id for manufacturer_id in self._chains_by_manufacturer() if manufacturer_id)
+        scoped = sorted(
+            manufacturer_id for manufacturer_id in self._chains_by_manufacturer() if manufacturer_id is not None
+        )
         for manufacturer_id in scoped:
             yield self.context(manufacturer_id)
 
