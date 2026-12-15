@@ -1491,6 +1491,7 @@ def test_a_failing_commit_callback_is_not_retried_and_keeps_the_committed_events
     assert queued == {f"dcim.site:{site.pk}"}, "a committed attempt keeps its events"
 
 
+@needs_payload_refresh
 @transactional_db_with_all_apps()
 def test_a_committed_attempt_keeps_its_payload_when_the_instance_changes_after_the_commit():
     """An unsaved change after run_transaction returns must not reach the payload of the committed event."""
