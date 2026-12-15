@@ -96,6 +96,23 @@ class TestSerialRuleLanguage:
         assert naming_token("X S/N ABC", context) == "X S/N ABC"
         assert naming_token("S/N ABC", context) == "ABC"
 
+    @pytest.mark.parametrize(
+        ("pattern", "replacement", "value", "token"),
+        [
+            (r"S/N\s+([A-Z]+)", r"\1", "S/N ABC123", "S/N ABC123"),
+            (r"^(X)-(.+)$", r"\2", "X-ABC123", "ABC123"),
+        ],
+        ids=["prefix-match-is-no-match", "second-group"],
+    )
+    def test_a_rule_extracts_the_group_that_its_replacement_names_from_a_full_match(
+        self, pattern, replacement, value, token
+    ):
+        from netbox_librenms_plugin.serial_identity import SerialRules, naming_token
+
+        _rules_only((pattern, replacement, None))
+
+        assert naming_token(value, SerialRules.load().context(None)) == token
+
     def test_manufacturer_rules_run_before_the_global_rules(self):
         from netbox_librenms_plugin.serial_identity import SerialRules, naming_token
 
@@ -604,6 +621,34 @@ class TestWriters:
 
         assert assignment.value is None
         assert assignment.conflict.object == devices[first]
+
+    @pytest.mark.parametrize("incoming", ["0", "", None])
+    def test_an_incoming_serial_without_an_identity_keeps_the_stored_serial(self, incoming):
+        from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        device = make_device(f"keep-serial-{incoming}", serial="KEEP-ABC123")
+
+        assignment = device_assignment(device, incoming, rules=SerialRules.load())
+
+        assert (assignment.value, assignment.conflict) == (None, None)
+        assert assignment.absent
+
+    def test_the_check_after_a_write_finds_another_holder_of_the_written_identity(self):
+        """Two rows of one write set skip each other before the write; the check after it finds the duplicate."""
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, written_device_conflict
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        written = make_device("written-dup-a", serial="S/N DUP-ABC123")
+        other = make_device("written-dup-b", serial="DUP-ABC123")
+        rules = SerialRules.load()
+
+        conflict = written_device_conflict(written, rules=rules)
+
+        assert (conflict.kind, conflict.object) == (ResolutionKind.UNIQUE, other)
+        assert written_device_conflict(written, rules=rules, exclude_pks=[other.pk]) is None
 
     @pytest.mark.parametrize("holder", ["ambiguous", "unavailable"])
     def test_a_device_write_refuses_an_ambiguous_or_unavailable_holder(self, holder):
