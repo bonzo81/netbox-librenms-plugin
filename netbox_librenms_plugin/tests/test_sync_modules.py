@@ -5281,6 +5281,25 @@ def test_stack_inventory_refuses_a_row_index_that_it_generates(index):
         stack_inventory([row], members)
 
 
+@pytest.mark.parametrize(
+    ("index", "key"), [(5, 5), ("5", 5), (5, "5"), ("5", "5")], ids=["int", "text-row", "text-key", "text-both"]
+)
+def test_stack_inventory_places_a_row_on_its_member_for_each_index_form(index, key):
+    """The collision check reads each index as a positive int, so the member placement reads it the same way."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalIndex": index, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    stacked = stack_inventory([row], members, on_member={key: 2})
+
+    assert next(r for r in stacked if r.get("entPhysicalIndex") == index)["entPhysicalContainedIn"] == (
+        STACK_ROOT_INDEX + 1 + 2
+    )
+
+
 @pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
 def test_stack_inventory_keeps_a_row_without_an_index(index):
     """The table skips a row without a positive int index, so the collision check skips it too."""
