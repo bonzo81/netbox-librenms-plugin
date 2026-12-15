@@ -409,13 +409,15 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
     snapshot = _get_cached_module_snapshot(sync_device, server_key, get_cache_key)
     inventory = cached_module_inventory(snapshot) if snapshot is not None else []
     # A grant signs only a positive index of an installable row, as the table does; the token signs the serial text.
+    # The Move writer looks up the raw index, so only an int index can be the signed row.
     index = next(
         (
             row_index
             for item in inventory
             if display(item.get("entPhysicalSerialNum")) == display(serial)
             and _never_installable_reason(item) is None
-            and (row_index := coerce_positive_int(item.get("entPhysicalIndex"))) is not None
+            and type(row_index := item.get("entPhysicalIndex")) is int
+            and row_index > 0
         ),
         None,
     )
