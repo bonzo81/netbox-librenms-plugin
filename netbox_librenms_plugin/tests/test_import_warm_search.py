@@ -607,7 +607,7 @@ class TestHostSlotWrites:
         _assert_refused_controller(response)
 
     def test_create_platform_never_assigns_the_controller_os_to_the_vm(self, librenms, client):
-        """Only the stored OOB ID of the VM refuses the row; the VM pk differs from the LibreNMS ID."""
+        """The VM matches as its OOB link, so the row is refused; the VM pk differs from the LibreNMS ID."""
         from dcim.models import Platform
         from django.urls import reverse
 
