@@ -60,10 +60,11 @@
     <div>
         <strong>No mapped LibreNMS server is usable.</strong>
         Every mapping below is disabled, so no sync tab can run against this object.
-        {% if lookup_device_pk != object.pk %}
+        {% if mapping_owner_pk != object.pk %}
+        {# Only a chassis member has another owner; the link names it only to a viewer who may see it. #}
         The mappings belong to the virtual chassis sync device. Correct or remove them on
-        <a href="{% if lookup_device_model_name == 'virtualmachine' %}{% url 'plugins:netbox_librenms_plugin:vm_librenms_sync' pk=lookup_device_pk %}{% else %}{% url 'plugins:netbox_librenms_plugin:device_librenms_sync' pk=lookup_device_pk %}{% endif %}"
-           class="alert-link">that device&#39;s LibreNMS tab</a>.
+        {% if mapping_owner_pk %}<a href="{% url 'plugins:netbox_librenms_plugin:device_librenms_sync' pk=mapping_owner_pk %}"
+           class="alert-link">that device&#39;s LibreNMS tab</a>{% else %}that device&#39;s LibreNMS tab{% endif %}.
         {% else %}
         A mapping for a server that is no longer configured has a Remove button beside it. A mapping
         for a configured server stays until its URL and API token are repaired in the plugin
@@ -213,7 +214,7 @@
                     {% if can_manage_server_preference and mapping.is_selectable %}
                     {% if not mapping.is_preferred %}
                     <form method="post"
-                          action="{% url 'plugins:netbox_librenms_plugin:set_preferred_server' pk=lookup_device_pk %}"
+                          action="{% url 'plugins:netbox_librenms_plugin:set_preferred_server' pk=mapping_owner_pk %}"
                           class="d-inline me-2">
                         {% csrf_token %}
                         <input type="hidden" name="server_key" value="{{ mapping.server_key }}">

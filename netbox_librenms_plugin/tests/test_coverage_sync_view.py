@@ -840,6 +840,32 @@ def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("grant_on_owner", ["view", "change", None], ids=["view", "change", "hidden"])
+def test_the_recovery_link_names_the_mapping_owner_only_to_its_viewer(client, librenms_server, grant_on_owner):
+    """With no usable mapping, a member page links the sync page of the mapping owner only for a viewer of the owner."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    tag = f"recovery-scope-{grant_on_owner}"
+    _chassis, (owner, member) = make_virtual_chassis_members(tag)
+    seed_mapping(owner, "retired-server", own=6698)
+    user = make_user_with_perms(tag, [("view", Device)], constraints={"pk": member.pk})
+    if grant_on_owner:
+        user = grant(user, grant_on_owner, Device, constraints={"pk": owner.pk})
+    client.force_login(user)
+
+    page = client.get(_sync_url(member))
+
+    content = page.content.decode()
+    shown = grant_on_owner is not None
+    assert page.context["server_selection_blocked"] is True
+    assert 'id="librenms-server-selection-recovery"' in content
+    assert (_sync_url(owner) in content) is shown
+    assert (owner.name in content) is False
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize(
     ("page_is_sync_member", "grant_on_sync_member", "cards_shown"),
     [(True, None, True), (False, "view", False), (False, None, False)],
@@ -866,3 +892,31 @@ def test_the_device_cards_show_only_on_the_page_of_the_sync_member(
     assert page.context["is_vc_member"] is True
     # With no LibreNMS mapping, the status card offers the add dialog.
     assert ('data-bs-target="#add-device-modal"' in page.content.decode()) is cards_shown
+
+
+@pytest.mark.django_db
+def test_the_preference_form_posts_to_the_mapping_owner_not_a_hidden_lookup_member(client, librenms_server):
+    """The preference form of a member posts to the table owner, not to a sync member that the viewer may not see."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    _chassis, (owner, hidden_member) = make_virtual_chassis_members("preference-owner")
+    # The owner holds the table: an OOB link on the preferred server and a host on the other server.
+    seed_mapping(owner, SERVER_KEY, oob=6694, preferred=True)
+    seed_mapping(owner, SECONDARY_KEY, own=6695)
+    # The host of the preferred server is on another member, so that member is the lookup device.
+    seed_mapping(hidden_member, SERVER_KEY, own=6693)
+    _register_device(librenms_server, 6693, "preference-owner-librenms")
+    user = make_user_with_perms("preference-owner", [("view", Device)], constraints={"pk": owner.pk})
+    user = grant(user, "change", Device, constraints={"pk": owner.pk})
+    client.force_login(user)
+
+    page = client.get(_sync_url(owner))
+
+    content = page.content.decode()
+    preference_url = "plugins:netbox_librenms_plugin:set_preferred_server"
+    assert page.context["lookup_device_pk"] == hidden_member.pk
+    assert page.context["can_manage_server_preference"] is True
+    assert f'action="{reverse(preference_url, args=[owner.pk])}"' in content
+    assert reverse(preference_url, args=[hidden_member.pk]) not in content
