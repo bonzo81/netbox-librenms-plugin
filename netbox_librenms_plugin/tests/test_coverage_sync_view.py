@@ -920,3 +920,28 @@ def test_the_preference_form_posts_to_the_mapping_owner_not_a_hidden_lookup_memb
     assert page.context["can_manage_server_preference"] is True
     assert f'action="{reverse(preference_url, args=[owner.pk])}"' in content
     assert reverse(preference_url, args=[hidden_member.pk]) not in content
+
+
+@pytest.mark.django_db
+def test_the_remove_form_posts_only_to_the_owner_of_the_mapping_table(logged_in_client, librenms_server):
+    """A member page offers Remove of a stale mapping only when the page object holds the table, and posts to it."""
+    _chassis, (owner, lookup_member) = make_virtual_chassis_members("remove-owner")
+    seed_mapping(owner, SERVER_KEY, oob=6690, preferred=True)
+    seed_mapping(owner, SECONDARY_KEY, own=6691)
+    seed_mapping(owner, "retired-server", own=6692)
+    # The host of the preferred server is on the other member, which also holds a stale mapping of its own.
+    seed_mapping(lookup_member, SERVER_KEY, own=6689)
+    seed_mapping(lookup_member, "retired-server", own=6688)
+    _register_device(librenms_server, 6689, "remove-owner-librenms")
+    remove_url = "plugins:netbox_librenms_plugin:remove_server_mapping"
+
+    lookup_page = logged_in_client.get(_sync_url(lookup_member)).content.decode()
+    owner_page = logged_in_client.get(_sync_url(owner)).content.decode()
+
+    # The table of each page shows the mappings of the owner, so Remove must not post to the other member.
+    assert reverse(remove_url, args=[lookup_member.pk]) not in lookup_page
+    assert f'action="{reverse(remove_url, args=[owner.pk])}"' in owner_page
+    # Only the page of the owner offers Remove; the lookup page shows the owner hint instead.
+    assert reverse(remove_url, args=[owner.pk]) not in lookup_page
+    assert "data-mapping-owner-hint" in lookup_page
+    assert "data-mapping-owner-hint" not in owner_page

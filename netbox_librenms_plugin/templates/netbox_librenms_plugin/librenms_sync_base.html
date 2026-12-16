@@ -237,9 +237,9 @@
                     {% endif %}
                     {% if not mapping.is_configured %}
                     {% if lookup_device_model_name == "device" or lookup_device_model_name == "virtualmachine" %}
-                    {% if lookup_device_pk == object.pk %}
+                    {% if mapping_owner_pk == object.pk %}
                     <form method="post"
-                          action="{% url 'plugins:netbox_librenms_plugin:remove_server_mapping' pk=lookup_device_pk %}"
+                          action="{% url 'plugins:netbox_librenms_plugin:remove_server_mapping' pk=mapping_owner_pk %}"
                           style="display:inline">
                         {% csrf_token %}
                         <input type="hidden" name="server_key" value="{{ mapping.server_key }}">
