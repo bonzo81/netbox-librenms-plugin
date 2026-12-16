@@ -8,14 +8,14 @@
 {% if module_sync.inventory_rule_error %}
 {% include "netbox_librenms_plugin/inc/_rule_configuration_error.html" with rule_error=module_sync.inventory_rule_error alert_id="module-inventory-rule-error" consequence="No module rows are shown and no module action runs. Fix the rule, then reload this tab." %}
 {% elif module_sync.table %}
-{% with refused=module_sync.devices_without_inventory_class %}
-{% if refused %}
+{% with refused=module_sync.devices_without_inventory_class hidden=module_sync.hidden_devices_without_inventory_class %}
+{% if refused or hidden %}
 <div class="alert alert-warning" role="alert" id="module-no-inventory-class">
     <i class="mdi mdi-alert me-2"></i>
     <div>
         No inventory class is admitted for
-        {% for device in refused %}<strong>{{ device }}</strong>{% if not forloop.last %}, {% endif %}{% endfor %}:
-        no enabled include rule applies, so the table shows no ENTITY-MIB rows for {{ refused|length|pluralize:"it,them" }}.
+        {% for device in refused %}<strong>{{ device }}</strong>{% if not forloop.last or hidden %}, {% endif %}{% endfor %}{% if hidden %}<span data-hidden-member-count="{{ hidden }}">{{ hidden }} chassis member{{ hidden|pluralize }} outside your view scope</span>{% endif %}:
+        no enabled include rule applies, so the table shows no ENTITY-MIB rows for {{ refused|length|add:hidden|pluralize:"it,them" }}.
         Add or enable one in
         <a href="{% url 'plugins:netbox_librenms_plugin:inventoryignorerule_list' %}">Inventory Rules</a>.
     </div>

@@ -496,6 +496,12 @@ class TestDeviceFetching:
         mis_keyed = {5204: _device_payload(9999, hostname="wrong")}
         assert fetch_device_with_cache(5204, api, libre_devices_cache=mis_keyed)["hostname"] == "live-after-miskey"
 
+        server.device_info_response(device_id=5207, hostname="live-after-id-less")
+        id_less = {
+            5207: {key: value for key, value in _device_payload(5207, hostname="id-less").items() if key != "device_id"}
+        }
+        assert fetch_device_with_cache(5207, api, libre_devices_cache=id_less)["hostname"] == "live-after-id-less"
+
     def test_django_cache_precedes_http_and_is_server_scoped(self, librenms_api):
         from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
         from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
@@ -812,6 +818,20 @@ class TestValidateDeviceForImport:
         assert result["existing_match_type"] == "librenms_id"
         assert result["import_as_vm"] is True
         assert vm.cluster in result["cluster"]["available_clusters"]
+
+    def test_a_vm_oob_id_match_is_the_oob_link_and_offers_no_name_from_the_controller(self):
+        vm = make_vm("validation-linked-vm-oob")
+        seed_mapping(vm, SERVER_KEY, own=5428, oob=5429, oob_type="idrac")
+        payload = _device_payload(
+            5429, hostname="validation-vm-oob-idrac", sysName="validation-vm-oob-idrac", serial="-"
+        )
+
+        result = self._validate(payload)
+
+        assert result["existing_device"] == vm
+        assert result["existing_match_type"] == "librenms_oob"
+        assert result["import_as_vm"] is True
+        assert result["name_sync_available"] is False
 
     @pytest.mark.parametrize("legacy_value", [5406, " 5406 "])
     def test_legacy_id_matches_and_requests_migration(self, legacy_value):

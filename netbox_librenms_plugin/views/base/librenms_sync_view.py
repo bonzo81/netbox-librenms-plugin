@@ -2,6 +2,7 @@ import dataclasses
 import re
 from dataclasses import asdict
 
+from dcim.models import Device
 from django.conf import settings as django_settings
 from django.contrib import messages
 from django.shortcuts import redirect, render
@@ -10,6 +11,7 @@ from netbox.views import generic
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
 from netbox_librenms_plugin.import_utils import _determine_device_name
+from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
     _member_name,
     chassis_serial_key,
@@ -199,6 +201,12 @@ class BaseLibreNMSSyncView(
         owner = selection.mapping_owner
         return self.restricted_queryset(type(owner), "change").filter(pk=owner.pk).exists()
 
+    def _visible_mapping_owner_pk(self, obj, owner):
+        """Return the pk of the mapping owner *owner* when the viewer may view or change it, else None."""
+        if owner.pk == obj.pk or visible_pks(type(owner), [owner.pk], self.request.user):
+            return owner.pk
+        return None
+
     def _render_server_selection_blocked(self, request, obj, selection):
         """Render the object page shell without constructing or querying an API client."""
         from netbox_librenms_plugin.utils import build_migrated_context
@@ -236,6 +244,7 @@ class BaseLibreNMSSyncView(
                 "has_write_permission": self.has_write_permission(),
                 "lookup_device_pk": mapping_owner.pk,
                 "lookup_device_model_name": mapping_owner._meta.model_name,
+                "mapping_owner_pk": self._visible_mapping_owner_pk(obj, mapping_owner),
                 "object_model_name": obj._meta.model_name,
                 **build_migrated_context(obj, selection.active_key),
             },
@@ -305,8 +314,13 @@ class BaseLibreNMSSyncView(
                     # The page object's own mapping, not the sync owner's.
                     "object_has_recorded_mapping": read_mapping(obj).has_recorded_state,
                     "sync_device_has_primary_ip": sync_device_has_primary_ip,
-                    "librenms_sync_device": librenms_sync_device,
                     "sync_device_has_librenms_id": sync_device_has_librenms_id,
+                    # The only sync member the page names and links: one that the viewer may view or change.
+                    "viewable_sync_device": (
+                        librenms_sync_device
+                        if librenms_sync_device and visible_pks(Device, [librenms_sync_device.pk], request.user)
+                        else None
+                    ),
                 }
             )
 
@@ -403,6 +417,10 @@ class BaseLibreNMSSyncView(
                 "server_selection_active_name": selection.active_display_name if selection is not None else None,
                 "server_selection_preferred_key": selection.preferred_key if selection is not None else None,
                 "can_manage_server_preference": self._can_manage_server_preference(selection),
+                # The preference form posts to the owner of the mapping table, which can differ from the lookup device.
+                "mapping_owner_pk": self._visible_mapping_owner_pk(
+                    obj, selection.mapping_owner if selection is not None else _lookup_device or obj
+                ),
                 "librenms_id_is_legacy": librenms_id_is_legacy,
                 "librenms_id_serial_confirmed": librenms_id_serial_confirmed,
                 # Lookup device may differ from object (e.g. VC master vs member).

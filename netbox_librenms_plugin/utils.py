@@ -3342,41 +3342,15 @@ def coerce_positive_int(value) -> int | None:
     return coerce_librenms_id(value)
 
 
-def cached_row_matches(cached_row, device_id) -> bool:
-    """
-    Decide whether a cached LibreNMS device row may be served for *device_id*.
-
-    A non-dictionary row or a row whose own ``device_id`` contradicts the requested id
-    must not be served as this device. A dictionary without a readable ``device_id`` stays
-    trusted, and ``None`` never matches. An uncoercible requested id never matches either.
-    Shared by the single-import and bulk-import cache reads so the acceptance rule cannot drift.
-
-    Args:
-        cached_row: The cached payload for *device_id* (usually a dict, possibly None).
-        device_id: The LibreNMS device id the caller asked for.
-
-    Returns:
-        bool: True when the cached row may be used for *device_id*.
-
-    """
-    if not isinstance(cached_row, dict):
-        return False
-    requested_id = coerce_librenms_id(device_id)
-    if requested_id is None:
-        return False
-    cached_row_id = cached_row.get("device_id")
-    return cached_row_id is None or coerce_librenms_id(cached_row_id) == requested_id
-
-
 def row_identity_matches(row, device_id) -> bool:
     """
     Decide whether a LibreNMS device payload verifiably describes *device_id*.
 
-    Stricter than :func:`cached_row_matches`: a real LibreNMS device read always returns
-    a dict carrying its own ``device_id``, so anything else — a non-dict payload, a
-    missing or contradicting id, an un-coercible requested id — fails closed. Shared by
-    the bulk-import collision pre-check and the single-row live-fetch fallback so a
-    payload that flunks this check is neither imported nor written into the shared cache.
+    A real LibreNMS device read always returns a dict carrying its own ``device_id``, so
+    anything else (a non-dict payload, a missing or contradicting id, an un-coercible
+    requested id) fails closed. Shared by the pre-fetched rows, the collision pre-check
+    and the live-fetch fallback so a payload that fails this check is neither imported
+    nor written into the shared cache.
 
     Args:
         row: The fetched (or cached) payload to identity-check.

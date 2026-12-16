@@ -1351,32 +1351,44 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             timezone.now() + timezone.timedelta(seconds=cache_ttl) if cache_ttl is not None and cache_ttl > 0 else None
         )
 
+        refused_shown, refused_hidden = self._devices_without_inventory_class(obj, ignore_rules, item_ignore_contexts)
         return {
             "table": table,
             "object": obj,
             "cache_expiry": cache_expiry,
             "server_key": self._active_server_key,
             # An empty table must not read as a device without hardware.
-            "devices_without_inventory_class": self._devices_without_inventory_class(
-                obj, ignore_rules, item_ignore_contexts
-            ),
+            "devices_without_inventory_class": refused_shown,
+            "hidden_devices_without_inventory_class": refused_hidden,
             "inventory_index_ambiguous": index_ambiguous,
             "install_selected_inventory_binding": self._selection_manifest(table, table_data),
         }
 
-    @staticmethod
-    def _devices_without_inventory_class(obj, ignore_rules, item_ignore_contexts):
-        """Return each device whose rows follow a policy that has no include rule, in row order."""
+    def _devices_without_inventory_class(self, obj, ignore_rules, item_ignore_contexts):
+        """
+        Return the devices whose rows follow a policy that has no include rule.
+
+        Returns:
+            tuple[list, int]: The devices that the user may see, in row order, and the count of the others.
+
+        """
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils.disclosure import visible_pks
+
         # A VC row follows the rules of the member it targets, so each policy that a row uses counts.
         policies = {
             context["selected_device"].pk: (context["selected_device"], context["ignore_rules"])
             for context in item_ignore_contexts.values()
         } or {obj.pk: (obj, ignore_rules)}
-        return [
+        refused = [
             device
             for device, rules in policies.values()
             if not any(rule.action == rule.ACTION_INCLUDE for rule in rules)
         ]
+        shown_pks = visible_pks(Device, [device.pk for device in refused], self.request.user)
+        shown = [device for device in refused if device.pk in shown_pks]
+        return shown, len(refused) - len(shown)
 
     @staticmethod
     def _mark_grant_rows(table_data, *, grants_enabled):

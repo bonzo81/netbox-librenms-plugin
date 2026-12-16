@@ -97,26 +97,70 @@ class TestDeviceStatusTable:
         assert css_class in html
         assert label in html
 
-    def test_virtual_chassis_member_links_to_the_real_sync_member(self):
-        from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
+    @pytest.mark.parametrize("grant_action", ["view", "change", None], ids=["view", "change", "hidden"])
+    def test_the_status_list_names_the_sync_member_only_to_its_viewer(
+        self, client, settings, librenms_server, grant_action
+    ):
+        """A member row links to the chassis sync member only when the viewer may see that member."""
+        from dcim.models import Device
 
-        viewed = make_device("status-vc-viewed")
-        sync_member = make_device("status-vc-sync")
-        make_virtual_chassis("status-vc", viewed, sync_member)
+        from netbox_librenms_plugin.models import LibreNMSSettings
+        from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        configure_librenms_servers(
+            settings, {"default": {"librenms_url": librenms_server.url, "api_token": "t", "verify_ssl": False}}
+        )
+        viewed = make_device(f"status-vc-viewed-{grant_action}")
+        # A device name is text from NetBox users, so the link must escape it.
+        sync_member = make_device(f"status-vc-sync-{grant_action}<b>bold</b>")
+        make_virtual_chassis(f"status-vc-{grant_action}", viewed, sync_member)
         seed_mapping(sync_member, own=4102, save=False)
         sync_member.save()
-        table = DeviceStatusTable(type(viewed).objects.none())
-
-        html = str(table.render_librenms_status(True, viewed))
-
-        assert f"See {sync_member.name}" in html
-        assert (
-            reverse(
-                "plugins:netbox_librenms_plugin:device_librenms_sync",
-                kwargs={"pk": sync_member.pk},
-            )
-            in html
+        user = make_user_with_perms(
+            f"status-vc-{grant_action}", [("view", Device)], constraints={"pk": viewed.pk}, plugin_write=False
         )
+        user = grant(user, "view", LibreNMSSettings)
+        if grant_action:
+            user = grant(user, grant_action, Device, constraints={"pk": sync_member.pk})
+        client.force_login(user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:device_status_list"), {"id": viewed.pk})
+
+        assert response.status_code == 200
+        body = response.content.decode()
+        sync_url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": sync_member.pk})
+        own_url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": viewed.pk})
+        assert (sync_url in body) is bool(grant_action)
+        assert (f"status-vc-sync-{grant_action}" in body) is bool(grant_action)
+        assert "<b>bold</b>" not in body
+        # The row names the delegation in each case; a hidden sync member gets a link to the member's own page.
+        (delegated,) = re.findall(r'<a href="([^"]*)"><span class="text-info" data-delegated-sync>', body)
+        assert delegated == (sync_url if grant_action else own_url)
+        assert '<span class="text-danger"><i class="mdi mdi-close-circle"></i>' not in body
+
+    def test_the_status_list_labels_an_unnamed_sync_member_as_netbox_does(self, client, settings, librenms_server):
+        """NetBox allows a device without a name; the link shows the device label, not an empty name."""
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
+
+        configure_librenms_servers(
+            settings, {"default": {"librenms_url": librenms_server.url, "api_token": "t", "verify_ssl": False}}
+        )
+        viewed = make_device("status-vc-unnamed-viewed")
+        sync_member = make_device("status-vc-unnamed-sync")
+        make_virtual_chassis("status-vc-unnamed", viewed, sync_member)
+        type(sync_member).objects.filter(pk=sync_member.pk).update(name=None)
+        sync_member.refresh_from_db()
+        seed_mapping(sync_member, own=4103, save=False)
+        sync_member.save()
+        client.force_login(make_superuser("status-vc-unnamed-user"))
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:device_status_list"), {"id": viewed.pk})
+
+        (link_text,) = re.findall(r"data-delegated-sync><i [^>]*></i>([^<]*)</span>", response.content.decode())
+        assert link_text.strip().endswith(escape(str(sync_member)))
 
 
 @pytest.mark.django_db

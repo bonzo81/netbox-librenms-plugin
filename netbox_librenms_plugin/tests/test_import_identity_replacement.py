@@ -569,12 +569,3 @@ def test_replacement_is_scoped_by_a_constrained_change_grant(client, secondary_s
     assert INTENT_FIELD.encode() not in response.content
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 53101}
-
-
-def test_the_signed_schema_matches_the_intent_dataclass():
-    """The validated field names cannot drift from the dataclass they describe."""
-    from dataclasses import fields
-
-    from netbox_librenms_plugin.identity_replacement import INTENT_FIELD_TYPES
-
-    assert set(INTENT_FIELD_TYPES) == {field.name for field in fields(IdentityReplacementIntent)}

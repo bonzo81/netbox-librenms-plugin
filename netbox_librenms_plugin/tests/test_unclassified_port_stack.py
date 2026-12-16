@@ -420,9 +420,9 @@ class TestTheTabRendersIt:
         assert "no port_stack rows for this device" in html
         assert "stacked port</span>" not in html
 
-    def test_a_snapshot_cached_before_this_change_renders_without_it(self):
+    def test_a_snapshot_without_diagnostics_renders_without_the_report(self):
         device = self._seed(
-            "stacked-legacy-cache",
+            "stacked-no-diagnostics",
             {
                 "ports": [dict(port) for port in EVE_NG_PORTS],
                 "port_stack_relationships": {"lag_members": {}, "sub_interfaces": {}, "bridge_members": {}},

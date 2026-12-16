@@ -12,7 +12,7 @@ from netbox.tables.columns import ToggleColumn
 from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin.import_plan import ImportObjectType, VMPlacementMethod, import_row_hx_include
-from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures
+from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures, visible_pks
 from netbox_librenms_plugin.import_utils.naming import import_name_variants
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
@@ -31,6 +31,11 @@ class DeviceStatusTable(DeviceTable):
         orderable=False,
     )
 
+    def _viewer_may_see(self, device) -> bool:
+        """Return whether the viewer of this table may see *device*; a table without a request names nothing."""
+        request = getattr(self, "request", None)
+        return request is not None and device.pk in visible_pks(Device, [device.pk], request.user)
+
     def render_librenms_status(self, value, record):
         """Render LibreNMS sync status with link to sync page."""
         sync_url = reverse(
@@ -42,13 +47,22 @@ class DeviceStatusTable(DeviceTable):
         if hasattr(record, "virtual_chassis") and record.virtual_chassis:
             sync_device = get_librenms_sync_device(record)
             if sync_device and record.pk != sync_device.pk:
+                if not self._viewer_may_see(sync_device):
+                    # The member page names the delegation without the hidden sync member.
+                    return format_html(
+                        '<a href="{}"><span class="text-info" data-delegated-sync>'
+                        '<i class="mdi mdi-server-network"></i> See the chassis sync member</span></a>',
+                        sync_url,
+                    )
                 sync_device_url = reverse(
                     "plugins:netbox_librenms_plugin:device_librenms_sync",
                     kwargs={"pk": sync_device.pk},
                 )
-                return mark_safe(
-                    f'<a href="{sync_device_url}"><span class="text-info">'
-                    f'<i class="mdi mdi-server-network"></i> See {sync_device.name}</span></a>'
+                return format_html(
+                    '<a href="{}"><span class="text-info" data-delegated-sync>'
+                    '<i class="mdi mdi-server-network"></i> See {}</span></a>',
+                    sync_device_url,
+                    sync_device,
                 )
         if value:
             status = '<span class="text-success"><i class="mdi mdi-check-circle"></i> Found</span>'

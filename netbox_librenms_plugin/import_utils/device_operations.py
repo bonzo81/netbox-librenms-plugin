@@ -32,7 +32,6 @@ from ..platform_versions import (
     reason_text,
 )
 from ..utils import (
-    cached_row_matches,
     exception_text_for,
     find_matching_location,
     find_matching_site,
@@ -42,6 +41,7 @@ from ..utils import (
     normalize_stack_serial,
     parse_location_for_import,
     resolve_location_mapping,
+    row_identity_matches,
 )
 from .cache import get_import_device_cache_key
 from .naming import _name_candidates, _resolve_device_name
@@ -862,6 +862,10 @@ def validate_device_for_import(  # noqa: C901
             logger.info(f"Found existing VM: {existing_vm.name} (matched by librenms_id={librenms_id})")
             result["existing_device"] = existing_vm
             result["existing_match_type"] = "librenms_id"
+            # The OOB sub-key matched, as on the device path: the row is the VM's controller, not its host.
+            existing_oob_id = read_mapping(existing_vm).oob_id(server_key)
+            if existing_oob_id is not None and existing_oob_id == coerce_librenms_id(librenms_id):
+                result["existing_match_type"] = "librenms_oob"
             result["import_as_vm"] = True  # Force VM mode since VM exists
             result["can_import"] = False
             # Surface the host/OOB linkage so a librenms_id-matched VM renders as linked
@@ -873,7 +877,10 @@ def validate_device_for_import(  # noqa: C901
                 result["librenms_id_needs_migration"] = True
 
             # Check if name matches resolved name (accounts for use_sysname/strip_domain)
-            if hostname and existing_vm.name == hostname:
+            if result["existing_match_type"] == "librenms_oob":
+                # The row carries the controller's hostname, so it never names the VM.
+                pass
+            elif hostname and existing_vm.name == hostname:
                 result["name_matches"] = True
             elif hostname and existing_vm.name != hostname:
                 result["name_sync_available"] = True
@@ -2110,11 +2117,9 @@ def fetch_device_with_cache(
         >>> libre_device = fetch_device_with_cache(123, api, libre_devices_cache=cache_dict)
 
     """
-    # Check pre-fetched cache dict first (fastest) — but only when the cached row's OWN device_id
-    # doesn't contradict the requested id (cached_row_matches), so a mis-keyed/stale entry isn't
-    # served AS this device. A contradiction falls through to the Django cache / API fetch below.
+    # A pre-fetched row serves only the device that it names; any other row falls through to the reads below.
     cached_row = libre_devices_cache.get(device_id) if libre_devices_cache else None
-    if cached_row_matches(cached_row, device_id):
+    if row_identity_matches(cached_row, device_id):
         return cached_row
 
     # Check Django cache
