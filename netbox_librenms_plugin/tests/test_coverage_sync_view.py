@@ -172,7 +172,7 @@ class TestSyncPageRouting:
 
         assert response.status_code == 200
         assert response.context["lookup_device_pk"] == linked.pk
-        assert response.context["librenms_sync_device"] == linked
+        assert response.context["viewable_sync_device"] == linked
         assert response.context["sync_device_has_librenms_id"] is True
 
     @pytest.mark.parametrize(
@@ -192,7 +192,7 @@ class TestSyncPageRouting:
         response = logged_in_client.get(_sync_url(viewed))
 
         assert response.status_code == 200
-        assert response.context["librenms_sync_device"] == linked
+        assert response.context["viewable_sync_device"] == linked
         assert response.context["object_has_recorded_mapping"] is (not delegation_shown)
         notice = "LibreNMS sync for this virtual chassis is managed by"
         assert (notice in response.content.decode()) is delegation_shown
@@ -794,3 +794,75 @@ class TestPlatformAndPatternHelpers:
         assert view.get_ip_context(request, device) is None
         assert view.get_vlan_context(request, device) is None
         assert view.get_module_context(request, device) is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("sync_member_state", ["mapped", "primary_ip", "bare"])
+@pytest.mark.parametrize("grant_on_sync_member", ["view", "change", None], ids=["view", "change", "hidden"])
+def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
+    client, librenms_server, sync_member_state, grant_on_sync_member
+):
+    """The banner of a member names and links the sync member only for a viewer with a view or change grant on it."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    tag = f"banner-scope-{sync_member_state}-{grant_on_sync_member}"
+    _chassis, (sync_member, member) = make_virtual_chassis_members(tag)
+    if sync_member_state == "mapped":
+        seed_mapping(sync_member, SERVER_KEY, own=6696)
+        # A mapping for a server that is gone renders its row with the mapping owner hint.
+        seed_mapping(sync_member, "retired-server", own=6697)
+        _register_device(librenms_server, 6696, "banner-scope-librenms")
+    elif sync_member_state == "primary_ip":
+        sync_member.primary_ip4 = make_ip("198.18.50.9/32", assigned_object=make_interface(sync_member, "mgmt"))
+        sync_member.save()
+    user = make_user_with_perms(tag, [("view", Device)], constraints={"pk": member.pk})
+    if grant_on_sync_member:
+        user = grant(user, grant_on_sync_member, Device, constraints={"pk": sync_member.pk})
+    client.force_login(user)
+
+    page = client.get(_sync_url(member))
+
+    content = page.content.decode()
+    shown = grant_on_sync_member is not None
+    assert page.context["is_vc_member"] is True
+    assert (sync_member.name in content) is shown
+    assert (sync_member.get_absolute_url() in content) is shown
+    assert _sync_url(sync_member) not in content
+    (banner,) = re.findall(r"<div [^>]*data-vc-sync-banner>(.*?)</div>\s*</div>", content, flags=re.S)
+    assert (sync_member.get_absolute_url() in banner) is shown
+    assert (sync_member.name in banner) is shown
+    if sync_member_state == "mapped":
+        # The table owner can differ from the sync member of the active server, so the hint names no device.
+        (hint,) = re.findall(r'<span [^>]*data-mapping-owner-hint title="([^"]*)"', content)
+        assert sync_member.name not in hint
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("page_is_sync_member", "grant_on_sync_member", "cards_shown"),
+    [(True, None, True), (False, "view", False), (False, None, False)],
+    ids=["sync-member-page", "member-page-visible-sync-member", "member-page-hidden-sync-member"],
+)
+def test_the_device_cards_show_only_on_the_page_of_the_sync_member(
+    client, librenms_server, page_is_sync_member, grant_on_sync_member, cards_shown
+):
+    """The device cards follow the sync member, whether or not the viewer of a member page may see it."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    tag = f"cards-scope-{page_is_sync_member}-{grant_on_sync_member}"
+    _chassis, (sync_member, member) = make_virtual_chassis_members(tag)
+    page_device = sync_member if page_is_sync_member else member
+    user = make_user_with_perms(tag, [("view", Device)], constraints={"pk": page_device.pk})
+    if grant_on_sync_member:
+        user = grant(user, grant_on_sync_member, Device, constraints={"pk": sync_member.pk})
+    client.force_login(user)
+
+    page = client.get(_sync_url(page_device))
+
+    assert page.context["is_vc_member"] is True
+    # With no LibreNMS mapping, the status card offers the add dialog.
+    assert ('data-bs-target="#add-device-modal"' in page.content.decode()) is cards_shown

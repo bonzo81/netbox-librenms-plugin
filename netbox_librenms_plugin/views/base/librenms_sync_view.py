@@ -2,6 +2,7 @@ import dataclasses
 import re
 from dataclasses import asdict
 
+from dcim.models import Device
 from django.conf import settings as django_settings
 from django.contrib import messages
 from django.shortcuts import redirect, render
@@ -10,6 +11,7 @@ from netbox.views import generic
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
 from netbox_librenms_plugin.import_utils import _determine_device_name
+from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
     _member_name,
     chassis_serial_key,
@@ -305,8 +307,13 @@ class BaseLibreNMSSyncView(
                     # The page object's own mapping, not the sync owner's.
                     "object_has_recorded_mapping": read_mapping(obj).has_recorded_state,
                     "sync_device_has_primary_ip": sync_device_has_primary_ip,
-                    "librenms_sync_device": librenms_sync_device,
                     "sync_device_has_librenms_id": sync_device_has_librenms_id,
+                    # The only sync member the page names and links: one that the viewer may view or change.
+                    "viewable_sync_device": (
+                        librenms_sync_device
+                        if librenms_sync_device and visible_pks(Device, [librenms_sync_device.pk], request.user)
+                        else None
+                    ),
                 }
             )
 
