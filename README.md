@@ -135,7 +135,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 GRANT USAGE ON SCHEMA <extension schema> TO <netbox database user>;
 ```
 
-The plugin uses the trigram index on the Device serial to find a serial in its other forms, for example `S/N ABC` and `ABC`. Migration 0030 also creates a trigram index on the Module serial. The Modules tab does not use it yet: it looks for the exact serial that the serial rules give.
+Migration 0030 creates trigram indexes on the Device and Module serials. They are ready for the serial lookup, which finds a serial in its other forms, for example `S/N ABC` and `ABC`. The Modules tab does not use the lookup yet: it looks for the exact serial that the serial rules give.
 
 ### Standard Installation
 

@@ -834,8 +834,7 @@ class NormalizationRule(FullCleanOnSaveMixin, NetBoxModel):
         choices=SCOPE_CHOICES,
         db_index=True,
         help_text="Which lookup this rule applies to. A serial rule extracts the part of a serial that "
-        "identifies the hardware; the stored serial keeps the LibreNMS text. A VLAN name rule rewrites "
-        "the proposed VLAN name.",
+        "identifies the hardware. A VLAN name rule rewrites the proposed VLAN name.",
     )
     manufacturer = models.ForeignKey(
         Manufacturer,
@@ -854,7 +853,8 @@ class NormalizationRule(FullCleanOnSaveMixin, NetBoxModel):
     replacement = models.CharField(
         max_length=500,
         help_text="Replacement string (supports regex back-references \\1, \\2, …). A serial rule "
-        "takes exactly one group reference, such as \\1 or \\g<name>, and keeps that group of a full match.",
+        "takes exactly one group reference, such as \\1 or \\g<name>. The serial lookup keeps that group "
+        "of a full match.",
     )
     priority = models.PositiveIntegerField(
         default=100,
