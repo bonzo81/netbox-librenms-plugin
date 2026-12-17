@@ -13,6 +13,11 @@ def _rules_only(*rules):
         NormalizationRule.objects.create(scope="serial", match_pattern=pattern, replacement=r"\1")
 
 
+def _scan_serial(kind, number):
+    """Return the serial of row *number* of the scan test: only the last row, past the first chunk, has a vendor mark."""
+    return f"S/N {kind}-SN{number}" if number == 500 else f"{kind}-SN{number}"
+
+
 def _report():
     from django.core.management import call_command
 
@@ -129,7 +134,7 @@ class TestSerialReportCommand:
             [
                 Device(
                     name=f"report-scan-device-{number}",
-                    serial=f"DEVICE-SN{number}",
+                    serial=_scan_serial("DEVICE", number),
                     device_type=holder.device_type,
                     role=holder.role,
                     site=holder.site,
@@ -142,7 +147,11 @@ class TestSerialReportCommand:
         Module.objects.bulk_create(
             [
                 Module(
-                    device=holder, module_bay=bay, module_type=module_type, serial=f"MODULE-SN{number}", status="active"
+                    device=holder,
+                    module_bay=bay,
+                    module_type=module_type,
+                    serial=_scan_serial("MODULE", number),
+                    status="active",
                 )
                 for number, bay in enumerate(bays)
             ]
@@ -151,7 +160,10 @@ class TestSerialReportCommand:
         context = rules.for_device(holder)
         assert is_identity("KNOWN-SN1", context)
 
-        assert list(report_rows(rules)) == []
+        reported = [(row._meta.model_name, row.pk, key) for row, _stored, key, _reason in report_rows(rules)]
+        last_device = Device.objects.get(name="report-scan-device-500")
+        last_module = Module.objects.get(serial="S/N MODULE-SN500")
+        assert reported == [("device", last_device.pk, "DEVICE-SN500"), ("module", last_module.pk, "MODULE-SN500")]
         assert set(context._keys) == {"KNOWN-SN1"}
 
     def test_an_unchecked_row_counts_as_reported(self):
@@ -166,6 +178,23 @@ class TestSerialReportCommand:
         lines = _report()
 
         assert f"(ID {rule.pk})" in lines[0]
+        assert lines[-1] == "1 row(s) reported."
+
+    def test_each_reported_row_stays_on_one_line(self):
+        """A device name and a stored rule value can hold a line break; the report escapes it."""
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only(r"^(.+)$")
+        rule = NormalizationRule.objects.get(scope="serial")
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement="X\n\\1")
+        device = make_device("report-line\r\nbreak", serial="LINE-SN1")
+
+        lines = _report()
+
+        assert len(lines) == 2
+        assert lines[0].startswith(f"device {device.pk} (report-line\\r\\nbreak): stored 'LINE-SN1' ")
+        assert "invalid replacement: X\\n\\1." in lines[0]
         assert lines[-1] == "1 row(s) reported."
 
     def test_a_rule_that_matches_its_own_output_can_stop_a_legacy_row_from_matching(self):
