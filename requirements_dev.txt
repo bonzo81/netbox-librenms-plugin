@@ -5,5 +5,5 @@ PyYAML
 pytest
 pytest-cov>=7.1.0
 pytest-django>=4.14.0
-pytest-xdist>=3.8
+pytest-xdist>=3.9.0
 requests
