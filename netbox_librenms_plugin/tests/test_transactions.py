@@ -1583,15 +1583,16 @@ def test_a_failed_freeze_after_the_commit_keeps_the_events_and_never_runs_the_wo
         _site(f"freeze-failed-{entry}")
 
     with _netbox_request_context():
-        if entry == "runner":
-            with pytest.raises(CommittedFollowUpError):
+        with pytest.raises(CommittedFollowUpError) as caught:
+            if entry == "runner":
                 run_transaction(work)
-        else:
-            with pytest.raises(OperationalError), atomic_with_events():
-                work()
+            else:
+                with atomic_with_events():
+                    work()
         queued = set(_queued_events())
 
     site = Site.objects.get(name=f"freeze-failed-{entry}")
+    assert database_error_sqlstate(caught.value.__cause__) == "55P03"
     assert calls == [1]
     assert queued == {f"dcim.site:{site.pk}"}
 
