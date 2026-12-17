@@ -323,11 +323,7 @@ def _run_attempt(work, connection):
         events_queue.reset(queue_token)
         _open_queues.reset(open_token)
         if committed:
-            try:
-                _keep_committed_events(attempt_events)
-            except Exception as exc:
-                # The attempt committed, so a failed freeze is a follow-up failure, never a conflict to retry.
-                raise CommittedFollowUpError("The transaction committed, but its events could not be read.") from exc
+            _keep_committed_events(attempt_events)
 
 
 @contextmanager
@@ -401,8 +397,10 @@ def _keep_committed_events(block_events):
     """Keep the events of a committed block; a commit callback can save after the freeze before the commit."""
     try:
         block_events.freeze()
+    except Exception as exc:
+        # The writes committed, so a failed freeze is a follow-up failure, never a conflict to retry.
+        raise CommittedFollowUpError("The transaction committed, but its events could not be read.") from exc
     finally:
-        # The writes stay committed, so their events stay also when the freeze fails.
         _keep_events(block_events)
 
 
