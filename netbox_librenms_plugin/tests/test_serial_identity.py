@@ -778,6 +778,41 @@ class TestWriters:
         assert assignment.value is None
         assert assignment.conflict.kind is ResolutionKind(holder)
 
+    @pytest.mark.parametrize("check", ["assignment", "after-write", "retype"])
+    def test_a_device_write_refuses_a_legacy_row_that_can_be_the_same_hardware(self, check):
+        """The maker's rule changes its own output: the legacy row stores the write's key of the value, unconfirmed."""
+        from netbox_librenms_plugin.serial_identity import (
+            UNCERTAIN_HOLDER,
+            ResolutionKind,
+            SerialRules,
+            device_assignment,
+            retype_held,
+            written_device_conflict,
+        )
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        maker = _manufacturer(f"legacy-{check}")
+        _rules_only((r"^(.+)-X$", r"\1", maker))
+        legacy = _device_of(maker, f"legacy-{check}-row", "LEGACY-SN1-X")
+        writer = _device_of(maker, f"legacy-{check}-writer", "")
+        rules = SerialRules.load()
+
+        if check == "retype":
+            plain = make_device(f"legacy-{check}-plain", serial="LEGACY-SN1-X-X")
+            assert retype_held(plain, legacy.device_type, rules=rules) is True
+            return
+        if check == "assignment":
+            conflict = device_assignment(writer, "LEGACY-SN1-X-X", rules=rules).conflict
+        else:
+            writer.serial = "LEGACY-SN1-X-X"
+            writer.save()
+            conflict = written_device_conflict(writer, rules=rules)
+        assert (conflict.kind, conflict.reason, conflict.uncertain) == (
+            ResolutionKind.UNAVAILABLE,
+            UNCERTAIN_HOLDER,
+            (legacy,),
+        )
+
     def test_the_write_lookup_refuses_an_unavailable_writer_context(self):
         from netbox_librenms_plugin.serial_identity import (
             ResolutionKind,

@@ -77,6 +77,8 @@ UNAVAILABLE_MASTER_LINK = (
 
 # The outcomes that refuse a write: another row holds the identity, or the plugin cannot tell.
 REFUSING = frozenset({ResolutionKind.UNIQUE, ResolutionKind.AMBIGUOUS, ResolutionKind.UNAVAILABLE})
+# The reason of a device write refusal when only an uncertain row holds the written identity.
+UNCERTAIN_HOLDER = "A NetBox device stores a serial that can be the same hardware. Check the serials manually."
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,20 @@ class Resolution:
     def object(self):
         """Return the one matching row of a Unique outcome, else None."""
         return self.matches[0] if self.kind is ResolutionKind.UNIQUE else None
+
+
+def write_refusal(resolution: Resolution) -> Resolution | None:
+    """
+    Return the Resolution that refuses a device write, or None when the write may go on.
+
+    A refusing outcome refuses as it is. A No match with uncertain rows becomes Unavailable: the
+    lookup can neither confirm nor exclude that such a row is the same hardware.
+    """
+    if resolution.kind in REFUSING:
+        return resolution
+    if resolution.uncertain:
+        return Resolution(ResolutionKind.UNAVAILABLE, reason=UNCERTAIN_HOLDER, uncertain=resolution.uncertain)
+    return None
 
 
 def _counted(matches: tuple, *, complete: bool = True, uncertain: tuple = ()) -> Resolution:
@@ -777,7 +793,8 @@ def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=(),
     Decide the serial write of a locked Device, after ``assignment_lock``.
 
     A stored serial that names the same hardware in another form is written in the raw form (healing).
-    Another Device that holds the identity, or an identity the plugin cannot read, refuses the write.
+    Another Device that holds the identity, a legacy row that can be the same hardware (``uncertain``), or an
+    identity the plugin cannot read, refuses the write.
     The Devices *write_set_pks* of the same write set do not refuse it: their serials can change in the
     set, so the writer calls ``written_device_conflict`` for each written Device after the last write.
     *context* is the serial context that the caller read; None reads :func:`locked_context`. A page
@@ -797,8 +814,8 @@ def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=(),
     conflict = resolve_device_write(
         incoming, context, rules=rules, exclude_pks=[device.pk, *write_set_pks], master=device
     )
-    if conflict.kind in REFUSING:
-        return Assignment(None, conflict)
+    if (refusal := write_refusal(conflict)) is not None:
+        return Assignment(None, refusal)
     return Assignment(value)
 
 
@@ -817,7 +834,7 @@ def written_device_conflict(device, *, rules: SerialRules, exclude_pks=()) -> Re
     conflict = resolve_device_write(
         device.serial, context, rules=rules, exclude_pks=[device.pk, *exclude_pks], master=device
     )
-    return conflict if conflict.kind in REFUSING else None
+    return write_refusal(conflict)
 
 
 # The refusal of a DeviceType change; it names no device, because the lookup is unrestricted.
@@ -958,7 +975,7 @@ def _retype_refused(device, device_type, *, rules: SerialRules, scope: RetypeSco
     if not admitted:
         return False
     after = resolve_devices_write(admitted, new, rules=rules, exclude_pks=[pk for pk, _serial in rows])
-    return any(resolution.kind in REFUSING for resolution in after.values())
+    return any(write_refusal(resolution) is not None for resolution in after.values())
 
 
 def report_rows(rules: SerialRules | None = None):
