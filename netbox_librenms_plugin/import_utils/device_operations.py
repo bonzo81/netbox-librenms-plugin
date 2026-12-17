@@ -37,7 +37,6 @@ from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
 from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..models import RuleConfigurationError
 from ..serial_identity import (
-    REFUSING,
     UNAVAILABLE_MASTER_LINK,
     Comparison,
     Resolution,
@@ -56,6 +55,7 @@ from ..serial_identity import (
     resolve_devices_write,
     stored_form,
     stored_form_refusal,
+    write_refusal,
 )
 from ..transactions import atomic_with_events
 from ..platform_versions import (
@@ -542,7 +542,7 @@ def _write_conflict(existing_device, incoming_serial, serial_rules) -> Resolutio
     other = resolve_device_write(
         incoming_serial, serial_rules.for_device(existing_device), rules=serial_rules, exclude_pks=[existing_device.pk]
     )
-    return other if other.kind in REFUSING else None
+    return write_refusal(other)
 
 
 def _flag_serial_conflict(result, other, incoming_serial, phase) -> bool:
@@ -2371,10 +2371,10 @@ def import_single_device(  # noqa: C901
             # The insert writes the type row's device count anyway; lock it now, so the context is its manufacturer.
             device_type = DeviceType.objects.select_for_update(no_key=True).get(pk=device_type.pk)
             if incoming_serial:
-                taken = resolve_device_write(
-                    incoming_serial, serial_rules.for_device_type(device_type), rules=serial_rules
+                taken = write_refusal(
+                    resolve_device_write(incoming_serial, serial_rules.for_device_type(device_type), rules=serial_rules)
                 )
-                if taken.kind in REFUSING:
+                if taken is not None:
                     return {
                         "success": False,
                         "device": None,

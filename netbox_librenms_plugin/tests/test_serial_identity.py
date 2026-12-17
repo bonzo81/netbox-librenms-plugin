@@ -1433,6 +1433,71 @@ class TestEquivalentFormsAcrossDecisions:
         )
         assert "key-import-holder" not in result["error"]
 
+    def test_a_serial_update_refuses_a_serial_that_a_legacy_row_can_hold(self, client, serial_librenms):
+        """The maker's rule changes its own output, so the legacy "LEGACY-SN1-X" can be the hardware "LEGACY-SN1-X-X"."""
+        from dcim.models import Device
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
+        from netbox_librenms_plugin.serial_identity import UNCERTAIN_HOLDER, Resolution, ResolutionKind
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+
+        maker = _manufacturer("legacy-write-target")
+        _rules_only((r"^(.+)-X$", r"\1", maker))
+        target = seed_mapping(_device_of(maker, "legacy-write-target", "LEGACY-OLD1"), "default", own=7821)
+        _device_of(maker, "legacy-write-holder", "LEGACY-SN1-X")
+        incoming = "LEGACY-SN1-X-X"
+        serial_librenms.device_info_response(device_id=7821, hostname=target.name, serial=incoming)
+        client.force_login(make_superuser("legacy-write-user"))
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": target.pk}),
+            {"server_key": "default"},
+        )
+
+        assert Device.objects.get(pk=target.pk).serial == "LEGACY-OLD1"
+        request = response.wsgi_request
+        conflict = Resolution(ResolutionKind.UNAVAILABLE, reason=UNCERTAIN_HOLDER)
+        assert message_texts(request, "error") == [serial_conflict_text(conflict, incoming, request.user)]
+
+    def test_an_import_refuses_a_serial_that_a_legacy_row_can_hold(self, settings):
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils import validate_device_for_import
+        from netbox_librenms_plugin.import_utils.device_operations import _serial_taken_message, import_single_device
+        from netbox_librenms_plugin.serial_identity import UNCERTAIN_HOLDER, Resolution, ResolutionKind
+        from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server
+
+        configure_default_librenms_server(settings)
+        maker = _manufacturer("legacy-import")
+        _rules_only((r"^(.+)-X$", r"\1", maker))
+        legacy = _device_of(maker, "legacy-import-holder", "LEGACY-SN2-X")
+        incoming = "LEGACY-SN2-X-X"
+        libre_device = {"device_id": 7822, "hostname": "legacy-import-new", "sysName": "legacy-import-new"}
+        libre_device["serial"] = incoming
+
+        validation = validate_device_for_import(libre_device, include_vc_detection=False)
+        assert validation["existing_device"] is None
+
+        result = import_single_device(
+            7822,
+            server_key="default",
+            validation=validation,
+            manual_mappings={
+                "site_id": legacy.site_id,
+                "device_type_id": legacy.device_type_id,
+                "device_role_id": legacy.role_id,
+            },
+            libre_device=libre_device,
+        )
+
+        assert result["success"] is False
+        refusal = Resolution(ResolutionKind.UNAVAILABLE, reason=UNCERTAIN_HOLDER)
+        assert result["error"] == _serial_taken_message(7822, incoming, refusal)
+        assert not Device.objects.filter(name="legacy-import-new").exists()
+
     def test_a_serial_update_heals_a_legacy_stored_form(self, client, serial_librenms):
         from dcim.models import Device
         from django.urls import reverse
