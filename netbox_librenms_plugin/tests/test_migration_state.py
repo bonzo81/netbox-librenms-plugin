@@ -483,16 +483,13 @@ def test_the_trigram_migration_uses_the_operator_class_of_the_installed_extensio
 
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT pg_has_role(extowner, 'USAGE'), pg_get_userbyid(extowner), extnamespace::regnamespace::text,"
-            " has_schema_privilege(extnamespace, 'CREATE') FROM pg_extension WHERE extname = 'pg_trgm'"
+            "SELECT current_setting('is_superuser') = 'on', extnamespace::regnamespace::text"
+            " FROM pg_extension WHERE extname = 'pg_trgm'"
         )
-        can_move, owner, home, can_restore = cursor.fetchone()
-    # ALTER EXTENSION runs without SET ROLE, so the test role needs the privileges of the owner (USAGE).
-    if not can_move:
-        pytest.skip(f"Only the owner of pg_trgm can move it: run the tests as {owner!r} or as a superuser")
-    # The move back needs CREATE on the original schema, so the test stops before it changes anything.
-    if not can_restore:
-        pytest.skip(f"The test role cannot move pg_trgm back: grant it CREATE on schema {home}")
+        is_superuser, home = cursor.fetchone()
+    # The owner of a trusted extension does not own its member objects, which the move changes too.
+    if not is_superuser:
+        pytest.skip("Only a superuser can move pg_trgm and its member objects: run the tests as a superuser")
     extension_schema = f"{_probe_schema_name()}_trgm{schema_suffix}"
     table_schema = f"{_probe_schema_name()}_tables{schema_suffix}"
     extension = sql.Identifier(extension_schema)
