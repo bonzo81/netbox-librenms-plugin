@@ -323,7 +323,7 @@ def _run_attempt(work, connection):
         events_queue.reset(queue_token)
         _open_queues.reset(open_token)
         if committed:
-            _keep_events(attempt_events)
+            _keep_committed_events(attempt_events)
 
 
 @contextmanager
@@ -335,12 +335,19 @@ def atomic_with_events():
     events in a queue of its own. They join the enclosing queue when the block commits (outermost) or
     releases its savepoint. They are dropped on any exception, a failed commit included, and when a
     caught error left the block marked for rollback. A commit callback that fails after the commit
-    does not drop them, as in ``run_transaction``. Pending payloads, also those of the enclosing queue,
-    are serialized before nested work and before they leave the open blocks (NetBox 4.5.7 and later),
-    while their instances hold the saved state.
+    does not drop them, as in ``run_transaction``. Pending payloads, also those of the enclosing queue
+    and of a commit callback, are serialized before nested work and before they leave the open blocks
+    (NetBox 4.5.7 and later), while their instances hold the saved state.
+
+    Raises:
+        TransactionManagementError: The connection is in manual transaction management.
+
     """
     connection = transaction.get_connection()
     outermost = not connection.in_atomic_block
+    if outermost and not connection.get_autocommit():
+        # Django releases a savepoint here and keeps the commit callback, so the block cannot see its commit.
+        raise TransactionManagementError("atomic_with_events() needs autocommit or an enclosing atomic block.")
     committed = released = False
 
     def mark_committed():
@@ -363,17 +370,19 @@ def atomic_with_events():
             if leaves_open_blocks and not transaction.get_rollback():
                 block_queue.freeze()
     except BaseException:
-        _close_event_queue(tokens, keep=committed)
+        _close_event_queue(tokens, committed=committed)
         raise
-    _close_event_queue(tokens, keep=committed or released)
+    _close_event_queue(tokens, committed=committed, released=released)
 
 
-def _close_event_queue(tokens, *, keep):
+def _close_event_queue(tokens, *, committed, released=False):
     queue_token, open_token = tokens
     block_events = events_queue.get()
     events_queue.reset(queue_token)
     _open_queues.reset(open_token)
-    if keep:
+    if committed:
+        _keep_committed_events(block_events)
+    elif released:
         _keep_events(block_events)
 
 
@@ -382,6 +391,12 @@ def row_savepoint():
     """Run one row's writes in a savepoint whose NetBox events are kept only when the block succeeds."""
     with atomic_with_events():
         yield
+
+
+def _keep_committed_events(block_events):
+    """Keep the events of a committed block; a commit callback can save after the freeze before the commit."""
+    block_events.freeze()
+    _keep_events(block_events)
 
 
 def _keep_events(block_events):

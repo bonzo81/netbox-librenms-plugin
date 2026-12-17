@@ -1411,6 +1411,24 @@ def test_the_runner_refuses_manual_transaction_management():
 
 
 @transactional_db_with_all_apps()
+def test_the_event_block_refuses_manual_transaction_management():
+    """Without autocommit, the block cannot tell when its writes commit, so it would drop their events."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    transaction.set_autocommit(False)
+    try:
+        with pytest.raises(TransactionManagementError), atomic_with_events():
+            _site("manual-transaction-refused")
+    finally:
+        connection.rollback()
+        transaction.set_autocommit(True)
+
+    assert not Site.objects.filter(slug="manual-transaction-refused").exists()
+
+
+@transactional_db_with_all_apps()
 def test_the_runner_retries_and_commits_without_a_request():
     """A job has no request and no messages; the runner needs neither."""
     from dcim.models import Site
@@ -1502,6 +1520,43 @@ def test_a_committed_attempt_keeps_its_payload_when_the_instance_changes_after_t
 
         payload = _the_one_event(site)["data"]
     assert payload["description"] == "committed"
+
+
+@needs_payload_refresh
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner"])
+@pytest.mark.parametrize("callback", ["returns", "raises"])
+def test_a_save_in_a_commit_callback_keeps_its_payload_when_the_instance_changes_later(entry, callback):
+    """A commit callback saves the instance after the commit; a later unsaved change must not reach its payload."""
+    from contextlib import nullcontext
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _CallbackFailed(Exception):
+        pass
+
+    def save_after_commit():
+        _write_site(site, "callback")
+        if callback == "raises":
+            raise _CallbackFailed()
+
+    def work():
+        _write_site(site, "block")
+        transaction.on_commit(save_after_commit)
+
+    site = _site(f"callback-save-{entry}-{callback}")
+    failure = CommittedFollowUpError if entry == "runner" else _CallbackFailed
+    with _netbox_request_context():
+        with pytest.raises(failure) if callback == "raises" else nullcontext():
+            if entry == "runner":
+                run_transaction(work)
+            else:
+                with atomic_with_events():
+                    work()
+        site.description = "not saved"
+
+        payload = _the_one_event(site)["data"]
+    assert payload["description"] == "callback"
 
 
 @transactional_db_with_all_apps()
