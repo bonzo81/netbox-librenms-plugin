@@ -1560,6 +1560,43 @@ def test_a_save_in_a_commit_callback_keeps_its_payload_when_the_instance_changes
 
 
 @transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["runner", "event-block"])
+def test_a_failed_freeze_after_the_commit_keeps_the_events_and_never_runs_the_work_again(monkeypatch, entry):
+    """A lock conflict while the committed events are read is a follow-up failure, not a conflict to retry."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin import transactions
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    freeze = transactions._EventQueue.freeze
+
+    def fail_after_the_commit(queue):
+        if not connection.in_atomic_block:
+            raise wrapped_database_error("55P03")
+        freeze(queue)
+
+    monkeypatch.setattr(transactions._EventQueue, "freeze", fail_after_the_commit)
+    calls = []
+
+    def work():
+        calls.append(len(calls) + 1)
+        _site(f"freeze-failed-{entry}")
+
+    with _netbox_request_context():
+        if entry == "runner":
+            with pytest.raises(CommittedFollowUpError):
+                run_transaction(work)
+        else:
+            with pytest.raises(OperationalError), atomic_with_events():
+                work()
+        queued = set(_queued_events())
+
+    site = Site.objects.get(name=f"freeze-failed-{entry}")
+    assert calls == [1]
+    assert queued == {f"dcim.site:{site.pk}"}
+
+
+@transactional_db_with_all_apps()
 def test_a_committed_attempt_coalesces_its_event_with_the_event_that_the_request_already_queued():
     """The object was created before the runner and changed in it: the request sends one created event."""
     from core.events import OBJECT_CREATED
