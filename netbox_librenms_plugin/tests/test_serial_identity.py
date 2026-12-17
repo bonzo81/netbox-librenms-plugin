@@ -201,6 +201,22 @@ class TestKeyAdmission:
             assert resolve_device(stored, rules=rules).kind is ResolutionKind.ABSENT
         assert len(queries) == 0
 
+    def test_a_value_without_a_three_character_run_reads_no_rule_of_another_manufacturer(self):
+        """No chain gives "12" an identity, so a broken rule of an unrelated maker refuses neither its lookup nor its lock."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.models import NormalizationRule, RuleConfigurationError
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, assignment_lock, resolve_device
+
+        (rule,) = _rules_only((r"^(.+)$", r"\1", _manufacturer("short-broken")))
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+        rules = SerialRules.load()
+
+        assert resolve_device("12", rules=rules).kind is ResolutionKind.ABSENT
+        assignment_lock(["12"], model=Device, rules=rules)
+        with pytest.raises(RuleConfigurationError):
+            resolve_device("ABC123", rules=rules)
+
     def test_a_rule_whose_output_is_a_placeholder_leaves_no_identity(self):
         from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
         from netbox_librenms_plugin.tests.conftest import make_device

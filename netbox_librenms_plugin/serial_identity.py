@@ -464,8 +464,8 @@ def contains_pattern(key: str) -> str:
 
 def _probe_keys(values, rules: SerialRules) -> dict:
     """Return ``{value: keys}``: the keys of each value under every candidate context."""
-    # A missing or placeholder serial has no key under any chain, so it reads no rule and a broken rule cannot refuse it.
-    contexts = rules.candidates() if any(display(value) for value in values) else ()
+    # A key is a part of the value with a three-character run, so a value without one reads no rule.
+    contexts = rules.candidates() if any(_IDENTITY_RUN.search(display(value)) for value in values) else ()
     return {value: {key for context in contexts if (key := context._key(value))} for value in values}
 
 
