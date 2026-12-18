@@ -51,6 +51,8 @@ _VERSIONED_SAVE = "_librenms_versioned_save"
 _ROW_VERSION = "_librenms_row_version"
 # The own event queues of the event-aware blocks that are open now, outermost first.
 _open_queues = ContextVar("librenms_open_event_queues", default=())
+# The event attribute that holds the payload copy of the last freeze, so a freeze copies each payload once.
+_DETACHED_PAYLOAD = "_librenms_detached_payload"
 
 
 class TransactionConflict(Exception):
@@ -241,24 +243,39 @@ def _holds_saved_state(event, source):
     return all(current.get(name) == value for name, value in event["snapshots"]["postchange"].items())
 
 
+def _detached_copy(value):
+    """Return *value* with each dict and list copied; a serializer gives only immutable values apart from those."""
+    if isinstance(value, dict):
+        return {key: _detached_copy(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_detached_copy(item) for item in value]
+    return value
+
+
 def _freeze_payload(event):
     """
-    Serialize the pending payload of *event* now, so a later rollback cannot change it.
+    Serialize the pending payload of *event* now, as a copy, so a later rollback or change of the instance cannot change it.
 
     When the instance holds a change that was not saved, the payload comes from a new read of the row.
     The payload stays lazy, as NetBox queues it, when that row does not match the last save either.
     Return False only in that case, so a later freeze checks the event again.
     """
-    if "data" in event or not _refreshes_payload(event):
+    if not _refreshes_payload(event):
         return True
-    # EventContext reads this source for the payload; the public "object" can be an older instance.
-    source = event._serialization_source or event["object"]
-    if not _holds_saved_state(event, source):
-        saved = type(source)._default_manager.filter(pk=source.pk).first()
-        if saved is None or not _holds_saved_state(event, saved):
-            return False
-        event.refresh_serialization_source(saved)
-    _ = event["data"]
+    if "data" not in event:
+        # EventContext reads this source for the payload; the public "object" can be an older instance.
+        source = event._serialization_source or event["object"]
+        if not _holds_saved_state(event, source):
+            saved = type(source)._default_manager.filter(pk=source.pk).first()
+            if saved is None or not _holds_saved_state(event, saved):
+                return False
+            event.refresh_serialization_source(saved)
+    data = event["data"]
+    if getattr(event, _DETACHED_PAYLOAD, None) is not data:
+        # The serializer returns mutable values of the instance itself, for example the dict of a JSON field.
+        detached = _detached_copy(data)
+        event["data"] = detached
+        setattr(event, _DETACHED_PAYLOAD, detached)
     return True
 
 

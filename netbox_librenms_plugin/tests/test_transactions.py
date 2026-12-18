@@ -1629,6 +1629,56 @@ def test_a_callback_event_that_neither_the_instance_nor_the_row_holds_is_a_follo
     assert event["snapshots"]["postchange"]["description"] == "callback"
 
 
+def _queued_device_payload(device):
+    return _queued_events()[f"dcim.device:{device.pk}"]["data"]
+
+
+@needs_payload_refresh
+@pytest.mark.django_db
+@pytest.mark.parametrize("read_in_block", [False, True], ids=["lazy", "read-in-the-block"])
+def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_place(read_in_block):
+    """The serializer returns the instance's own JSON dict, so the frozen payload must not share it."""
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    device = make_device(f"frozen-context-{read_in_block}")
+    with _netbox_request_context():
+        with atomic_with_events():
+            device.snapshot()
+            device.local_context_data = {"x": "kept"}
+            device.save()
+            if read_in_block:
+                _queued_device_payload(device)
+        device.local_context_data["x"] = "not saved"
+
+        payload = _queued_device_payload(device)
+    assert payload["local_context_data"] == {"x": "kept"}
+
+
+@needs_payload_refresh
+@pytest.mark.django_db
+@pytest.mark.parametrize("later", ["direct", "event-block"])
+def test_a_later_save_still_replaces_a_frozen_payload(later):
+    from contextlib import nullcontext
+
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    device = make_device(f"refrozen-context-{later}")
+    with _netbox_request_context():
+        with atomic_with_events():
+            device.snapshot()
+            device.local_context_data = {"x": "kept"}
+            device.save()
+        with atomic_with_events() if later == "event-block" else nullcontext():
+            device.snapshot()
+            device.local_context_data["x"] = "later"
+            device.save()
+
+        payload = _queued_device_payload(device)
+    assert payload["local_context_data"] == {"x": "later"}
+
+
 @transactional_db_with_all_apps()
 def test_a_committed_attempt_coalesces_its_event_with_the_event_that_the_request_already_queued():
     """The object was created before the runner and changed in it: the request sends one created event."""
