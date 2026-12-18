@@ -1641,6 +1641,30 @@ def test_a_callback_event_that_neither_the_instance_nor_the_row_holds_is_a_follo
     assert event["snapshots"]["postchange"]["description"] == "callback"
 
 
+@needs_payload_freeze
+@transactional_db_with_all_apps()
+def test_a_count_that_the_instance_takes_from_the_row_after_the_save_keeps_the_event_frozen():
+    """NetBox counts the bays in the row only; an import copies the count to the instance after its save."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import _sync_module_bay_counter
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    found = {}
+
+    def work():
+        device = make_device_with_module_bays("counted-bays", ["Slot 1", "Slot 2"])
+        device.snapshot()
+        device.description = "saved"
+        device.save(update_fields=["description", "last_updated"])
+        _sync_module_bay_counter(device)
+        found["device"] = device
+
+    with _netbox_request_context():
+        run_transaction(work)
+        payload = _queued_events()[f"dcim.device:{found['device'].pk}"]["data"]
+
+    assert (found["device"].module_bay_count, payload["description"]) == (2, "saved")
+
+
 def _queued_device_payload(device):
     return _queued_events()[f"dcim.device:{device.pk}"]["data"]
 

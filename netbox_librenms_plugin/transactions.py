@@ -237,10 +237,14 @@ def _refreshes_payload(event):
 def _holds_saved_state(event, source):
     """Return True when *source* matches the postchange snapshot of the last save of *event*'s object."""
     # A module-level import loads ContentType, so importing this module before the app registry is ready fails.
+    from utilities.fields import CounterCacheField
     from utilities.serialization import serialize_object
 
     current = source.serialize_object() if hasattr(source, "serialize_object") else serialize_object(source)
-    return all(current.get(name) == value for name, value in event["snapshots"]["postchange"].items())
+    # NetBox counts related rows in the row only, so an instance and its snapshot can hold an older count.
+    counters = {field.name for field in source._meta.concrete_fields if isinstance(field, CounterCacheField)}
+    postchange = event["snapshots"]["postchange"].items()
+    return all(current.get(name) == value for name, value in postchange if name not in counters)
 
 
 def _detached_copy(value):
