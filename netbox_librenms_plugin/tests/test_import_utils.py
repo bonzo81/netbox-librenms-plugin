@@ -2145,12 +2145,15 @@ class TestRefreshExistingDeviceCrossModelIdWins:
         assert any("Multiple NetBox devices match" in i for i in validation.get("issues", []))
 
     def test_serial_fallback_ignores_a_serial_that_the_rules_make_a_placeholder(self):
-        """A stored serial that the serial rules leave without an identity binds no device on the refresh re-check."""
+        """A stored serial that the serial rules turn into N/A binds no device on the refresh re-check."""
         from netbox_librenms_plugin.import_utils.bulk_import import _refresh_existing_device
         from netbox_librenms_plugin.models import NormalizationRule
         from netbox_librenms_plugin.tests.conftest import make_device
 
-        NormalizationRule.objects.create(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER(X)?$", replacement=r"\1")
+        # clean() refuses a substitution template on a serial rule, so this rule is a legacy row.
+        NormalizationRule.objects.bulk_create(
+            [NormalizationRule(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER$", replacement="N/A")]
+        )
         make_device("rule-placeholder-host", serial="VENDOR-PLACEHOLDER")
         libre_device = {
             "device_id": 556,
