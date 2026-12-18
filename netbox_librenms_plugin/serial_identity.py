@@ -978,6 +978,8 @@ def module_assignment(module, incoming, *, rules: SerialRules) -> Assignment:
     """
     from dcim.models import Module
 
+    if not _has_identity_run(incoming):
+        return Assignment(None, absent=True)
     device = module.device
     context = locked_type_context(device, rules=rules)
     if not is_identity(incoming, context):

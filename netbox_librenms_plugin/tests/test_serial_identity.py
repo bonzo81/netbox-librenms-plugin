@@ -357,6 +357,22 @@ class TestKeyAdmission:
         with pytest.raises(RuleConfigurationError):
             device_assignment(device, "ABC123", rules=rules)
 
+    def test_a_value_without_a_three_character_run_reads_no_rule_in_the_module_writer(self):
+        """A broken rule of the device's chain refuses no Module write check of "12": no chain gives it an identity."""
+        from netbox_librenms_plugin.models import NormalizationRule, RuleConfigurationError
+        from netbox_librenms_plugin.serial_identity import Assignment, SerialRules, module_assignment
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        (rule,) = _rules_only((r"^(.+)$", r"\1", None))
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+        device = make_device_with_module_bays("short-serial-module", ["Slot 1"])
+        module = install_module(device, "Slot 1", "SHORT-SERIAL-CARD", serial="12")
+        rules = SerialRules.load()
+
+        assert module_assignment(module, "12", rules=rules) == Assignment(None, absent=True)
+        with pytest.raises(RuleConfigurationError):
+            module_assignment(module, "ABC123", rules=rules)
+
     def test_a_module_placeholder_binds_no_module(self):
         from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_module
         from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
