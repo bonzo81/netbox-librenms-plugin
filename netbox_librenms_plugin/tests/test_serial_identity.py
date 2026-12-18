@@ -88,13 +88,18 @@ class TestSerialRuleLanguage:
         from netbox_librenms_plugin.models import NormalizationRule
         from netbox_librenms_plugin.tests.conftest import make_superuser
 
+        pattern = r"^S/N\s+(?P<serial>.+)$"
         client.force_login(make_superuser("serial-rule-add-user"))
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:normalizationrule_add"),
-            {"scope": scope, "match_pattern": r"^S/N\s+(?P<serial>.+)$", "replacement": replacement, "priority": 100},
+            {"scope": scope, "match_pattern": pattern, "replacement": replacement, "priority": 100},
         )
 
-        assert NormalizationRule.objects.filter(scope=scope, replacement=replacement).exists() is saved
+        # The pattern is not the seeded rule's, so only the posted rule can match.
+        assert (
+            NormalizationRule.objects.filter(scope=scope, match_pattern=pattern, replacement=replacement).exists()
+            is saved
+        )
         if saved:
             assert response.status_code == 302
         else:
