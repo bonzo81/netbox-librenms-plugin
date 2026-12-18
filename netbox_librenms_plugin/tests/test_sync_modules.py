@@ -2988,8 +2988,8 @@ def test_bulk_install_reads_serial_rules_once_per_manufacturer(client, endpoint,
         NormalizationRule.objects.create(
             scope="serial",
             manufacturer=member.device_type.manufacturer,
-            match_pattern=r"^S/N (.+)$",
-            replacement=r"MEMBER-\1",
+            match_pattern=r"^S/N BATCH-(.+)$",
+            replacement=r"\1",
         )
     rows = [
         {
@@ -3033,7 +3033,7 @@ def test_bulk_install_reads_serial_rules_once_per_manufacturer(client, endpoint,
     if member is None:
         expected.add("BATCH-2")
     else:
-        assert Module.objects.get(device=member).serial == "MEMBER-BATCH-2"
+        assert Module.objects.get(device=member).serial == "2"
     assert set(Module.objects.filter(device=device).values_list("serial", flat=True)) == expected
     serial_queries = [
         query["sql"]

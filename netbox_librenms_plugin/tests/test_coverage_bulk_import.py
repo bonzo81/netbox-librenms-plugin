@@ -400,7 +400,7 @@ class TestBulkImportIntegration:
         assert len(first["failed"]) == 3
         assert all("dcim.add_virtualchassis" in row["error"] for row in first["failed"])
         assert len(reads) == one_key_read_count
-        rule.replacement = r"changed-\1"
+        rule.match_pattern = r"^SN:\s+(.+)$"
         rule.save()
 
         second, reads = run_batch()
@@ -974,7 +974,7 @@ def test_bulk_confirmation_reuses_serial_rules_and_refreshes_them_next_request(c
     entries, batch_reads = confirm(list(rows))
     assert all(entry["validation"]["virtual_chassis"]["master_identified"] for entry in entries)
     assert batch_reads == one_key_reads > 0
-    rule.replacement = r"changed-\1"
+    rule.match_pattern = r"^SN:\s+(.+)$"
     rule.save()
     entries, batch_reads = confirm(list(rows))
     assert all(not entry["validation"]["virtual_chassis"]["master_identified"] for entry in entries)
