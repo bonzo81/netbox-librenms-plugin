@@ -64,6 +64,18 @@ needs_payload_refresh = pytest.mark.skipif(
 )
 
 
+def _payloads_are_frozen():
+    from extras import events
+
+    return _refreshes_payload(getattr(events, "EventContext", None))
+
+
+# The plugin freezes a payload only where NetBox serializes it lazily and refreshes it after a later save.
+needs_payload_freeze = pytest.mark.skipif(
+    not _payloads_are_frozen(), reason="The plugin freezes no event payload in this NetBox version"
+)
+
+
 def test_the_payload_refresh_check_matches_the_installed_netbox_release():
     """The check gates the freeze and skips its tests, so it must follow the release that has the refresh."""
     import re
@@ -1597,7 +1609,7 @@ def test_a_failed_freeze_after_the_commit_keeps_the_events_and_never_runs_the_wo
     assert queued == {f"dcim.site:{site.pk}"}
 
 
-@needs_payload_refresh
+@needs_payload_freeze
 @transactional_db_with_all_apps()
 @pytest.mark.parametrize("entry", ["event-block", "runner"])
 def test_a_callback_event_that_neither_the_instance_nor_the_row_holds_is_a_follow_up_failure(entry):
@@ -1633,29 +1645,31 @@ def _queued_device_payload(device):
     return _queued_events()[f"dcim.device:{device.pk}"]["data"]
 
 
-@needs_payload_refresh
+@needs_payload_freeze
 @pytest.mark.django_db
 @pytest.mark.parametrize("read_in_block", [False, True], ids=["lazy", "read-in-the-block"])
-def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_place(read_in_block):
-    """The serializer returns the instance's own JSON dict, so the frozen payload must not share it."""
+@pytest.mark.parametrize("in_tuple", [False, True], ids=["dict", "dict-in-a-tuple"])
+def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_place(read_in_block, in_tuple):
+    """The serializer returns the instance's own JSON value, so the frozen payload must not share it."""
     from netbox_librenms_plugin.tests.conftest import make_device
     from netbox_librenms_plugin.transactions import atomic_with_events
 
-    device = make_device(f"frozen-context-{read_in_block}")
+    device = make_device(f"frozen-context-{read_in_block}-{in_tuple}")
     with _netbox_request_context():
         with atomic_with_events():
             device.snapshot()
-            device.local_context_data = {"x": "kept"}
+            device.local_context_data = {"x": ({"state": "kept"},) if in_tuple else {"state": "kept"}}
             device.save()
             if read_in_block:
                 _queued_device_payload(device)
-        device.local_context_data["x"] = "not saved"
+        (device.local_context_data["x"][0] if in_tuple else device.local_context_data["x"])["state"] = "not saved"
 
         payload = _queued_device_payload(device)
-    assert payload["local_context_data"] == {"x": "kept"}
+    kept = payload["local_context_data"]["x"]
+    assert (list(kept) if in_tuple else [kept]) == [{"state": "kept"}]
 
 
-@needs_payload_refresh
+@needs_payload_freeze
 @pytest.mark.django_db
 @pytest.mark.parametrize("later", ["direct", "event-block"])
 def test_a_later_save_still_replaces_a_frozen_payload(later):

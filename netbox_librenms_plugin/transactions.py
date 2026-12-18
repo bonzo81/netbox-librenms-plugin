@@ -244,10 +244,10 @@ def _holds_saved_state(event, source):
 
 
 def _detached_copy(value):
-    """Return *value* with each dict and list copied; a serializer gives only immutable values apart from those."""
+    """Return *value* with each dict, list and tuple copied; a serializer gives only immutable values apart from those."""
     if isinstance(value, dict):
         return {key: _detached_copy(item) for key, item in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_detached_copy(item) for item in value]
     return value
 
