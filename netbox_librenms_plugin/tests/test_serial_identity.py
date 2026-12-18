@@ -217,6 +217,34 @@ class TestKeyAdmission:
         with pytest.raises(RuleConfigurationError):
             resolve_device("ABC123", rules=rules)
 
+    @pytest.mark.parametrize("check", ["assignment", "retype", "written"])
+    def test_a_value_without_a_three_character_run_reads_no_rule_in_the_writer_checks(self, check):
+        """A broken rule of the device's own chain refuses no writer check of "12": no chain gives it an identity."""
+        from netbox_librenms_plugin.models import NormalizationRule, RuleConfigurationError
+        from netbox_librenms_plugin.serial_identity import (
+            Assignment,
+            SerialRules,
+            device_assignment,
+            retype_held,
+            written_device_conflict,
+        )
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        (rule,) = _rules_only((r"^(.+)$", r"\1", None))
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+        device = make_device(f"short-serial-{check}", serial="12")
+        new_type = _device_of(_manufacturer(f"short-{check}"), f"short-{check}-type", "").device_type
+        rules = SerialRules.load()
+
+        if check == "assignment":
+            assert device_assignment(device, "12", rules=rules) == Assignment(None, absent=True)
+        elif check == "retype":
+            assert retype_held(device, new_type, rules=rules) is False
+        else:
+            assert written_device_conflict(device, rules=rules) is None
+        with pytest.raises(RuleConfigurationError):
+            device_assignment(device, "ABC123", rules=rules)
+
     def test_a_rule_whose_output_is_a_placeholder_leaves_no_identity(self):
         from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
         from netbox_librenms_plugin.tests.conftest import make_device
