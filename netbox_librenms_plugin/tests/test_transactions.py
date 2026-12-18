@@ -1672,25 +1672,27 @@ def _queued_device_payload(device):
 @needs_payload_freeze
 @pytest.mark.django_db
 @pytest.mark.parametrize("read_in_block", [False, True], ids=["lazy", "read-in-the-block"])
-@pytest.mark.parametrize("in_tuple", [False, True], ids=["dict", "dict-in-a-tuple"])
-def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_place(read_in_block, in_tuple):
+@pytest.mark.parametrize("shape", [dict, tuple, list], ids=["dict", "dict-in-a-tuple", "dict-in-a-list"])
+def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_place(read_in_block, shape):
     """The serializer returns the instance's own JSON value, so the frozen payload must not share it."""
     from netbox_librenms_plugin.tests.conftest import make_device
     from netbox_librenms_plugin.transactions import atomic_with_events
 
-    device = make_device(f"frozen-context-{read_in_block}-{in_tuple}")
+    device = make_device(f"frozen-context-{read_in_block}-{shape.__name__}")
     with _netbox_request_context():
         with atomic_with_events():
             device.snapshot()
-            device.local_context_data = {"x": ({"state": "kept"},) if in_tuple else {"state": "kept"}}
+            state = {"state": "kept"}
+            device.local_context_data = {"x": state if shape is dict else shape([state])}
             device.save()
             if read_in_block:
                 _queued_device_payload(device)
-        (device.local_context_data["x"][0] if in_tuple else device.local_context_data["x"])["state"] = "not saved"
+        held = device.local_context_data["x"]
+        (held if shape is dict else held[0])["state"] = "not saved"
 
         payload = _queued_device_payload(device)
-    kept = payload["local_context_data"]["x"]
-    assert (list(kept) if in_tuple else [kept]) == [{"state": "kept"}]
+    frozen = payload["local_context_data"]["x"]
+    assert (frozen if shape is dict else frozen[0]) == {"state": "kept"}
 
 
 @needs_payload_freeze
