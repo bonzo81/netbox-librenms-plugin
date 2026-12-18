@@ -67,7 +67,7 @@ class ConcurrentRowChange(Exception):
 
 
 class CommittedFollowUpError(Exception):
-    """The attempt committed, then a commit callback failed; ``__cause__`` is that failure."""
+    """The attempt committed, then a commit callback or the read of its events failed; ``__cause__`` is a raised failure."""
 
 
 class _SwallowedConflict(Exception):
@@ -220,9 +220,11 @@ class _EventQueue(dict):
         return event
 
     def freeze(self):
+        """Serialize the pending payloads; return False when an event stays lazy because no source holds its last save."""
         for key in tuple(self._pending):
             if (event := self.get(key)) is None or _freeze_payload(event):
                 self._pending.discard(key)
+        return not self._pending
 
 
 def _refreshes_payload(event):
@@ -396,12 +398,14 @@ def row_savepoint():
 def _keep_committed_events(block_events):
     """Keep the events of a committed block; a commit callback can save after the freeze before the commit."""
     try:
-        block_events.freeze()
+        frozen = block_events.freeze()
     except Exception as exc:
         # The writes committed, so a failed freeze is a follow-up failure, never a conflict to retry.
         raise CommittedFollowUpError("The transaction committed, but its events could not be read.") from exc
     finally:
         _keep_events(block_events)
+    if not frozen:
+        raise CommittedFollowUpError("The transaction committed, but a row changed before its event was read.")
 
 
 def _keep_events(block_events):
