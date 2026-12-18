@@ -880,6 +880,13 @@ class NormalizationRule(FullCleanOnSaveMixin, NetBoxModel):
         if self.VID_PLACEHOLDER in self.match_pattern and self.scope != self.SCOPE_VLAN_NAME:
             raise ValidationError({"match_pattern": f"Only a VLAN name rule can use {self.VID_PLACEHOLDER}."})
         compiled = validate_regex_field(self._pattern_for_vid(1), "match_pattern")
+        if self.scope == self.SCOPE_SERIAL and serial_group_reference(compiled, self.replacement) is None:
+            raise ValidationError(
+                {
+                    "replacement": "A serial rule keeps one capture group of a full match: use \\1, \\g<1> or "
+                    "\\g<name> for a group that the pattern defines, and nothing else."
+                }
+            )
         # Validate the replacement template by running a dummy substitution
         try:
             _validate_replacement_template(compiled, self.replacement)

@@ -826,11 +826,12 @@ def test_placeholder_members_do_not_match_an_unrelated_device(use_manufacturer_r
     serial = "unknown"
     if use_manufacturer_rule:
         serial = "VENDOR-PLACEHOLDER"
+        # The group takes no part in the match, so the rule leaves no identity.
         NormalizationRule.objects.create(
             scope="serial",
             manufacturer=master.device_type.manufacturer,
-            match_pattern="^VENDOR-PLACEHOLDER$",
-            replacement="N/A",
+            match_pattern="^VENDOR-PLACEHOLDER(X)?$",
+            replacement=r"\1",
         )
     members = [
         {"serial": master.serial, "position": 1},
@@ -865,7 +866,10 @@ def test_serials_match_keys_both_sides_and_never_matches_a_missing_serial(rule, 
     from netbox_librenms_plugin.models import NormalizationRule
 
     if rule:
-        NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)$", replacement=r"X\1")
+        # clean() refuses a substitution template on a serial rule, so this rule is a legacy row.
+        NormalizationRule.objects.bulk_create(
+            [NormalizationRule(scope="serial", match_pattern=r"^(.+)$", replacement=r"X\1")]
+        )
     key = vc_serial_key()
 
     assert serials_match(stored, incoming, key) is matches
@@ -926,7 +930,10 @@ def test_serial_lookup_applies_noninvertible_rewrite_rules_without_per_device_qu
     from netbox_librenms_plugin.import_utils.virtual_chassis import devices_with_serial
 
     NormalizationRule.objects.filter(scope="serial").delete()
-    NormalizationRule.objects.create(scope="serial", match_pattern=r"^PREFIX(.+)$", replacement=r"KEY-\1")
+    # clean() refuses a substitution template on a serial rule, so this rule is a legacy row.
+    NormalizationRule.objects.bulk_create(
+        [NormalizationRule(scope="serial", match_pattern=r"^PREFIX(.+)$", replacement=r"KEY-\1")]
+    )
     for number in range(4):
         make_device(f"serial-candidate-unrelated-{number}", serial=f"OTHER-{number}")
     holder = make_device("serial-candidate-rewrite-holder", serial="PREFIXABC")

@@ -49,6 +49,60 @@ class TestSerialRuleLanguage:
     @pytest.mark.parametrize(
         ("pattern", "replacement"),
         [
+            (SEEDED, r"X\1"),
+            (SEEDED, r"\1\1"),
+            (SEEDED, "literal"),
+            (SEEDED, r"\g<0>"),
+            (SEEDED, r"\2"),
+            (r"^S/N\s+(?P<serial>.+)$", r"\g<missing>"),
+            (SEEDED, r"\1 "),
+            (SEEDED, ""),
+            (r"^S/N\s+(?P<serial>.+)$", r"X\g<serial>"),
+            (r"^S/N\s+(?P<serial>.+)$", r"\g<serial >"),
+            (SEEDED, "\\g<\u0661>"),
+        ],
+    )
+    def test_clean_refuses_a_replacement_that_is_not_one_defined_group(self, pattern, replacement):
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        with pytest.raises(ValidationError) as refused:
+            NormalizationRule(scope="serial", match_pattern=pattern, replacement=replacement).full_clean()
+
+        assert "replacement" in refused.value.message_dict
+
+    @pytest.mark.parametrize(
+        ("scope", "replacement", "saved"),
+        [
+            ("serial", r"X\1", False),
+            ("serial", r"\1", True),
+            ("serial", r"\g<serial>", True),
+            ("module_type", r"X\1", True),
+        ],
+        ids=["serial-template", "serial-number", "serial-name", "other-scope-template"],
+    )
+    def test_the_rule_add_view_saves_a_serial_rule_only_with_one_group_reference(
+        self, client, scope, replacement, saved
+    ):
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+
+        client.force_login(make_superuser("serial-rule-add-user"))
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:normalizationrule_add"),
+            {"scope": scope, "match_pattern": r"^S/N\s+(?P<serial>.+)$", "replacement": replacement, "priority": 100},
+        )
+
+        assert NormalizationRule.objects.filter(scope=scope, replacement=replacement).exists() is saved
+        if saved:
+            assert response.status_code == 302
+        else:
+            assert "replacement" in response.context["form"].errors
+
+    @pytest.mark.parametrize(
+        ("pattern", "replacement"),
+        [
             (SEEDED, r"\1"),
             (SEEDED, r"\g<1>"),
             (r"^S/N\s+(?P<serial>.+)$", r"\g<serial>"),

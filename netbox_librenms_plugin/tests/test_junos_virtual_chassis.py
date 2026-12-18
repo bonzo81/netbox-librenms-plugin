@@ -186,7 +186,7 @@ def test_recordings_keep_the_production_serial_equality(recording_server, scoped
     assert recording == original
 
 
-@pytest.mark.parametrize(("pattern", "replacement"), [(r"^CAPTURE-.+()$", r"\1"), (r"^CAPTURE-.+$", "unknown")])
+@pytest.mark.parametrize(("pattern", "replacement"), [(r"^CAPTURE-.+()$", r"\1"), (r"^CAPTURE-(X)?.+$", r"\1")])
 def test_a_serial_rule_that_removes_identity_does_not_publish_the_original_serial(pattern, replacement):
     import json
 
