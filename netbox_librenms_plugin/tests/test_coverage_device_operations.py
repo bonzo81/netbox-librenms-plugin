@@ -1024,10 +1024,13 @@ class TestValidateDeviceForImport:
         assert result["existing_match_type"] is None
 
     def test_a_serial_that_the_rules_make_a_placeholder_binds_no_device(self):
-        """A rule that leaves no identity for a vendor value makes that value no hardware identity."""
+        """A rule that turns a vendor value into N/A makes that value no hardware identity."""
         from netbox_librenms_plugin.models import NormalizationRule
 
-        NormalizationRule.objects.create(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER(X)?$", replacement=r"\1")
+        # clean() refuses a substitution template on a serial rule, so this rule is a legacy row.
+        NormalizationRule.objects.bulk_create(
+            [NormalizationRule(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER$", replacement="N/A")]
+        )
         make_device("validation-rule-placeholder", serial="VENDOR-PLACEHOLDER")
 
         result = self._validate(_device_payload(5429, serial="VENDOR-PLACEHOLDER"))
@@ -1047,8 +1050,13 @@ class TestValidateDeviceForImport:
             manufacturer=vendor, model="Placeholder Model", slug="placeholder-model"
         )
         rejected.save()
-        NormalizationRule.objects.create(
-            scope="serial", manufacturer=vendor, match_pattern=r"^SHARED-SERIAL(X)?$", replacement=r"\1"
+        # clean() refuses a substitution template on a serial rule, so this rule is a legacy row.
+        NormalizationRule.objects.bulk_create(
+            [
+                NormalizationRule(
+                    scope="serial", manufacturer=vendor, match_pattern=r"^SHARED-SERIAL$", replacement="N/A"
+                )
+            ]
         )
         make_device("validation-rule-b-accepted", serial="SHARED-SERIAL")
         make_device("validation-rule-c-accepted", serial="SHARED-SERIAL")

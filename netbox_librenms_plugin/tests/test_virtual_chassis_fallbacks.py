@@ -826,12 +826,16 @@ def test_placeholder_members_do_not_match_an_unrelated_device(use_manufacturer_r
     serial = "unknown"
     if use_manufacturer_rule:
         serial = "VENDOR-PLACEHOLDER"
-        # The group takes no part in the match, so the rule leaves no identity.
-        NormalizationRule.objects.create(
-            scope="serial",
-            manufacturer=master.device_type.manufacturer,
-            match_pattern="^VENDOR-PLACEHOLDER(X)?$",
-            replacement=r"\1",
+        # clean() refuses a substitution template on a serial rule, so this rule is a legacy row.
+        NormalizationRule.objects.bulk_create(
+            [
+                NormalizationRule(
+                    scope="serial",
+                    manufacturer=master.device_type.manufacturer,
+                    match_pattern="^VENDOR-PLACEHOLDER$",
+                    replacement="N/A",
+                )
+            ]
         )
     members = [
         {"serial": master.serial, "position": 1},
