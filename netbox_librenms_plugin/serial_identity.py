@@ -352,6 +352,11 @@ def display(value) -> str:
     return "" if is_librenms_placeholder(text) else text
 
 
+def _has_identity_run(value) -> bool:
+    """Return whether *value* has a run of three ASCII letters or digits; without one, no rule chain gives it a key."""
+    return bool(_IDENTITY_RUN.search(display(value)))
+
+
 def message_text(value) -> str:
     r"""Return the source text of a serial for a message; a NUL byte and a lone surrogate show as escapes, which JSON data can hold."""
     return display(value).replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
@@ -481,7 +486,7 @@ def contains_pattern(key: str) -> str:
 def _probe_keys(values, rules: SerialRules) -> dict:
     """Return ``{value: keys}``: the keys of each value under every candidate context."""
     # A key is a part of the value with a three-character run, so a value without one reads no rule.
-    contexts = rules.candidates() if any(_IDENTITY_RUN.search(display(value)) for value in values) else ()
+    contexts = rules.candidates() if any(_has_identity_run(value) for value in values) else ()
     return {value: {key for context in contexts if (key := context._key(value))} for value in values}
 
 
@@ -802,6 +807,8 @@ def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=(),
     """
     from dcim.models import Device
 
+    if not _has_identity_run(incoming):
+        return Assignment(None, absent=True)
     context = locked_context(device, rules=rules) if context is None else context
     if not is_identity(incoming, context):
         if context.unavailable:
@@ -827,6 +834,8 @@ def other_device_holder(device, incoming, *, rules: SerialRules) -> Resolution |
 
 def written_device_conflict(device, *, rules: SerialRules, exclude_pks=()) -> Resolution | None:
     """Return the refusing Resolution of the serial that the locked *device* now stores; *exclude_pks* do not count."""
+    if not _has_identity_run(device.serial):
+        return None
     context = locked_context(device, rules=rules)
     if context.unavailable:
         # The writer refuses a write under this context; the check after the write refuses it the same way.
@@ -951,8 +960,8 @@ def _retype_refused(device, device_type, *, rules: SerialRules, scope: RetypeSco
     from dcim.models import Device
 
     rows = [(pk, device.serial if pk == device.pk else serial) for pk, serial in scope.devices]
-    # A blank serial has no key under any chain, so a change that decides only blank serials reads no rule.
-    if not any(display(serial) for _pk, serial in (*rows, *scope.devices, *scope.modules)):
+    # A serial without a three-character run has no key under any chain, so a change of only such serials reads no rule.
+    if not any(_has_identity_run(serial) for _pk, serial in (*rows, *scope.devices, *scope.modules)):
         return False
     new = rules.for_device_type(device_type)
     stored = Device.objects.select_related("device_type", "virtual_chassis__master__device_type").get(pk=device.pk)
