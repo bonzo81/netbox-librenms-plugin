@@ -1597,6 +1597,38 @@ def test_a_failed_freeze_after_the_commit_keeps_the_events_and_never_runs_the_wo
     assert queued == {f"dcim.site:{site.pk}"}
 
 
+@needs_payload_refresh
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner"])
+def test_a_callback_event_that_neither_the_instance_nor_the_row_holds_is_a_follow_up_failure(entry):
+    """A commit callback saves, then the instance and the row change; the last freeze cannot read the saved payload."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    def save_after_commit():
+        _write_site(site, "callback")
+        site.description = "not saved"
+        # Another session changes the row after the save of the callback.
+        Site.objects.filter(pk=site.pk).update(description="another session")
+
+    def work():
+        _write_site(site, "block")
+        transaction.on_commit(save_after_commit)
+
+    site = _site(f"callback-unfrozen-{entry}")
+    with _netbox_request_context():
+        with pytest.raises(CommittedFollowUpError):
+            if entry == "runner":
+                run_transaction(work)
+            else:
+                with atomic_with_events():
+                    work()
+        event = _the_one_event(site)
+
+    assert event["snapshots"]["postchange"]["description"] == "callback"
+
+
 @transactional_db_with_all_apps()
 def test_a_committed_attempt_coalesces_its_event_with_the_event_that_the_request_already_queued():
     """The object was created before the runner and changed in it: the request sends one created event."""
