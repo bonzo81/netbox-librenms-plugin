@@ -183,10 +183,9 @@ class TestApplyInterfaceTypes:
 class TestVCNormalizationReport:
     @staticmethod
     def _get(client, world, tag, selected_device_id):
-        from dcim.models import Module, ModuleBay
+        from dcim.models import Module
 
-        # The report names the bay of the module, so it needs the bay view as the table does.
-        client.force_login(_user(world, tag, [("view", Module), ("view", ModuleBay)]))
+        client.force_login(_user(world, tag, [("view", Module)]))
         return client.get(
             _url("vc_normalization_report", world["page"]),
             {"module_id": str(world["module"].pk), "selected_device_id": selected_device_id},
