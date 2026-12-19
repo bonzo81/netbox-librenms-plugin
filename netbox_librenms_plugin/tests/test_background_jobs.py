@@ -920,18 +920,17 @@ class TestImportDevicesJob:
         assert job.data["errors"][0]["device_id"] == 6421
         assert job.data["errors"][0]["error"] == LIBRENMS_ROW_UNREADABLE
 
-    @pytest.mark.parametrize(
-        ("bad", "shown"), [("\x00", "\\x00"), ("\ud800", "\\ud800")], ids=["nul-byte", "lone-surrogate"]
-    )
-    def test_a_member_serial_that_postgresql_cannot_store_reaches_the_job_data_and_log_as_text(
-        self, librenms_server, bad, shown
+    @pytest.mark.parametrize("bad", ["\x00", "\ud800"], ids=["nul-byte", "lone-surrogate"])
+    def test_a_member_serial_that_postgresql_cannot_store_refuses_the_stack_before_the_name_pattern(
+        self, librenms_server, bad
     ):
-        """PostgreSQL JSONB refuses a NUL byte and a lone surrogate, so a refusal that names the serial carries neither."""
+        """No lookup reads the member serial, so the job stores the stack refusal before the name pattern quotes it."""
         from core.choices import JobStatusChoices
         from dcim.models import Device, DeviceRole, VirtualChassis
 
         from netbox_librenms_plugin.jobs import ImportDevicesJob
         from netbox_librenms_plugin.models import LibreNMSSettings
+        from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
         from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
 
         settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
@@ -966,10 +965,10 @@ class TestImportDevicesJob:
         job.refresh_from_db()
         assert job.status == JobStatusChoices.STATUS_COMPLETED, (job.error, job.log_entries)
         assert not Device.objects.filter(name__startswith="background-nul-member-stack").exists()
+        refusal = f"Stack member 2: {SERIAL_UNSTORABLE_REFUSAL}"
         [error] = job.data["errors"]
-        assert error["device_id"] == 6431
-        assert f"NUL{shown}MEMBER-6431" in error["error"]
-        assert any(f"NUL{shown}MEMBER-6431" in entry["message"] for entry in job.log_entries)
+        assert (error["device_id"], error["error"]) == (6431, refusal)
+        assert any(refusal in entry["message"] for entry in job.log_entries)
 
     def test_cross_mode_collision_blocks_the_whole_batch(self, librenms_server):
         from dcim.models import Device
