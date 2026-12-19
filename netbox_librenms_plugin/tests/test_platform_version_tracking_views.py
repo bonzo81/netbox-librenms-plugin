@@ -1014,9 +1014,7 @@ class TestImportCreatePlatformModal:
     @staticmethod
     def _cache_import_row(device, device_id):
         """Seed the import row cache with the device as LibreNMS reported it when the page loaded."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows
 
         cached_row = {
             "device_id": device_id,
@@ -1028,7 +1026,7 @@ class TestImportCreatePlatformModal:
             "serial": "SN123",
             "ip": "",
         }
-        cache.set(get_import_device_cache_key(device_id, SERVER_KEY), cached_row, timeout=300)
+        store_device_rows([cached_row], fetch_time(), SERVER_KEY, 300)
 
     def test_the_modal_shows_the_live_version_and_not_the_cached_import_row(self, client, librenms_server):
         _tracking(True)
