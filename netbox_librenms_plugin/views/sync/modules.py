@@ -3099,7 +3099,7 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
     """Render a copyable markdown report describing a VC name-rewrite no-op for issue filing."""
 
     def get(self, request, pk):
-        from dcim.models import Device, Module, ModuleBay
+        from dcim.models import Device, Module
 
         from netbox_librenms_plugin.utils import (
             build_vc_normalization_report,
@@ -3122,13 +3122,11 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
         if target_device is None:
             return HttpResponse(GrantRefusal.DESTINATION.message, status=400)
 
-        # The table offers no report for a module in a bay outside the view scope, and the report names the bay.
         module = self.restrict_object_or_404(
             Module,
             select_related=("module_type", "module_type__manufacturer", "module_bay", "device"),
             pk=module_id,
             device=target_device,
-            module_bay__in=self.restricted_queryset(ModuleBay),
         )
 
         diagnostic = detect_vc_normalization_noop(target_device, module)

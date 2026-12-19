@@ -124,7 +124,7 @@ class TestVCNormalizationReportView:
 
     @pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "other-bay-view"])
     def test_the_report_names_only_a_bay_in_the_view_scope(self, client, bay_view):
-        """The table offers no report for a module in a hidden bay, so the report view refuses it too."""
+        """A view on another bay of the device does not show the bay of the module; the report shows a placeholder."""
         from dcim.models import Device, Module, ModuleBay
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
@@ -137,5 +137,5 @@ class TestVCNormalizationReportView:
 
         response = client.get(_url(device), {"module_id": str(module.pk)})
 
-        assert response.status_code == (200 if bay_view else 404)
+        assert response.status_code == 200
         assert (b"Bay 0" in response.content) is bay_view
