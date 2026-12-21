@@ -593,18 +593,39 @@ def test_the_trigram_migration_requires_the_serial_columns_collation():
             cursor.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
 
 
-def _set_role_without_privileges(cursor, *, revoke_catalog_read=False):
-    """Switch this transaction to a new role without database privileges; the test transaction rolls both back."""
-    from psycopg import sql
-
+def _require_superuser(cursor):
     cursor.execute("SELECT current_setting('is_superuser') = 'on'")
     if not cursor.fetchone()[0]:
-        pytest.skip("Only a superuser can create the probe role: run the tests as a superuser")
-    if revoke_catalog_read:
-        cursor.execute("REVOKE SELECT ON pg_catalog.pg_extension FROM PUBLIC")
+        pytest.skip("Only a superuser can set up this case: run the tests as a superuser")
+
+
+def _uninstalled_extension(cursor, condition):
+    """Return an extension that the server offers and the database does not have, whose versions meet *condition*."""
+    cursor.execute(
+        "SELECT name FROM pg_available_extension_versions GROUP BY name"
+        f" HAVING NOT bool_or(installed) AND bool_and({condition}) ORDER BY name LIMIT 1"
+    )
+    available = cursor.fetchone()
+    if available is None:
+        pytest.skip(f"The database server offers no uninstalled extension with {condition}")
+    return available[0]
+
+
+def _switch_to_probe_role(cursor, *setup):
+    """Run each *setup* statement for a new role, then switch this transaction to the role; the test rolls both back."""
+    from psycopg import sql
+
+    _require_superuser(cursor)
+    cursor.execute("SELECT current_database(), current_schema()")
+    database, schema = map(sql.Identifier, cursor.fetchone())
     role = sql.Identifier(_probe_schema_name())
     cursor.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
+    for statement in setup:
+        cursor.execute(sql.SQL(statement).format(role=role, database=database, schema=schema))
     cursor.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
+
+
+_DENY_CATALOG_READ = "REVOKE SELECT ON pg_catalog.pg_extension FROM PUBLIC"
 
 
 @pytest.mark.django_db
@@ -613,12 +634,14 @@ def _set_role_without_privileges(cursor, *, revoke_catalog_read=False):
     [
         ("missing-package", True, {"0A000", "58P01"}),
         ("missing-privilege", True, {"42501"}),
+        ("no-creation-schema", False, {"3F000"}),
+        ("denied-type-read-after-create", False, {"42501"}),
         ("aborted-catalog-read", False, {"25P02"}),
         ("denied-catalog-read", False, {"42501"}),
     ],
 )
 def test_the_extension_step_gives_advice_only_for_a_failed_create_extension(failure, advice, sqlstates):
-    """A failed CREATE EXTENSION gets the advice for its cause; a failed catalog read propagates unchanged."""
+    """A failed CREATE EXTENSION gets the advice for its cause; every other database error propagates unchanged."""
     from django.db import DatabaseError, connection
 
     operation = importlib.import_module(_TRGM_MIGRATION)._RequirePgTrgm()
@@ -626,16 +649,24 @@ def test_the_extension_step_gives_advice_only_for_a_failed_create_extension(fail
         if failure == "missing-package":
             operation.name = _probe_schema_name()
         elif failure == "missing-privilege":
-            cursor.execute(
-                "SELECT name FROM pg_available_extensions WHERE installed_version IS NULL ORDER BY name LIMIT 1"
+            operation.name = _uninstalled_extension(cursor, "true")
+            _switch_to_probe_role(cursor)
+        elif failure == "no-creation-schema":
+            # A superuser can create any extension; an empty search path leaves CREATE EXTENSION no schema.
+            _require_superuser(cursor)
+            operation.name = _uninstalled_extension(cursor, "schema IS NULL AND requires IS NULL")
+            cursor.execute("SET LOCAL search_path TO ''")
+        elif failure == "denied-type-read-after-create":
+            # The role can create a trusted extension, then Django's type handler read of pg_type fails.
+            operation.name = _uninstalled_extension(cursor, "trusted AND schema IS NULL AND requires IS NULL")
+            _switch_to_probe_role(
+                cursor,
+                "GRANT CREATE ON DATABASE {database} TO {role}",
+                "GRANT CREATE ON SCHEMA {schema} TO {role}",
+                "REVOKE SELECT ON pg_catalog.pg_type FROM PUBLIC",
             )
-            available = cursor.fetchone()
-            if available is None:
-                pytest.skip("The database server offers no extension that is not installed")
-            operation.name = available[0]
-            _set_role_without_privileges(cursor)
         elif failure == "denied-catalog-read":
-            _set_role_without_privileges(cursor, revoke_catalog_read=True)
+            _switch_to_probe_role(cursor, _DENY_CATALOG_READ)
         else:
             with pytest.raises(DatabaseError):
                 # Without a savepoint, PostgreSQL refuses every later statement of the transaction.
@@ -650,6 +681,25 @@ def test_the_extension_step_gives_advice_only_for_a_failed_create_extension(fail
     else:
         assert isinstance(caught.value, DatabaseError)
         assert caught.value.__cause__.sqlstate in sqlstates
+
+
+class _NoPluginMigrations:
+    def allow_migrate(self, db, app_label, **hints):
+        return app_label != "netbox_librenms_plugin"
+
+
+@pytest.mark.django_db
+def test_the_extension_step_reads_no_catalog_on_a_database_that_the_router_excludes(settings):
+    """A role that cannot read pg_extension migrates a database that the router excludes from the plugin."""
+    from django.db import connection
+
+    settings.DATABASE_ROUTERS = [f"{__name__}._NoPluginMigrations"]
+    operation = importlib.import_module(_TRGM_MIGRATION)._RequirePgTrgm()
+    with connection.cursor() as cursor:
+        _switch_to_probe_role(cursor, _DENY_CATALOG_READ)
+
+    with connection.schema_editor(atomic=False) as editor:
+        operation.database_forwards("netbox_librenms_plugin", editor, None, None)
 
 
 @pytest.mark.django_db(transaction=True)

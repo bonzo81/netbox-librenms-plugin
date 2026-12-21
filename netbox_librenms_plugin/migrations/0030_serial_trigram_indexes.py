@@ -1,7 +1,7 @@
 """Require pg_trgm and index the trimmed Device and Module serials for the serial identity lookup."""
 
 from django.contrib.postgres.operations import TrigramExtension
-from django.db import DatabaseError, migrations, models, transaction
+from django.db import DatabaseError, migrations, models, router, transaction
 from psycopg import sql
 
 # serial_identity.TRIM_CHARACTERS; a migration does not import app code, and a test compares the two.
@@ -20,12 +20,22 @@ class _RequirePgTrgm(TrigramExtension):
     """Create pg_trgm, or stop with what the operator must do first; a reverse keeps the extension."""
 
     def database_forwards(self, app_label, schema_editor, from_state, to_state):
-        # The advice below is for a failed CREATE EXTENSION only, so a failed catalog read propagates unchanged.
-        installed = self.extension_exists(schema_editor, self.name)
+        connection = schema_editor.connection
+        # Django's own checks, so the advice below covers the CREATE EXTENSION statement and nothing else.
+        if (
+            connection.vendor == "postgresql"
+            and router.allow_migrate(connection.alias, app_label, **self.hints)
+            and not self.extension_exists(schema_editor, self.name)
+        ):
+            self._create(schema_editor)
+        # Django now finds the extension, so it only registers its type handlers.
+        super().database_forwards(app_label, schema_editor, from_state, to_state)
+
+    def _create(self, schema_editor):
         try:
-            super().database_forwards(app_label, schema_editor, from_state, to_state)
+            schema_editor.execute(f"CREATE EXTENSION IF NOT EXISTS {schema_editor.quote_name(self.name)}")
         except DatabaseError as exc:
-            sqlstate = None if installed else getattr(exc.__cause__, "sqlstate", None)
+            sqlstate = getattr(exc.__cause__, "sqlstate", None)
             if sqlstate in _MISSING_PACKAGE_SQLSTATES:
                 raise RuntimeError(
                     "The plugin needs the PostgreSQL extension pg_trgm, and the database server has no package that "
