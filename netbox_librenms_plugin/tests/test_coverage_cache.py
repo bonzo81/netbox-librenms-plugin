@@ -361,22 +361,24 @@ class TestAnEntryLivesOnlyForItsRead:
         assert listing.from_cache is False
         assert [request["path"] for request in live_librenms.server.requests] == ["/api/v0/devices"]
 
-    @pytest.mark.parametrize(("elapsed", "stored"), [(0.5, True), (1.2, False)], ids=["live", "expired"])
+    @pytest.mark.parametrize(("elapsed", "stored"), [(100.0, True), (300.5, False)], ids=["live", "expired"])
     def test_the_shared_rows_expire_with_their_read(self, server_key, monkeypatch, elapsed, stored):
         """A row lives for the rest of its read: Redis gets that rest as its timeout, and an elapsed read stores none."""
         from netbox_librenms_plugin.import_utils import cache as cache_module
 
         read_at = 1000.0
-        # The clock is the only boundary, so a runner pause cannot move the store into the other case.
+        # The clock is the only boundary; the live row keeps 200 s in Redis, so a runner pause cannot expire it.
         monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + elapsed)
 
-        cache_module.store_device_rows([{"device_id": 172, "hostname": "lifetime-row-device"}], read_at, server_key, 1)
+        cache_module.store_device_rows(
+            [{"device_id": 172, "hostname": "lifetime-row-device"}], read_at, server_key, 300
+        )
 
         key = cache_module.get_import_device_cache_key(172, server_key)
         assert (172 in cache_module.cached_device_rows([172], server_key)) is stored
         if stored:
-            # The Redis timeout is the 0.5 s left of the read, not the whole lifetime.
-            assert 0 < cache.pttl(key) <= 500
+            # The Redis timeout is the 200 s left of the read, not the whole lifetime of 300 s.
+            assert 190_000 < cache.pttl(key) <= 200_000
 
     def test_a_job_entry_whose_read_lifetime_ends_while_it_is_built_is_not_stored(self, monkeypatch):
         from netbox_librenms_plugin.import_utils import cache as cache_module

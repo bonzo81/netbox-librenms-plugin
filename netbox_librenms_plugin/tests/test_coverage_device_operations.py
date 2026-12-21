@@ -1197,10 +1197,15 @@ class TestValidateDeviceForImport:
         NormalizationRule.objects.create(scope="serial", match_pattern=r"^[XY](.+)$", replacement=r"\1")
         matched = make_device("uncertain-matched", serial="YXABC1")
         make_device("uncertain-peer", serial="XABC1")
-        payload = _device_payload(5437, hostname="uncertain-new-name", sysName="uncertain-new-name", serial="XXABC1")
+        # A weaker IP match must not bind the row that the serial lookup leaves unresolved.
+        ip_on(make_device("uncertain-ip-holder"), "198.18.21.37/24", "management")
+        payload = _device_payload(
+            5437, hostname="uncertain-new-name", sysName="uncertain-new-name", serial="XXABC1", ip="198.18.21.37"
+        )
 
         result = self._validate(payload)
 
+        assert (result["existing_device"], result["existing_match_type"]) == (None, None)
         assert (result["serial_duplicate"], result["serial_unavailable"]) == (False, UNCERTAIN_HOLDER)
         assert result["can_import"] is False
         assert [issue for issue in result["issues"] if UNCERTAIN_HOLDER in issue]
