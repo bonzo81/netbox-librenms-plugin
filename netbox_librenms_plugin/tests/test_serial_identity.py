@@ -579,12 +579,18 @@ class TestLookup:
         }
         assert len(compared) <= 2 * len(serials), len(compared)
 
-    def test_a_later_holder_reads_no_value_that_two_holders_settled(self, monkeypatch):
+    @pytest.mark.parametrize("lookup", ["read", "write"])
+    def test_a_later_holder_reads_no_value_that_two_holders_settled(self, monkeypatch, lookup):
         """Many spellings of one key: once two holders settle them, a later holder row does not read them again."""
         from dcim.models import Device
 
         from netbox_librenms_plugin import serial_identity
-        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_devices
+        from netbox_librenms_plugin.serial_identity import (
+            ResolutionKind,
+            SerialRules,
+            resolve_devices,
+            resolve_devices_write,
+        )
         from netbox_librenms_plugin.tests.conftest import make_device
 
         _rules_only((SEEDED, r"\1", None))
@@ -612,9 +618,17 @@ class TestLookup:
         monkeypatch.setattr(serial_identity, "_row_candidates", counting)
 
         # The value without a holder keeps the scan open to the last row.
-        found = resolve_devices([*spellings, "UNHELD-SN9"])
+        values = [*spellings, "UNHELD-SN9"]
+        if lookup == "read":
+            found = resolve_devices(values)
+        else:
+            # A write lookup also lists each value under the key that the writer's context gives it.
+            rules = SerialRules.load()
+            found = resolve_devices_write(values, rules.context(None), rules=rules)
 
-        assert {found[spelling].kind for spelling in spellings} == {ResolutionKind.AMBIGUOUS}
+        assert {
+            (found[spelling].kind, len(found[spelling].matches), found[spelling].complete) for spelling in spellings
+        } == {(ResolutionKind.AMBIGUOUS, 2, False)}
         assert found["UNHELD-SN9"].kind is ResolutionKind.NO_MATCH
         assert sum(read) <= 2 * len(spellings), sum(read)
 
