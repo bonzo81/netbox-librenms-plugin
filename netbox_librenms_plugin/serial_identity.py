@@ -30,6 +30,7 @@ import enum
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
@@ -1290,6 +1291,16 @@ def relocation_conflict(module, target_device, moving, *, rules: SerialRules, sc
     return bool(relocations_held({module.pk: moving}, target, target_device.pk, rules=rules, exclude_pks=exclude_pks))
 
 
+def _tree_holds_legacy_key(tree, target: SerialContext) -> bool:
+    """Return whether a node of *tree* stores the destination key of another node's serial, as a legacy row does."""
+    stored = Counter(_text(node.serial) for node in tree)
+    for node in tree:
+        key = target._key(node.serial)
+        if key and stored[key] > (_text(node.serial) == key):
+            return True
+    return False
+
+
 def relocations_held(trees, target: SerialContext, target_device_id, *, rules: SerialRules, exclude_pks=()) -> set:
     """Return the keys of the ``TreeModule`` *trees* that a move onto the target Device refuses; one read.
 
@@ -1299,7 +1310,9 @@ def relocations_held(trees, target: SerialContext, target_device_id, *, rules: S
     for key, tree in trees.items():
         serials_of[key] = [node.serial for node in tree if target._key(node.serial)]
         # The destination may not hold one identity twice, also when the moved modules shared it before.
-        if len({target._key(serial) for serial in serials_of[key]}) < len(serials_of[key]):
+        if len({target._key(serial) for serial in serials_of[key]}) < len(serials_of[key]) or _tree_holds_legacy_key(
+            tree, target
+        ):
             held.add(key)
     wanted = [serial for key, serials in serials_of.items() if key not in held for serial in serials]
     if not wanted:
