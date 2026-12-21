@@ -579,6 +579,45 @@ class TestLookup:
         }
         assert len(compared) <= 2 * len(serials), len(compared)
 
+    def test_a_later_holder_reads_no_value_that_two_holders_settled(self, monkeypatch):
+        """Many spellings of one key: once two holders settle them, a later holder row does not read them again."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin import serial_identity
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_devices
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        spellings = ["SETTLED-SN1", *(f"S/N{' ' * width}SETTLED-SN1" for width in range(1, 60))]
+        template = make_device("settled-holder-template")
+        Device.objects.bulk_create(
+            Device(
+                name=f"settled-holder-{number}",
+                device_type_id=template.device_type_id,
+                role_id=template.role_id,
+                site_id=template.site_id,
+                status="active",
+                serial="SETTLED-SN1",
+            )
+            for number in range(60)
+        )
+        read = []
+        original = serial_identity._row_candidates
+
+        def counting(*args):
+            candidates = original(*args)
+            read.append(len(candidates))
+            return candidates
+
+        monkeypatch.setattr(serial_identity, "_row_candidates", counting)
+
+        # The value without a holder keeps the scan open to the last row.
+        found = resolve_devices([*spellings, "UNHELD-SN9"])
+
+        assert {found[spelling].kind for spelling in spellings} == {ResolutionKind.AMBIGUOUS}
+        assert found["UNHELD-SN9"].kind is ResolutionKind.NO_MATCH
+        assert sum(read) <= 2 * len(spellings), sum(read)
+
     def test_the_query_and_every_trigram_index_use_one_trimmed_expression(self):
         """The ORM sends the expression that the indexes store; the catalog is read, never a query plan."""
         from netbox_librenms_plugin.serial_identity import TRIM_CHARACTERS, resolve_device
