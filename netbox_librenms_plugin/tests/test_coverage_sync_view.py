@@ -342,7 +342,7 @@ class TestSyncPageRouting:
         row = html[html.index("<!-- Serial Row -->") : html.index("</tr>", html.index("<!-- Serial Row -->"))]
         assert response.context["serial_matches"] is matches
         assert ('title="Serial matches NetBox"' in row) is matches
-        assert ("data-serial-mismatch" in row) is not matches
+        assert ("data-serial-mismatch" in row) is (not matches)
 
     @pytest.mark.parametrize(("stored", "fits"), [("L" * 46, True), ("L" * 47, False)])
     def test_the_stored_form_sync_is_offered_only_for_a_serial_that_fits(
@@ -1435,7 +1435,7 @@ class TestVirtualChassisInventory:
         held_row = html[start : html.index("</tr>", start)]
         assert (holder.name in held_row) is may_change_holder
         assert (f'href="{holder.get_absolute_url()}"' in held_row) is may_change_holder
-        assert ("Another member" in held_row) is not may_change_holder
+        assert ("Another member" in held_row) is (not may_change_holder)
         # No other row or option of the dialog names a hidden member.
         form_start = html.index('id="vc-serials-form"')
         assert (holder.name in html[form_start : html.index("</form>", form_start)]) is may_change_holder
@@ -1812,6 +1812,40 @@ def test_vc_name_sync_offers_no_name_for_a_member_serial_without_an_identity(
     warnings = [str(message) for message in get_messages(response.wsgi_request) if message.level_tag == "warning"]
     assert bool(warnings) is (expected is None)
     assert MEMBER_NAME_RULES_UNAVAILABLE not in warnings
+
+
+@pytest.mark.django_db
+def test_vc_name_sync_reads_the_member_name_pattern_once(logged_in_client, librenms_server, monkeypatch):
+    """A second read of the pattern that falls back to the position pattern must not turn a refusal into a write."""
+    from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
+    from netbox_librenms_plugin.models import LibreNMSSettings
+
+    chassis, (master, member) = make_virtual_chassis_members("rename-pattern-once")
+    chassis.master = master
+    chassis.save(update_fields=["master"])
+    member.name = "member-old-name"
+    member.serial = "12"
+    member.save(update_fields=["name", "serial"])
+    seed_mapping(member, SERVER_KEY, own=6658)
+    LibreNMSSettings.objects.update_or_create(pk=1, defaults={"vc_member_name_pattern": "-{serial}"})
+    _register_device(librenms_server, 6658, "stack")
+    read_pattern = vc_module._load_vc_member_name_pattern
+    reads = []
+
+    def first_read_then_fallback():
+        # The settings read fails after the first time, and the loader falls back to its position pattern.
+        reads.append(1)
+        return read_pattern() if len(reads) == 1 else "-M{position}"
+
+    monkeypatch.setattr(vc_module, "_load_vc_member_name_pattern", first_read_then_fallback)
+
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert response.status_code == 302
+    member.refresh_from_db()
+    assert member.name == "member-old-name"
 
 
 @pytest.mark.django_db

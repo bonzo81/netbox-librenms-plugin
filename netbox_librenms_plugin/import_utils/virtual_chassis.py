@@ -866,34 +866,26 @@ def _vc_name_uses_serial(pattern):
     return any(field == "serial" or field.startswith(("serial[", "serial.")) for field in fields)
 
 
-def _existing_member_name(master_name, device, rules) -> str | None:
-    """Return the name to use for an existing member, or None when its suffix needs unavailable rules or gets no serial."""
+def existing_member_name(master_name, device, rules) -> tuple[str | None, str]:
+    """
+    Return the name to use for an existing member and why it gets none, from one read of the name pattern.
+
+    The name is None only with a refusal: a ``{serial}`` pattern whose chassis rules are unavailable, or a serial
+    that gives the pattern no text.
+    """
     if not master_name or not getattr(device, "virtual_chassis_id", None) or not is_vc_position(device.vc_position):
-        return master_name
+        return master_name, ""
 
     pattern = _load_vc_member_name_pattern()
     if not _vc_name_uses_serial(pattern):
-        return _member_name(master_name, device.vc_position, None, pattern, plain_context())
+        return _member_name(master_name, device.vc_position, None, pattern, plain_context()), ""
 
-    context = _existing_member_context(device, rules)
-    if context is None or not naming_token(device.serial, context):
-        return None
-    return _member_name(master_name, device.vc_position, device.serial, pattern, context)
-
-
-def existing_member_name_refusal(device, rules) -> str:
-    """Return why an existing member gets no ``{serial}`` name: its chassis rules are unavailable or give no text; else ""."""
-    if not getattr(device, "virtual_chassis_id", None) or not is_vc_position(device.vc_position):
-        return ""
-    pattern = _load_vc_member_name_pattern()
-    if not _vc_name_uses_serial(pattern):
-        return ""
     context = _existing_member_context(device, rules)
     if context is None:
-        return MEMBER_NAME_RULES_UNAVAILABLE
-    if naming_token(device.serial, context):
-        return ""
-    return unnamed_member_refusal(device.vc_position, device.serial, pattern)
+        return None, MEMBER_NAME_RULES_UNAVAILABLE
+    if not naming_token(device.serial, context):
+        return None, unnamed_member_refusal(device.vc_position, device.serial, pattern)
+    return _member_name(master_name, device.vc_position, device.serial, pattern, context), ""
 
 
 def _existing_member_context(device, rules):

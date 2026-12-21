@@ -84,12 +84,11 @@ from .cache import cached_device_rows, device_row, fetch_time, get_import_device
 from .naming import _name_candidates, _resolve_device_name
 from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
-    _existing_member_name,
     _load_vc_member_name_pattern,
     _member_name,
     _member_positions,
     empty_virtual_chassis_data,
-    existing_member_name_refusal,
+    existing_member_name,
     get_virtual_chassis_data,
     identify_vc_master,
     members_to_create,
@@ -1245,14 +1244,16 @@ def validate_device_for_import(  # noqa: C901
                     # The row carries the controller's hostname and serial, so it never names the host.
                     pass
                 elif hostname and existing_device.virtual_chassis and is_vc_position(existing_device.vc_position):
-                    vc_expected_name = _existing_member_name(hostname, existing_device, serial_rules)
+                    vc_expected_name, member_name_refusal = existing_member_name(
+                        hostname, existing_device, serial_rules
+                    )
                     if vc_expected_name and existing_device.name == vc_expected_name:
                         result["name_matches"] = True
                     elif vc_expected_name:
                         result["name_sync_available"] = True
                         result["suggested_name"] = vc_expected_name
                     else:
-                        result["member_name_refusal"] = existing_member_name_refusal(existing_device, serial_rules)
+                        result["member_name_refusal"] = member_name_refusal
                 elif hostname and existing_device.name == hostname:
                     result["name_matches"] = True
                 elif hostname and existing_device.name != hostname:
