@@ -96,6 +96,18 @@ def _forget_detections(api: LibreNMSAPI, device_id: int | str) -> None:
     cache.delete_pattern(re.sub(r"([*?\[\]\\^])", r"\\\1", _vc_cache_key_prefix(api, device_id)) + "*")
 
 
+def _forget_after_failure(api: LibreNMSAPI, device_id, failed: dict) -> dict:
+    """Return the failed detection *failed* after the cleanup; a cleanup that Redis refuses keeps the failure as it is."""
+    try:
+        _forget_detections(api, device_id)
+    except RedisError as e:
+        # The row fails either way; its failure must still name the system that failed.
+        logger.exception(
+            "Could not remove the cached detections of device %s after a failed detection: %s", device_id, e
+        )
+    return failed
+
+
 def _publish_detection(api: LibreNMSAPI, device_id, cache_key: str, value: dict, timeout: int) -> None:
     """Cache *value* as the detection of *device_id*; when the write fails, no older detection stays readable."""
     try:
@@ -132,8 +144,8 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
     except DatabaseError as e:
         logger.exception("Could not read serial rules for virtual chassis detection on device %s", device_id)
         # Without the rule digest no key is known, so no detection of the device may stay readable.
-        _forget_detections(api, device_id)
-        return _failed_virtual_chassis_data(exception_text_for(e, VirtualChassis, None), netbox_failed=True)
+        failed = _failed_virtual_chassis_data(exception_text_for(e, VirtualChassis, None), netbox_failed=True)
+        return _forget_after_failure(api, device_id, failed)
     _cache_timeout = getattr(api, "cache_timeout", None)
     cache_timeout = 300 if _cache_timeout is None else _cache_timeout
     if not force_refresh and cache_timeout != 0:
@@ -150,10 +162,9 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
         return _clone_virtual_chassis_data(empty)
 
     if detection_data.get("detection_failed"):
-        # A failed read must not leave an older detection for the later readers.
-        _forget_detections(api, device_id)
-        # A fresh payload that is never cached; it keeps netbox_failed, which the clone drops.
-        return detection_data
+        # A failed read must not leave an older detection for the later readers. The fresh payload is never
+        # cached; it keeps netbox_failed, which the clone drops.
+        return _forget_after_failure(api, device_id, detection_data)
 
     cache_value = _clone_virtual_chassis_data(detection_data)
     if cache_timeout != 0:
