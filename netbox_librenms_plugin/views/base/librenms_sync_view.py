@@ -1040,8 +1040,8 @@ class BaseLibreNMSSyncView(
                     'librenms_serial': 'trimmed raw serial, as the dialog posts it',
                     'model': 'model name',
                     'assigned_member': Device object or None (if serial matches existing assignment)
-                    'holder_visible': whether the user may view the assigned member
-                    'member_options': the members that the user may view and change, which the row offers
+                    'holder_visible': whether the user may view or change the assigned member
+                    'member_options': the members that the user may change (and so may see), which the row offers
                     'assign_refusal': why the dialog assigns no serial on this page, or ""
                     'selected_member': the assigned member when the user may change it, no other row
                         has it too and the writer can store the serial, else None
@@ -1064,12 +1064,8 @@ class BaseLibreNMSSyncView(
         # The form posts every preselected member, and the writer refuses a member outside the change scope.
         changeable = self._permitted_pks(vc_serials_permissions(), virtual_chassis_id=obj.virtual_chassis_id)
 
-        # The dialog names only the members that the user may view.
-        viewable = set(
-            self.restricted_queryset(type(obj), "view")
-            .filter(virtual_chassis_id=obj.virtual_chassis_id)
-            .values_list("pk", flat=True)
-        )
+        # The dialog names only the members that the user may see: view or change.
+        visible = visible_pks(type(obj), [member.pk for member in vc_members], self.request.user)
         # The writer checks the plugin write permission, then changes the page device, so either refusal offers no member.
         assign_refusal = vc_serials_refusal(
             can_write=self.has_write_permission(),
@@ -1078,7 +1074,7 @@ class BaseLibreNMSSyncView(
         )
         # The writer rolls back the whole post for a member outside the change scope, so the dialog offers none.
         assignable = (
-            [member for member in vc_members if member.pk in changeable and member.pk in viewable]
+            [member for member in vc_members if member.pk in changeable and member.pk in visible]
             if not assign_refusal
             else []
         )
@@ -1099,7 +1095,7 @@ class BaseLibreNMSSyncView(
                     "librenms_serial": display(component["serial"]),
                     "model": component["model"] or "-",
                     "assigned_member": assigned_member,
-                    "holder_visible": assigned_member is not None and assigned_member.pk in viewable,
+                    "holder_visible": assigned_member is not None and assigned_member.pk in visible,
                     # The writer refuses a member whose own rules give the serial no identity, and rolls back the post.
                     "member_options": [
                         member
