@@ -38,6 +38,7 @@ from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..models import RuleConfigurationError
 from ..serial_identity import (
     UNAVAILABLE_MASTER_LINK,
+    UNCERTAIN_HOLDER,
     Comparison,
     Resolution,
     ResolutionKind,
@@ -591,10 +592,9 @@ def check_legacy_id_serial(result, device, incoming_serial, serial_rules) -> Non
     result["legacy_id_serial_shared"] = holders.kind is ResolutionKind.AMBIGUOUS
 
 
-def serial_unavailable_issue(incoming_serial) -> str:
-    """Return the blocker of a row whose serial lookup is Unavailable."""
-    # The constant, not the lookup's reason: the issue text must carry nothing that an unscoped lookup returned.
-    return f"Serial '{message_text(incoming_serial)}' cannot be matched: {UNAVAILABLE_MASTER_LINK}"
+def serial_unavailable_issue(incoming_serial, reason) -> str:
+    """Return the blocker of a row whose serial lookup is Unavailable for *reason*, a constant of the serial owner."""
+    return f"Serial '{message_text(incoming_serial)}' cannot be matched: {reason}"
 
 
 def _serial_taken_message(device_id, incoming_serial, taken) -> str:
@@ -941,7 +941,7 @@ def validate_device_for_import(  # noqa: C901
                 'legacy_id_serial_unavailable': bool,  # The holder lookup of that serial cannot read every row
                 'legacy_id_serial_shared': bool,  # The holder lookup found several Devices with that serial
                 'serial_duplicate': bool,  # Incoming serial already on a different device
-                'serial_unavailable': bool,  # Validation stopped at an Unavailable serial lookup
+                'serial_unavailable': str,  # Why an Unavailable serial lookup blocks the row, else ""
                 'serial_role_choice_available': bool,  # Both oob_candidate and promote_to_host valid
                 'oob_candidate': dict or None,  # {device, type, version, ip} when detected (devices only)
                 # 'promote_to_host': dict — CONDITIONAL, present only when host promotion is available
@@ -1051,7 +1051,7 @@ def validate_device_for_import(  # noqa: C901
         "write_refusals": [],  # The issues that the import writer refuses; they are in "issues" too
         "creates_chassis": False,  # Whether the import creates a virtual chassis for the stack of the row
         "netbox_failed": False,  # True when validation stopped at a NetBox database error or a broken stored rule
-        "serial_unavailable": False,  # True when validation stopped at an Unavailable serial lookup
+        "serial_unavailable": "",  # Why an Unavailable serial lookup blocks the row, else ""
         "warnings": [],
         "virtual_chassis": empty_virtual_chassis_data(),
         "site": {
@@ -1433,8 +1433,9 @@ def validate_device_for_import(  # noqa: C901
                     serial_matches = list(discovery.matches)
                     if discovery.kind is ResolutionKind.UNAVAILABLE:
                         # The row stays unresolved: a weaker IP match must not bind it.
-                        result["serial_unavailable"] = True
-                        result["issues"].append(serial_unavailable_issue(incoming_serial))
+                        # The constant, not the lookup's reason: the text carries nothing that an unscoped lookup returned.
+                        result["serial_unavailable"] = UNAVAILABLE_MASTER_LINK
+                        result["issues"].append(serial_unavailable_issue(incoming_serial, UNAVAILABLE_MASTER_LINK))
                         result["can_import"] = False
                         result["is_ready"] = False
                         return result
@@ -1463,11 +1464,19 @@ def validate_device_for_import(  # noqa: C901
                             existing_by_serial, existing_link, hostname, serial, libre_device, server_key
                         )
                         # Update & Link writes the serial, so a row that the write would duplicate blocks the match.
-                        if (
-                            role["serial_action"] == "hostname_differs"
+                        conflict = (
+                            _write_conflict(existing_by_serial, incoming_serial, serial_rules)
+                            if role["serial_action"] == "hostname_differs"
                             and not keeps_stored_serial(existing_by_serial.serial, incoming_serial, Device)
-                            and _write_conflict(existing_by_serial, incoming_serial, serial_rules)
-                        ):
+                            else None
+                        )
+                        if conflict is not None and conflict.kind is ResolutionKind.UNAVAILABLE:
+                            # A possible holder is no confirmed duplicate; the constant names no device.
+                            reason = UNCERTAIN_HOLDER if conflict.uncertain else UNAVAILABLE_MASTER_LINK
+                            result["serial_unavailable"] = reason
+                            result["issues"].append(serial_unavailable_issue(incoming_serial, reason))
+                            existing_by_serial = None
+                        elif conflict is not None:
                             result["serial_duplicate"] = True
                             result["issues"].append(
                                 f"Another NetBox device holds serial '{message_text(serial)}' under the serial rules of the "
@@ -1660,7 +1669,7 @@ def validate_device_for_import(  # noqa: C901
 
             # Check by primary IP (weaker match, IP could be reassigned).
             # A serial match that a duplicate serial refused ends the lookup: the issue blocks the row.
-            if not result["existing_device"] and not result["serial_duplicate"]:
+            if not result["existing_device"] and not result["serial_duplicate"] and not result["serial_unavailable"]:
                 primary_ip = libre_device.get("ip")
                 if primary_ip:
                     # Shared resolver: scans every net_host row across the interface-assignment and
@@ -2209,9 +2218,8 @@ def import_refusal(
     # The writer's serial lookup under the lock refuses these rows too, with the same text.
     if validation.get("serial_duplicate"):
         return _serial_taken_message(device_id, incoming_serial, Resolution(ResolutionKind.AMBIGUOUS))
-    if validation.get("serial_unavailable"):
-        unavailable = Resolution(ResolutionKind.UNAVAILABLE, reason=UNAVAILABLE_MASTER_LINK)
-        return _serial_taken_message(device_id, incoming_serial, unavailable)
+    if reason := validation.get("serial_unavailable"):
+        return _serial_taken_message(device_id, incoming_serial, Resolution(ResolutionKind.UNAVAILABLE, reason=reason))
     if refusal := import_permission_refusal(missing_permissions):
         return refusal
     if not site:

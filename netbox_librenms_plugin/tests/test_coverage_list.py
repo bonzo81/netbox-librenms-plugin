@@ -12,6 +12,7 @@ from django.test import RequestFactory
 from django.urls import reverse
 from django.utils.html import escape
 
+from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 
@@ -510,7 +511,7 @@ class TestImportListRequest:
             return response, row["_validation"]
 
         _first, blocked = validation()
-        assert blocked["serial_unavailable"] is True
+        assert blocked["serial_unavailable"] == UNAVAILABLE_MASTER_LINK
         assert blocked["site"]["found"] is False
 
         # The stray member gets another serial, so the lookup reads and finds no holder.
@@ -518,7 +519,7 @@ class TestImportListRequest:
         second, revalidated = validation()
 
         assert second.context["from_cache"] is True
-        assert revalidated["serial_unavailable"] is False
+        assert revalidated["serial_unavailable"] == ""
         assert revalidated["site"]["site"].name == "Test Lab"
         assert revalidated["device_type"]["device_type"].model == "Test Router"
 
@@ -724,7 +725,7 @@ class TestImportListRequest:
         user = _create_user(django_user_model, "results-unavailable-serial")
         client.force_login(user)
         (blocked,) = client.get(_import_url(), _search_params()).context["table"].data
-        assert blocked["_validation"]["serial_unavailable"] is True
+        assert blocked["_validation"]["serial_unavailable"] == UNAVAILABLE_MASTER_LINK
         job = _completed_filter_job(user)
         Device.objects.filter(pk=stray.pk).update(serial="RESULTS-UNAVAILABLE-OTHER")
 
@@ -732,7 +733,7 @@ class TestImportListRequest:
         results = client.get(_import_url(), {"job_id": job.pk})
 
         (row,) = results.context["table"].data
-        assert row["_validation"]["serial_unavailable"] is False
+        assert row["_validation"]["serial_unavailable"] == ""
         assert row["_validation"]["site"]["site"].name == "Test Lab"
         assert row["_validation"]["device_type"]["device_type"].model == "Test Router"
 
