@@ -2546,7 +2546,7 @@ class TestVirtualChassisInterfaceNormalization:
         assert len(failed) == int(fails)
         assert (result["skipped"], result["removed"]) == ((1, 0) if fails else (0, 1))
         assert Interface.objects.filter(pk=interface.pk).exists() is fails
-        assert (("interface", interface.pk) in queued) is not fails
+        assert (("interface", interface.pk) in queued) is (not fails)
 
     @pytest.mark.parametrize(
         ("counts", "expected"),
