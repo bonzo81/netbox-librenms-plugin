@@ -502,11 +502,14 @@ class _Attribution:
         # The stack holds when the rules of any member explain it, as by_serial admits each row.
         self.stack = _stack_rows(rows, self.by_serial.contexts()) if vc_members else _StackRows(None, {}, False, {})
         # The members that a member row owns by its serial; a position gives none of them to another member row.
-        self.serial_owned = {
+        claims = [
             member.pk
             for index in self.stack.positions
             if (member := self.serial_owner(self.by_index.get(index, {}))) is not None
-        }
+        ]
+        self.serial_owned = set(claims)
+        # A member that two member rows claim by serial goes to neither of them.
+        self.contested = {pk for pk in self.serial_owned if claims.count(pk) > 1}
         self.results = {}
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
         # A row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
@@ -527,13 +530,20 @@ class _Attribution:
         members = self.by_serial.find(row.get("entPhysicalSerialNum"))
         return members[0] if len(members) == 1 else None
 
+    def _serial_claim(self, row):
+        """Return the serial owner of a row; a member row names no member that another member row claims."""
+        member = self.serial_owner(row)
+        if member is not None and member.pk in self.contested and row.get("entPhysicalIndex") in self.stack.positions:
+            return None
+        return member
+
     def resolve(self, row):
         """Return ``(member | None, source)`` for one row."""
         if id(row) in self.results:
             return self.results[id(row)]
         if not self.vc_members:
             result = (None, "default")
-        elif (member := self.serial_owner(row)) is not None:
+        elif (member := self._serial_claim(row)) is not None:
             result = (member, "serial")
         else:
             result = self._in_stack(row)
@@ -568,7 +578,7 @@ class _Attribution:
     def _member_row_owner(self, row):
         """Return the member a member row resolves to: its serial first, then its detected position."""
         if (member := self.serial_owner(row)) is not None:
-            return member
+            return None if member.pk in self.contested else member
         if self._row_order_names_no_member(row):
             return None
         member = self.member_at(self.stack.positions.get(row.get("entPhysicalIndex")))
@@ -589,8 +599,12 @@ class _Attribution:
             if id(current) in visited:
                 break
             visited.add(id(current))
-            if current is not row and (member := self.serial_owner(current)) is not None:
+            if current is not row and (member := self._serial_claim(current)) is not None:
                 return member, "ancestor-serial"
+            # A serial of two members names neither, so the row takes no member below it either.
+            in_positions = current.get("entPhysicalIndex") in self.stack.positions
+            if not in_positions and len(self.by_serial.find(current.get("entPhysicalSerialNum"))) > 1:
+                return None, UNATTRIBUTED_SOURCE
             if current.get("entPhysicalIndex") in self.stack.positions:
                 member = self._member_row_owner(current)
                 # A member row that names no NetBox member belongs to a member that NetBox does not hold.

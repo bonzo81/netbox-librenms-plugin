@@ -960,3 +960,91 @@ def test_the_stack_root_serial_unattributes_no_row(root_serial, row_serial, unat
     owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
     assert owner[905] == ((None, UNATTRIBUTED_SOURCE) if unattributed else (None, "default"))
     assert owner[907] == (None, UNATTRIBUTED_SOURCE)
+
+
+def _masterless_pair_with_a_member_rule(tag):
+    """Return ``(page, member)`` at positions 1 and 2; only the member's maker strips a leading "X" of a serial."""
+    from dcim.models import Device, DeviceType, Manufacturer
+
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    page, member = _vc_members([f"MEM-A{tag}", f"MEM-B{tag}"])
+    maker = Manufacturer.objects.create(name=f"X-strip maker {tag}", slug=f"x-strip-maker-{tag}".lower())
+    member_type = DeviceType.objects.create(manufacturer=maker, model=f"X-strip {tag}", slug=f"x-strip-{tag}".lower())
+    Device.objects.filter(pk=member.pk).update(device_type=member_type)
+    NormalizationRule.objects.create(scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=maker)
+    return page, member
+
+
+def _contexts(page, stack):
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+    policy = load_inventory_policy(page.pk)
+    _default, contexts = BaseModuleTableView._build_inventory_ignore_contexts(
+        policy.page_device, stack, policy.vc_members, policy
+    )
+    return {
+        index: (contexts[("index", index)]["selected_device"], contexts[("index", index)]["resolution_source"])
+        for index in (row["entPhysicalIndex"] for row in stack[1:])
+    }
+
+
+def test_two_member_rows_that_claim_one_member_give_no_row_a_member():
+    """Under the member's rules both member rows name it, so neither member row nor the card below them takes it."""
+    page, member = _masterless_pair_with_a_member_rule("CLAIM1")
+    stack = [
+        _row(900, "chassis", 0),
+        _row(5, "chassis", 900, position=1, entPhysicalSerialNum="XMEM-BCLAIM1"),
+        _row(6, "chassis", 900, position=2, entPhysicalSerialNum="MEM-BCLAIM1"),
+        _row(7, "module", 5),
+        _row(8, "module", 6),
+    ]
+
+    owners = _contexts(page, stack)
+
+    assert {index: source for index, (_device, source) in owners.items()} == dict.fromkeys((5, 6, 7, 8), "unattributed")
+
+
+def test_one_member_row_that_claims_a_member_keeps_its_serial_owner():
+    """Only row 6 names the member, so its serial decides and row 5 takes the page by its position."""
+    page, member = _masterless_pair_with_a_member_rule("CLAIM2")
+    stack = [
+        _row(900, "chassis", 0),
+        _row(5, "chassis", 900, position=1, entPhysicalSerialNum="MEM-ACLAIM2"),
+        _row(6, "chassis", 900, position=2, entPhysicalSerialNum="XMEM-BCLAIM2"),
+        _row(7, "module", 5),
+        _row(8, "module", 6),
+    ]
+
+    owners = _contexts(page, stack)
+
+    assert {index: (device.pk, source) for index, (device, source) in owners.items()} == {
+        5: (page.pk, "serial"),
+        6: (member.pk, "serial"),
+        7: (page.pk, "ancestor-serial"),
+        8: (member.pk, "ancestor-serial"),
+    }
+
+
+@pytest.mark.parametrize("contained_in", [900, 5], ids=["under-the-root", "under-a-member-row"])
+def test_a_card_serial_of_two_members_gives_the_card_no_member(contained_in):
+    """Both members store one serial key, so the card that reports it takes neither member, nor the page or its row."""
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    NormalizationRule.objects.get_or_create(
+        scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+    )
+    first, second = _vc_members(["200017", "S/N 200017"])
+    inventory = [
+        _row(900, "stack", 0),
+        _row(5, "chassis", 900, position=1),
+        _row(6, "chassis", 900, position=2),
+        _row(7, "module", contained_in, entPhysicalSerialNum="200017"),
+        _row(8, "port", 7),
+    ]
+
+    owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first))
+
+    assert owners[3:] == [(None, "unattributed"), (None, "unattributed")]
