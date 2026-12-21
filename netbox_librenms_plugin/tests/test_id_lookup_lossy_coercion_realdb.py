@@ -37,13 +37,20 @@ class TestIdLookupLossyCoercionRealDB:
 
         self._make_device_id_42()
         # hostname/sysName intentionally unmatched so a bind can only come from the id lookup.
-        libre_device = {"device_id": 42.9, "hostname": "no-such-host-116", "sysName": "no-such-sys-116"}
+        # A valid location: the site match runs after the ID lookup, so it shows that validation went on.
+        libre_device = {
+            "device_id": 42.9,
+            "hostname": "no-such-host-116",
+            "sysName": "no-such-sys-116",
+            "location": "Site-116",
+        }
 
         validation = validate_device_for_import(libre_device, server_key="default", include_vc_detection=False)
 
         assert validation["existing_device"] is None
         # A lookup that raised would also leave no match; the validation must run to its end.
         assert not [issue for issue in validation["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
+        assert validation["site"]["site"].name == "Site-116"
 
     def test_int_device_id_binds(self):
         """Positive control: an exact int device_id (42) binds the device — the lookup really runs."""
@@ -66,13 +73,20 @@ class TestIdLookupLossyCoercionRealDB:
         )
 
         self._make_device_id_42()
-        libre_device = {"device_id": "abc", "hostname": "no-such-host-116", "sysName": "no-such-sys-116"}
+        # A valid location: the site match runs after the ID lookup, so it shows that validation went on.
+        libre_device = {
+            "device_id": "abc",
+            "hostname": "no-such-host-116",
+            "sysName": "no-such-sys-116",
+            "location": "Site-116",
+        }
 
         validation = validate_device_for_import(libre_device, server_key="default", include_vc_detection=False)
 
         assert validation["existing_device"] is None
         # A lookup that raised would also leave no match; the validation must run to its end.
         assert not [issue for issue in validation["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
+        assert validation["site"]["site"].name == "Site-116"
 
     def _make_device_id_42(self):
         return _make_device("lossy-coercion-host-116")
