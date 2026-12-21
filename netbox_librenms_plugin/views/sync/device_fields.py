@@ -88,8 +88,6 @@ logger = logging.getLogger(__name__)
 
 SYNC_OBJECT_TYPES = ("device", "vm")
 _NO_LIBRENMS_NAME = "No name could be determined from LibreNMS"
-_MEMBER_NAME_RULES_UNAVAILABLE = "Cannot determine the chassis member name because its serial rules are unavailable."
-
 # The refusals of the Sync page field writers; the Sync page shows the same text in place of the button.
 FIELD_WRITE_REFUSAL = "You do not have the plugin write permission, so this page cannot sync the field."
 FIELD_CHANGE_REFUSAL = "You cannot change this device, so this page cannot sync the field."
@@ -189,7 +187,7 @@ def _device_name_field_refusal(librenms_name, member_name, member_name_refusal, 
     if not librenms_name:
         return _NO_LIBRENMS_NAME
     if member_name is None:
-        return member_name_refusal or _MEMBER_NAME_RULES_UNAVAILABLE
+        return member_name_refusal
     if member_name == current_name:
         return NAME_ALREADY_MATCHES
     return ""
