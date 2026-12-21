@@ -361,19 +361,22 @@ class TestAnEntryLivesOnlyForItsRead:
         assert listing.from_cache is False
         assert [request["path"] for request in live_librenms.server.requests] == ["/api/v0/devices"]
 
-    def test_the_shared_rows_expire_with_their_read(self, server_key):
-        import time
+    @pytest.mark.parametrize(("elapsed", "stored"), [(0.5, True), (1.2, False)], ids=["live", "expired"])
+    def test_the_shared_rows_expire_with_their_read(self, server_key, monkeypatch, elapsed, stored):
+        """A row lives for the rest of its read: Redis gets that rest as its timeout, and an elapsed read stores none."""
+        from netbox_librenms_plugin.import_utils import cache as cache_module
 
-        from netbox_librenms_plugin.import_utils.cache import cached_device_rows, fetch_time, store_device_rows
+        read_at = 1000.0
+        # The clock is the only boundary, so a runner pause cannot move the store into the other case.
+        monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + elapsed)
 
-        read_at = fetch_time() - 0.5
-        store_device_rows([{"device_id": 172, "hostname": "lifetime-row-device"}], read_at, server_key, 1)
-        # Precondition: the row is stored while its read lives.
-        assert list(cached_device_rows([172], server_key)) == [172]
+        cache_module.store_device_rows([{"device_id": 172, "hostname": "lifetime-row-device"}], read_at, server_key, 1)
 
-        time.sleep(max(0.0, read_at + 1.2 - fetch_time()))
-
-        assert cached_device_rows([172], server_key) == {}
+        key = cache_module.get_import_device_cache_key(172, server_key)
+        assert (172 in cache_module.cached_device_rows([172], server_key)) is stored
+        if stored:
+            # The Redis timeout is the 0.5 s left of the read, not the whole lifetime.
+            assert 0 < cache.pttl(key) <= 500
 
     def test_a_job_entry_whose_read_lifetime_ends_while_it_is_built_is_not_stored(self, monkeypatch):
         from netbox_librenms_plugin.import_utils import cache as cache_module
