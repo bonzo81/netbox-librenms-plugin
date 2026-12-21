@@ -1250,14 +1250,20 @@ def module_subtrees(module_pks) -> dict:
     found = {row[0]: [TreeModule(*row)] for row in Module.objects.filter(pk__in=roots).values_list(*fields)}
     # Each module below a root carries that root, so one read serves every tree of a depth.
     frontier = {pk: pk for pk in found}
+    # A nesting cycle that bypassed NetBox validation would read its modules again without end.
+    seen = {(pk, pk) for pk in found}
     while frontier:
         children = Module.objects.filter(module_bay__module_id__in=frontier).values_list(
             *fields, "module_bay__module_id"
         )
         next_frontier = {}
         for *row, parent in children:
-            found[frontier[parent]].append(TreeModule(*row))
-            next_frontier[row[0]] = frontier[parent]
+            root = frontier[parent]
+            if (root, row[0]) in seen:
+                continue
+            seen.add((root, row[0]))
+            found[root].append(TreeModule(*row))
+            next_frontier[row[0]] = root
         frontier = next_frontier
     return {pk: tuple(sorted(tree)) for pk, tree in found.items()}
 

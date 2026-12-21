@@ -1548,6 +1548,22 @@ class TestHolderOnDevice:
         assert trees == {pk: module_subtree_serials(pk) for pk in roots}
         assert [len(trees[pk]) for pk in roots] == [{a.pk: 4, b.pk: 3, c.pk: 2, d.pk: 1}[pk] for pk in roots]
 
+    def test_the_tree_read_ends_on_a_nesting_cycle(self):
+        """A row update outside NetBox validation can nest two modules in each other; each module counts once."""
+        from dcim.models import Module, ModuleBay
+
+        from netbox_librenms_plugin.serial_identity import module_subtrees
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        (device,) = self._devices("cycle", count=1)
+        a = install_module(device, "Slot 1", "CYCLE-A", serial="CYCLE-A", child_bays=["Bay B"])
+        b = install_module(device, "Bay B", "CYCLE-B", serial="CYCLE-B", child_bays=["Bay A"], parent_module=a)
+        Module.objects.filter(pk=a.pk).update(module_bay=ModuleBay.objects.get(module=b, name="Bay A"))
+
+        trees = module_subtrees([a.pk])
+
+        assert [module.pk for module in trees[a.pk]] == sorted([a.pk, b.pk])
+
 
 @pytest.fixture
 def serial_librenms(settings, monkeypatch):
