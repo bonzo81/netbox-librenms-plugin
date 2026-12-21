@@ -476,7 +476,8 @@ def _working_policy(page_device, action):
     """
     Return the inventory policy of the Modules page of *page_device*, or raise GrantRefused.
 
-    Every module writer calls it, also a writer that signs no row, so no module action runs under a broken rule.
+    Every writer of a module or a module interface calls it, also a writer that signs no row, so no module action
+    runs under a broken rule. A bay template or a bay mapping writes no module, so its writer does not call it.
 
     Raises:
         GrantRefused: RULE_ERROR when a rule does not work, DESTINATION when the page device changed.

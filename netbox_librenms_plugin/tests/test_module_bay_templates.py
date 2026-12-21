@@ -416,3 +416,61 @@ class TestAddBayTemplateSubmission:
         assert response.status_code == 302
         assert ModuleBay.objects.filter(device=device, module=module, name="Sub Bay 1").count() == 1
         assert "Bay added to" not in " ".join(_messages(response))
+
+
+def _break_a_bay_mapping():
+    """Store a regex bay mapping that does not compile; bulk_create skips clean(), as old data or an import can."""
+    from netbox_librenms_plugin.models import ModuleBayMapping
+
+    ModuleBayMapping.objects.bulk_create(
+        [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 9", is_regex=True)]
+    )
+
+
+class TestBayWritesUnderABrokenRule:
+    """A bay template and a bay mapping write no module, so a rule that does not work does not stop them."""
+
+    @pytest.mark.parametrize("broken", [False, True], ids=["working-rules", "broken-mapping"])
+    def test_add_bay_template_writes_under_a_broken_rule(self, client, broken):
+        from dcim.models import ModuleBay, ModuleBayTemplate
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+
+        device = make_device_with_module_bays(f"bay-post-rule-{broken}", [])
+        client.force_login(make_superuser())
+        if broken:
+            _break_a_bay_mapping()
+
+        response = client.post(
+            _url(device),
+            {
+                "target_kind": "device_type",
+                "target_pk": str(device.device_type.pk),
+                "name": "Fan Tray 0",
+                "librenms_name": "0/FT0",
+                "librenms_class": "fan",
+                "also_create_mapping": "1",
+            },
+        )
+
+        assert response.status_code == 302
+        assert ModuleBayTemplate.objects.filter(device_type=device.device_type, name="Fan Tray 0").exists()
+        assert ModuleBay.objects.filter(device=device, name="Fan Tray 0").exists()
+        assert ModuleBayMapping.objects.filter(librenms_class="fan").exists()
+
+    @pytest.mark.parametrize("broken", [False, True], ids=["working-rules", "broken-mapping"])
+    def test_map_existing_bay_writes_under_a_broken_rule(self, client, broken):
+        from netbox_librenms_plugin.models import ModuleBayMapping
+
+        device = make_device_with_module_bays(f"bay-map-rule-{broken}", ["RE0"])
+        client.force_login(make_superuser())
+        if broken:
+            _break_a_bay_mapping()
+
+        response = client.post(
+            _url(device),
+            {"mode": "map_existing", "librenms_name": "Routing Engine 0", "librenms_class": "other", "name": "RE0"},
+        )
+
+        assert response.status_code == 302
+        assert ModuleBayMapping.objects.filter(librenms_class="other").exists()
