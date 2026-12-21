@@ -1700,6 +1700,51 @@ class TestImportSingleDevice:
         assert missing_role["error"] == "Device role is required but not provided"
         assert role is not None
 
+    @pytest.mark.parametrize("name_lookup_fails", [True, False], ids=["stopped", "control"])
+    def test_a_validation_that_stopped_early_refuses_the_import_of_a_stack(
+        self, librenms_api, monkeypatch, name_lookup_fails
+    ):
+        """A NetBox error before the stack detection leaves the stack unknown, so manual selections import nothing."""
+        from dcim.models import Device
+        from django.db import OperationalError
+
+        from netbox_librenms_plugin.import_utils import device_operations
+        from netbox_librenms_plugin.import_utils.device_operations import (
+            VALIDATION_ERROR_ISSUE_PREFIX,
+            import_single_device,
+        )
+
+        _api, server = librenms_api
+        site, device_type, role = self._infrastructure(f"stopped-{name_lookup_fails}")
+        payload = _device_payload(5620, hostname="stopped-stack", sysName="stopped-stack", serial="STOPPED-A")
+        server.device_info_response(device_id=5620, hostname=payload["hostname"], serial="STOPPED-A")
+        server.vc_inventory_callable(
+            5620, [_stack_root()], {100: [_chassis(101, "STOPPED-A", 1), _chassis(102, "STOPPED-B", 2)]}
+        )
+        if name_lookup_fails:
+
+            def fail(*_args, **_kwargs):
+                raise OperationalError("canceling statement due to statement timeout")
+
+            monkeypatch.setattr(device_operations, "_name_match", fail)
+
+        result = import_single_device(
+            5620,
+            SERVER_KEY,
+            manual_mappings={"site_id": site.pk, "device_type_id": device_type.pk, "device_role_id": role.pk},
+            sync_options={"sync_interfaces": False, "sync_cables": False},
+            libre_device=payload,
+        )
+
+        imported = Device.objects.filter(serial__in=["STOPPED-A", "STOPPED-B"])
+        if name_lookup_fails:
+            assert result["success"] is False
+            assert result["error"].startswith(VALIDATION_ERROR_ISSUE_PREFIX)
+            assert not imported.exists()
+        else:
+            assert result["success"] is True, result["error"]
+            assert list(imported) == [result["device"]]
+
     def test_real_import_persists_normalized_identity_and_location(self, librenms_api):
         from dcim.models import Location
 

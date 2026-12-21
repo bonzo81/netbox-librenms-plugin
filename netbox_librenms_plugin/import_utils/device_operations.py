@@ -2189,6 +2189,10 @@ def import_refusal(
     The bulk form and the import writers call it. *missing_permissions* are the :func:`import_permissions`
     that the user lacks; *site*, *device_type* and *role* are the objects that the import uses.
     """
+    # A validation that stopped at an error did not run its later checks, such as the match and the stack detection.
+    issues = [str(issue) for issue in validation.get("issues", [])]
+    if stopped := next((issue for issue in issues if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)), ""):
+        return stopped
     if validation.get("virtual_chassis", {}).get("detection_failed"):
         return STACK_DETECTION_FAILED_MESSAGE
     if validation.get("existing_device"):
