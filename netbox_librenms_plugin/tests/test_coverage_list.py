@@ -1075,17 +1075,25 @@ class TestImportListRequest:
         _register_devices(librenms_server, [row])
         client.force_login(_create_user(django_user_model, "page-stamp-unreadable"))
         params = _search_params(librenms_hostname=vm.name, enable_vc_detection="0")
-        assert client.get(_import_url(), params).status_code == 200
+        healthy = client.get(_import_url(), params)
+        assert healthy.status_code == 200
+        # The control: a readable rule version offers the link of the cached search.
+        assert [search["filters"] for search in healthy.context["cached_searches"]] == [{"hostname": vm.name}]
+        injected = []
 
         def fail_serial_rule_reads(execute, sql, sql_params, many, context):
             if '"netbox_librenms_plugin_normalizationrule"' in sql and "serial" in (sql_params or ()):
+                injected.append(sql)
                 return execute("SELECT 1/0", None, many, context)
             return execute(sql, sql_params, many, context)
 
         with connection.execute_wrapper(fail_serial_rule_reads):
             response = client.get(_import_url(), params)
 
+        assert injected
         assert response.status_code == 200
+        # The page keeps the cached list: it reads LibreNMS no second time, and only the link goes away.
+        assert response.context["from_cache"] is True
         assert [device["device_id"] for device in response.context["table"].data] == [5303]
         assert response.context["cached_searches"] == []
 
