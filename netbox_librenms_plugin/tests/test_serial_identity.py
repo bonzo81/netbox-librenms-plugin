@@ -638,11 +638,18 @@ class TestLookup:
         assert lookup.count(f'BTRIM("dcim_device"."serial", {trim_literal})') == 2
 
         with connection.cursor() as cursor:
+            # An index of the same name on a table of another schema must not count; the test rolls it back.
+            cursor.execute("CREATE SCHEMA nblp_index_name_probe")
+            cursor.execute("CREATE TABLE nblp_index_name_probe.dcim_module (serial varchar(50))")
+            cursor.execute(
+                "CREATE INDEX nblp_dcim_module_serial_trgm_idx ON nblp_index_name_probe.dcim_module (serial)"
+            )
             cursor.execute("SET LOCAL quote_all_identifiers = off")
             cursor.execute(
                 """
-                SELECT index_class.relname, access_method.amname, operator_class.opcname,
-                       pg_get_expr(index_state.indexprs, index_state.indrelid), index_state.indisvalid
+                SELECT index_class.relname, index_state.indrelid::regclass::text, access_method.amname,
+                       operator_class.opcname, pg_get_expr(index_state.indexprs, index_state.indrelid),
+                       index_state.indisvalid
                 FROM pg_index AS index_state
                 JOIN pg_class AS index_class ON index_class.oid = index_state.indexrelid
                 JOIN pg_am AS access_method ON access_method.oid = index_class.relam
@@ -663,10 +670,11 @@ class TestLookup:
             )
             indexes = cursor.fetchall()
 
+        device, module = Device._meta.db_table, Module._meta.db_table
         assert indexes == [
-            ("nblp_dcim_device_serial_trgm_idx", "gin", "gin_trgm_ops", expected, True),
-            ("nblp_dcim_device_serial_trim_idx", "btree", "text_ops", expected, True),
-            ("nblp_dcim_module_serial_trgm_idx", "gin", "gin_trgm_ops", expected, True),
+            ("nblp_dcim_device_serial_trgm_idx", device, "gin", "gin_trgm_ops", expected, True),
+            ("nblp_dcim_device_serial_trim_idx", device, "btree", "text_ops", expected, True),
+            ("nblp_dcim_module_serial_trgm_idx", module, "gin", "gin_trgm_ops", expected, True),
         ]
 
     def test_the_migration_trims_the_characters_that_the_owner_trims(self):
