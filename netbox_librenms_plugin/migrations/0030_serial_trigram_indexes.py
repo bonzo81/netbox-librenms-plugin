@@ -1,7 +1,7 @@
 """Require pg_trgm and index the trimmed Device and Module serials for the serial identity lookup."""
 
 from django.contrib.postgres.operations import TrigramExtension
-from django.db import DatabaseError, migrations, models
+from django.db import DatabaseError, migrations, models, transaction
 from psycopg import sql
 
 # serial_identity.TRIM_CHARACTERS; a migration does not import app code, and a test compares the two.
@@ -11,6 +11,8 @@ _TRIGRAM_INDEXES = (
     ("nblp_dcim_module_serial_trgm_idx", "dcim_module"),
 )
 _EXTENSION_SQL = "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+# A missing extension package (0A000 or 58P01, by PostgreSQL release) or privilege: the preinstall SQL fixes these.
+_PREINSTALL_SQLSTATES = frozenset({"0A000", "58P01", "42501"})
 
 
 class _RequirePgTrgm(TrigramExtension):
@@ -20,6 +22,8 @@ class _RequirePgTrgm(TrigramExtension):
         try:
             super().database_forwards(app_label, schema_editor, from_state, to_state)
         except DatabaseError as exc:
+            if getattr(exc.__cause__, "sqlstate", None) not in _PREINSTALL_SQLSTATES:
+                raise
             raise RuntimeError(
                 f"The plugin needs the PostgreSQL extension pg_trgm. In the NetBox database, run {_EXTENSION_SQL!r} "
                 "as a user with the CREATE privilege on that database, then run the migrations again."
@@ -51,11 +55,10 @@ def _schemas(connection, table):
 
 
 def _existing_index(connection, table, name, table_namespace, extension_namespace):
-    with connection.cursor() as cursor:
+    # SET LOCAL ends with this short transaction, also when the read fails; the concurrent DDL runs after it.
+    with transaction.atomic(using=connection.alias), connection.cursor() as cursor:
         # pg_get_expr follows quote_all_identifiers, so read the expression under a known setting.
-        cursor.execute("SHOW quote_all_identifiers")
-        previous_quoting = cursor.fetchone()[0]
-        cursor.execute("SET quote_all_identifiers = off")
+        cursor.execute("SET LOCAL quote_all_identifiers = off")
         cursor.execute(
             """
             SELECT
@@ -82,9 +85,7 @@ def _existing_index(connection, table, name, table_namespace, extension_namespac
             """,
             [table, extension_namespace, name, table_namespace],
         )
-        existing = cursor.fetchone()
-        cursor.execute(f"SET quote_all_identifiers = {'on' if previous_quoting == 'on' else 'off'}")
-    return existing
+        return cursor.fetchone()
 
 
 def ensure_serial_trigram_indexes(apps, schema_editor):
