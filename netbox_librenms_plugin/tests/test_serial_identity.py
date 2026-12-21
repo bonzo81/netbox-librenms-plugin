@@ -1713,8 +1713,9 @@ def _local_dict_keys(tree, owners):
 
     keys = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
+        # An annotated binding (``name: dict = {...}``) is an AnnAssign with one target.
+        if isinstance(node, ast.Assign) or (isinstance(node, ast.AnnAssign) and node.value is not None):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if isinstance(target, ast.Name):
                     keys.setdefault((owners[node], target.id), []).extend(_literal_keys(node.value))
     return keys
@@ -1779,9 +1780,13 @@ def test_the_guard_scan_finds_each_bypass_form():
         "Device.objects.get_or_create(serial=value, defaults={'name': value})\n"
         "Module.objects.update_or_create(device=device, serial__iexact=value)\n"
         "Device.objects.update_or_create(name=value, defaults={'serial': value})\n"
+        "annotated: dict = {'serial': value}\n"
+        "Device.objects.filter(**annotated)\n"
+        "named: dict = {'name': value}\n"
+        "Device.objects.filter(**named)\n"
     )
 
-    assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17]
+    assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 20]
 
 
 def test_the_guard_scan_resolves_a_lookup_dict_in_the_function_of_its_call():
