@@ -999,11 +999,17 @@ def test_two_member_rows_that_claim_one_member_give_no_row_a_member():
         _row(6, "chassis", 900, position=2, entPhysicalSerialNum="MEM-BCLAIM1"),
         _row(7, "module", 5),
         _row(8, "module", 6),
+        # A card that repeats the contested member's serial names it no more than the member rows do.
+        _row(9, "module", 900, entPhysicalSerialNum="MEM-BCLAIM1"),
+        _row(10, "module", 5, entPhysicalSerialNum="XMEM-BCLAIM1"),
+        _row(11, "port", 9),
     ]
 
     owners = _contexts(page, stack)
 
-    assert {index: source for index, (_device, source) in owners.items()} == dict.fromkeys((5, 6, 7, 8), "unattributed")
+    assert {index: source for index, (_device, source) in owners.items()} == dict.fromkeys(
+        (5, 6, 7, 8, 9, 10, 11), "unattributed"
+    )
 
 
 def test_one_member_row_that_claims_a_member_keeps_its_serial_owner():
@@ -1046,5 +1052,27 @@ def test_a_card_serial_of_two_members_gives_the_card_no_member(contained_in):
     ]
 
     owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first))
+
+    assert owners[3:] == [(None, "unattributed"), (None, "unattributed")]
+
+
+def test_a_member_row_serial_of_two_other_members_overrides_no_position():
+    """Members 1 and 2 hold the serial that the member row at position 3 reports, so the row names no member."""
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    NormalizationRule.objects.get_or_create(
+        scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+    )
+    members = _vc_members(["300019", "S/N 300019", "THIRD-300"])
+    inventory = [
+        _row(900, "stack", 0),
+        _row(5, "chassis", 900, position=1),
+        _row(6, "chassis", 900, position=2),
+        _row(7, "chassis", 900, position=3, entPhysicalSerialNum="300019"),
+        _row(8, "module", 7),
+    ]
+
+    owners = attribute_inventory(inventory, members, SerialRules.load().for_device(members[0]))
 
     assert owners[3:] == [(None, "unattributed"), (None, "unattributed")]
