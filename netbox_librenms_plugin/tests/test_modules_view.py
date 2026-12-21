@@ -740,6 +740,45 @@ class TestFpcSlotMatchesOnSlashedPositions:
 
         assert (decision.bay, decision.ambiguous) == (None, False)
 
+    @pytest.mark.parametrize("mapped", [True, False], ids=["mapping-of-fpc-0", "no-mapping"])
+    def test_a_mapping_that_the_locator_refuses_takes_no_bay_by_name(self, mapped):
+        """The mapping names "Cage 1" of FPC 0, so the row of FPC 2 takes no bay, also not its "Port 1" of FPC 2."""
+        from collections import ChainMap
+
+        from dcim.models import Module, ModuleBay
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        device = make_device_with_module_bays(f"fpc-locator-mapped-{mapped}", [])
+        mpc = make_module_type("FPC-LOCATOR-MAPPED-MPC")
+        cards = {}
+        for position in ("0", "2"):
+            parent_bay = ModuleBay.objects.create(device=device, name=f"FPC {position}", position=position)
+            cards[position] = Module.objects.create(
+                device=device, module_bay=parent_bay, module_type=mpc, status="active"
+            )
+        cage = ModuleBay.objects.create(device=device, module=cards["0"], name="Cage 1", position="1")
+        port = ModuleBay.objects.create(device=device, module=cards["2"], name="Port 1", position="1")
+        mappings = []
+        if mapped:
+            mappings = [ModuleBayMapping.objects.create(librenms_name="QSFP @ 2/0/1", netbox_bay_name="Cage 1")]
+        item = {"entPhysicalIndex": 7, "entPhysicalName": "QSFP @ 2/0/1", "entPhysicalDescr": "Port 1"}
+
+        decision = BaseModuleTableView.decide_bay(
+            item,
+            {7: item},
+            ChainMap({cage.name: cage}, {port.name: port}),
+            exact_mappings=mappings,
+            regex_mappings=[],
+            manufacturer=None,
+            norm_rules_bay={},
+            foreign_indices=frozenset(),
+        )
+
+        assert (decision.bay, decision.ambiguous) == ((None if mapped else port), False)
+
     @pytest.mark.parametrize(("name", "placed"), [("QSFP @ 2/0/1", False), ("QSFP @ 0/0/1", True)])
     def test_the_locator_refuses_a_bay_that_the_position_decides(self, name, placed):
         """The first container below the card gives "Port 1" of FPC 0, which a row of FPC 2 does not take."""
@@ -2330,6 +2369,8 @@ class TestPostInventoryRefresh:
         snapshot = cache.get(view.get_cache_key(device, "inventory", server_key=server_key))
         assert [item["entPhysicalIndex"] for item in snapshot["inventory"]] == list(entity_indexes)
         assert find_calls == 0
+        supplemented = {"_transceiver_api_match", "_librenms_port_id", "_librenms_ifname", "_librenms_ifdescr"}
+        assert [sorted(supplemented & item.keys()) for item in snapshot["inventory"]] == [[]] * len(entity_indexes)
 
     @pytest.mark.parametrize("existing_entity", [False, True], ids=["synthetic", "existing-entity"])
     def test_post_keeps_both_optics_when_the_serial_rules_remove_their_identities(
