@@ -231,7 +231,10 @@ class TestCollisionScanFetchFailure:
 
     def test_an_unreachable_server_marks_the_row_unresolved(self, settings):
         """A real client against a closed port: get_device_info reports the failure, it does not raise."""
-        from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            LIBRENMS_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
         from netbox_librenms_plugin.librenms_api import LibreNMSAPI
         from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
 
@@ -252,13 +255,16 @@ class TestCollisionScanFetchFailure:
         )
 
         assert collisions == []
-        assert list(unresolved) == [301]
+        assert unresolved == {301: LIBRENMS_ROW_UNREADABLE}
 
     def test_a_cache_backend_failure_mid_lookup_marks_the_row_unresolved(self, live_librenms, caplog):
         """get_device_info writes its result to Redis; a real Redis outage raises out of the client."""
         from django.test import override_settings
 
-        from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            LIBRENMS_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
 
         live_librenms.server.register(
             "/api/v0/devices/302", {"status": "ok", "devices": [_libre_device(302, "cache-down")]}
@@ -268,7 +274,7 @@ class TestCollisionScanFetchFailure:
             collisions, unresolved = detect_collisions_for_device_ids([302], live_librenms.api, libre_devices_cache={})
 
         assert collisions == []
-        assert list(unresolved) == [302]
+        assert unresolved == {302: LIBRENMS_ROW_UNREADABLE}
         assert any(
             "Collision pre-check couldn't fetch device 302" in message
             for message in _messages_from(caplog, _MODULE_LOGGER)
@@ -277,7 +283,10 @@ class TestCollisionScanFetchFailure:
     def test_the_job_logger_receives_the_same_report(self, live_librenms, rq_job, caplog):
         from django.test import override_settings
 
-        from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            LIBRENMS_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
 
         live_librenms.server.register(
             "/api/v0/devices/303", {"status": "ok", "devices": [_libre_device(303, "cache-down-job")]}
@@ -289,7 +298,7 @@ class TestCollisionScanFetchFailure:
                 [303], live_librenms.api, libre_devices_cache={}, job=job
             )
 
-        assert list(unresolved) == [303]
+        assert unresolved == {303: LIBRENMS_ROW_UNREADABLE}
         assert any(
             "Collision pre-check couldn't fetch device 303" in message
             for message in _messages_from(caplog, "collision-scan-job")
