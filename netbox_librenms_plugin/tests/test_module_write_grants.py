@@ -514,16 +514,18 @@ def test_the_preview_offers_replace_only_for_a_module_type_the_user_can_view(cli
 
 
 @pytest.mark.parametrize("bay_view", [True, False], ids=["every-grant", "no-bay-view"])
-def test_the_table_and_the_dialog_offer_move_only_with_every_permission_of_its_writer(client, c8300, bay_view):
+def test_the_table_and_the_dialog_offer_move_only_with_every_permission_of_its_writer(
+    client, c8300, monkeypatch, bay_view
+):
     """The Move writer needs the ModuleBay view, so neither the table nor the mismatch dialog offers Move without it."""
     from dcim.models import ModuleBay
 
-    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
     from netbox_librenms_plugin.views.base.modules_view import move_permissions
     from netbox_librenms_plugin.views.sync.modules import replace_permissions
 
-    if not netbox_relocates_module_subtree():
-        pytest.skip("NetBox moves a module from 4.7.")
+    # The test only renders the offers, so each NetBox version checks them as a relocating one.
+    for gate in ("views.base.modules_view", "views.sync.modules"):
+        monkeypatch.setattr(f"netbox_librenms_plugin.{gate}.netbox_relocates_module_subtree", lambda: True)
     device, entities = c8300
     _tagged_holder(device, entities, owns_destination=False)
     permissions = {*replace_permissions(), *move_permissions()} - (set() if bay_view else {("view", ModuleBay)})
@@ -2295,9 +2297,9 @@ def test_the_table_offers_move_only_when_the_destination_rules_keep_the_identity
     [("TAG CARD12", True, False), ("CARD12", True, True), ("TAG CARD12", False, False)],
     ids=["no-destination-identity", "same-identity", "other-destination-identity"],
 )
-@pytest.mark.parametrize("netbox", ["installed", "below-4.7"])
+@pytest.mark.parametrize("relocates", [True, False], ids=["relocating-netbox", "below-4.7"])
 def test_mismatch_preview_offers_move_only_when_the_destination_admits_the_holder(
-    ui, settings, librenms_server, monkeypatch, stored_serial, destination_rule, admitted, netbox
+    ui, settings, librenms_server, monkeypatch, stored_serial, destination_rule, admitted, relocates
 ):
     from django.urls import reverse
 
@@ -2307,7 +2309,6 @@ def test_mismatch_preview_offers_move_only_when_the_destination_admits_the_holde
         install_module as install_in_bay,
         make_device_with_module_bays,
     )
-    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
 
     recording = _recording()
     entities = _entities(recording)
@@ -2332,10 +2333,8 @@ def test_mismatch_preview_offers_move_only_when_the_destination_admits_the_holde
         )
     bay_name = entities[entities[REAL_NIM]["entPhysicalContainedIn"]]["entPhysicalName"]
     install_module(device, bay_name, *_nim(entities, "OLD"))
-    if netbox == "below-4.7":
-        # The Move POST refuses every move below NetBox 4.7, so the preview must not offer one.
-        monkeypatch.setattr("netbox_librenms_plugin.views.sync.modules.netbox_relocates_module_subtree", lambda: False)
-    relocates = netbox == "installed" and netbox_relocates_module_subtree()
+    # The preview only renders the offer, so each NetBox version checks the offer of both answers.
+    monkeypatch.setattr("netbox_librenms_plugin.views.sync.modules.netbox_relocates_module_subtree", lambda: relocates)
 
     preview = ui.get(rendered_preview_url(render(ui, device), REAL_NIM), HTTP_HX_REQUEST="true")
 
@@ -2482,6 +2481,9 @@ def test_a_broken_optic_serial_rule_keeps_the_old_snapshot_and_names_the_rule(ui
     render(ui, device)
     earlier = cache.get(cache_key(device))
     assert earlier is not None
+    state_key = SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY)
+    earlier_state = cache.get(state_key)
+    assert earlier_state["state"] == SyncTabState.READY.value
     rule, field = _break_serial_replacement()
 
     content = render(ui, device)
@@ -2491,8 +2493,8 @@ def test_a_broken_optic_serial_rule_keeps_the_old_snapshot_and_names_the_rule(ui
     assert "inventory_binding" not in content
     assert "Inventory data refreshed successfully." not in content
     assert cache.get(cache_key(device)) == earlier
-    state = cache.get(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
-    assert state["state"] == SyncTabState.READY.value
+    # A new success mark would give the old rows a new revision, so the whole state record stays as it was.
+    assert cache.get(state_key) == earlier_state
 
 
 @pytest.mark.parametrize("breakage", list(BREAKAGES))
@@ -3970,17 +3972,12 @@ def test_every_control_of_the_module_table_has_a_write_class():
 
 @pytest.mark.parametrize("flag", sorted(FLAG_WITHHOLDS))
 def test_a_flagged_row_renders_none_of_the_write_controls_its_flag_withholds(flag):
-    """The rows offer every write control without a flag; the flag withholds its class and keeps the others."""
-    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-
+    """The rows offer every control without a flag; the flag withholds its class and keeps the others."""
     page, records = _flag_guard_records()
     offered = _rendered_actions(page, records)
     flagged = _rendered_actions(page, records, **{flag: True})
 
-    expected = WRITE_ACTIONS | PAGE_DEVICE_ACTIONS | {"report-vc-issue"}
-    if not netbox_relocates_module_subtree():
-        # Move is offered only where NetBox relocates the module subtree.
-        expected -= {"move"}
-    assert expected <= offered
+    # The records set can_move_from, so the table offers Move on every NetBox version.
+    assert offered == WRITE_ACTIONS | PAGE_DEVICE_ACTIONS | UNGATED_ACTIONS
     assert not flagged & FLAG_WITHHOLDS[flag]
     assert flagged == offered - FLAG_WITHHOLDS[flag]
