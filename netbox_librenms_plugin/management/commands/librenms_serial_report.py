@@ -8,9 +8,8 @@ a doubled vendor mark, or a deleted rule. The report lists each row whose key di
 stored text, so an operator can check it. It reads only the stored text, so it does not show a
 row whose stored text keys to itself but no longer matches the LibreNMS serial. It changes nothing.
 
-The report keys each row with the full-match rules. In this release the Modules tab still stores
-and compares the output of a substitution, so the Module rows audit the full-match behavior, not
-the comparison that the Modules tab makes.
+The report keys each row with the full-match rules, as the LibreNMS Sync page and the Modules tab
+compare serials.
 """
 
 import re
@@ -32,8 +31,8 @@ class Command(BaseCommand):
     """Report the stored serials that the current serial rules change."""
 
     help = (
-        "List Devices and Modules whose stored serial changes under the full-match serial NormalizationRules. "
-        "For Modules, this audits the full-match behavior, not the substitution that the Modules tab uses."
+        "List Devices and Modules whose stored serial changes under the full-match serial NormalizationRules, "
+        "which the LibreNMS Sync page and the Modules tab use."
     )
 
     def handle(self, *args, **options):
