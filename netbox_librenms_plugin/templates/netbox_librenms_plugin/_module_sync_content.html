@@ -10,7 +10,7 @@
 {% elif module_sync.vc_numbering_error %}
 <div class="alert alert-danger" role="alert" id="module-vc-numbering-error">
     <i class="mdi mdi-alert-circle me-2"></i>
-    <div>{{ module_sync.vc_numbering_error }} No module rows are shown and no module action runs.</div>
+    <div>{{ module_sync.vc_numbering_error }} No module rows are shown, so the table offers no row action.</div>
 </div>
 {% elif module_sync.table %}
 {% with refused=module_sync.devices_without_inventory_class hidden=module_sync.hidden_devices_without_inventory_class %}
