@@ -314,6 +314,31 @@ class TestSyncPageRouting:
         sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": device.pk})
         assert sync_serial_url in response.content.decode()
 
+    @pytest.mark.parametrize(("librenms_serial", "matches"), [("S/N VM-SYNC", True), ("XYZ-VM-SYNC", False)])
+    def test_a_vm_serial_row_shows_the_match_or_the_mismatch(
+        self, logged_in_client, librenms_server, librenms_serial, matches
+    ):
+        """A VM has no type, so the page keys both serials with the global rules and shows the result."""
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        vm = make_vm(f"sync-vm-serial-{matches}")
+        vm.serial = "VM-SYNC"
+        vm.save()
+        vm_id = 6618 if matches else 6619
+        seed_mapping(vm, SERVER_KEY, own=vm_id)
+        _register_device(librenms_server, vm_id, vm.name, serial=librenms_serial)
+
+        response = logged_in_client.get(_sync_url(vm))
+
+        html = response.content.decode()
+        row = html[html.index("<!-- Serial Row -->") : html.index("</tr>", html.index("<!-- Serial Row -->"))]
+        assert response.context["serial_matches"] is matches
+        assert ('title="Serial matches NetBox"' in row) is matches
+        assert ("data-serial-mismatch" in row) is not matches
+
     @pytest.mark.parametrize(("stored", "fits"), [("L" * 46, True), ("L" * 47, False)])
     def test_the_stored_form_sync_is_offered_only_for_a_serial_that_fits(
         self, logged_in_client, settings, librenms_server, stored, fits

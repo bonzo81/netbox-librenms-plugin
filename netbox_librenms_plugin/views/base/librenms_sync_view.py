@@ -114,17 +114,19 @@ class BaseLibreNMSSyncView(
         """Return the serial rules of this request, read once."""
         return SerialRules.load()
 
-    def _serial_context(self, device) -> SerialContext:
-        """Return the serial context of *device*; a broken serial rule gives an Unavailable context that names it."""
+    def _serial_context(self, obj) -> SerialContext:
+        """Return the serial context of *obj*, a VM has the global one; a broken rule gives an Unavailable context."""
         try:
-            return self.serial_rules.for_device(device)
+            if obj._meta.model_name != "device":
+                return self.serial_rules.for_device_type(None)
+            return self.serial_rules.for_device(obj)
         except RuleConfigurationError as exc:
             # Only the serial decisions stop; the reason names the rule only to a viewer of the rule.
             return SerialContext(None, (), unavailable=exc.shown_to(self.request.user).public_message)
 
     def _serial_matches(self, obj, incoming) -> bool:
-        """Return whether the stored serial of Device *obj* names the hardware that LibreNMS reports; a VM has none."""
-        if obj is None or obj._meta.model_name != "device":
+        """Return whether the stored serial of *obj* names the hardware that LibreNMS reports."""
+        if obj is None:
             return False
         return compare(obj.serial, incoming, self._serial_context(obj)) is Comparison.SAME
 
@@ -801,12 +803,9 @@ class BaseLibreNMSSyncView(
                         "librenms_device_hardware": hardware,
                         "librenms_device_serial": serial,
                         "serial_matches": self._serial_matches(obj, librenms_serial),
-                        "serial_unavailable": self._serial_context(obj).unavailable
-                        if obj._meta.model_name == "device"
-                        else "",
-                        # The writer refuses a serial without an identity, so the page offers no sync for it.
-                        "serial_admitted": obj._meta.model_name == "device"
-                        and is_serial_value(librenms_serial)
+                        "serial_unavailable": self._serial_context(obj).unavailable,
+                        # A serial without an identity matches nothing, so the page shows no mismatch for it.
+                        "serial_admitted": is_serial_value(librenms_serial)
                         and is_identity(librenms_serial, self._serial_context(obj)),
                         # A legacy stored form names the same hardware; the update action writes the LibreNMS text.
                         "serial_stored_form_differs": obj._meta.model_name == "device"
