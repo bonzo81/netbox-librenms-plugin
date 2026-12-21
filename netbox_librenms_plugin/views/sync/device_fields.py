@@ -18,7 +18,7 @@ from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
 from netbox_librenms_plugin.import_utils.naming import _name_candidates
 from netbox_librenms_plugin.models import RuleConfigurationError
-from netbox_librenms_plugin.import_utils.virtual_chassis import _existing_member_name, existing_member_name_refusal
+from netbox_librenms_plugin.import_utils.virtual_chassis import existing_member_name
 from netbox_librenms_plugin.platform_versions import (
     FactsSource,
     NewOSPlatform,
@@ -197,8 +197,7 @@ def device_name_sync(device, device_info, *, use_sysname, strip_domain, rules, p
     """Return the name that the name sync writes on *device*, or None, and its ``device_name_refusal`` for *user*."""
     name = _determine_device_name(device_info, use_sysname=use_sysname, strip_domain=strip_domain)
     try:
-        resolved = _existing_member_name(name, device, rules)
-        member_name_refusal = existing_member_name_refusal(device, rules) if resolved is None else ""
+        resolved, member_name_refusal = existing_member_name(name, device, rules)
     except RuleConfigurationError as exc:
         # A member name reads the serial rules of its chassis; the text names the rule only to a viewer of the rule.
         resolved, member_name_refusal = None, exc.shown_to(user).public_message
