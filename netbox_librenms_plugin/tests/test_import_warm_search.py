@@ -1271,24 +1271,27 @@ class TestLibreNMSChanges:
         from django.db import connection
         from django.urls import reverse
 
-        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows
+        from netbox_librenms_plugin.import_utils.cache import cached_device_rows, fetch_time, store_device_rows
 
         device_id = 372 if mapping == "device_type" else 373
         row = _row(device_id, f"warm-mapping-swap-{device_id}", hardware=f"Warm mapped hw {device_id}")
         _serve(librenms, row)
         _search(librenms)
         newer = {**row, "hardware": f"Warm newer hw {device_id}"}
+        stored = []
 
         def store_newer_row(execute, sql, params, many, context):
             result = execute(sql, params, many, context)
             # Another search stores a newer LibreNMS row just after this request writes the mapping.
             if sql.startswith('INSERT INTO "netbox_librenms_plugin_devicetypemapping"'):
                 store_device_rows([newer], fetch_time(), "default", 300)
+                stored.append(sql)
             return result
 
         def live_read_then_newer_row(**_request):
             # Another search stores a newer row just after the live read that follows the platform mapping write.
             store_device_rows([newer], fetch_time() + 60, "default", 300)
+            stored.append("live read")
             return 200, {"status": "ok", "devices": [row]}
 
         if mapping == "device_type":
@@ -1307,6 +1310,9 @@ class TestLibreNMSChanges:
                 headers={"HX-Request": "true"},
             )
 
+        # The newer row was really stored during the request, so the response could have read it.
+        assert stored
+        assert cached_device_rows([device_id], "default")[device_id]["hardware"] == newer["hardware"]
         modal, table_row = response.content.decode().split("<table><tbody>", 1)
         for part in (modal, table_row):
             assert (row["hardware"] in part, newer["hardware"] in part) == (True, False)
@@ -1316,6 +1322,8 @@ class TestLibreNMSChanges:
         """LibreNMS misses each read after the first; the write, the modal and the row use that first read."""
         from dcim.models import Platform
         from django.urls import reverse
+
+        from netbox_librenms_plugin.models import PlatformMapping
 
         device_id = 389 if action == "add_platform_mapping" else 390
         row = _row(device_id, f"warm-one-read-{device_id}", os=f"one-read-os-{device_id}")
@@ -1345,6 +1353,10 @@ class TestLibreNMSChanges:
         assert response.status_code == 200
         assert f'id="device-row-{device_id}"' in response.content.decode()
         assert len(reads) == 1
+        if action == "add_platform_mapping":
+            assert PlatformMapping.objects.filter(librenms_os=row["os"], netbox_platform=platform).exists()
+        else:
+            assert Platform.objects.filter(name=f"one-read-{device_id}").exists()
 
     def test_two_forms_of_one_device_id_share_one_row(self, librenms):
         """LibreNMS can report the ID 366 as the text "0366"; both forms are one device, so the newer row wins."""
@@ -1520,6 +1532,7 @@ class TestCachedLibreNMSInputs:
         from django.urls import reverse
 
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
         from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
 
         row = _row(396, "warm-failed-write-stack", serial="SN-FAILED-WRITE-1")
@@ -1549,6 +1562,10 @@ class TestCachedLibreNMSInputs:
         assert response.status_code == 302
         assert not Device.objects.filter(serial="SN-FAILED-WRITE-2").exists()
         assert Device.objects.filter(serial="SN-FAILED-WRITE-3").exists() is now_a_stack
+        # A refusal redirects too, so the import itself must show: the device and its mapping, in a chassis or not.
+        imported = Device.objects.get(serial="SN-FAILED-WRITE-1")
+        assert stored_mapping_for_test(imported) == {"default": 396}
+        assert (imported.virtual_chassis_id is not None) is now_a_stack
 
     def test_a_detection_that_can_be_neither_written_nor_deleted_fails_the_device(self, librenms, monkeypatch):
         """Redis refuses the write and the delete of a new detection; the device reports a failed read, not a stack."""
