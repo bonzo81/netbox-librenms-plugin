@@ -47,7 +47,6 @@ from netbox_librenms_plugin.server_mappings import mapped_device_servers, read_m
 from netbox_librenms_plugin.server_selection import (
     ServerSelectionState,
     build_server_mappings,
-    get_librenms_sync_device,
     resolve_object_server,
 )
 from netbox_librenms_plugin.sync_cache import (
@@ -448,8 +447,8 @@ class BaseLibreNMSSyncView(
             and hasattr(obj, "virtual_chassis")
             and obj.virtual_chassis
         ):
-            # Use helper function to determine the sync device
-            librenms_sync_device = get_librenms_sync_device(obj, server_key=self.librenms_api.server_key)
+            # The sync member that get() read: the page data, the refusal and its link name one member.
+            librenms_sync_device = self._librenms_lookup_device
 
             # Determine sync device status
             sync_device_has_librenms_id = False
@@ -468,7 +467,7 @@ class BaseLibreNMSSyncView(
                     "object_has_recorded_mapping": read_mapping(obj).has_recorded_state,
                     "sync_device_has_primary_ip": sync_device_has_primary_ip,
                     "sync_device_has_librenms_id": sync_device_has_librenms_id,
-                    # field_sync_device() of the writers, from the read above: the refusal and its link agree.
+                    # field_sync_device() of the writers, from the read in get(): the refusal and its link agree.
                     "chassis_member_refusal": chassis_member_refusal(
                         is_sync_device=(librenms_sync_device or obj).pk == obj.pk
                     ),

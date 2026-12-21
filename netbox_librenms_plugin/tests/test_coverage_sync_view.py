@@ -2386,30 +2386,37 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_
 def test_the_chassis_member_refusal_and_its_link_read_the_sync_member_once(
     logged_in_client, librenms_server, monkeypatch
 ):
-    """A mapping change that commits after the page reads the sync member does not split the refusal from its link."""
-    from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+    """A mapping move after the first read of the sync member keeps the page on that member: data, refusal and link."""
+    from django.utils.html import escape
+
     from netbox_librenms_plugin.views.base import librenms_sync_view
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL, field_sync_device
 
     _chassis, (master, member) = make_virtual_chassis_members("refusal-once")
-    seed_mapping(member, SERVER_KEY, own=6753)
-    _register_device(librenms_server, 6753, member.name)
-    _register_device(librenms_server, 6754, master.name)
+    seed_mapping(master, SERVER_KEY, own=6754)
+    _register_device(librenms_server, 6754, "refusal-once-master-host")
+    _register_device(librenms_server, 6753, "refusal-once-member-host")
     moved = []
 
-    def read_then_move_the_mapping(device, server_key=None):
-        found = get_librenms_sync_device(device, server_key=server_key)
+    def read_then_move_the_mapping(device, server_key):
+        found = field_sync_device(device, server_key=server_key)
         if not moved:
-            # The first member in chassis order with a scoped ID is the sync member from now on.
-            moved.append(seed_mapping(master, SERVER_KEY, own=6754))
+            # A fresh read now selects the page member: only it has a scoped ID.
+            seed_stored_mapping(master, {}, save=True)
+            moved.append(seed_mapping(member, SERVER_KEY, own=6753))
         return found
 
-    monkeypatch.setattr(librenms_sync_view, "get_librenms_sync_device", read_then_move_the_mapping)
+    monkeypatch.setattr(librenms_sync_view, "field_sync_device", read_then_move_the_mapping)
 
     page = logged_in_client.get(_sync_url(member), {"server_key": SERVER_KEY})
 
     assert moved
-    assert page.context["viewable_sync_device"] == member
-    assert page.context["chassis_member_refusal"] == ""
+    assert page.context["librenms_device_details"]["librenms_device_hostname"] == "refusal-once-master-host"
+    html = page.content.decode()
+    start = html.index("data-chassis-member-refusal")
+    refusal = html[start : html.index("</p>", start)]
+    assert escape(CHASSIS_MEMBER_FIELDS_REFUSAL) in refusal
+    assert f'href="{master.get_absolute_url()}"' in refusal
 
 
 @pytest.mark.django_db
