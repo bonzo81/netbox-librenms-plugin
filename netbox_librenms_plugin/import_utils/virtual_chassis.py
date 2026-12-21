@@ -531,11 +531,14 @@ class _Attribution:
         return members[0] if len(members) == 1 else None
 
     def _serial_claim(self, row):
-        """Return the serial owner of a row; a member row names no member that another member row claims."""
+        """Return the serial owner of a row; no row names a member that two member rows claim by serial."""
         member = self.serial_owner(row)
-        if member is not None and member.pk in self.contested and row.get("entPhysicalIndex") in self.stack.positions:
-            return None
-        return member
+        return None if member is not None and member.pk in self.contested else member
+
+    def _serial_names_no_one_member(self, row):
+        """Return whether the row's serial names two members, or a member that two member rows claim."""
+        members = self.by_serial.find(row.get("entPhysicalSerialNum"))
+        return len(members) > 1 or any(member.pk in self.contested for member in members)
 
     def resolve(self, row):
         """Return ``(member | None, source)`` for one row."""
@@ -582,6 +585,10 @@ class _Attribution:
         if self._row_order_names_no_member(row):
             return None
         member = self.member_at(self.stack.positions.get(row.get("entPhysicalIndex")))
+        # A serial of two other members contradicts the position, so the position names none.
+        holders = self.by_serial.find(row.get("entPhysicalSerialNum"))
+        if member is not None and len(holders) > 1 and member not in holders:
+            return None
         return None if member is not None and member.pk in self.serial_owned else member
 
     def _row_order_names_no_member(self, row):
@@ -601,9 +608,9 @@ class _Attribution:
             visited.add(id(current))
             if current is not row and (member := self._serial_claim(current)) is not None:
                 return member, "ancestor-serial"
-            # A serial of two members names neither, so the row takes no member below it either.
+            # A serial of two members, or of a contested member, names none, so the row takes no member below it.
             in_positions = current.get("entPhysicalIndex") in self.stack.positions
-            if not in_positions and len(self.by_serial.find(current.get("entPhysicalSerialNum"))) > 1:
+            if not in_positions and self._serial_names_no_one_member(current):
                 return None, UNATTRIBUTED_SOURCE
             if current.get("entPhysicalIndex") in self.stack.positions:
                 member = self._member_row_owner(current)
