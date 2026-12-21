@@ -9117,6 +9117,71 @@ def test_vc_carrier_rules_follow_the_attributed_members_manufacturer():
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("twin", [False, True], ids=["one-bay", "two-bays-of-one-name"])
+def test_a_device_bay_name_of_two_bays_gets_no_carrier_offer(twin):
+    """NetBox keeps two device bays named "Carrier Bay"; the button would name one name for two bays."""
+    from dcim.models import ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    device = make_device_with_module_bays(f"twin-carrier-{twin}", ["Carrier Bay"])
+    if twin:
+        ModuleBay.objects.create(device=device, name="Carrier Bay", position="2")
+    manufacturer = device.device_type.manufacturer
+    carrier_type = ModuleType.objects.create(manufacturer=manufacturer, model=f"Twin Carrier {twin}")
+    CarrierAutoInstallRule.objects.create(
+        manufacturer=manufacturer,
+        device_type_pattern=device.device_type.model,
+        librenms_child_class="powerSupply",
+        librenms_child_name_pattern="Orphan PSU",
+        netbox_bay_name_pattern="Carrier Bay",
+        carrier_module_type=carrier_type,
+    )
+    inventory = [
+        {
+            "entPhysicalIndex": 101,
+            "entPhysicalClass": "powerSupply",
+            "entPhysicalName": "Orphan PSU",
+            "entPhysicalModelName": "UNMAPPED-CHILD",
+            "entPhysicalContainedIn": 0,
+        }
+    ]
+
+    (row,) = _run_build_context_real(_make_view(), inventory, device)
+
+    assert [option["bay_name"] for option in row.get("carrier_install_options", [])] == (
+        [] if twin else ["Carrier Bay"]
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("twin", [False, True], ids=["one-bay", "two-bays-of-one-name"])
+def test_a_device_bay_name_of_two_bays_is_no_empty_bay_hint(twin):
+    """A holder hint names an empty device bay; a name that two device bays carry places nothing, so it is left out."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    device = make_device_with_module_bays(f"twin-hint-{twin}", ["Holder A"])
+    if twin:
+        ModuleBay.objects.create(device=device, name="Holder A", position="2")
+    inventory = [
+        {
+            "entPhysicalIndex": 101,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Orphan Card",
+            "entPhysicalModelName": "UNMAPPED-CARD",
+            "entPhysicalContainedIn": 0,
+        }
+    ]
+
+    (row,) = _run_build_context_real(_make_view(), inventory, device)
+
+    assert ("'Holder A'" in (row.get("model_warning") or "")) is (not twin)
+
+
+@pytest.mark.django_db
 def test_rule_admission_does_not_change_the_cached_inventory():
     """Presentation markers must not change the snapshot whose digest binds every module action."""
     from copy import deepcopy
