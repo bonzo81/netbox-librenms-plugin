@@ -571,8 +571,13 @@ class TestProcessDeviceFilters:
             ]
 
         with CaptureQueriesContext(connection) as captured:
-            validated = process_device_filters(
-                live_librenms.api, {}, vc_detection_enabled=False, clear_cache=True, show_disabled=True
+            validated, first_from_cache = process_device_filters(
+                live_librenms.api,
+                {},
+                vc_detection_enabled=False,
+                clear_cache=True,
+                show_disabled=True,
+                return_cache_status=True,
             )
 
         # The rewritten holder stores another form under another name, so its Update & Link offer runs the write lookup.
@@ -585,10 +590,17 @@ class TestProcessDeviceFilters:
         visits.clear()
 
         with CaptureQueriesContext(connection) as captured:
-            cached = process_device_filters(
-                live_librenms.api, {}, vc_detection_enabled=False, clear_cache=False, show_disabled=True
+            cached, from_cache = process_device_filters(
+                live_librenms.api,
+                {},
+                vc_detection_enabled=False,
+                clear_cache=False,
+                show_disabled=True,
+                return_cache_status=True,
             )
 
+        # The second search reads the cached list, so the counts below measure the warm path.
+        assert (first_from_cache, from_cache) == (False, True)
         assert len(cached) == len(validated)
         # The warm search shares one batch lookup too, so a row without a holder sends no query of its own.
         assert len(candidate_queries(captured)) == (2 if rewrite else 1)
@@ -1075,7 +1087,9 @@ def test_a_serial_that_postgresql_cannot_store_refuses_its_row_and_the_batch_goe
     client, live_librenms, holder, bad
 ):
     """PostgreSQL text holds no NUL byte and no lone surrogate, so the form omits the row and the writer refuses it."""
-    from dcim.models import Device
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
     from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
@@ -1112,7 +1126,12 @@ def test_a_serial_that_postgresql_cannot_store_refuses_its_row_and_the_batch_goe
     assert [row["device_id"] for row in result["success"]] == [eligible]
     assert [row["device_id"] for row in result["failed"]] == [refused]
     assert reason in result["failed"][0]["error"]
+    # The refused row writes nothing: no device and no chassis; the eligible row is stored with its mapping.
     assert not Device.objects.filter(name__startswith=f"nul-refused-{holder}").exists()
+    assert not Device.objects.filter(serial__contains=str(refused)).exists()
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{refused}").exists()
+    imported = Device.objects.get(pk=result["success"][0]["device"].pk)
+    assert (imported.serial, stored_mapping_for_test(imported)) == (f"ELIGIBLE-{eligible}", {"default": eligible})
 
 
 @pytest.mark.django_db
