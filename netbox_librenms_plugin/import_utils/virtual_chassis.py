@@ -828,6 +828,10 @@ class StackRefused(ValueError):
 STACK_MASTER_CHANGED = "The stack master does not match under the current device type; no chassis was created."
 
 
+# The refusal of a ``{serial}`` member name whose chassis serial rules are unavailable; it names no device.
+MEMBER_NAME_RULES_UNAVAILABLE = "Cannot determine the chassis member name because its serial rules are unavailable."
+
+
 def unnamed_member_refusal(position, serial, pattern) -> str:
     """Return the issue of a stack member at *position* that *pattern* gives no name."""
     reported = message_text(serial)
@@ -867,12 +871,16 @@ def _existing_member_name(master_name, device, rules) -> str | None:
 
 
 def existing_member_name_refusal(device, rules) -> str:
-    """Return why an existing member gets no name: its serial gives the ``{serial}`` pattern no text; else ""."""
+    """Return why an existing member gets no ``{serial}`` name: its chassis rules are unavailable or give no text; else ""."""
     if not getattr(device, "virtual_chassis_id", None) or not is_vc_position(device.vc_position):
         return ""
     pattern = _load_vc_member_name_pattern()
-    context = _existing_member_context(device, rules) if _vc_name_uses_serial(pattern) else None
-    if context is None or naming_token(device.serial, context):
+    if not _vc_name_uses_serial(pattern):
+        return ""
+    context = _existing_member_context(device, rules)
+    if context is None:
+        return MEMBER_NAME_RULES_UNAVAILABLE
+    if naming_token(device.serial, context):
         return ""
     return unnamed_member_refusal(device.vc_position, device.serial, pattern)
 

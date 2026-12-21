@@ -1772,7 +1772,7 @@ def test_vc_name_sync_offers_no_name_for_a_member_serial_without_an_identity(
     from django.contrib.messages import get_messages
 
     from netbox_librenms_plugin.models import LibreNMSSettings
-    from netbox_librenms_plugin.views.sync.device_fields import _MEMBER_NAME_RULES_UNAVAILABLE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import MEMBER_NAME_RULES_UNAVAILABLE
 
     chassis, (master, member) = make_virtual_chassis_members(f"rename-no-token-{serial}")
     chassis.master = master
@@ -1800,7 +1800,7 @@ def test_vc_name_sync_offers_no_name_for_a_member_serial_without_an_identity(
     assert member.name == (expected or "member-old-name")
     warnings = [str(message) for message in get_messages(response.wsgi_request) if message.level_tag == "warning"]
     assert bool(warnings) is (expected is None)
-    assert _MEMBER_NAME_RULES_UNAVAILABLE not in warnings
+    assert MEMBER_NAME_RULES_UNAVAILABLE not in warnings
 
 
 @pytest.mark.django_db

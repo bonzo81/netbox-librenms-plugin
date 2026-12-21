@@ -1164,6 +1164,29 @@ class TestValidateDeviceForImport:
         assert result["can_import"] is False
         assert [issue for issue in result["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
 
+    @pytest.mark.parametrize("pattern", ["-{serial}", "-M{position}"], ids=["serial", "position"])
+    def test_a_linked_member_of_a_broken_chassis_shows_why_it_gets_no_name(self, pattern):
+        """A ``{serial}`` name needs the chassis rules, which a broken master link hides; a position name does not."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import MEMBER_NAME_RULES_UNAVAILABLE
+        from netbox_librenms_plugin.models import LibreNMSSettings
+
+        member = _stray_chassis_member(f"name-stray-{pattern[2]}", "NAME-STRAY-1")
+        seed_mapping(member, SERVER_KEY, own=5438)
+        settings_row = LibreNMSSettings.objects.first() or LibreNMSSettings()
+        settings_row.vc_member_name_pattern = pattern
+        settings_row.save()
+
+        result = self._validate(_device_payload(5438, hostname="stack", sysName="stack", serial="NAME-STRAY-1"))
+
+        assert result["existing_device"] == member
+        if pattern == "-{serial}":
+            assert (result["name_sync_available"], result["member_name_refusal"]) == (
+                False,
+                MEMBER_NAME_RULES_UNAVAILABLE,
+            )
+        else:
+            assert (result["suggested_name"], result["member_name_refusal"]) == ("stack-M1", "")
+
     def test_an_uncertain_holder_of_the_written_serial_is_no_duplicate(self, librenms_api):
         """A peer stores the write's key of the serial, unconfirmed: the row stays blocked as unavailable, not duplicate."""
         from netbox_librenms_plugin.import_utils.device_operations import import_single_device
