@@ -289,6 +289,11 @@ class TestSyncPageRouting:
         assert response.context["librenms_id_is_legacy"] is True
         assert response.context["librenms_id_serial_confirmed"] is (not malformed)
         assert response.context["serial_admitted"] is (not malformed)
+        # The rendered form offers its submit only for the text control.
+        html = response.content.decode()
+        convert_url = reverse("plugins:netbox_librenms_plugin:convert_legacy_librenms_id", kwargs={"pk": device.pk})
+        start = html.index(f'action="{convert_url}"')
+        assert html[start : html.index("</form>", start)].count('type="submit"') == (0 if malformed else 1)
 
     @pytest.mark.parametrize(("librenms_serial", "matches"), [("S/N ABC-SYNC", True), ("XYZ-SYNC", False)])
     def test_the_serial_row_keys_both_serials_with_the_serial_rules(
@@ -1315,6 +1320,12 @@ class TestVirtualChassisInventory:
         response = logged_in_client.get(_sync_url(owner))
         shown = {item["serial"]: item["assigned_member"] for item in response.context["vc_inventory_serials"]}
         assert shown == {"S/N OWNER-RAW": owner, "S/N MEMBER-RAW": member}
+        # The row shows the LibreNMS text and links the member that holds it.
+        html = response.content.decode()
+        start = html.index("<code>S/N MEMBER-RAW</code>", html.index('id="vc-serials-form"'))
+        held_row = html[start : html.index("</tr>", start)]
+        assert f'href="{member.get_absolute_url()}"' in held_row
+        assert member.name in held_row
 
     @staticmethod
     def _post_vc_serial_form(client, html, page, serial, member):
@@ -1885,6 +1896,8 @@ def test_the_import_dialog_offers_a_serial_sync_for_another_stored_form(
 def test_vc_name_sync_keeps_both_pages_in_agreement_when_the_reported_serial_changes(
     logged_in_client, librenms_server, pattern, expected
 ):
+    from dcim.models import Device
+
     from netbox_librenms_plugin.models import LibreNMSSettings
 
     chassis, (master, member) = make_virtual_chassis_members("rename-serial-drift")
@@ -1909,11 +1922,19 @@ def test_vc_name_sync_keeps_both_pages_in_agreement_when_the_reported_serial_cha
     logged_in_client.post(import_action_url, with_shown(logged_in_client, 6652, data))
     member.refresh_from_db()
     assert (member.name, member.serial) == (expected, "OLD123")
+
+    # The Sync page writes the same name itself, from another name, while LibreNMS still reports NEW456.
+    Device.objects.filter(pk=member.pk).update(name="rename-serial-drift-old")
     sync_page = logged_in_client.get(_sync_url(member), params)
-    assert f'action="{sync_action_url}"' not in sync_page.content.decode()
-    assert logged_in_client.post(sync_action_url, params).status_code == 302
+    assert f'action="{sync_action_url}"' in sync_page.content.decode()
+    assert (
+        logged_in_client.post(sync_action_url, _form_data(sync_page.content.decode(), sync_action_url)).status_code
+        == 302
+    )
     member.refresh_from_db()
     assert (member.name, member.serial) == (expected, "OLD123")
+    sync_page = logged_in_client.get(_sync_url(member), params)
+    assert f'action="{sync_action_url}"' not in sync_page.content.decode()
 
 
 @pytest.mark.django_db
@@ -2015,6 +2036,8 @@ def test_the_field_rows_offer_no_sync_to_a_user_whom_the_writers_refuse(client, 
     from html import unescape
 
     from dcim.models import Device, DeviceType
+    from django.contrib import messages
+    from django.contrib.messages import get_messages
 
     from netbox_librenms_plugin.models import LibreNMSSettings
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
@@ -2052,9 +2075,13 @@ def test_the_field_rows_offer_no_sync_to_a_user_whom_the_writers_refuse(client, 
     client.force_login(user)
 
     page = client.get(_sync_url(device), {"server_key": SERVER_KEY})
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:update_device_serial", args=[device.pk]), {"server_key": SERVER_KEY}
-    )
+    before = (device.name, device.device_type_id, device.serial)
+    posts = {
+        name: client.post(
+            reverse(f"plugins:netbox_librenms_plugin:{name}", args=[device.pk]), {"server_key": SERVER_KEY}
+        )
+        for name in ("update_device_name", "update_device_type", "update_device_serial")
+    }
 
     assert page.status_code == 200
     content = unescape(page.content.decode())
@@ -2062,9 +2089,12 @@ def test_the_field_rows_offer_no_sync_to_a_user_whom_the_writers_refuse(client, 
         assert not _offered(content, name, device)
     # The name, device type and serial rows each show the refusal.
     assert content.count(refusal) == 3
-    assert response.status_code == 302
+    # Each writer refuses on its own with one error message, and no field changes.
+    for count, response in enumerate(posts.values(), start=1):
+        refusals = [message.level for message in get_messages(response.wsgi_request)]
+        assert (response.status_code, refusals) == (302, [messages.ERROR] * count)
     device.refresh_from_db()
-    assert device.serial == "OLD-GRANT-SERIAL"
+    assert (device.name, device.device_type_id, device.serial) == before
 
 
 @pytest.mark.django_db
