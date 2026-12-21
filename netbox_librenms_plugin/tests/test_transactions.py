@@ -1642,6 +1642,25 @@ def test_a_callback_event_that_neither_the_instance_nor_the_row_holds_is_a_follo
 
 
 @needs_payload_freeze
+@pytest.mark.django_db
+def test_a_block_released_into_an_untracked_block_refuses_an_event_that_neither_the_instance_nor_the_row_holds():
+    """The test's own atomic block is plain, so the release is the last freeze; an unreadable payload rolls back."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    site = _site("released-unfrozen")
+    with _netbox_request_context():
+        with pytest.raises(RuntimeError), atomic_with_events():
+            _write_site(site, "saved")
+            site.description = "unsaved"
+            Site.objects.filter(pk=site.pk).update(description="other")
+
+        assert _queued_events() == {}
+    assert Site.objects.get(pk=site.pk).description == ""
+
+
+@needs_payload_freeze
 @transactional_db_with_all_apps()
 def test_a_count_that_the_instance_takes_from_the_row_after_the_save_keeps_the_event_frozen():
     """NetBox counts the bays in the row only; an import copies the count to the instance after its save."""

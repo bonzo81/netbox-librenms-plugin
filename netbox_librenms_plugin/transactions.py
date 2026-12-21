@@ -390,8 +390,9 @@ def atomic_with_events():
                 transaction.on_commit(mark_committed)
             yield
             released = not outermost and not transaction.get_rollback()
-            if leaves_open_blocks and not transaction.get_rollback():
-                block_queue.freeze()
+            if leaves_open_blocks and not transaction.get_rollback() and not block_queue.freeze() and released:
+                # No event-aware block reads the payload again; a commit freezes it once more after its callbacks.
+                raise RuntimeError("A row changed after its save before its NetBox event was read; nothing was saved.")
     except BaseException:
         _close_event_queue(tokens, committed=committed)
         raise
