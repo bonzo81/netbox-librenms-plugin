@@ -593,6 +593,57 @@ def test_the_trigram_migration_requires_the_serial_columns_collation():
             cursor.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("failure", ["missing-package", "failed-catalog-read"])
+def test_the_extension_step_names_the_preinstall_sql_only_for_an_error_that_it_fixes(failure):
+    """A missing package gets the preinstall SQL; an aborted transaction fails the catalog read and propagates as is."""
+    from django.db import DatabaseError, connection
+
+    operation = importlib.import_module(_TRGM_MIGRATION)._RequirePgTrgm()
+    if failure == "missing-package":
+        operation.name = _probe_schema_name()
+    else:
+        with pytest.raises(DatabaseError), connection.cursor() as cursor:
+            # Without a savepoint, PostgreSQL refuses every later statement of the transaction.
+            cursor.execute("SELECT 1 / 0")
+
+    with connection.schema_editor(atomic=False) as editor, pytest.raises(Exception) as caught:
+        operation.database_forwards("netbox_librenms_plugin", editor, None, None)
+
+    if failure == "missing-package":
+        assert type(caught.value) is RuntimeError
+        assert caught.value.__cause__.__cause__.sqlstate in {"0A000", "58P01"}
+    else:
+        assert isinstance(caught.value, DatabaseError)
+        assert caught.value.__cause__.sqlstate == "25P02"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("read", ["fails", "succeeds"])
+def test_the_index_check_keeps_the_identifier_quoting_of_the_session(read):
+    """The check reads pg_get_expr under its own quoting; the session keeps its setting after the read."""
+    from django.db import DatabaseError, connection
+
+    module = importlib.import_module(_TRGM_MIGRATION)
+    name, table = module._TRIGRAM_INDEXES[0]
+    table_namespace, _, extension_namespace, _ = module._schemas(connection, table)
+    with connection.cursor() as cursor:
+        cursor.execute("SET quote_all_identifiers = on")
+    try:
+        if read == "fails":
+            with pytest.raises(DatabaseError):
+                module._existing_index(connection, table, name, table_namespace, "not an oid")
+        else:
+            existing = module._existing_index(connection, table, name, table_namespace, extension_namespace)
+            assert existing[-1] == f"btrim((serial)::text, '{module._SERIAL_TRIM_CHARACTERS}'::text)"
+        with connection.cursor() as cursor:
+            cursor.execute("SHOW quote_all_identifiers")
+            assert cursor.fetchone() == ("on",)
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute("RESET quote_all_identifiers")
+
+
 @pytest.mark.django_db(transaction=True)
 def test_the_trigram_migration_reverse_does_not_block_new_reads_behind_an_open_read():
     """A plain DROP INDEX queues for ACCESS EXCLUSIVE behind an open read, and a new read waits behind it."""
