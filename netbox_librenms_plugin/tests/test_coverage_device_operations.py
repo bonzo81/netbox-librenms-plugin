@@ -1120,14 +1120,15 @@ class TestValidateDeviceForImport:
         """A hardware name that contains "role" keeps its missing-type issue after a role is selected."""
         from dcim.models import DeviceRole
 
-        from netbox_librenms_plugin.import_validation_helpers import apply_role_to_validation
+        from netbox_librenms_plugin.import_validation_helpers import ROLE_SELECTION_ISSUE, apply_role_to_validation
 
         result = self._validate(_device_payload(5437, hardware="AeroLeaf 9000", serial="-", ip=""))
         issues = list(result["issues"])
+        assert ROLE_SELECTION_ISSUE in issues
 
         apply_role_to_validation(result, DeviceRole.objects.create(name="Role 5437", slug="role-5437"), is_vm=False)
 
-        assert len(result["issues"]) == len(issues) - 1
+        assert result["issues"] == [issue for issue in issues if issue != ROLE_SELECTION_ISSUE]
         assert any("AeroLeaf 9000" in issue for issue in result["issues"])
         assert result["can_import"] is False
 
@@ -2536,14 +2537,18 @@ def test_a_serial_that_postgresql_cannot_store_has_no_identity_and_leaves_the_ot
     from netbox_librenms_plugin.tests.test_import_warm_search import _row, _search, _serve
 
     holder = make_device("nul-batch-holder", serial="NULBATCH1")
+    # Without a serial identity the row falls back to its management IP; an Unavailable lookup would stop before it.
+    ip_holder = make_device("nul-batch-ip-holder")
+    ip_on(ip_holder, "198.18.55.48/24", "management")
     _serve(
         live_librenms,
-        _row(5548, "nul-batch-row", serial=serial, ip=""),
+        _row(5548, "nul-batch-row", serial=serial, ip="198.18.55.48"),
         _row(5549, "nul-batch-match", serial="NULBATCH1", ip=""),
     )
 
     validations = _search(live_librenms, clear_cache=True)
 
     assert (validations[5549]["existing_device"], validations[5549]["existing_match_type"]) == (holder, "serial")
-    assert validations[5548]["existing_device"] is None
+    assert (validations[5548]["existing_device"], validations[5548]["existing_match_type"]) == (ip_holder, "primary_ip")
+    assert validations[5548]["serial_unavailable"] == ""
     assert not [issue for issue in validations[5548]["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
