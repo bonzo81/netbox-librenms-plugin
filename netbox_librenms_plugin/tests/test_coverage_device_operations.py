@@ -1134,6 +1134,7 @@ class TestValidateDeviceForImport:
     def test_an_unavailable_serial_binds_no_device_by_its_ip(self):
         """The chassis link hides the serial holder, so validation stops before the IP fallback binds an OOB holder."""
         from netbox_librenms_plugin.import_utils.device_operations import serial_unavailable_issue
+        from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
 
         _stray_chassis_member("validation-stray", "STRAY-5436")
         holder = make_device("validation-stray-oob-holder")
@@ -1146,8 +1147,12 @@ class TestValidateDeviceForImport:
         result = self._validate(payload)
 
         assert (result["existing_device"], result["oob_candidate"], result["serial_action"]) == (None, None, None)
-        assert (result["can_import"], result["is_ready"], result["serial_unavailable"]) == (False, False, True)
-        assert serial_unavailable_issue("STRAY-5436") in result["issues"]
+        assert (result["can_import"], result["is_ready"], result["serial_unavailable"]) == (
+            False,
+            False,
+            UNAVAILABLE_MASTER_LINK,
+        )
+        assert serial_unavailable_issue("STRAY-5436", UNAVAILABLE_MASTER_LINK) in result["issues"]
 
     def test_a_real_serial_still_fails_closed_on_a_broken_rule(self):
         from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
@@ -1158,6 +1163,37 @@ class TestValidateDeviceForImport:
 
         assert result["can_import"] is False
         assert [issue for issue in result["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
+
+    def test_an_uncertain_holder_of_the_written_serial_is_no_duplicate(self, librenms_api):
+        """A peer stores the write's key of the serial, unconfirmed: the row stays blocked as unavailable, not duplicate."""
+        from netbox_librenms_plugin.import_utils.device_operations import import_single_device
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import UNCERTAIN_HOLDER
+
+        NormalizationRule.objects.create(scope="serial", match_pattern=r"^[XY](.+)$", replacement=r"\1")
+        matched = make_device("uncertain-matched", serial="YXABC1")
+        make_device("uncertain-peer", serial="XABC1")
+        payload = _device_payload(5437, hostname="uncertain-new-name", sysName="uncertain-new-name", serial="XXABC1")
+
+        result = self._validate(payload)
+
+        assert (result["serial_duplicate"], result["serial_unavailable"]) == (False, UNCERTAIN_HOLDER)
+        assert result["can_import"] is False
+        assert [issue for issue in result["issues"] if UNCERTAIN_HOLDER in issue]
+        assert not [issue for issue in result["issues"] if "duplicate" in issue]
+        imported = import_single_device(
+            5437,
+            SERVER_KEY,
+            result,
+            manual_mappings={
+                "site_id": matched.site_id,
+                "device_type_id": matched.device_type_id,
+                "device_role_id": matched.role_id,
+            },
+            libre_device=payload,
+        )
+        assert imported["success"] is False
+        assert UNCERTAIN_HOLDER in imported["error"]
 
     def test_linked_serial_drift_and_duplicate_are_distinguished(self):
         linked = make_device(
