@@ -593,29 +593,63 @@ def test_the_trigram_migration_requires_the_serial_columns_collation():
             cursor.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
 
 
+def _set_role_without_privileges(cursor, *, revoke_catalog_read=False):
+    """Switch this transaction to a new role without database privileges; the test transaction rolls both back."""
+    from psycopg import sql
+
+    cursor.execute("SELECT current_setting('is_superuser') = 'on'")
+    if not cursor.fetchone()[0]:
+        pytest.skip("Only a superuser can create the probe role: run the tests as a superuser")
+    if revoke_catalog_read:
+        cursor.execute("REVOKE SELECT ON pg_catalog.pg_extension FROM PUBLIC")
+    role = sql.Identifier(_probe_schema_name())
+    cursor.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
+    cursor.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
+
+
 @pytest.mark.django_db
-@pytest.mark.parametrize("failure", ["missing-package", "failed-catalog-read"])
-def test_the_extension_step_names_the_preinstall_sql_only_for_an_error_that_it_fixes(failure):
-    """A missing package gets the preinstall SQL; an aborted transaction fails the catalog read and propagates as is."""
+@pytest.mark.parametrize(
+    ("failure", "advice", "sqlstates"),
+    [
+        ("missing-package", True, {"0A000", "58P01"}),
+        ("missing-privilege", True, {"42501"}),
+        ("aborted-catalog-read", False, {"25P02"}),
+        ("denied-catalog-read", False, {"42501"}),
+    ],
+)
+def test_the_extension_step_gives_advice_only_for_a_failed_create_extension(failure, advice, sqlstates):
+    """A failed CREATE EXTENSION gets the advice for its cause; a failed catalog read propagates unchanged."""
     from django.db import DatabaseError, connection
 
     operation = importlib.import_module(_TRGM_MIGRATION)._RequirePgTrgm()
-    if failure == "missing-package":
-        operation.name = _probe_schema_name()
-    else:
-        with pytest.raises(DatabaseError), connection.cursor() as cursor:
-            # Without a savepoint, PostgreSQL refuses every later statement of the transaction.
-            cursor.execute("SELECT 1 / 0")
+    with connection.cursor() as cursor:
+        if failure == "missing-package":
+            operation.name = _probe_schema_name()
+        elif failure == "missing-privilege":
+            cursor.execute(
+                "SELECT name FROM pg_available_extensions WHERE installed_version IS NULL ORDER BY name LIMIT 1"
+            )
+            available = cursor.fetchone()
+            if available is None:
+                pytest.skip("The database server offers no extension that is not installed")
+            operation.name = available[0]
+            _set_role_without_privileges(cursor)
+        elif failure == "denied-catalog-read":
+            _set_role_without_privileges(cursor, revoke_catalog_read=True)
+        else:
+            with pytest.raises(DatabaseError):
+                # Without a savepoint, PostgreSQL refuses every later statement of the transaction.
+                cursor.execute("SELECT 1 / 0")
 
     with connection.schema_editor(atomic=False) as editor, pytest.raises(Exception) as caught:
         operation.database_forwards("netbox_librenms_plugin", editor, None, None)
 
-    if failure == "missing-package":
+    if advice:
         assert type(caught.value) is RuntimeError
-        assert caught.value.__cause__.__cause__.sqlstate in {"0A000", "58P01"}
+        assert caught.value.__cause__.__cause__.sqlstate in sqlstates
     else:
         assert isinstance(caught.value, DatabaseError)
-        assert caught.value.__cause__.sqlstate == "25P02"
+        assert caught.value.__cause__.sqlstate in sqlstates
 
 
 @pytest.mark.django_db(transaction=True)

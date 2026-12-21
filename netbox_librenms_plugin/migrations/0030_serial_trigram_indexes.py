@@ -11,23 +11,34 @@ _TRIGRAM_INDEXES = (
     ("nblp_dcim_module_serial_trgm_idx", "dcim_module"),
 )
 _EXTENSION_SQL = "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
-# A missing extension package (0A000 or 58P01, by PostgreSQL release) or privilege: the preinstall SQL fixes these.
-_PREINSTALL_SQLSTATES = frozenset({"0A000", "58P01", "42501"})
+# The SQLSTATE of CREATE EXTENSION without its server package: 0A000, or 58P01 in older PostgreSQL releases.
+_MISSING_PACKAGE_SQLSTATES = frozenset({"0A000", "58P01"})
+_INSUFFICIENT_PRIVILEGE = "42501"
 
 
 class _RequirePgTrgm(TrigramExtension):
-    """Create pg_trgm, or stop with the SQL that a privileged user runs; a reverse keeps the extension."""
+    """Create pg_trgm, or stop with what the operator must do first; a reverse keeps the extension."""
 
     def database_forwards(self, app_label, schema_editor, from_state, to_state):
+        # The advice below is for a failed CREATE EXTENSION only, so a failed catalog read propagates unchanged.
+        installed = self.extension_exists(schema_editor, self.name)
         try:
             super().database_forwards(app_label, schema_editor, from_state, to_state)
         except DatabaseError as exc:
-            if getattr(exc.__cause__, "sqlstate", None) not in _PREINSTALL_SQLSTATES:
-                raise
-            raise RuntimeError(
-                f"The plugin needs the PostgreSQL extension pg_trgm. In the NetBox database, run {_EXTENSION_SQL!r} "
-                "as a user with the CREATE privilege on that database, then run the migrations again."
-            ) from exc
+            sqlstate = None if installed else getattr(exc.__cause__, "sqlstate", None)
+            if sqlstate in _MISSING_PACKAGE_SQLSTATES:
+                raise RuntimeError(
+                    "The plugin needs the PostgreSQL extension pg_trgm, and the database server has no package that "
+                    "provides it. Install that package (for example postgresql-contrib) on the database server, "
+                    "then run the migrations again."
+                ) from exc
+            if sqlstate == _INSUFFICIENT_PRIVILEGE:
+                raise RuntimeError(
+                    f"The plugin needs the PostgreSQL extension pg_trgm. In the NetBox database, run "
+                    f"{_EXTENSION_SQL!r} as a user with the CREATE privilege on that database, then run the "
+                    "migrations again."
+                ) from exc
+            raise
 
     def database_backwards(self, app_label, schema_editor, from_state, to_state):
         # Other objects can use pg_trgm, so the plugin does not drop it.
