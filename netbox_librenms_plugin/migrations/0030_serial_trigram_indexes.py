@@ -24,7 +24,7 @@ class _RequirePgTrgm(TrigramExtension):
         # Django's own checks, so the advice below covers the CREATE EXTENSION statement and nothing else.
         if (
             connection.vendor == "postgresql"
-            and router.allow_migrate(connection.alias, app_label, **self.hints)
+            and router.allow_migrate(connection.alias, app_label)
             and not self.extension_exists(schema_editor, self.name)
         ):
             self._create(schema_editor)
