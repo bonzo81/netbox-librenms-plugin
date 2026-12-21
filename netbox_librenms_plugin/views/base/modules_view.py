@@ -640,10 +640,14 @@ _SHARED_NAME = BayDecision(shared="name")
 _SHARED_POSITION = BayDecision(shared="position")
 
 
+def _scope_maps(scope) -> list:
+    """Return the name maps of a bay *scope*: each map of a ChainMap, else the one map."""
+    return scope.maps if hasattr(scope, "maps") else [scope]
+
+
 def _bays_named(scope, name):
     """Return every bay of *scope* named *name*; a ChainMap scope keeps the bays of each map, duplicates included."""
-    maps = scope.maps if hasattr(scope, "maps") else [scope]
-    return [scope_map[name] for scope_map in maps if name in scope_map]
+    return [scope_map[name] for scope_map in _scope_maps(scope) if name in scope_map]
 
 
 MOVE_SERIAL_DIFFERS = "The module serial and the LibreNMS serial name different hardware at the destination."
@@ -2389,10 +2393,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             module_scoped_bays (dict): Bay lookups keyed by module ID.
 
         Returns:
-            ChainMap: One map of device bays, then one map per module in pk order.
+            ChainMap: The maps of the device bays, then one map per module in pk order.
 
         """
-        return ChainMap(device_bays, *(module_scoped_bays[mid] for mid in sorted(module_scoped_bays)))
+        return ChainMap(*_scope_maps(device_bays), *(module_scoped_bays[mid] for mid in sorted(module_scoped_bays)))
 
     def _build_table_rows(
         self,
@@ -3605,7 +3609,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         Returns:
             tuple: (device_bays, module_bays) where:
-                - device_bays: {name: bay} for device-level bays (module=None)
+                - device_bays: a ChainMap of {name: bay} for device-level bays (module=None); a repeated name
+                  gets a further map
                 - module_bays: {module_id: {name: bay}} for bays created by installed modules
 
         """
@@ -3634,14 +3639,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     @staticmethod
     def _partition_bays(bays):
         """Return ``(device bays keyed by name, {module id: bays keyed by name})`` of the bays of one device."""
-        device_bays = {}
+        # NetBox allows two device bays of one name, so each repeat of a name goes to a further map.
+        device_maps = [{}]
         module_scoped_bays = {}
         for bay in bays:
             if bay.module_id:
                 module_scoped_bays.setdefault(bay.module_id, {})[bay.name] = bay
-            else:
-                device_bays[bay.name] = bay
-        return device_bays, module_scoped_bays
+                continue
+            free = next((names for names in device_maps if bay.name not in names), None)
+            if free is None:
+                device_maps.append(free := {})
+            free[bay.name] = bay
+        return ChainMap(*device_maps), module_scoped_bays
 
     def _accepted_bay_types(self, module_type):
         """Return the module bay types *module_type* fits, from one load per render."""
