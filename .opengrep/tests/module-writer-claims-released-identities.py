@@ -35,6 +35,26 @@ class UpdateModuleSerialView(View):
         # ok: module-writer-claims-released-identities
         lock_module_write(observation, incoming=[incoming], rules=rules)
 
+    def post_with_a_local_empty_module_list(self):
+        observation = observe_module_write(device_ids=[device_id], module_ids=[])
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observation, incoming=[incoming], rules=rules)
+
+    def post_with_a_local_empty_module_tuple(self):
+        observation = observe_module_write(device_ids=[device_id], module_ids=())
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observation, incoming=[incoming], rules=rules)
+
+    def post_with_a_local_empty_root_tuple(self):
+        observation = observe_module_write(device_ids=[device_id], subtree_roots=())
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observation, incoming=[incoming])
+
+    def post_with_a_local_empty_root_list_and_a_module(self):
+        observation = observe_module_write(device_ids=[device_id], module_ids=[module_id], subtree_roots=[])
+        # ok: module-writer-claims-released-identities
+        lock_module_write(observation, incoming=[incoming])
+
 
 class ReplaceModuleView(View):
     def post_with_a_local_observation(self):

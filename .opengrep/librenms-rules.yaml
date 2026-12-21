@@ -2053,14 +2053,51 @@ rules:
               - pattern-inside: |
                   class MoveModuleView(...):
                       ...
-          - pattern-inside: |
-              $OBS = observe_module_write(...)
+          - pattern-either:
+              - patterns:
+                  - pattern-inside: |
+                      $OBS = observe_module_write(...)
+                      ...
+                  - pattern-not-inside: |
+                      $OBS = observe_module_write(..., module_ids=$MODULES, ...)
+                      ...
+                  - pattern-not-inside: |
+                      $OBS = observe_module_write(..., subtree_roots=$ROOTS, ...)
+                      ...
+              # An empty module list or tuple releases no serial.
+              - patterns:
+                  - pattern-either:
+                      - pattern-inside: |
+                          $OBS = observe_module_write(..., module_ids=[], ...)
+                          ...
+                      - pattern-inside: |
+                          $OBS = observe_module_write(..., module_ids=(), ...)
+                          ...
+                  - pattern-not-inside: |
+                      $OBS = observe_module_write(..., subtree_roots=$ROOTS, ...)
+                      ...
+          - pattern: lock_module_write($OBS, ...)
+      # In Update Serial and Replace, a local observation with an empty literal root list releases no serial either.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  class UpdateModuleSerialView(...):
+                      ...
+              - pattern-inside: |
+                  class ReplaceModuleView(...):
+                      ...
+          - pattern-either:
+              - pattern-inside: |
+                  $OBS = observe_module_write(..., subtree_roots=(), ...)
+                  ...
+              - pattern-inside: |
+                  $OBS = observe_module_write(..., subtree_roots=[], ...)
+                  ...
+          - pattern-not-inside: |
+              $OBS = observe_module_write(..., module_ids=[$FIRST, ...], ...)
               ...
           - pattern-not-inside: |
-              $OBS = observe_module_write(..., module_ids=$MODULES, ...)
-              ...
-          - pattern-not-inside: |
-              $OBS = observe_module_write(..., subtree_roots=$ROOTS, ...)
+              $OBS = observe_module_write(..., module_ids=($FIRST, ...), ...)
               ...
           - pattern: lock_module_write($OBS, ...)
       # In Update Serial and Replace, an empty literal root list releases no serial, as a missing one does.
