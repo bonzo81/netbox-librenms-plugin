@@ -47,7 +47,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
 from netbox_librenms_plugin.module_grants import GrantRefusal, module_inventory_snapshot_digest
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, classify_conflict
 from netbox_librenms_plugin.views.sync.modules import SELECTED_ROWS_REFUSED_MESSAGE
-from netbox_librenms_plugin.utils import netbox_constrains_module_bay_types
+from netbox_librenms_plugin.utils import netbox_constrains_module_bay_types, netbox_relocates_module_subtree
 
 
 @pytest.mark.django_db
@@ -1861,10 +1861,11 @@ class TestModuleBindLockConflicts:
         assert read_mapping(interface).own_id("default") is None
 
     @transactional_db_with_all_apps()
-    def test_a_lock_conflict_in_the_adoption_rolls_back_the_bind_too(self, live_librenms):
+    def test_a_lock_conflict_in_the_adoption_rolls_back_the_bind_too(self, live_librenms, monkeypatch):
         """The bind and the adoption share one transaction: a conflict must not leave the bind committed alone."""
         from dcim.models import Interface, InterfaceTemplate
 
+        from netbox_librenms_plugin.views.sync import modules as module_views
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
 
         device = make_device("adopt-lock-update", librenms_cf={"default": 84})
@@ -1878,6 +1879,15 @@ class TestModuleBindLockConflicts:
             UpdateModuleInterfaceView, device, [item], 84, live_librenms, "update-module-interface", 840
         )
 
+        before_adoption = []
+        adopt = module_views._adopt_existing_template_interfaces
+
+        def adopt_after_the_bind(*args, **kwargs):
+            bound = Interface.objects.get(pk=primary.pk)
+            before_adoption.append((bound.module_id, read_mapping(bound).own_id("default")))
+            return adopt(*args, **kwargs)
+
+        monkeypatch.setattr(module_views, "_adopt_existing_template_interfaces", adopt_after_the_bind)
         with second_connection() as other:
             lock_row(other, Interface, standalone.pk)
             with queued_events(request.user) as queued:
@@ -1887,6 +1897,8 @@ class TestModuleBindLockConflicts:
 
         primary.refresh_from_db()
         standalone.refresh_from_db()
+        # The bind ran in the transaction before the adoption met the lock.
+        assert before_adoption == [(module.pk, 8401)]
         assert classify_conflict(caught.value)
         assert (primary.module_id, standalone.module_id) == (None, None)
         assert read_mapping(primary).own_id("default") is None
@@ -2501,8 +2513,9 @@ class TestVirtualChassisInterfaceNormalization:
         interface.refresh_from_db()
         assert interface.name == "Te1/1/4"
 
-    def test_a_skipped_removal_queues_no_delete_event(self):
-        """NetBox queues a delete event before the DELETE runs; the skipped removal must not send it."""
+    @pytest.mark.parametrize("fails", [True, False], ids=["skipped", "removed"])
+    def test_a_skipped_removal_queues_no_delete_event(self, fails):
+        """NetBox queues a delete event before the DELETE runs; the skipped removal must not send it, a removal does."""
         from uuid import uuid4
 
         from dcim.models import Interface
@@ -2510,14 +2523,14 @@ class TestVirtualChassisInterfaceNormalization:
 
         from netbox_librenms_plugin.views.sync.modules import _normalize_module_interface_names_for_vc_member
 
-        device, module, interface = self._member_module_interface("normalize-event", "Te1/1/5")
+        device, module, interface = self._member_module_interface(f"normalize-event-{fails}", "Te1/1/5")
         make_interface(device, "Te2/1/5")
-        request = make_request("post", user=make_superuser("normalize-event-user"))
+        request = make_request("post", user=make_superuser(f"normalize-event-user-{fails}"))
         request.id = uuid4()
         request_token, queue_token = current_request.set(request), events_queue.set({})
 
         def target_delete(sql, params):
-            return sql.startswith('DELETE FROM "dcim_interface"') and interface.pk in (params or ())
+            return fails and sql.startswith('DELETE FROM "dcim_interface"') and interface.pk in (params or ())
 
         try:
             with failing_statement(target_delete, "23503") as failed:
@@ -2530,10 +2543,10 @@ class TestVirtualChassisInterfaceNormalization:
             events_queue.reset(queue_token)
 
         # The removal reached the DELETE of the target interface; a skip before it also counts one.
-        assert len(failed) == 1
-        assert result["skipped"] == 1
-        assert Interface.objects.filter(pk=interface.pk).exists()
-        assert ("interface", interface.pk) not in queued
+        assert len(failed) == int(fails)
+        assert (result["skipped"], result["removed"]) == ((1, 0) if fails else (0, 1))
+        assert Interface.objects.filter(pk=interface.pk).exists() is fails
+        assert (("interface", interface.pk) in queued) is not fails
 
     @pytest.mark.parametrize(
         ("counts", "expected"),
@@ -3708,6 +3721,10 @@ def test_branch_install_cuts_parent_bay_lookup_at_a_member_boundary(client, tran
     finally:
         cache.delete(key)
     assert response.status_code == 302
+    # The branch still installs its carrier in the empty "Carrier" bay of the page device.
+    assert list(Module.objects.filter(device=page).values_list("module_bay__name", "module_type")) == [
+        ("Carrier", carrier_type.pk)
+    ]
     # The member's device-level "Card" bay and its carrier's "Card" bay leave the card without a placement.
     assert not Module.objects.filter(module_type=card_type).exists()
     assert not Module.objects.filter(module_bay__module=unrelated).exists()
@@ -4150,6 +4167,58 @@ def test_single_module_refusal_releases_its_lock_before_rendering(client, refusa
     assert set(observed) == {(False, 0)}
 
 
+@pytest.mark.skipif(not netbox_relocates_module_subtree(), reason="NetBox moves a module from 4.7.")
+@pytest.mark.django_db(transaction=True)
+def test_a_move_releases_its_lock_before_rendering(client):
+    """An HTMX Move renders its answer after the transaction that took the owner lock has ended."""
+    from dcim.models import Module
+    from django.core.cache import cache
+    from django.db import connection
+    from django.test.signals import template_rendered
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type, make_superuser
+    from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
+    from netbox_librenms_plugin.views.mixins import CacheMixin
+
+    source, target = make_device("move-render-source"), make_device("move-render-target")
+    moving = Module.objects.create(
+        device=source,
+        module_bay=make_module_bay(source, "Source Bay"),
+        module_type=make_module_type("MOVE-RENDER-TYPE"),
+        serial="MOVE-RENDER",
+        status="active",
+    )
+    target_bay = make_module_bay(target, "Target Bay")
+    fields = {
+        "conflict_module_id": str(moving.pk),
+        "target_bay_id": str(target_bay.pk),
+        "selected_device_id": str(target.pk),
+        **move_offer_fields(None, moving, target_bay.pk),
+    }
+    observed = []
+
+    def record_transaction(sender, **kwargs):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'")
+            observed.append((connection.in_atomic_block, cursor.fetchone()[0]))
+
+    client.force_login(make_superuser("move-render-user"))
+    template_rendered.connect(record_transaction)
+    try:
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:move_module", args=[target.pk]), fields, HTTP_HX_REQUEST="true"
+        )
+    finally:
+        template_rendered.disconnect(record_transaction)
+        cache.delete(CacheMixin().get_cache_key(target, "inventory", "default"))
+    moving.refresh_from_db()
+    assert response.status_code == 200
+    assert moving.module_bay_id == target_bay.pk
+    assert observed
+    assert set(observed) == {(False, 0)}
+
+
 # The package's transaction helpers, as a with-statement context or a decorator.
 _TRANSACTION_HELPERS = {"transaction.atomic", "atomic_with_events", "row_savepoint"}
 # The names whose import alias the scans read as the name itself.
@@ -4157,16 +4226,25 @@ _ALIASED_NAMES = {"transaction", "atomic_with_events", "row_savepoint", "lock_mo
 
 
 def _import_aliases(tree):
-    """Return {alias: name} of each "from ... import name as alias" in *tree* whose name the scans read."""
+    """Return {alias: name} of each import alias in *tree* whose name the scans read."""
     import ast
 
-    return {
+    aliases = {
         alias.asname: alias.name
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom)
         for alias in node.names
         if alias.asname and alias.name in _ALIASED_NAMES
     }
+    # "import django.db.transaction as tx" binds the transaction module too.
+    aliases.update(
+        (alias.asname, "transaction")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.asname and alias.name == "django.db.transaction"
+    )
+    return aliases
 
 
 def _called_name(expression, aliases):
@@ -4283,12 +4361,17 @@ def test_the_owner_lock_scan_reads_an_aliased_owner_lock(inside, found):
     assert _responses_under_module_owner_locks(source) == found
 
 
+@pytest.mark.parametrize(
+    "imported",
+    ["from django.db import transaction as db_transaction", "import django.db.transaction as db_transaction"],
+    ids=["from-import", "module-import"],
+)
 @pytest.mark.parametrize(("inside", "found"), [(True, {6}), (False, set())], ids=["inside", "after"])
-def test_the_owner_lock_scan_reads_an_aliased_transaction_module(inside, found):
+def test_the_owner_lock_scan_reads_an_aliased_transaction_module(inside, found, imported):
     """A module alias of django.db.transaction opens the same transaction, so a response inside it holds the lock."""
     indent = "        " if inside else "    "
     source = (
-        "from django.db import transaction as db_transaction\n"
+        f"{imported}\n"
         "def _install(self, request, page_device):\n"
         "    with db_transaction.atomic():\n"
         "        scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
@@ -4404,14 +4487,14 @@ def test_the_plain_transaction_scan_finds_a_directly_imported_atomic():
     assert _plain_transactions(source) == [4, 5]
 
 
-def test_the_plain_transaction_scan_finds_an_aliased_transaction_module():
+@pytest.mark.parametrize(
+    "imported",
+    ["from django.db import transaction as db_transaction", "import django.db.transaction as db_transaction"],
+    ids=["from-import", "module-import"],
+)
+def test_the_plain_transaction_scan_finds_an_aliased_transaction_module(imported):
     """The control: atomic of an aliased django.db.transaction module is a plain transaction."""
-    source = (
-        "from django.db import transaction as db_transaction\n"
-        "def _write(self):\n"
-        "    with db_transaction.atomic():\n"
-        "        save()\n"
-    )
+    source = f"{imported}\ndef _write(self):\n    with db_transaction.atomic():\n        save()\n"
 
     assert _plain_transactions(source) == [3]
 
@@ -5211,32 +5294,38 @@ def test_install_carrier_names_and_offers_only_a_carrier_type_the_user_can_view(
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("mapping_added", [True, False], ids=["broken-mapping-added", "no-mapping-change"])
-def test_an_install_form_signed_before_a_bay_mapping_change_is_refused(client, settings, mapping_added):
-    """A refresh keeps the snapshot when a bay mapping breaks, so only the policy fingerprint refuses the open form."""
+@pytest.mark.parametrize(
+    ("mapping", "refusal"),
+    [("broken", GrantRefusal.RULE_ERROR), ("valid", GrantRefusal.POLICY), (None, None)],
+    ids=["broken-mapping-added", "valid-mapping-added", "no-mapping-change"],
+)
+def test_an_install_form_signed_before_a_bay_mapping_change_is_refused(client, settings, mapping, refusal):
+    """A broken bay mapping refuses the open form as a rule error; a valid one changes the policy fingerprint."""
     from dcim.models import Module
     from django.contrib.messages import get_messages
 
     from netbox_librenms_plugin.models import ModuleBayMapping
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
-    device, rows = _install_tab(settings, f"bay-mapping-edit-{mapping_added}")
+    device, rows = _install_tab(settings, f"bay-mapping-edit-{mapping}")
     key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
     cache.set(key, trusted_module_inventory_payload(device, rows))
     action, fields = rendered_module_form(render_module_tab(device), "install-module", 3)
-    if mapping_added:
+    if mapping == "broken":
         # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
         ModuleBayMapping.objects.bulk_create(
             [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 3", is_regex=True)]
         )
-    client.force_login(make_superuser(f"bay-mapping-edit-user-{mapping_added}"))
+    elif mapping == "valid":
+        ModuleBayMapping.objects.create(librenms_name="Unrelated Bay", librenms_class="", netbox_bay_name="Slot 9")
+    client.force_login(make_superuser(f"bay-mapping-edit-user-{mapping}"))
 
     response = client.post(action, fields)
 
-    assert Module.objects.filter(device=device, module_bay__name="Slot 3").exists() is (not mapping_added)
+    assert Module.objects.filter(device=device, module_bay__name="Slot 3").exists() is (refusal is None)
     texts = [str(message.message) for message in get_messages(response.wsgi_request)]
     # The policy load checks the bay mappings, so a broken one refuses before the fingerprint is compared.
-    assert (GrantRefusal.RULE_ERROR.message in texts) is mapping_added
+    assert [member for member in GrantRefusal if member.message in texts] == ([refusal] if refusal else [])
 
 
 def test_stack_inventory_gives_a_member_to_the_row_of_its_serial_before_a_serial_less_row():
@@ -5339,6 +5428,20 @@ def test_stack_inventory_refuses_two_on_member_keys_of_one_index():
 
     with pytest.raises(AssertionError, match="two on_member keys"):
         stack_inventory([row], members, on_member={5: 2, "5": 1})
+
+
+@pytest.mark.parametrize("key", [6, "6"], ids=["int", "text"])
+def test_stack_inventory_refuses_an_on_member_key_that_names_no_row(key):
+    """No row has index 6, so the placement would leave row 5 on the page device and test nothing it asks for."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalIndex": "5", "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    with pytest.raises(AssertionError, match="names no row"):
+        stack_inventory([row], members, on_member={key: 2})
 
 
 @pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
