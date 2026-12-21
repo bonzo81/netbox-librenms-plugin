@@ -620,6 +620,8 @@ class TestLookup:
 
     def test_the_query_and_every_trigram_index_use_one_trimmed_expression(self):
         """The ORM sends the expression that the indexes store; the catalog is read, never a query plan."""
+        from dcim.models import Device, Module
+
         from netbox_librenms_plugin.serial_identity import TRIM_CHARACTERS, resolve_device
 
         expected = f"btrim((serial)::text, '{TRIM_CHARACTERS}'::text)"
@@ -646,6 +648,7 @@ class TestLookup:
                 JOIN pg_am AS access_method ON access_method.oid = index_class.relam
                 JOIN pg_opclass AS operator_class ON operator_class.oid = index_state.indclass[0]
                 WHERE index_class.relname = ANY(%s)
+                  AND index_state.indrelid IN (to_regclass(%s), to_regclass(%s))
                 ORDER BY index_class.relname
                 """,
                 [
@@ -653,7 +656,9 @@ class TestLookup:
                         "nblp_dcim_device_serial_trgm_idx",
                         "nblp_dcim_module_serial_trgm_idx",
                         "nblp_dcim_device_serial_trim_idx",
-                    ]
+                    ],
+                    Device._meta.db_table,
+                    Module._meta.db_table,
                 ],
             )
             indexes = cursor.fetchall()
