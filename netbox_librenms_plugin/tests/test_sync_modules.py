@@ -5976,6 +5976,37 @@ def test_a_mapping_to_an_ambiguous_bay_name_falls_back_to_no_other_bay(client, s
     assert not Module.objects.filter(module_type=optic).exists()
 
 
+@pytest.mark.django_db
+def test_two_device_bays_of_one_name_make_the_row_ambiguous(client, settings):
+    """NetBox keeps two device bays named "Cage 1", so the row takes neither of them and Install Selected installs none."""
+    from dcim.models import Module, ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("twin-device-bays", ["Cage 1"])
+    ModuleBay.objects.create(device=device, name="Cage 1", position="2")
+    optic = make_module_type_with_bays("TWIN-DEVICE-BAYS-OPTIC", manufacturer=device.device_type.manufacturer)
+    rows = [_placement_row(3, 0, "Cage 1", optic.model, "TWIN-DEVICE-BAYS-SN")]
+    user = make_superuser("twin-device-bays-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["3"]})
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
+    assert 'data-status="Ambiguous Bay"' in row
+    assert not Module.objects.filter(module_type=optic).exists()
+
+
 @pytest.mark.skipif(not netbox_constrains_module_bay_types(), reason="NetBox constrains module bays by type from 4.7")
 @pytest.mark.django_db
 def test_a_bay_name_of_two_cards_is_ambiguous_whatever_bay_types_they_accept(settings):
