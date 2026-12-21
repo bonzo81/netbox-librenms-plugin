@@ -353,8 +353,9 @@ def display(value) -> str:
 
 
 def _has_identity_run(value) -> bool:
-    """Return whether *value* has a run of three ASCII letters or digits; without one, no rule chain gives it a key."""
-    return bool(_IDENTITY_RUN.search(display(value)))
+    """Return whether *value* is storable and has a run of three ASCII letters or digits; else no chain gives it a key."""
+    text = display(value)
+    return bool(_IDENTITY_RUN.search(text)) and not _UNSTORABLE.search(text)
 
 
 def message_text(value) -> str:

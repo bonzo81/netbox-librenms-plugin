@@ -276,6 +276,37 @@ class TestKeyAdmission:
         with pytest.raises(RuleConfigurationError):
             resolve_device("ABC123", rules=rules)
 
+    @pytest.mark.parametrize("value", ["ABC123\x00", "ABC123\ud800"], ids=["nul", "lone-surrogate"])
+    @pytest.mark.parametrize("check", ["lookup", "lock", "assignment"])
+    def test_an_unstorable_value_reads_no_rule(self, value, check):
+        """No stored serial holds a NUL byte or a lone surrogate, so a broken rule refuses none of its checks."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.models import NormalizationRule, RuleConfigurationError
+        from netbox_librenms_plugin.serial_identity import (
+            Assignment,
+            ResolutionKind,
+            SerialRules,
+            assignment_lock,
+            device_assignment,
+            resolve_device,
+        )
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        (rule,) = _rules_only((r"^(.+)$", r"\1", None))
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+        rules = SerialRules.load()
+
+        if check == "lookup":
+            assert resolve_device(value, rules=rules).kind is ResolutionKind.ABSENT
+        elif check == "lock":
+            assignment_lock([value], model=Device, rules=rules)
+        else:
+            device = make_device(f"unstorable-serial-{ord(value[-1])}")
+            assert device_assignment(device, value, rules=rules) == Assignment(None, absent=True)
+        with pytest.raises(RuleConfigurationError):
+            resolve_device("ABC123", rules=rules)
+
     @pytest.mark.parametrize("check", ["assignment", "retype", "written"])
     def test_a_value_without_a_three_character_run_reads_no_rule_in_the_writer_checks(self, check):
         """A broken rule of the device's own chain refuses no writer check of "12": no chain gives it an identity."""
