@@ -3,6 +3,7 @@ Django
 lxml
 packaging
 playwright>=1.66.1
+psycopg
 PyYAML
 pytest
 pytest-cov>=7.1.0
