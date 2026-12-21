@@ -650,6 +650,16 @@ def _bays_named(scope, name):
     return [scope_map[name] for scope_map in _scope_maps(scope) if name in scope_map]
 
 
+def _empty_lone_bays(scope) -> list:
+    """Return ``(name, bay)`` of each empty bay of *scope* whose name no other bay carries; a shared name places nothing."""
+    # The first map holds every name of the scope once, in bay order.
+    return [
+        (name, bays[0])
+        for name in _scope_maps(scope)[0]
+        if len(bays := _bays_named(scope, name)) == 1 and not getattr(bays[0], "installed_module", None)
+    ]
+
+
 MOVE_SERIAL_DIFFERS = "The module serial and the LibreNMS serial name different hardware at the destination."
 MOVE_INTO_OWN_SUBTREE = "The destination bay belongs to the module or to a module below it. Nothing was moved."
 MOVE_OUTSIDE_CHANGE_SCOPE = "A module that Move would change is outside your change permission. Nothing was moved."
@@ -3736,7 +3746,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         device_bays = getattr(self, "_current_device_bays", None) or {}
         if not device_bays:
             return
-        empty_bays = [(name, bay) for name, bay in device_bays.items() if not getattr(bay, "installed_module", None)]
+        empty_bays = _empty_lone_bays(device_bays)
         if not empty_bays:
             return
         # Always expose empty bay names on No Bay rows so the table can
@@ -4824,7 +4834,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return None
         if not device_bays:
             return None
-        empty_names = sorted(name for name, bay in device_bays.items() if not getattr(bay, "installed_module", None))
+        empty_names = sorted(name for name, _bay in _empty_lone_bays(device_bays))
         if not empty_names:
             return None
         # Cap the listed names to keep the message readable on wide chassis.
