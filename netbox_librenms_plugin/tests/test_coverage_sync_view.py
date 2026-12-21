@@ -1367,20 +1367,24 @@ class TestVirtualChassisInventory:
         assert f'href="{holder.get_absolute_url()}"' in held_row
         assert holder.name in held_row
 
-    def test_the_dialog_does_not_name_a_holder_that_the_user_may_not_view(self, client, librenms_server):
-        """The user may view only A and change both, so the row that B holds names no member and offers only A."""
+    @pytest.mark.parametrize("may_change_holder", [True, False], ids=["change-only", "neither"])
+    def test_the_dialog_names_a_holder_only_when_the_user_may_view_or_change_it(
+        self, client, librenms_server, may_change_holder
+    ):
+        """The user may view only A; a change grant on B lets the dialog name and offer B, without it B stays hidden."""
         from dcim.models import Device
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, module_tab_forms
 
-        _vc, (page, holder) = make_virtual_chassis_members("inventory-hidden-holder", count=2)
+        _vc, (page, holder) = make_virtual_chassis_members(f"inventory-hidden-holder-{may_change_holder}", count=2)
         holder.serial = "HIDDEN-B"
         holder.save()
         seed_mapping(page, SERVER_KEY, own=6666)
         inventory = _stack_inventory({"entPhysicalSerialNum": "HIDDEN-A"}, {"entPhysicalSerialNum": "HIDDEN-B"})
         _register_device(librenms_server, 6666, page.name, inventory=inventory)
         user = make_user_with_perms("vc-serial-hidden-b", [("view", Device)], constraints={"pk": page.pk})
-        client.force_login(grant(user, "change", Device))
+        change_scope = None if may_change_holder else {"pk": page.pk}
+        client.force_login(grant(user, "change", Device, constraints=change_scope))
 
         response = client.get(_sync_url(page))
 
@@ -1388,13 +1392,17 @@ class TestVirtualChassisInventory:
         assert shown == [("HIDDEN-A", None), ("HIDDEN-B", holder)]
         html = response.content.decode()
         (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
+        offered = {"", str(page.pk), str(holder.pk)} if may_change_holder else {"", str(page.pk)}
         for row in ("member_id_1", "member_id_2"):
-            assert set(form["selects"][row]["options"]) == {"", str(page.pk)}, form["selects"][row]
+            assert set(form["selects"][row]["options"]) == offered, form["selects"][row]
         start = html.index("<code>HIDDEN-B</code>", html.index('id="vc-serials-form"'))
         held_row = html[start : html.index("</tr>", start)]
-        assert "Another member" in held_row
-        assert holder.name not in held_row
-        assert holder.get_absolute_url() not in held_row
+        assert (holder.name in held_row) is may_change_holder
+        assert (f'href="{holder.get_absolute_url()}"' in held_row) is may_change_holder
+        assert ("Another member" in held_row) is not may_change_holder
+        # No other row or option of the dialog names a hidden member.
+        form_start = html.index('id="vc-serials-form"')
+        assert (holder.name in html[form_start : html.index("</form>", form_start)]) is may_change_holder
 
     def test_a_page_device_outside_the_change_scope_offers_no_assignment(self, client, librenms_server):
         """The writer changes the page device A first, so a user who may change only B gets no selector and no submit."""
