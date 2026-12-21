@@ -471,7 +471,9 @@ def test_an_unavailable_member_serial_rolls_back_the_stack_until_the_master_link
     from dcim.models import Device, VirtualChassis
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.virtual_chassis import member_serial_refusal
     from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import Resolution, ResolutionKind
     from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
     from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
     from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
@@ -497,6 +499,9 @@ def test_an_unavailable_member_serial_rolls_back_the_stack_until_the_master_link
 
     assert result["success"] == []
     assert [entry["device_id"] for entry in result["failed"]] == [96313]
+    # The refusal names member 3 and the broken master link, not a duplicate serial.
+    refusal = member_serial_refusal(serials[-1], Resolution(ResolutionKind.UNAVAILABLE))
+    assert f"Stack member 3: {refusal}" in result["failed"][0]["error"]
     assert result["virtual_chassis_created"] == 0
     assert {model: set(model.objects.values_list("pk", flat=True)) for model in before} == before
 
@@ -1417,12 +1422,24 @@ def test_the_bulk_form_leaves_out_a_vm_row_that_the_user_may_not_import(client, 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("refusal", ["hidden-site", "unavailable-role", "unavailable-cluster", "incomplete-placement"])
-def test_a_row_refused_for_its_selection_still_counts_for_the_collision_check(refusal):
+def test_a_row_refused_for_its_selection_still_counts_for_the_collision_check(client, live_librenms, refusal):
     """Two rows that match one NetBox VM block the batch, also when the form refuses one of them first."""
+    from html import unescape
+
     from dcim.models import Site
+    from django.http import QueryDict
     from virtualization.models import Cluster, VirtualMachine
 
-    from netbox_librenms_plugin.views.imports.actions import BulkImportConfirmView
+    from netbox_librenms_plugin.import_plan import (
+        InvalidImportIntent,
+        compile_import_row_plan,
+        parse_import_row_intent,
+    )
+
+    def _query(fields):
+        query = QueryDict(mutable=True)
+        query.update(fields)
+        return query
 
     hidden_site = Site.objects.create(name=f"collision-hidden-site-{refusal}", slug=f"collision-hidden-site-{refusal}")
     target = make_vm(f"collision-refused-target-{refusal}")
@@ -1430,10 +1447,9 @@ def test_a_row_refused_for_its_selection_still_counts_for_the_collision_check(re
     user = make_user_with_perms(f"collision-refused-{refusal}", [("add", VirtualMachine), ("view", VirtualMachine)])
     user = grant(user, "view", Cluster)
     user = grant(user, "view", Site, constraints={"name": "another site"})
-    rows = _collision_rows(96431, 96432, target.name)
-    for row in rows.values():
+    for device_id, row in _collision_rows(96431, 96432, target.name).items():
         row["location"] = hidden_site.name
-    _cache_rows(rows)
+        live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
     refused_row = {
         "hidden-site": {"vm_placement_96431": "site"},
         "unavailable-role": {"vm_placement_96431": "cluster", "cluster_96431": str(cluster.pk), "role_96431": "999999"},
@@ -1441,29 +1457,39 @@ def test_a_row_refused_for_its_selection_still_counts_for_the_collision_check(re
         # The plan parser refuses a cluster placement without a cluster.
         "incomplete-placement": {"vm_placement_96431": "cluster"},
     }[refusal]
-    request = make_request(
-        data={
-            "select": ["96431", "96432"],
-            "server_key": "default",
-            "object_type_96431": "virtualmachine",
-            "object_type_96432": "virtualmachine",
-            "vm_placement_96432": "cluster",
-            "cluster_96432": str(cluster.pk),
-            **refused_row,
-        },
-        user=user,
-        path="/bulk-import/",
-        HTTP_HX_REQUEST="true",
+    refused_fields = {"server_key": "default", "object_type_96431": "virtualmachine", **refused_row}
+    other_fields = {
+        "object_type_96432": "virtualmachine",
+        "vm_placement_96432": "cluster",
+        "cluster_96432": str(cluster.pk),
+    }
+    if refusal == "incomplete-placement":
+        with pytest.raises(InvalidImportIntent) as invalid:
+            compile_import_row_plan(parse_import_row_intent(_query(refused_fields), 96431))
+        expected_error = str(invalid.value)
+    else:
+        expected_error = {
+            "hidden-site": "Device ID 96431 has no matching NetBox site for VM placement",
+            "unavailable-role": "Device ID 96431 has an unavailable role selection",
+            "unavailable-cluster": "Device ID 96431 has an unavailable cluster selection",
+        }[refusal]
+    client.force_login(user)
+    url = reverse("plugins:netbox_librenms_plugin:bulk_import_confirm")
+
+    # The control without the collision: the form refuses the row for its selection and offers nothing.
+    control = client.post(url, {**refused_fields, "select": ["96431"]}, HTTP_HX_REQUEST="true")
+    response = client.post(
+        url, {**refused_fields, **other_fields, "select": ["96431", "96432"]}, HTTP_HX_REQUEST="true"
     )
-    view = BulkImportConfirmView()
-    view._librenms_api = _LibreNMSBoundary(rows)
 
-    response = post(view, request)
-
-    html = response.content.decode()
+    control_html = unescape(control.content.decode())
+    assert control.status_code == 200
+    assert expected_error in control_html
+    assert 'name="select"' not in control_html
     assert response.status_code == 200
-    # The collision answer offers no row; the confirmation form would offer the other row.
-    assert 'name="select"' not in html
+    assert "netbox_librenms_plugin/htmx/bulk_import_collision.html" in [t.name for t in response.templates]
+    (group,) = response.context["collisions"]
+    assert (group["nb_device_pk"], {row["device_id"] for row in group["librenms_rows"]}) == (target.pk, {96431, 96432})
 
 
 @pytest.mark.django_db
