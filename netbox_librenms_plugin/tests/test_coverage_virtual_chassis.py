@@ -173,27 +173,79 @@ def test_a_root_with_one_psu_is_no_stack_beside_a_broken_serial_rule(live_libren
     assert detect_virtual_chassis_from_inventory(live_librenms.api, 7101) is None
 
 
+def _junos_inventory(live_librenms, device_id, root_serial):
+    """Register a Junos VC whose FPCs report FPC-A and FPC-B, under a root that reports *root_serial*."""
+    fpcs = [
+        _row(2, "container", "FPC: EX4400 @ 0/*/*", f"FPC-A-{device_id}"),
+        _row(3, "container", "FPC: EX4400 @ 1/*/*", f"FPC-B-{device_id}"),
+    ]
+    _register_inventory(
+        live_librenms, device_id, _row(1, "chassis", "Juniper EX4400 Virtual Chassis", root_serial), fpcs
+    )
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    ("root_serial", "is_stack", "failed"),
-    [("FPC-A-7102", True, False), ("ZZ FPC-A-7102", False, True)],
-    ids=["global-rules-decide", "broken-rule-decides"],
+    ("root_serial", "repaired", "is_stack"),
+    [("FPC-A-7102", False, True), ("ZZ FPC-A-7102", False, False), ("ZZ FPC-A-7102", True, True)],
+    ids=["global-rules-decide", "broken-rule-decides", "repaired-rule-decides"],
 )
-def test_a_junos_fpc_decision_reads_a_broken_rule_only_when_it_needs_it(live_librenms, root_serial, is_stack, failed):
-    """The global rules explain the first stack; only the broken chain could explain the second, so it fails closed."""
+def test_a_junos_fpc_decision_reads_a_broken_rule_only_when_it_needs_it(live_librenms, root_serial, repaired, is_stack):
+    """The global rules explain the first stack; only the vendor chain can explain the prefixed root, so it decides."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import detect_virtual_chassis_from_inventory
+    from netbox_librenms_plugin.models import HIDDEN_RULE_ERROR_MESSAGE, NormalizationRule
     from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
 
-    _broken_serial_rule("vc-fpc")
-    fpcs = [
-        _row(2, "container", "FPC: EX4400 @ 0/*/*", "FPC-A-7102"),
-        _row(3, "container", "FPC: EX4400 @ 1/*/*", "FPC-B-7102"),
-    ]
-    _register_inventory(live_librenms, 7102, _row(1, "chassis", "Juniper EX4400 Virtual Chassis", root_serial), fpcs)
+    rule = _broken_serial_rule("vc-fpc")
+    if repaired:
+        NormalizationRule.objects.filter(pk=rule.pk).update(match_pattern=r"^ZZ (.+)$", replacement=r"\1")
+    _junos_inventory(live_librenms, 7102, root_serial)
 
     result = detect_virtual_chassis_from_inventory(live_librenms.api, 7102)
 
-    assert (bool(result and result["is_stack"]), bool(result and result["detection_failed"])) == (is_stack, failed)
+    assert bool(result and result["is_stack"]) is is_stack
+    if is_stack:
+        assert [member["serial"] for member in result["members"]] == ["FPC-A-7102", "FPC-B-7102"]
+    else:
+        # The rule error, not any other failure: the import marks a NetBox failure and names no rule.
+        assert (result["detection_failed"], result["netbox_failed"]) == (True, True)
+        assert result["detection_error"] == HIDDEN_RULE_ERROR_MESSAGE
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("failure", ["rule-read", "rule-error"])
+def test_a_netbox_failure_stays_a_netbox_failure_when_the_cleanup_fails(live_librenms, monkeypatch, failure):
+    """Redis refuses the cleanup after a NetBox failure; the device still reports a NetBox failure, not LibreNMS."""
+    from django.core.cache import cache
+    from django.db import DatabaseError
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+
+    _broken_serial_rule("vc-cleanup")
+    _junos_inventory(live_librenms, 7103, "ZZ FPC-A-7103")
+    if failure == "rule-read":
+
+        def refuse(*_args, **_kwargs):
+            raise DatabaseError("the serial rules could not be read")
+
+        # The database is the boundary that fails here.
+        monkeypatch.setattr(vc_module, "_vc_cache_key", refuse)
+
+    class _DeleteRefusingCache:
+        def __getattr__(self, name):
+            return getattr(cache, name)
+
+        def delete_pattern(self, *_args, **_kwargs):
+            raise RedisConnectionError("the cache delete failed")
+
+    # Redis is a true external boundary: only its delete fails.
+    monkeypatch.setattr(vc_module, "cache", _DeleteRefusingCache())
+
+    detection = vc_module.get_virtual_chassis_data(live_librenms.api, 7103, force_refresh=True)
+
+    assert (detection["detection_failed"], detection.get("netbox_failed")) == (True, True)
 
 
 @transactional_db_with_all_apps()
