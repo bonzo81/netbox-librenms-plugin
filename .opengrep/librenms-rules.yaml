@@ -2041,6 +2041,28 @@ rules:
               - pattern: lock_module_write(observe_module_write(..., module_ids=[], ...), ...)
               - pattern: lock_module_write(observe_module_write(..., module_ids=(), ...), ...)
           - pattern-not: lock_module_write(observe_module_write(..., subtree_roots=$ROOTS, ...), ...)
+      # A local observation that the lock reads claims what the same inline observation claims.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  class UpdateModuleSerialView(...):
+                      ...
+              - pattern-inside: |
+                  class ReplaceModuleView(...):
+                      ...
+              - pattern-inside: |
+                  class MoveModuleView(...):
+                      ...
+          - pattern-inside: |
+              $OBS = observe_module_write(...)
+              ...
+          - pattern-not-inside: |
+              $OBS = observe_module_write(..., module_ids=$MODULES, ...)
+              ...
+          - pattern-not-inside: |
+              $OBS = observe_module_write(..., subtree_roots=$ROOTS, ...)
+              ...
+          - pattern: lock_module_write($OBS, ...)
       # In Update Serial and Replace, an empty literal root list releases no serial, as a missing one does.
       - patterns:
           - pattern-either:
