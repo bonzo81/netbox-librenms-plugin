@@ -1104,27 +1104,29 @@ def test_two_member_rows_that_claim_one_member_refuse_the_table():
         BaseModuleTableView._build_inventory_ignore_contexts(policy.page_device, stack, policy.vc_members, policy)
 
 
-@pytest.mark.parametrize("contained_in", [900, 5], ids=["under-the-root", "under-a-member-row"])
+@pytest.mark.parametrize("contained_in", [900, 9], ids=["under-the-root", "under-a-member-row"])
 def test_a_card_serial_of_two_members_gives_the_card_no_member(contained_in):
-    """Both members store one serial key, so the card that reports it takes neither member, nor the page or its row."""
+    """Members 1 and 2 store one serial key, so the card that reports it takes no member, nor the page or its row."""
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.serial_identity import SerialRules
 
     NormalizationRule.objects.get_or_create(
         scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
     )
-    first, second = _vc_members(["200017", "S/N 200017"])
+    members = _vc_members(["200017", "S/N 200017", "THIRD-200017"])
     inventory = [
         _row(900, "stack", 0),
         _row(5, "chassis", 900, position=1),
         _row(6, "chassis", 900, position=2),
+        # The member row at 3 names its member by serial, so the card below it would inherit that member.
+        _row(9, "chassis", 900, position=3, entPhysicalSerialNum="THIRD-200017"),
         _row(7, "module", contained_in, entPhysicalSerialNum="200017"),
         _row(8, "port", 7),
     ]
 
-    owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first), "reported")
+    owners = attribute_inventory(inventory, members, SerialRules.load().for_device(members[0]), "reported")
 
-    assert owners[3:] == [(None, "unattributed"), (None, "unattributed")]
+    assert owners[4:] == [(None, "unattributed"), (None, "unattributed")]
 
 
 def test_a_member_row_serial_of_two_other_members_overrides_no_position():
