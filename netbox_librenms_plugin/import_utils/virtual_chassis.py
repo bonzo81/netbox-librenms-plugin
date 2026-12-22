@@ -1038,7 +1038,7 @@ MEMBER_NAME_RULES_UNAVAILABLE = "Cannot determine the chassis member name becaus
 
 def _stack_member_label(position, serial) -> str:
     """Return how a stack member issue names a member: its position, or its serial in a stack without numbers."""
-    return f"Stack member {position}" if position is not None else f"Stack member with serial '{display(serial)}'"
+    return f"Stack member {position}" if position is not None else f"Stack member with serial '{message_text(serial)}'"
 
 
 def unnamed_member_refusal(position, serial, pattern) -> str:
