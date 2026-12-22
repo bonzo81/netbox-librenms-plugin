@@ -10947,6 +10947,8 @@ class TestConflictActionsObjectScope:
 
         post_view(AddAsOOBView(), request, device_id=4343)
 
+        # The member at the lowest position is the sync device, so it gets the OOB link.
+        assert stored_mapping_for_test(Device.objects.get(pk=target.pk))["default"]["oob"]["id"] == 4343
         assert stored_mapping_for_test(Device.objects.get(pk=outside.pk)) is None
 
     def test_add_as_oob_cannot_attach_to_an_out_of_scope_device(self):

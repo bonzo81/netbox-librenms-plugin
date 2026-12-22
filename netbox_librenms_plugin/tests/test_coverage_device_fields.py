@@ -362,9 +362,13 @@ class TestUpdateDeviceSerialView:
         assert device.serial == "KEPT-SERIAL"
         assert len(_messages(response, "error")) == 1
         # The client cached nothing for 6516, so a later cached read asks LibreNMS again and gets device 6516.
+        cache_key = f"librenms_device_info_{SERVER_KEY}_6516"
+        assert cache.get(cache_key) is None
         librenms_server.device_info_response(device_id=6516, hostname=device.name, serial="REAL-SERIAL")
         found, row = LibreNMSAPI(server_key=SERVER_KEY).get_device_info(6516)
         assert (found, row["device_id"]) == (True, 6516)
+        # The key is the one that the client caches under.
+        assert cache.get(cache_key) == (True, row)
 
     @pytest.mark.parametrize("serial", ["ABC\ud800DEF", "ABC\x00DEF"], ids=["surrogate", "nul"])
     def test_a_serial_that_the_database_cannot_hold_is_refused_with_a_message(
