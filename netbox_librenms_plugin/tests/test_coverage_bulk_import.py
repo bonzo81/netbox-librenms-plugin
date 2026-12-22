@@ -1422,7 +1422,7 @@ def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogat
     from django.utils.html import escape
 
     from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
-    from netbox_librenms_plugin.serial_identity import stored_form_refusal
+    from netbox_librenms_plugin.serial_identity import message_text, stored_form_refusal
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
 
     prerequisites = TestBulkImportIntegration()._prerequisites()
@@ -1459,7 +1459,7 @@ def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogat
         assert entry["validation"]["virtual_chassis"]["is_stack"] is True
         assert "SN ABC\ufffdDEF" in content
         return
-    label = "Stack member 2" if case == "numbered" else "Stack member with serial 'ABC\ufffdDEF'"
+    label = "Stack member 2" if case == "numbered" else f"Stack member with serial '{message_text(member_serial)}'"
     issue = f"{label}: {stored_form_refusal(member_serial, Device)}"
     assert escape(f"Device ID {device_id} cannot be imported: ") in content
     if case == "numbered":
@@ -1724,13 +1724,13 @@ def test_a_selected_role_keeps_a_stack_member_issue_whose_serial_names_a_role(cl
 def test_the_bulk_confirmation_quotes_an_unnamed_member_serial_with_an_unpaired_surrogate(
     client, live_librenms, numbered
 ):
-    """A member serial with an unpaired surrogate refuses the stack; the label quotes it with a replacement character."""
+    """A member serial with an unpaired surrogate refuses the stack; the label quotes it with an escape."""
     from django.urls import reverse
     from django.utils.html import escape
 
     from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
     from netbox_librenms_plugin.models import LibreNMSSettings
-    from netbox_librenms_plugin.serial_identity import lookup_refusal
+    from netbox_librenms_plugin.serial_identity import lookup_refusal, message_text
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
 
     settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
@@ -1762,7 +1762,8 @@ def test_the_bulk_confirmation_quotes_an_unnamed_member_serial_with_an_unpaired_
     assert response.status_code == 200
     # No lookup reads a serial that the database cannot hold, so the stack refusal names that reason.
     reason = lookup_refusal("A\ud800")
-    label = "Stack member 2" if numbered else "Stack member with serial 'A�'"
+    quoted = message_text("A\ud800")
+    label = "Stack member 2" if numbered else f"Stack member with serial '{quoted}'"
     content = response.content.decode()
     assert escape(f"Device ID {device_id} cannot be imported: ") in content
     if numbered:
