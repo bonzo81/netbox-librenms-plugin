@@ -208,6 +208,7 @@ STALE_REFUSALS = frozenset(
         "DEVICE_GONE",
         "DEVICE_TYPE_GONE",
         "STACK_MASTER_CHANGED",
+        "STACK_NUMBERING_CHANGED",
         "VC_MEMBER_LEFT",
         "VC_SYNC_DEVICE_GONE",
         "VC_SERIALS_DIALOG_STALE",
