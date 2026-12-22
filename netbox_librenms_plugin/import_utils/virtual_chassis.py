@@ -463,6 +463,7 @@ def unnumbered_virtual_chassis(vc_data: dict, error: str | None = None) -> dict:
         "numbering_available": False,
         "numbering_error": error,
         "device_type_id": None,
+        "numbering_mode": None,
     }
 
 
@@ -493,7 +494,8 @@ def prepare_virtual_chassis(
     if device_type is None:
         return unnumbered_virtual_chassis(vc_data)
     rules = load_numbering_rules() if numbering_rules is None else numbering_rules
-    members = project_vc_members(vc_data["members"], numbering_mode_for(device_type, rules))
+    numbering_mode = numbering_mode_for(device_type, rules)
+    members = project_vc_members(vc_data["members"], numbering_mode)
     master = None
     if display(device_serial):
         master = identify_vc_master(members, device_serial, serial_rules.for_device_type(device_type))
@@ -506,6 +508,7 @@ def prepare_virtual_chassis(
         "numbering_available": True,
         "numbering_error": None,
         "device_type_id": device_type.pk,
+        "numbering_mode": numbering_mode,
     }
     if master_name:
         update_vc_member_suggested_names(prepared, master_name, serial_rules=serial_rules, device_type=device_type)
@@ -1030,6 +1033,10 @@ class StackRefused(ValueError):
 
 # The master check under the locks: the device type of the master changed after the import read it.
 STACK_MASTER_CHANGED = "The stack master does not match under the current device type; no chassis was created."
+# The numbering check under the locks: a rule, model or manufacturer edit gave the device type another numbering mode.
+STACK_NUMBERING_CHANGED = (
+    "The member numbering rule of the device type changed after the import read it; no chassis was created."
+)
 
 
 # The refusal of a ``{serial}`` member name whose chassis serial rules are unavailable; it names no device.
@@ -1239,8 +1246,8 @@ def create_virtual_chassis_with_members(
     Raises:
         ValueError: If *prepared* was prepared for another DeviceType than the locked master row
             holds, its positions are no unique NetBox positions, or *master_member* is not one of its members
-        StackRefused: If *master_member* is not the master under that DeviceType, a member gets no name,
-            or a member serial refuses the stack
+        StackRefused: If *master_member* is not the master under that DeviceType, the numbering mode of that
+            DeviceType is not the mode of the preparation, a member gets no name, or a member serial refuses the stack
         IntegrityError: If duplicate serials/names are detected
         Exception: For other creation errors
 
@@ -1277,6 +1284,8 @@ def create_virtual_chassis_with_members(
                 raise ValueError("The stack was numbered for another device type; no chassis was created.")
             # The member inserts write the type row's device count anyway; lock it now, so the context is its maker.
             member_type = DeviceType.objects.select_for_update(no_key=True).get(pk=locked_master.device_type_id)
+            if numbering_mode_for(member_type, load_numbering_rules()) != prepared.get("numbering_mode"):
+                raise StackRefused(STACK_NUMBERING_CHANGED)
             context = serial_rules.for_device_type(member_type)
             if identify_vc_master(members_info, locked_master.serial, context) is not master_member:
                 raise StackRefused(STACK_MASTER_CHANGED)
