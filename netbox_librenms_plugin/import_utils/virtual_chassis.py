@@ -1013,8 +1013,11 @@ def _generate_vc_member_name(master_name: str, position: int, serial: str = None
         return f"{master_name}-M{position}"
 
 
-def _member_name(master_name: str, position: int, serial, pattern: str, context) -> str:
-    """Return the name of the stack member; the import preview and member creation both name members here."""
+def _member_name(master_name: str, position: int | None, serial, pattern: str, context) -> str:
+    """Return the name of the stack member, or "" for a ``{position}`` name of a member without a number."""
+    # The import preview names the members of a stack without numbers too; the numbers decide such a name later.
+    if position is None and _vc_name_uses(pattern, "position"):
+        return ""
     return _generate_vc_member_name(master_name, position, serial=naming_token(serial, context), pattern=pattern)
 
 
@@ -1070,12 +1073,16 @@ def _vc_name_fields(pattern):
             yield from _vc_name_fields(format_spec)
 
 
-def _vc_name_uses_serial(pattern):
+def _vc_name_uses(pattern, name):
     try:
         fields = list(_vc_name_fields(pattern))
     except ValueError:
         return False
-    return any(field == "serial" or field.startswith(("serial[", "serial.")) for field in fields)
+    return any(field == name or field.startswith((f"{name}[", f"{name}.")) for field in fields)
+
+
+def _vc_name_uses_serial(pattern):
+    return _vc_name_uses(pattern, "serial")
 
 
 def existing_member_name(master_name, device, rules) -> tuple[str | None, str]:
@@ -1439,9 +1446,9 @@ def members_to_create(members, taken, name_of):
         yield member, position, serial, name_of(member, position, serial)
 
 
-def member_name_taken_refusal(position) -> str:
-    """Return the issue of a stack member whose name a NetBox device has; it names no device."""
-    return f"Stack member {position}: a NetBox device already has the name that the import gives this member."
+def member_name_taken_refusal(position, serial=None) -> str:
+    """Return the issue of a stack member whose name a NetBox device has; *serial* names a member without a number."""
+    return f"{_stack_member_label(position, serial)}: a NetBox device already has the name that the import gives this member."
 
 
 def member_serial_twin_refusal(position, serial, other, other_serial=None) -> str:
@@ -1526,8 +1533,8 @@ def _taken_names(planned, exclude_pks) -> list:
     """Return a refusal for each planned member whose name a NetBox device has; NetBox compares names without case."""
     others = Device.objects.exclude(pk__in=exclude_pks)
     return [
-        member_name_taken_refusal(position)
-        for _member, position, _serial, name in planned
+        member_name_taken_refusal(position, serial)
+        for _member, position, serial, name in planned
         # A member without a name collides with no Device, also not with an unnamed one.
         if name and others.filter(name__iexact=name).exists()
     ]
@@ -1535,16 +1542,17 @@ def _taken_names(planned, exclude_pks) -> list:
 
 def _shared_names(members_info, master_member, planned, master_name, pattern) -> list:
     """Return a refusal for each planned member whose name the master or an earlier planned member has too."""
-    master_position = master_member.get("position")
-    # NetBox compares device names without case.
-    named = {master_name.casefold(): master_position} if master_name else {}
+    master = (id(master_member), master_member.get("position"), master_member.get("serial"))
+    # NetBox compares device names without case; a stack without numbers knows a member by its entry.
+    named = {master_name.casefold(): master} if master_name else {}
     refusals = []
-    for _member, position, _serial, name in planned:
+    for member, position, serial, name in planned:
         if not name:
             continue
-        if (other := named.setdefault(name.casefold(), position)) != position:
+        if (other := named.setdefault(name.casefold(), (id(member), position, serial)))[0] != id(member):
             refusals.append(
-                f"Stack member {position}: the member name pattern '{pattern}' gives it the name of stack member {other}."
+                f"{_stack_member_label(position, serial)}: the member name pattern '{pattern}' gives it the name of "
+                f"{_stack_member_name(*other[1:])}."
             )
     return refusals
 
