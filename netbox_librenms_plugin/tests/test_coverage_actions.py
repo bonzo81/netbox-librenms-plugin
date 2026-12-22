@@ -8790,21 +8790,25 @@ class _MergeViewHarness:
             self.librenms_server = server
             yield
 
-    def _post_merge(self, winner, donor, *, device_id=99, after_validation=None, user=None, serial=None):
+    def _post_merge(self, winner, donor, *, device_id=99, after_validation=None, user=None, serial=None, reviewed=None):
         from dcim.models import Device
         from netbox_librenms_plugin.views.imports.actions import MergeNetBoxDevicesView
 
         if not donor.serial:
             donor.serial = f"MERGE-{donor.pk}"
             donor.save(update_fields=["serial"])
-        self.librenms_server.device_info_response(
-            device_id=device_id,
-            hostname=winner.name,
-            hardware=winner.device_type.model,
-            os="ios",
-            serial=donor.serial if serial is None else serial,
-            ip=ROW_ADDRESS,
-        )
+
+        def serve_row(row_serial):
+            self.librenms_server.device_info_response(
+                device_id=device_id,
+                hostname=winner.name,
+                hardware=winner.device_type.model,
+                os="ios",
+                serial=row_serial,
+                ip=ROW_ADDRESS,
+            )
+
+        serve_row(donor.serial if serial is None else serial)
         self.librenms_server.vc_inventory_callable(device_id, [], {})
         _serve_linked_rows(self.librenms_server, self.server_key, winner, donor)
         request = make_view_request(
@@ -8816,6 +8820,12 @@ class _MergeViewHarness:
             user=user or make_view_user(f"merge-user-{winner.pk}-{donor.pk}", [("change", Device)]),
             HTTP_HX_REQUEST="true",
         )
+        if reviewed is not None:
+            # The dialog showed *reviewed* as the donor; then LibreNMS reports the serial of *donor*.
+            _serve_linked_rows(self.librenms_server, self.server_key, reviewed)
+            serve_row(reviewed.serial)
+            open_dialog(request, device_id)
+            serve_row(donor.serial)
         view = MergeNetBoxDevicesView()
         if after_validation is not None:
             validate = view.get_validated_device_with_selections
@@ -8850,6 +8860,35 @@ class TestMergeReadsTheSerialLive(_MergeViewHarness):
         assert response.headers.get("HX-Reswap") == "none"
         assert stored_mapping_for_test(type(winner).objects.get(pk=winner.pk)) == {self.server_key: {"id": 20}}
         assert stored_mapping_for_test(type(donor).objects.get(pk=donor.pk)) == {self.server_key: {"id": 10}}
+
+
+class TestMergeKeepsTheReviewedPair(_MergeViewHarness):
+    """The merge writes only the pair that the dialog showed, also when the live serial names another donor."""
+
+    def test_a_live_serial_of_another_holder_merges_nothing(self):
+        winner = make_device("merge-pair-winner", librenms_cf={self.server_key: {"id": 20}})
+        reviewed = make_device(
+            "merge-pair-reviewed", serial="MERGE-PAIR-SHOWN", librenms_cf={self.server_key: {"id": 10}}
+        )
+        other = make_device("merge-pair-other", serial="MERGE-PAIR-LIVE", librenms_cf={self.server_key: {"id": 30}})
+
+        from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
+
+        response = self._post_merge(winner, other, reviewed=reviewed)
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert SHOWN_CHANGED in unescape(response.content.decode())
+        for device, mapping in ((winner, {"id": 20}), (reviewed, {"id": 10}), (other, {"id": 30})):
+            assert stored_mapping_for_test(type(device).objects.get(pk=device.pk)) == {self.server_key: mapping}
+
+    def test_the_reviewed_pair_merges(self):
+        winner = make_device("merge-pair-kept-winner", librenms_cf={self.server_key: {"id": 20}})
+        donor = make_device("merge-pair-kept-donor", librenms_cf={self.server_key: {"id": 10}})
+
+        response = self._post_merge(winner, donor)
+
+        assert response.status_code == 200
+        assert stored_mapping_for_test(type(donor).objects.get(pk=donor.pk)) != {self.server_key: {"id": 10}}
 
 
 class TestMergeNetBoxDevicesViewOOBTransfer(_MergeViewHarness):
