@@ -5710,6 +5710,51 @@ class TestHolderEntitiesAreNotRows:
         assert cage["entPhysicalIndex"] not in depths
         assert depths[900001] == 0
 
+    @pytest.mark.parametrize("skipped", [False, True], ids=["fan-row", "skipped-fan"])
+    def test_a_synthetic_optic_never_nests_below_a_fan_named_like_its_path(self, librenms_server, server_key, skipped):
+        """A fan holds no optic: "Fan 1/1" is no parent of optic 1/1/1, so a skip rule on the fan keeps the optic."""
+        from netbox_librenms_plugin.models import InventoryIgnoreRule
+
+        shape = self._shape()
+        recording = deepcopy(shape.recording)
+        inventory, transceivers, ports = self._responses(recording)
+        fan = {
+            **deepcopy(next(e for e in inventory if e["entPhysicalIndex"] in shape.fans)),
+            "entPhysicalIndex": 900000,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalName": "Fan 1/1",
+            "entPhysicalSerialNum": "SN-FAN-1",
+        }
+        inventory.append(fan)
+        with_optic = {t["port_id"] for t in transceivers}
+        port = next(p for p in ports if p["port_id"] not in with_optic)
+        port["ifName"] = "1/1/1"
+        # No entity carries this ifIndex, so the API row becomes a synthetic optic.
+        port["ifIndex"] = 999999999
+        transceivers.append(
+            {
+                **deepcopy(transceivers[0]),
+                "entity_physical_index": 900001,
+                "port_id": port["port_id"],
+                "serial": "SN-SYN-1",
+            }
+        )
+        if skipped:
+            InventoryIgnoreRule.objects.create(
+                name="Skip one fan",
+                match_type=InventoryIgnoreRule.MATCH_ENDS_WITH,
+                pattern=fan["entPhysicalName"],
+                action=InventoryIgnoreRule.ACTION_SKIP,
+                require_serial_match_parent=False,
+            )
+        librenms_server.load_recording(recording)
+        device = self._mapped_device(f"nxos-optic-beside-fan-{skipped}", shape, server_key)
+
+        depths = {row["ent_physical_index"]: row["depth"] for row in _refresh_module_rows(device, server_key)}
+
+        assert (fan["entPhysicalIndex"] in depths) is (not skipped)
+        assert depths[900001] == 0
+
     def test_a_juniper_line_card_container_with_a_serial_keeps_its_row_and_bay(self):
         from netbox_librenms_plugin.data_shapes.recordings_store import load_recording
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay
