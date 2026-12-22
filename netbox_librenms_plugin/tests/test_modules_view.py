@@ -2474,6 +2474,8 @@ class TestPostInventoryRefresh:
         snapshot = cache.get(view.get_cache_key(device, "inventory", server_key=server_key))
         assert [item["entPhysicalIndex"] for item in snapshot["inventory"]] == list(entity_indexes)
         assert find_calls == 0
+        supplemented = {"_transceiver_api_match", "_librenms_port_id", "_librenms_ifname", "_librenms_ifdescr"}
+        assert [sorted(supplemented & item.keys()) for item in snapshot["inventory"]] == [[]] * len(entity_indexes)
 
     @pytest.mark.parametrize("existing_entity", [False, True], ids=["synthetic", "existing-entity"])
     def test_post_keeps_both_optics_when_the_serial_rules_remove_their_identities(
