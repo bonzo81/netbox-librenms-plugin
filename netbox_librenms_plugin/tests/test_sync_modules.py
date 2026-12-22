@@ -6110,6 +6110,33 @@ def test_two_device_bays_of_one_name_make_the_row_ambiguous(client, settings):
     assert not Module.objects.filter(module_type=optic).exists()
 
 
+@pytest.mark.django_db
+def test_the_holder_hint_names_no_empty_bay_that_the_user_may_not_see(settings):
+    """The hint lists the empty device bays; a bay outside the user's view and change scope keeps its name hidden."""
+    from dcim.models import Device, ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("hidden-holder-device", ["Shown Holder", "Private Holder"])
+    rows = [_placement_row(3, 0, "Orphan Card", "HIDDEN-HOLDER-UNMAPPED", "HIDDEN-HOLDER-SN")]
+    user = make_user_with_perms("hidden-holder-viewer", [("view", Device)])
+    user = grant(user, "view", ModuleBay, constraints={"name": "Shown Holder"})
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device, user=user)
+    finally:
+        cache.delete(key)
+
+    assert "Shown Holder" in html
+    assert "Private Holder" not in html
+
+
 @pytest.mark.skipif(not netbox_constrains_module_bay_types(), reason="NetBox constrains module bays by type from 4.7")
 @pytest.mark.django_db
 def test_a_bay_name_of_two_cards_is_ambiguous_whatever_bay_types_they_accept(settings):
