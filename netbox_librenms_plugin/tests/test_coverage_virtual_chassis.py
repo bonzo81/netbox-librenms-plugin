@@ -57,6 +57,43 @@ class TestCreateVirtualChassisWithMembers:
 
         assert not VirtualChassis.objects.exists()
 
+    @pytest.mark.parametrize("edit", ["rule-deleted", "type-renamed"])
+    def test_a_stack_prepared_under_another_numbering_mode_is_refused_before_any_write(self, edit):
+        """The rule numbered the stack from 1; a later rule or model edit gives the type the reported numbers."""
+        import re
+
+        from dcim.models import Device, DeviceType, VirtualChassis
+
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            STACK_NUMBERING_CHANGED,
+            StackRefused,
+            create_virtual_chassis_with_members,
+        )
+        from netbox_librenms_plugin.models import VCMemberNumberingRule
+        from netbox_librenms_plugin.tests.conftest import make_device, prepared_stack
+
+        master = make_device("numbering-changed-master", serial="MASTER")
+        rule = VCMemberNumberingRule.objects.create(
+            manufacturer=master.device_type.manufacturer,
+            device_type_pattern=re.escape(master.device_type.model),
+            numbering_mode="one_based",
+        )
+        prepared, master_member = prepared_stack(
+            master, [{"serial": "MASTER", "position": 0}, {"serial": "MEMBER-2", "position": 1}]
+        )
+        assert [member["position"] for member in prepared["members"]] == [1, 2]
+        if edit == "rule-deleted":
+            rule.delete()
+        else:
+            DeviceType.objects.filter(pk=master.device_type_id).update(model="Renamed numbering type")
+        devices_before = Device.objects.count()
+
+        with pytest.raises(StackRefused, match=re.escape(STACK_NUMBERING_CHANGED)):
+            create_virtual_chassis_with_members(master, prepared, {"device_id": master.pk}, master_member=master_member)
+
+        assert not VirtualChassis.objects.exists()
+        assert Device.objects.count() == devices_before
+
     def test_two_rows_with_the_master_serial_name_no_master(self):
         """No single member is the master, so the import creates no chassis and no duplicate device."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import identify_vc_master
