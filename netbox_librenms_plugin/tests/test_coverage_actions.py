@@ -7091,12 +7091,12 @@ class TestCreatePlatformAssignmentIndependence:
 
     def test_a_virtual_machine_with_the_pk_of_the_shown_device_gets_no_platform(self):
         """The modal showed a Device; the live read now matches a VirtualMachine that has the same pk."""
-        from dcim.models import Device, Platform
+        from dcim.models import Platform
         from virtualization.models import Cluster, ClusterType, VirtualMachine
 
         target = self._mapped_device("platform-pk-device")
         fields = self._modal_form()
-        Device.objects.filter(pk=target.pk).update(custom_field_data={"librenms_id": None})
+        seed_stored_mapping_row(target, None)
         cluster_type, _ = ClusterType.objects.get_or_create(name="Platform pk type", slug="platform-pk-type")
         cluster = Cluster.objects.create(name="Platform pk cluster", type=cluster_type)
         vm = VirtualMachine.objects.create(pk=target.pk, name="platform-pk-vm", cluster=cluster, status="active")
