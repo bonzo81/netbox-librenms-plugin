@@ -8344,6 +8344,24 @@ class TestBuildHolderInstallHintNarrowing:
 
 
 class TestNestSyntheticTransceivers:
+    @pytest.mark.parametrize("number", [2, 0])
+    def test_a_numeric_row_name_makes_a_shared_name(self, number):
+        """LibreNMS returns the name "2" as a JSON number, so it names the parent of 2/1 as "Slot 2" does."""
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        inv = [
+            {"entPhysicalIndex": 50, "entPhysicalName": f"Slot {number}", "entPhysicalContainedIn": 1},
+            {"entPhysicalIndex": 60, "entPhysicalName": number, "entPhysicalContainedIn": 1},
+            {
+                "entPhysicalIndex": 1001,
+                "entPhysicalName": f"{number}/1",
+                "entPhysicalContainedIn": 0,
+                "_from_transceiver_api": True,
+            },
+        ]
+        BaseModuleTableView._nest_synthetic_transceivers(inv)
+        assert inv[2]["entPhysicalContainedIn"] == 0
+
     def test_nests_under_parent_with_path_suffix(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
