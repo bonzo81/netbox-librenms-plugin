@@ -1,13 +1,14 @@
 """
-The No Type warning of the Modules tab names only the module types that the user may see.
+The No Type and No Bay warnings of the Modules tab name only the bays and module types that the user may see.
 
-The type ambiguity reads every module type, so a hidden type still decides the row.
+The type ambiguity and the bay mapping suggestion read every object, so a hidden object still decides the row.
 Each test renders the real Modules tab over HTTP for a user whose view grant leaves out one object.
 """
 
 import pytest
 
-from netbox_librenms_plugin.tests.test_module_write_grants import _all_but, _module_writer, _nim, render
+from netbox_librenms_plugin.tests.test_inventory_rule_filters import REAL_NIM
+from netbox_librenms_plugin.tests.test_module_write_grants import _all_but, _bay_name, _module_writer, _nim, render
 from netbox_librenms_plugin.tests.test_module_write_grants import c8300  # noqa: F401
 
 pytestmark = pytest.mark.django_db
@@ -15,6 +16,7 @@ pytestmark = pytest.mark.django_db
 # Distinct words that nothing else on the page carries.
 TWIN_TYPE = "Quokka Twin Card"
 TWIN_MAKER = "Quokka Works"
+HIDDEN_BAY_WORD = "Zebra"
 
 
 @pytest.mark.parametrize("scope", ["covers", "misses"])
@@ -37,3 +39,19 @@ def test_the_no_type_warning_names_a_candidate_type_only_with_view_on_it(client,
     assert (TWIN_TYPE in html) is (scope == "covers")
     assert (TWIN_MAKER in html) is (scope == "covers")
     assert (RESTRICTED_TYPE_LABEL in html) is (scope == "misses")
+
+
+@pytest.mark.parametrize("scope", ["covers", "misses"])
+def test_the_no_bay_suggestion_names_a_bay_only_with_view_on_it(client, c8300, scope):  # noqa: F811
+    """The only bay that fits the NIM row has another name; a hidden bay gives no mapping suggestion."""
+    from dcim.models import ModuleBay
+
+    device, entities = c8300
+    ModuleBay.objects.filter(device=device, name=_bay_name(entities, REAL_NIM)).delete()
+    hidden = ModuleBay.objects.create(device=device, name=f"{HIDDEN_BAY_WORD} entity 1")
+    bay_scope = None if scope == "covers" else _all_but(ModuleBay, hidden)
+    client.force_login(_module_writer(f"bay-suggestion-{scope}", bay_scope=bay_scope))
+
+    html = render(client, device)
+
+    assert (HIDDEN_BAY_WORD in html) is (scope == "covers")

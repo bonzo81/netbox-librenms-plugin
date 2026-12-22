@@ -91,7 +91,7 @@ def _as_superuser(view):
 
 
 def _shown_to_all(obj):
-    """Let the user see every module type; the tests of a pure warning read no permission."""
+    """Let the user see every bay and module type; the tests of a pure suggestion read no permission."""
     return True
 
 
@@ -6081,7 +6081,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["is_regex"] is True
         assert sug["librenms_name"] == r"^0/(\d+)$"
@@ -6090,12 +6090,29 @@ class TestSuggestBayMapping:
         assert sug["example_item"] == "0/0"
         assert sug["example_bay"] == "Slot 0"
 
+    def test_a_hidden_bay_is_never_named_and_still_counts_for_uniqueness(self):
+        from collections import ChainMap
+
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
+        hidden, shown = SimpleNamespace(name="Slot 0"), SimpleNamespace(name="Slot 0")
+
+        def bay_shown(bay):
+            return bay is shown
+
+        assert BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": hidden}, bay_shown=bay_shown) is None
+        # The hidden bay shares the name, so a mapping to "Slot 0" would leave the row ambiguous.
+        scope = ChainMap({"Slot 0": hidden}, {"Slot 0": shown})
+        assert BaseModuleTableView._suggest_bay_mapping(item, scope, bay_shown=bay_shown) is None
+        assert BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": shown}, bay_shown=bay_shown) is not None
+
     def test_no_suggestion_when_no_bay_with_matching_trailing_number(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
         item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 7")  # trailing 7, not 0
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 7": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 7": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_no_suggestion_when_item_has_no_trailing_number(self):
@@ -6103,14 +6120,14 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "Mainboard", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_no_suggestion_when_module_bays_empty(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
         item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_no_suggestion_when_scope_preserved(self):
@@ -6119,7 +6136,9 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "TenGigE0/0/0/0", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, scope_preserved=True)
+        sug = BaseModuleTableView._suggest_bay_mapping(
+            item, {"Slot 0": bay}, scope_preserved=True, bay_shown=_shown_to_all
+        )
         assert sug is None
 
     def test_no_suggestion_for_fan_when_only_slot_bays_exist(self):
@@ -6128,7 +6147,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "0/FT0", "entPhysicalClass": "fan"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_suggestion_for_fan_when_fan_named_bay_exists(self):
@@ -6137,7 +6156,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "0/FT0", "entPhysicalClass": "fan"}
         bay = SimpleNamespace(name="Fan Tray 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Fan Tray 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Fan Tray 0": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert "Fan Tray" in sug["netbox_bay_name"]
 
@@ -6147,7 +6166,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "0/PT0-PM0", "entPhysicalClass": "powerSupply"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_suggests_letter_trail_for_carrier_child_bays(self):
@@ -6156,7 +6175,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "Slot A", "entPhysicalClass": "cpmModule"}
         bay = SimpleNamespace(name="CPM A")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"CPM A": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"CPM A": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["is_regex"] is True
         assert sug["librenms_name"] == r"^Slot\ ([A-Za-z]+)$"
@@ -6171,7 +6190,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "Slot A", "entPhysicalClass": "cpmModule"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
 
@@ -6187,7 +6206,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "container",
         }
         bays = {"MIC 0": object(), "RE 0": object(), "RE 1": object()}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["is_regex"] is True
         assert sug["netbox_bay_name"] == "MIC \\1"
@@ -6208,7 +6227,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalDescr": "no class hint here",
             "entPhysicalClass": "container",
         }
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"MIC 0": object()})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"MIC 0": object()}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_descr_class_with_no_matching_bay_returns_none(self):
@@ -6220,7 +6239,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "container",
         }
         # Device only has MIC 0 — no FPC 5 bay → no suggestion
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"MIC 0": object()})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"MIC 0": object()}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_descr_fallback_preferred_over_none_for_module_class(self):
@@ -6233,7 +6252,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "module",
         }
         bays = {"MIC 0": object(), "MIC 1": object()}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["example_bay"] == "MIC 1"
 
@@ -6248,7 +6267,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalModelName": "JNP10008-FTC2",
         }
         bays = {"Fan Tray 0": object(), "Fan Tray 1": object(), "FPC 0": object()}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["is_regex"] is True
         assert sug["librenms_class"] == "fan"
@@ -6272,7 +6291,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "fan",
         }
         bays = {"Fan Tray 0": object(), "Fan Tray 1": object()}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_descr_trail_fallback_respects_class_filter(self):
@@ -6285,7 +6304,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "fan",
         }
         bays = {"Slot 0": object(), "Slot 1": object()}  # no fan-named bays
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is None
 
 
@@ -6422,7 +6441,7 @@ class TestBuildRowModelWarning:
     def _view(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        v = _bare_view(BaseModuleTableView)
+        v = _as_superuser(_bare_view(BaseModuleTableView))
         v._device_manufacturer = None
         return v
 
@@ -7668,7 +7687,7 @@ class TestScopePreservedAcrossIntegratedContainer:
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView, DeviceIdentity
         from netbox_librenms_plugin.serial_identity import plain_context
 
-        view = _bare_view(BaseModuleTableView)
+        view = _as_superuser(_bare_view(BaseModuleTableView))
         view._device_manufacturer = None
         view._current_device_bays = {}
         # Exact mapping so XIOM matches its bay → parent_module_id is set →
@@ -8013,7 +8032,7 @@ class TestSuggestBayMappingTokenOverlap:
 
         item = {"entPhysicalName": "Sfm 1", "entPhysicalClass": "fabricModule"}
         bay = SimpleNamespace(name="Card 1")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Card 1": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Card 1": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_sfm_matches_sfm_named_bay(self):
@@ -8021,7 +8040,7 @@ class TestSuggestBayMappingTokenOverlap:
 
         item = {"entPhysicalName": "Sfm 1", "entPhysicalClass": "fabricModule"}
         bay = SimpleNamespace(name="SFM 1")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"SFM 1": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"SFM 1": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["example_bay"] == "SFM 1"
 
@@ -8033,7 +8052,9 @@ class TestSuggestBayMappingTokenOverlap:
         card_bay = SimpleNamespace(name="Card 1")
         # Card listed first in dict insertion order — ensures token overlap, not
         # iteration order, drives the choice.
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Card 1": card_bay, "SFM 1": sfm_bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(
+            item, {"Card 1": card_bay, "SFM 1": sfm_bay}, bay_shown=_shown_to_all
+        )
         assert sug is not None
         assert sug["example_bay"] == "SFM 1"
 
@@ -8043,7 +8064,7 @@ class TestSuggestBayMappingTokenOverlap:
 
         item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["example_bay"] == "Slot 0"
 
@@ -8054,6 +8075,30 @@ class TestBuildNoBayWarningHolderHint:
 
         msg = BaseModuleTableView._build_no_bay_warning({}, {"Slot 1": object()}, holder_hint="Tip: empty bays exist.")
         assert "Tip: empty bays exist." in msg
+
+
+@pytest.mark.django_db
+def test_the_carrier_rule_prefill_names_only_the_empty_bays_that_the_user_may_see():
+    """The Add Carrier Rule link pre-fills the empty bay names, so a hidden empty bay stays out of the list."""
+    from dcim.models import ModuleBay
+    from django.test import RequestFactory
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+    device = make_device_with_module_bays("carrier-prefill-scope", ["Open Bay", "Zebra Bay"])
+    shown = ModuleBay.objects.get(device=device, name="Open Bay")
+    view = _bare_view(BaseModuleTableView)
+    view.request = RequestFactory().get("/")
+    view.request.user = make_user_with_perms("carrier-prefill", [("view", ModuleBay)], constraints={"pk": shown.pk})
+    view._current_device_bays = {bay.name: bay for bay in device.modulebays.all()}
+    view._carrier_install_rules = []
+    row = {"status": "No Bay"}
+
+    view._apply_carrier_install_rules(row, {"entPhysicalName": "CPM A", "entPhysicalClass": "cpmModule"}, device)
+
+    assert row["device_empty_bay_names"] == ["Open Bay"]
 
 
 class TestBuildHolderInstallHintNarrowing:
