@@ -1250,6 +1250,13 @@ class TestModuleAttribution:
 
         self._assert_no_member(members[1], (201, 301))
 
+    def test_a_refresh_without_member_0_gives_serial_less_member_rows_no_member(self, live_librenms):
+        """Import numbered hardware 0, 1, 2 as members 1, 2, 3; without hardware 0 the rule projects 1 and 2 unshifted."""
+        recording, _rule_row, members = self._imported(live_librenms, "attr-member-0-gone")
+        self._serve_inventory(live_librenms, recording, self._serial_less_members_1_and_2(recording))
+
+        self._assert_no_member(members[1], (201, 301))
+
     def test_a_member_that_netbox_lacks_gives_serial_less_member_rows_no_member(self, live_librenms):
         """NetBox lacks member 3, as when import skipped it, so reported 1 and 2 can be members 1 and 2, or 2 and 3."""
         recording, _rule_row, members = self._imported(live_librenms, "attr-member-gone")
