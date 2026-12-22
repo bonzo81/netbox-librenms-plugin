@@ -1560,15 +1560,32 @@ class TestCachedLibreNMSInputs:
 
         assert librenms.server.requests == []
 
-    @pytest.mark.parametrize("runner", ["search", "job"])
-    def test_clear_cache_reads_the_chassis_inventory_again(self, librenms, runner):
+    @staticmethod
+    def _clear_cache_job():
+        """Run a Clear Cache search job; return the chassis model texts that it read for each device."""
         from uuid import uuid4
 
         from core.choices import JobStatusChoices
         from core.models import Job
 
+        from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
+        job = Job.objects.create(name="Clear cache", user=make_superuser("warm-job"), job_id=uuid4(), data={})
+        FilterDevicesJob.handle(
+            job=job,
+            filters={},
+            vc_detection_enabled=True,
+            clear_cache=True,
+            show_disabled=True,
+            server_key="default",
+        )
+        job.refresh_from_db()
+        assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
+        return filter_job_rows(job.pk)["chassis_models"]
+
+    @pytest.mark.parametrize("runner", ["search", "job"])
+    def test_clear_cache_reads_the_chassis_inventory_again(self, librenms, runner):
         self._rows(librenms)
         _search(librenms, clear_cache=True)
         librenms.server.requests.clear()
@@ -1576,17 +1593,7 @@ class TestCachedLibreNMSInputs:
         if runner == "search":
             _search(librenms, clear_cache=True)
         else:
-            job = Job.objects.create(name="Clear cache", user=make_superuser("warm-job"), job_id=uuid4(), data={})
-            FilterDevicesJob.handle(
-                job=job,
-                filters={},
-                vc_detection_enabled=True,
-                clear_cache=True,
-                show_disabled=True,
-                server_key="default",
-            )
-            job.refresh_from_db()
-            assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
+            self._clear_cache_job()
 
         chassis_reads = [
             request
@@ -1609,6 +1616,31 @@ class TestCachedLibreNMSInputs:
         )
 
         assert _import(client, {"device_id": 5531, "hostname": "warm-cached-chassis"}).device_type == corrected
+
+    @pytest.mark.parametrize("runner", ["search", "job"])
+    def test_clear_cache_reads_the_corrected_model_when_the_delete_fails(self, librenms, monkeypatch, runner):
+        """Redis refuses only the Clear Cache delete; the refresh must not read the older cached model."""
+        from dcim.models import DeviceType
+
+        from netbox_librenms_plugin.import_utils import bulk_import
+        from netbox_librenms_plugin.import_utils.cache import get_chassis_inventory_cache_key
+
+        self._rows(librenms)
+        _search(librenms)
+        DeviceType.objects.create(manufacturer=_shared_infra()[1], model="WARM-CORRECTED", slug="warm-corrected")
+        librenms.server.vc_inventory_callable(
+            5531, [{"entPhysicalIndex": 1, "entPhysicalClass": "chassis", "entPhysicalName": "WARM-CORRECTED"}], {}
+        )
+        failing = _RefuseKey(get_chassis_inventory_cache_key(5531, "default"), operations=("delete_many",))
+        monkeypatch.setattr(bulk_import, "cache", failing)
+
+        if runner == "search":
+            models = _search(librenms, clear_cache=True)[5531]["device_type"]["device_type"].model
+        else:
+            (models,) = self._clear_cache_job()[5531]
+
+        assert failing.refused == ["delete_many"]
+        assert models == "WARM-CORRECTED"
 
     def test_a_failed_clear_cache_chassis_read_leaves_no_older_model(self, librenms):
         """Clear Cache cannot read the chassis inventory; the next warm search must not show the model cached before."""
