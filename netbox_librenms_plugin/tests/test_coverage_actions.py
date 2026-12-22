@@ -7009,6 +7009,81 @@ class TestCreatePlatformAssignmentIndependence:
         with change_logging(request):
             return post_view(CreatePlatformFromImportView(), request, device_id=42)
 
+    def _modal_form(self):
+        """Return the fields that the Create Platform form of the import modal posts now."""
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+        from netbox_librenms_plugin.views.imports.actions import CreatePlatformFromImportView
+
+        user, data = make_superuser(), {"server_key": self.server_key}
+        data |= shown_values(user, 42, data)
+        request = make_view_request("get", data, user=user, HTTP_HX_REQUEST="true")
+        html = get_view(CreatePlatformFromImportView(), request, device_id=42).content.decode()
+        (form,) = [form for form in module_tab_forms(html).forms if "platform_name" in form["fields"]]
+        return form["fields"]
+
+    def _post_form(self, fields, platform_name, manufacturer_id):
+        from netbox_librenms_plugin.views.imports.actions import CreatePlatformFromImportView
+
+        data = {**fields, "platform_name": platform_name, "manufacturer": str(manufacturer_id)}
+        request = make_view_request("post", data, user=make_superuser(), HTTP_HX_REQUEST="true")
+        with change_logging(request):
+            return post_view(CreatePlatformFromImportView(), request, device_id=42)
+
+    def test_the_modal_form_assigns_the_platform_to_the_device_that_it_shows(self):
+        from dcim.models import Platform
+
+        target = self._mapped_device("platform-form-target")
+
+        self._post_form(self._modal_form(), "Form Target OS", target.device_type.manufacturer_id)
+
+        target.refresh_from_db()
+        assert target.platform == Platform.objects.get(name="Form Target OS")
+
+    @staticmethod
+    def _assert_shown_changed(response):
+        from html import unescape
+
+        from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert SHOWN_CHANGED in unescape(response.content.decode())
+
+    def test_a_form_that_shows_no_target_assigns_no_platform_to_a_later_match(self):
+        """The modal showed no object, so a Device that the live read matches later refuses the form."""
+        from dcim.models import Manufacturer, Platform
+
+        self.librenms_server.device_info_response(device_id=42, hostname="platform-late-match", os="test-os", ip="")
+        self.librenms_server.vc_inventory_callable(42, [], {})
+        fields = self._modal_form()
+        late = make_device("platform-late-match")
+        manufacturer = Manufacturer.objects.get(pk=late.device_type.manufacturer_id)
+
+        self._assert_shown_changed(self._post_form(fields, "Late Match OS", manufacturer.pk))
+
+        late.refresh_from_db()
+        assert not Platform.objects.filter(name="Late Match OS").exists()
+        assert late.platform is None
+
+    def test_a_virtual_machine_with_the_pk_of_the_shown_device_gets_no_platform(self):
+        """The modal showed a Device; the live read now matches a VirtualMachine that has the same pk."""
+        from dcim.models import Device, Platform
+        from virtualization.models import Cluster, ClusterType, VirtualMachine
+
+        target = self._mapped_device("platform-pk-device")
+        fields = self._modal_form()
+        Device.objects.filter(pk=target.pk).update(custom_field_data={"librenms_id": None})
+        cluster_type, _ = ClusterType.objects.get_or_create(name="Platform pk type", slug="platform-pk-type")
+        cluster = Cluster.objects.create(name="Platform pk cluster", type=cluster_type)
+        vm = VirtualMachine.objects.create(pk=target.pk, name="platform-pk-vm", cluster=cluster, status="active")
+        seed_mapping(vm, self.server_key, own=42)
+
+        self._assert_shown_changed(self._post_form(fields, "Shared Pk OS", target.device_type.manufacturer_id))
+
+        vm.refresh_from_db()
+        target.refresh_from_db()
+        assert not Platform.objects.filter(name="Shared Pk OS").exists()
+        assert (vm.platform, target.platform) == (None, None)
+
     def test_an_invalid_legacy_target_rolls_back_the_platform_and_reports_the_refusal(self):
         """A refused assignment rolls the new platform back with it and returns an error instead of a success swap."""
         from html import unescape
