@@ -1681,6 +1681,25 @@ def test_the_writer_refuses_a_serial_that_does_not_fit_with_the_text_of_the_bulk
 
 
 @pytest.mark.django_db
+def test_the_writer_refuses_a_json_boolean_serial_before_the_device_write(live_librenms):
+    """LibreNMS sends `serial: true`; the writer refuses the value, so it never stores the text "True"."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.serial_identity import stored_form_refusal
+
+    device_id = 96451
+    prerequisites, row = _importable_row(live_librenms, device_id, "decision-boolean-serial")
+    row["serial"] = True
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+
+    result = _bulk_write(device_id, row, make_superuser("decision-boolean-serial-user"), prerequisites)
+
+    assert result["failed"] == [{"device_id": device_id, "error": stored_form_refusal(True, Device)}]
+    assert not Device.objects.filter(name=row["hostname"]).exists()
+    assert not Device.objects.filter(serial="True").exists()
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("case", ["ambiguous", "unnamed"])
 def test_the_writer_refuses_a_stack_with_the_text_of_the_bulk_form(client, live_librenms, case):
     """The validation and the stack writer read one stack decision, so the form and the import name the same member."""
