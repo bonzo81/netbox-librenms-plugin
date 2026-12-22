@@ -2513,6 +2513,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "device": member,
                 "withheld": withheld,
                 "device_bays": device_bays,
+                "hint_bays": self._displayable_lone_empty_bays(device_bays),
                 "module_scoped_bays": module_scoped_bays,
                 "all_bays": self._all_bays_scope(device_bays, module_scoped_bays),
                 "sibling_counts": {mid: len(bays) for mid, bays in module_scoped_bays.items()},
@@ -2639,9 +2640,22 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         row["can_update_interface_binding"] = True
 
+    def _displayable_lone_empty_bays(self, device_bays) -> dict:
+        """Return ``{name: bay}`` of the empty device bays that the holder hint may name: lone and shown to the user."""
+        from dcim.models import ModuleBay
+
+        lone = dict(_empty_lone_bays(device_bays))
+        if not lone:
+            return {}
+        shown = set(
+            displayable(self, ModuleBay).filter(pk__in=[bay.pk for bay in lone.values()]).values_list("pk", flat=True)
+        )
+        return {name: bay for name, bay in lone.items() if bay.pk in shown}
+
     def _activate_row_context(self, target_context, selected_device):
         """Select the device-specific state used while one inventory row is built."""
         self._current_device_bays = target_context.get("device_bays") or {}
+        self._current_hint_bays = target_context.get("hint_bays") or {}
         self._current_all_bays = target_context.get("all_bays") or {}
         self._current_foreign_indices = getattr(self, "_foreign_indices_by_device", {}).get(
             selected_device.id, frozenset()
@@ -4440,7 +4454,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 holder_hint = self._build_holder_install_hint(
                     item,
                     phys_class,
-                    getattr(self, "_current_device_bays", None),
+                    getattr(self, "_current_hint_bays", None),
                     scope_uninstalled=scope_uninstalled,
                     scope_empty_installed_bays=scope_empty_installed_bays,
                 )
