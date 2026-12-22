@@ -2002,6 +2002,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """The ModuleDisplay that the row build reads, so a warning names only objects that the user may see."""
         return ModuleDisplay(self)
 
+    def _bay_shown(self, scope):
+        """Return a check of the bays of *scope* that the user may see; one read for the bays not read yet."""
+        maps = _scope_maps(scope) if scope else []
+        self._row_display.prefetch(bay_ids=[bay.pk for scope_map in maps for bay in scope_map.values()])
+        return lambda bay: self._row_display.shows("bay", bay.pk)
+
     def _module_display(self, table_data):
         """Return the ModuleDisplay of the bays, types and modules of *table_data*: one query for each model."""
         options = [option for row in table_data for option in row.get("carrier_install_options", ())]
@@ -3770,7 +3776,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return
         # Always expose empty bay names on No Bay rows so the table can
         # pre-fill an "Add Carrier Rule" form even when no rule matches.
-        row["device_empty_bay_names"] = [name for name, _ in empty_bays]
+        bay_shown = self._bay_shown(device_bays)
+        row["device_empty_bay_names"] = [name for name, bay in empty_bays if bay_shown(bay)]
         # A mapping to a name that another bay of the row's scope carries leaves the row ambiguous.
         all_bays = getattr(self, "_current_all_bays", None) or device_bays
         row["mappable_bay_names"] = [name for name, _ in empty_bays if len(_bays_named(all_bays, name)) == 1]
@@ -4448,11 +4455,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 item, index_map, getattr(self, "_current_foreign_indices", frozenset())
             )
             row["mapping_source_name"] = name if name in candidates else next(iter(candidates), "")
+            bay_shown = self._bay_shown(module_bays)
             suggestion = self._suggest_bay_mapping(
                 item,
                 module_bays,
                 scope_preserved=scope_preserved,
                 accepted_bay_types=self._accepted_bay_types(matched_type),
+                bay_shown=bay_shown,
             )
             holder_hint = None
             if suggestion is None:
@@ -4864,7 +4873,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
 
     @staticmethod
-    def _suggest_bay_mapping(item, module_bays, scope_preserved=False, accepted_bay_types=frozenset()):
+    def _suggest_bay_mapping(item, module_bays, scope_preserved=False, accepted_bay_types=frozenset(), *, bay_shown):
         r"""
         Suggest a ModuleBayMapping that would resolve a No Bay row.
 
@@ -4888,6 +4897,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
           Tray/FT named bays; a power supply only to Power Supply / PSU /
           PEM / PM bays.  Module/port classes accept Slot/SFP/Bay/Port.
 
+        A bay that ``bay_shown`` refuses still counts for the uniqueness check, but the
+        suggestion never names it.
+
         Returns a dict with the suggested mapping fields, or None when no
         plausible mapping can be derived.
         """
@@ -4900,7 +4912,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         unique_names = [
             name
             for name in module_bays
-            if len(bays := _bays_named(module_bays, name)) == 1 and module_bay_fits(bays[0], accepted_bay_types)
+            if len(bays := _bays_named(module_bays, name)) == 1
+            and module_bay_fits(bays[0], accepted_bay_types)
+            and bay_shown(bays[0])
         ]
 
         # Match either trailing digits (e.g. "Slot 1", "0/0") or a trailing
