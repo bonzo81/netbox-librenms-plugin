@@ -166,8 +166,10 @@ def _serials_not_one_part(item: dict, transceiver: dict, context: SerialContext)
     )
 
 
+# ENTITY-MIB classes of hardware that never holds a port or an optic.
+_NO_PORT_HOLDER_CLASSES = frozenset({"cpu", "fan", "powerSupply", "sensor"})
 # ENTITY-MIB classes of hardware that is never an optic; a port, module, container or other entity can be.
-_NON_OPTIC_CLASSES = frozenset({"backplane", "chassis", "cpu", "fan", "powerSupply", "sensor", "stack"})
+_NON_OPTIC_CLASSES = _NO_PORT_HOLDER_CLASSES | {"backplane", "chassis", "stack"}
 
 
 def _never_an_optic(item: dict) -> bool:
@@ -3209,6 +3211,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         (e.g. ``MDA 1/1`` for ``1/1/c1``, or ``XIOM 2/x1`` for ``2/x1/1/c2``
         if the MDA is missing). Items already nested by ENTITY-MIB
         (``entPhysicalContainedIn != 0``) and non-synthetic items are left untouched.
+        A fan, power supply, sensor or CPU holds no optic, so it is never the parent.
 
         Args:
             inventory_data (list): The inventory items to update.
@@ -3217,6 +3220,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Build name → index lookup once
         name_to_index = {}
         for it in inventory_data:
+            if _normalize_librenms_text(it.get("entPhysicalClass")) in _NO_PORT_HOLDER_CLASSES:
+                continue
             nm = (it.get("entPhysicalName") or "").strip()
             if nm:
                 name_to_index.setdefault(nm, it.get("entPhysicalIndex"))
