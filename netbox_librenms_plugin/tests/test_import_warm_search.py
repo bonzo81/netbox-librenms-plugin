@@ -160,10 +160,11 @@ class _FailFirstRowWrite:
 
 
 class _RefuseKey:
-    """The Django cache, but each operation on *key* raises, as a cache outage does."""
+    """The Django cache, but each of *operations* on *key* raises, as a cache outage does."""
 
-    def __init__(self, key):
+    def __init__(self, key, operations=("get", "set", "delete", "delete_many")):
         self.key = key
+        self.operations = operations
         self.refused = []
 
     def __getattr__(self, name):
@@ -172,7 +173,7 @@ class _RefuseKey:
     def _refuse(self, operation, keys):
         from redis.exceptions import ConnectionError as RedisConnectionError
 
-        if self.key in keys:
+        if operation in self.operations and self.key in keys:
             self.refused.append(operation)
             raise RedisConnectionError("the cache is down")
 
@@ -1608,6 +1609,52 @@ class TestCachedLibreNMSInputs:
         )
 
         assert _import(client, {"device_id": 5531, "hostname": "warm-cached-chassis"}).device_type == corrected
+
+    def test_a_failed_clear_cache_chassis_read_leaves_no_older_model(self, librenms):
+        """Clear Cache cannot read the chassis inventory; the next warm search must not show the model cached before."""
+        from dcim.models import DeviceType
+
+        self._rows(librenms)
+        _search(librenms)
+        for path in ("/api/v0/inventory/5531", "/api/v0/inventory/5531/all"):
+            librenms.server.register(path, {"status": "error", "message": "LibreNMS is down"}, status=500, method="GET")
+        assert _search(librenms, clear_cache=True)[5531]["device_type"]["device_type"] is None
+        corrected = DeviceType.objects.create(
+            manufacturer=_shared_infra()[1], model="WARM-CORRECTED", slug="warm-corrected"
+        )
+        librenms.server.vc_inventory_callable(
+            5531, [{"entPhysicalIndex": 1, "entPhysicalClass": "chassis", "entPhysicalName": "WARM-CORRECTED"}], {}
+        )
+
+        warm = _search(librenms)
+
+        assert warm[5531]["device_type"]["device_type"] == corrected
+
+    def test_an_import_whose_chassis_write_fails_leaves_no_older_model(self, client, librenms, monkeypatch):
+        """The import reads the corrected model and Redis refuses its write; no older model stays for a search."""
+        from dcim.models import DeviceType
+
+        from netbox_librenms_plugin.import_utils import device_operations
+        from netbox_librenms_plugin.import_utils.cache import get_chassis_inventory_cache_key
+
+        self._rows(librenms)
+        _search(librenms)
+        key = get_chassis_inventory_cache_key(5531, "default")
+        assert cache.get(key) is not None
+        corrected = DeviceType.objects.create(
+            manufacturer=_shared_infra()[1], model="WARM-CORRECTED", slug="warm-corrected"
+        )
+        librenms.server.vc_inventory_callable(
+            5531, [{"entPhysicalIndex": 1, "entPhysicalClass": "chassis", "entPhysicalName": "WARM-CORRECTED"}], {}
+        )
+        failing = _RefuseKey(key, operations=("set",))
+        with monkeypatch.context() as patch:
+            patch.setattr(device_operations, "cache", failing)
+            imported = _import(client, {"device_id": 5531, "hostname": "warm-cached-chassis"})
+
+        assert "set" in failing.refused
+        assert imported.device_type == corrected
+        assert cache.get(key) is None
 
     @pytest.mark.parametrize("clear_cache", [False, True])
     def test_a_chassis_cache_outage_keeps_the_chassis_match(self, librenms, monkeypatch, clear_cache):

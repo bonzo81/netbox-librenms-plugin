@@ -32,6 +32,7 @@ from .cache import (
     device_row,
     fetch_time,
     get_cache_index_key,
+    get_chassis_inventory_cache_key,
     get_cache_metadata_key,
     read_lifetime_left,
     search_entry_lock,
@@ -884,6 +885,13 @@ def process_device_filters(  # noqa: C901
     if job and _is_job_cancelled(job):
         job.logger.warning("Job was stopped before VC pre-fetch")
         return _empty_return(return_cache_status)
+
+    if clear_cache and libre_devices:
+        # Clear Cache forgets the chassis inventory of each row, also of a row whose validation reads none.
+        try:
+            cache.delete_many([get_chassis_inventory_cache_key(d["device_id"], api.server_key) for d in libre_devices])
+        except RedisError:
+            logger.warning("Chassis inventory cache delete failed; the search reads the inventory live", exc_info=True)
 
     # The prefetch and the validation read one rule snapshot, so validation reads the detections that the prefetch read.
     serial_rules = serial_rules or SerialRules.load()
