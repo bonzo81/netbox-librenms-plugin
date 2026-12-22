@@ -4655,6 +4655,31 @@ class TestDeviceConflictActionBranches:
         assert reloaded.device_type_id != reported_type.pk
         assert stored_mapping_for_test(reloaded) is None
 
+    def test_a_failed_read_after_a_committed_link_reports_the_link(self):
+        """LibreNMS fails after the link commits; the row renders from the live read of the request, not from a new read."""
+        from dcim.models import Device
+
+        view = self._make_view()
+        target = make_device("branches-refresh-fail-target")
+        self._register_device(42, target.name)
+        path = "/api/v0/devices/42"
+        status, body = self.librenms_server.routes[path]
+        reads = []
+
+        def fail_after_the_first_read(**_request):
+            reads.append(1)
+            return (status, body) if len(reads) == 1 else (500, {"status": "error"})
+
+        request = self._request("link", target, "branches-refresh-fail-user")
+        open_dialog(request, 42)
+        self.librenms_server.register(path, fail_after_the_first_read)
+
+        response = post_view(view, request, device_id=42)
+
+        self._assert_success(response)
+        assert stored_mapping_for_test(Device.objects.get(pk=target.pk)) == {self.server_key: 42}
+        assert len(reads) == 1
+
     def test_rejects_an_invalid_device_id_from_the_live_payload(self):
         from dcim.models import Device
 
@@ -6340,7 +6365,8 @@ class TestDeviceConflictActionBranches:
         self._assert_htmx_error(response, f"Failed to assign platform '{platform.name}' to the device: ")
         assert Device.objects.get(pk=target.pk).platform_id is None
 
-    def test_reports_when_librenms_deletes_the_device_before_post_action_revalidation(self):
+    def test_a_device_that_librenms_deletes_after_the_action_keeps_the_saved_change(self):
+        """The change committed, so the row renders from the live read of the request and the action succeeds."""
         from dcim.models import Device
 
         view = self._make_view()
@@ -6355,8 +6381,7 @@ class TestDeviceConflictActionBranches:
             "branches-post-action-missing-user",
         )
 
-        # This guard checks the second LibreNMS payload, not whether the NetBox target survived.
-        # Remove the external row immediately before the second real validation, after sync_name saved.
+        # LibreNMS removes the device after sync_name saved and before the row renders again.
         response = self._post_before_revalidation(
             view,
             request,
@@ -6368,7 +6393,7 @@ class TestDeviceConflictActionBranches:
             ),
         )
 
-        self._assert_htmx_error(response, "Device not found after action")
+        self._assert_success(response)
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.name == "branches-post-action-missing-source"
         assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
