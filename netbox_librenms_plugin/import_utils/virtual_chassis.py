@@ -1043,9 +1043,14 @@ STACK_NUMBERING_CHANGED = (
 MEMBER_NAME_RULES_UNAVAILABLE = "Cannot determine the chassis member name because its serial rules are unavailable."
 
 
-def _stack_member_label(position, serial) -> str:
+def _stack_member_name(position, serial) -> str:
     """Return how a stack member issue names a member: its position, or its serial in a stack without numbers."""
-    return f"Stack member {position}" if position is not None else f"Stack member with serial '{message_text(serial)}'"
+    return f"stack member {position}" if position is not None else f"stack member with serial '{message_text(serial)}'"
+
+
+def _stack_member_label(position, serial) -> str:
+    """Return :func:`_stack_member_name` at the start of an issue."""
+    return "S" + _stack_member_name(position, serial)[1:]
 
 
 def unnamed_member_refusal(position, serial, pattern) -> str:
@@ -1439,10 +1444,11 @@ def member_name_taken_refusal(position) -> str:
     return f"Stack member {position}: a NetBox device already has the name that the import gives this member."
 
 
-def member_serial_twin_refusal(position, serial, other) -> str:
-    """Return the issue of a stack member whose serial names the hardware of stack member *other* too."""
+def member_serial_twin_refusal(position, serial, other, other_serial=None) -> str:
+    """Return the issue of a stack member whose serial names the hardware of the member at *other*, or *other_serial*."""
     return (
-        f"Stack member {position}: its serial '{message_text(serial)}' names the same hardware as stack member {other}."
+        f"{_stack_member_label(position, serial)}: its serial '{message_text(serial)}' names the same hardware as "
+        f"{_stack_member_name(other, other_serial)}."
     )
 
 
@@ -1504,13 +1510,15 @@ def _serial_twins(members, context, taken) -> list:
     # A serial that the master's rules give no identity can still resolve to one existing Device under its rules.
     holders = {}
     refusals = []
-    for _member, position, serial in members:
+    for member, position, serial in members:
         holder = taken[serial].object
+        # A stack without numbers gives every member the position None, so a member is known by its entry.
+        entry = (id(member), position, serial)
         if earlier := seen.find(serial):
-            refusals.append(member_serial_twin_refusal(position, serial, earlier[0]))
-        elif holder is not None and (held_by := holders.setdefault(holder.pk, position)) != position:
-            refusals.append(member_serial_twin_refusal(position, serial, held_by))
-        seen.add(serial, position)
+            refusals.append(member_serial_twin_refusal(position, serial, *earlier[0][1:]))
+        elif holder is not None and (held_by := holders.setdefault(holder.pk, entry))[0] != id(member):
+            refusals.append(member_serial_twin_refusal(position, serial, *held_by[1:]))
+        seen.add(serial, entry)
     return refusals
 
 

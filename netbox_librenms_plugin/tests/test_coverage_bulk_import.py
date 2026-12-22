@@ -1041,6 +1041,62 @@ def test_the_details_dialog_names_a_member_of_a_stack_without_numbers_by_its_ser
 
 
 @pytest.mark.django_db
+def test_the_details_dialog_escapes_the_nul_serial_of_a_member_of_a_stack_without_numbers(client, live_librenms):
+    """The issue names the member by its serial; a NUL byte shows as an escape, which the job's JSON data can hold."""
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 394
+    row = _libre_device(
+        device_id,
+        "confirm-stack-unnumbered-nul",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware="Unmatched stack hardware",
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], "SN-NUL\x00-MEMBER"))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser("confirm-stack-unnumbered-nul-user"))
+
+    _response, validation = _validation_details(client, device_id)
+
+    assert f"Stack member with serial 'SN-NUL\\x00-MEMBER': {SERIAL_UNSTORABLE_REFUSAL}" in validation["issues"]
+    assert not any("\x00" in issue for issue in validation["issues"])
+
+
+@pytest.mark.django_db
+def test_the_details_dialog_names_both_twin_members_of_a_stack_without_numbers_by_their_serials(client, live_librenms):
+    """No DeviceType matches; "S/N 200017-TWIN" names the hardware of "200017-TWIN", and neither member has a number."""
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack, _seeded_serial_rule
+
+    _seeded_serial_rule()
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 395
+    row = _libre_device(
+        device_id,
+        "confirm-stack-unnumbered-twins",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware="Unmatched stack hardware",
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], "200017-TWIN", "S/N 200017-TWIN"))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser("confirm-stack-unnumbered-twins-user"))
+
+    _response, validation = _validation_details(client, device_id)
+
+    assert validation["virtual_chassis"]["numbering_available"] is False
+    assert (
+        "Stack member with serial 'S/N 200017-TWIN': its serial 'S/N 200017-TWIN' names the same hardware as "
+        "stack member with serial '200017-TWIN'."
+    ) in validation["issues"]
+    assert not any("None" in issue for issue in validation["issues"])
+
+
+@pytest.mark.django_db
 def test_the_details_dialog_lists_the_numbering_refusal_of_a_stack(client, live_librenms):
     """A member number above the vc_position range refuses the stack in the writer; the dialog names the reason."""
     from dcim.models import Device
