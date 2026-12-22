@@ -1561,8 +1561,8 @@ class TestCachedLibreNMSInputs:
         assert librenms.server.requests == []
 
     @staticmethod
-    def _clear_cache_job():
-        """Run a Clear Cache search job; return the chassis model texts that it read for each device."""
+    def _search_job(*, clear_cache=True):
+        """Run a search job; return the job and the chassis model texts that it read for each device."""
         from uuid import uuid4
 
         from core.choices import JobStatusChoices
@@ -1571,18 +1571,18 @@ class TestCachedLibreNMSInputs:
         from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
-        job = Job.objects.create(name="Clear cache", user=make_superuser("warm-job"), job_id=uuid4(), data={})
+        job = Job.objects.create(name="Search", user=make_superuser(f"warm-job-{uuid4().hex}"), job_id=uuid4(), data={})
         FilterDevicesJob.handle(
             job=job,
             filters={},
             vc_detection_enabled=True,
-            clear_cache=True,
+            clear_cache=clear_cache,
             show_disabled=True,
             server_key="default",
         )
         job.refresh_from_db()
         assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
-        return filter_job_rows(job.pk)["chassis_models"]
+        return job, filter_job_rows(job.pk)["chassis_models"]
 
     @pytest.mark.parametrize("runner", ["search", "job"])
     def test_clear_cache_reads_the_chassis_inventory_again(self, librenms, runner):
@@ -1593,7 +1593,7 @@ class TestCachedLibreNMSInputs:
         if runner == "search":
             _search(librenms, clear_cache=True)
         else:
-            self._clear_cache_job()
+            self._search_job()
 
         chassis_reads = [
             request
@@ -1617,6 +1617,35 @@ class TestCachedLibreNMSInputs:
 
         assert _import(client, {"device_id": 5531, "hostname": "warm-cached-chassis"}).device_type == corrected
 
+    def test_a_warm_search_job_reads_the_chassis_inventory_from_the_cache(self, librenms):
+        chassis_type = self._rows(librenms)
+        _search(librenms, clear_cache=True)
+        librenms.server.requests.clear()
+
+        _job, models = self._search_job(clear_cache=False)
+
+        assert librenms.server.requests == []
+        assert models[5531] == [chassis_type.model]
+
+    def test_the_job_page_shows_the_chassis_model_that_the_job_read(self, client, librenms):
+        """A later Clear Cache search caches the corrected model; the job page keeps the model of its job."""
+        from dcim.models import DeviceType
+        from django.urls import reverse
+
+        chassis_type = self._rows(librenms)
+        job, _models = self._search_job()
+        DeviceType.objects.create(manufacturer=_shared_infra()[1], model="WARM-CORRECTED", slug="warm-corrected")
+        librenms.server.vc_inventory_callable(
+            5531, [{"entPhysicalIndex": 1, "entPhysicalClass": "chassis", "entPhysicalName": "WARM-CORRECTED"}], {}
+        )
+        assert _search(librenms, clear_cache=True)[5531]["device_type"]["device_type"].model == "WARM-CORRECTED"
+        client.force_login(job.user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        rows = {row["device_id"]: row["_validation"] for row in response.context["table"].data}
+        assert rows[5531]["device_type"]["device_type"] == chassis_type
+
     @pytest.mark.parametrize("runner", ["search", "job"])
     def test_clear_cache_reads_the_corrected_model_when_the_delete_fails(self, librenms, monkeypatch, runner):
         """Redis refuses only the Clear Cache delete; the refresh must not read the older cached model."""
@@ -1637,7 +1666,7 @@ class TestCachedLibreNMSInputs:
         if runner == "search":
             models = _search(librenms, clear_cache=True)[5531]["device_type"]["device_type"].model
         else:
-            (models,) = self._clear_cache_job()[5531]
+            (models,) = self._search_job()[1][5531]
 
         assert failing.refused == ["delete_many"]
         assert models == "WARM-CORRECTED"
