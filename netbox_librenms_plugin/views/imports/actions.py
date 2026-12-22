@@ -2371,10 +2371,10 @@ class DeviceConflictActionView(
         # Clear cached validation so re-validation picks up the changes
         forget_device_row(device_id, self.librenms_api.server_key)
 
-        # Re-validate and render updated row
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
-        if not libre_device:
-            return _htmx_error_response("Device not found after action")
+        # The live row of this request: a new LibreNMS read can fail after the change committed.
+        libre_device, validation, selections = self.get_validated_device_with_selections(
+            device_id, request, libre_device=libre_device
+        )
 
         response = self.render_device_row(request, libre_device, validation, selections)
         response["HX-Trigger"] = "closeModal"

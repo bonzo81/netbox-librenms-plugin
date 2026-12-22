@@ -467,8 +467,8 @@ def test_device_and_vm_links_serialize_one_cross_model_id_claim(servers):
     mappings = [stored_mapping_for_test(device), stored_mapping_for_test(vm)]
     owners = [mapping for mapping in mappings if mapping.get("secondary") == 49801]
     assert [status for status, _content in outcomes] == [200, 200]
-    # Two racing lookups plus the winner's post-action re-read; a fourth would be an unnoticed refetch.
-    assert [request["path"] for request in servers.secondary.requests].count("/api/v0/devices/49801") == 3
+    # Two racing lookups; the row after the action reuses the live read, so a third would be an unnoticed refetch.
+    assert [request["path"] for request in servers.secondary.requests].count("/api/v0/devices/49801") == 2
     assert not any(b"Device not found after action" in content for _status, content in outcomes)
     assert len(owners) == 1
     assert all(wrapper.claim_seen for wrapper in wrappers)
