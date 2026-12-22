@@ -3211,7 +3211,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             (name, row)
             for row in inventory_data
             if _normalize_librenms_text(row.get("entPhysicalClass")) not in _NO_PORT_HOLDER_CLASSES
-            and (name := (row.get("entPhysicalName") or "").strip())
+            and (name := _normalize_librenms_text(row.get("entPhysicalName")))
         ]
         # Only an ENTITY-MIB row with a valid index can hold a row, so another transceiver API row is never a parent.
         parents = {id(row): index for index, row in inventory_parents(inventory_data).items()}
