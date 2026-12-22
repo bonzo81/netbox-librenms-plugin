@@ -1076,3 +1076,34 @@ def test_a_member_row_serial_of_two_other_members_overrides_no_position():
     owners = attribute_inventory(inventory, members, SerialRules.load().for_device(members[0]))
 
     assert owners[3:] == [(None, "unattributed"), (None, "unattributed")]
+
+
+@pytest.mark.parametrize("claimed", ["contested", "shared"])
+def test_a_stack_root_serial_of_no_one_member_gives_the_root_no_member(claimed):
+    """The root reports the serial of a contested member or of two members, so the root row takes no member."""
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+    if claimed == "contested":
+        page, member = _masterless_pair_with_a_member_rule("ROOT1")
+        root_serial, serials = "MEM-BROOT1", ("XMEM-BROOT1", "MEM-BROOT1")
+    else:
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        page, member = _vc_members(["400023", "S/N 400023"])
+        root_serial, serials = "400023", ("", "")
+    stack = [
+        _row(900, "chassis", 0, entPhysicalSerialNum=root_serial),
+        _row(5, "chassis", 900, position=1, entPhysicalSerialNum=serials[0]),
+        _row(6, "chassis", 900, position=2, entPhysicalSerialNum=serials[1]),
+    ]
+    policy = load_inventory_policy(page.pk)
+
+    _default, contexts = BaseModuleTableView._build_inventory_ignore_contexts(
+        policy.page_device, stack, policy.vc_members, policy
+    )
+
+    assert contexts[("index", 900)]["resolution_source"] == "unattributed"
