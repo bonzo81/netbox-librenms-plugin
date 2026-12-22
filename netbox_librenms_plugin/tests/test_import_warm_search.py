@@ -159,6 +159,40 @@ class _FailFirstRowWrite:
         return cache.set_many(data, *args, **kwargs)
 
 
+class _RefuseKey:
+    """The Django cache, but each operation on *key* raises, as a cache outage does."""
+
+    def __init__(self, key):
+        self.key = key
+        self.refused = []
+
+    def __getattr__(self, name):
+        return getattr(cache, name)
+
+    def _refuse(self, operation, keys):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        if self.key in keys:
+            self.refused.append(operation)
+            raise RedisConnectionError("the cache is down")
+
+    def get(self, key, *args, **kwargs):
+        self._refuse("get", {key})
+        return cache.get(key, *args, **kwargs)
+
+    def set(self, key, *args, **kwargs):
+        self._refuse("set", {key})
+        return cache.set(key, *args, **kwargs)
+
+    def delete(self, key, *args, **kwargs):
+        self._refuse("delete", {key})
+        return cache.delete(key, *args, **kwargs)
+
+    def delete_many(self, keys, *args, **kwargs):
+        self._refuse("delete_many", set(keys))
+        return cache.delete_many(keys, *args, **kwargs)
+
+
 class TestNetBoxChanges:
     """A NetBox change between two searches shows in the second, as in a fresh search."""
 
@@ -1525,12 +1559,33 @@ class TestCachedLibreNMSInputs:
 
         assert librenms.server.requests == []
 
-    def test_clear_cache_reads_the_chassis_inventory_again(self, librenms):
+    @pytest.mark.parametrize("runner", ["search", "job"])
+    def test_clear_cache_reads_the_chassis_inventory_again(self, librenms, runner):
+        from uuid import uuid4
+
+        from core.choices import JobStatusChoices
+        from core.models import Job
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+
         self._rows(librenms)
         _search(librenms, clear_cache=True)
         librenms.server.requests.clear()
 
-        _search(librenms, clear_cache=True)
+        if runner == "search":
+            _search(librenms, clear_cache=True)
+        else:
+            job = Job.objects.create(name="Clear cache", user=make_superuser("warm-job"), job_id=uuid4(), data={})
+            FilterDevicesJob.handle(
+                job=job,
+                filters={},
+                vc_detection_enabled=True,
+                clear_cache=True,
+                show_disabled=True,
+                server_key="default",
+            )
+            job.refresh_from_db()
+            assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
 
         chassis_reads = [
             request
@@ -1538,6 +1593,40 @@ class TestCachedLibreNMSInputs:
             if request["path"] == "/api/v0/inventory/5531" and request["query"].get("entPhysicalClass") == ["chassis"]
         ]
         assert len(chassis_reads) == 1
+
+    def test_the_import_matches_the_device_type_on_a_live_chassis_read(self, client, librenms):
+        """LibreNMS corrects the chassis model after a search; the import must not use the cached model."""
+        from dcim.models import DeviceType
+
+        self._rows(librenms)
+        _search(librenms)
+        corrected = DeviceType.objects.create(
+            manufacturer=_shared_infra()[1], model="WARM-CORRECTED", slug="warm-corrected"
+        )
+        librenms.server.vc_inventory_callable(
+            5531, [{"entPhysicalIndex": 1, "entPhysicalClass": "chassis", "entPhysicalName": "WARM-CORRECTED"}], {}
+        )
+
+        assert _import(client, {"device_id": 5531, "hostname": "warm-cached-chassis"}).device_type == corrected
+
+    @pytest.mark.parametrize("clear_cache", [False, True])
+    def test_a_chassis_cache_outage_keeps_the_chassis_match(self, librenms, monkeypatch, clear_cache):
+        """Redis refuses every operation on the chassis inventory entry; the search reads LibreNMS and matches."""
+        from netbox_librenms_plugin.import_utils import bulk_import, device_operations
+        from netbox_librenms_plugin.import_utils.cache import get_chassis_inventory_cache_key
+
+        chassis_type = self._rows(librenms)
+        failing = _RefuseKey(get_chassis_inventory_cache_key(5531, "default"))
+        for module in (bulk_import, device_operations):
+            monkeypatch.setattr(module, "cache", failing)
+
+        shown = _search(librenms, clear_cache=clear_cache)
+
+        assert failing.refused
+        assert (shown[5531]["device_type"]["device_type"], shown[5531]["device_type"]["match_type"]) == (
+            chassis_type,
+            "chassis",
+        )
 
     def test_a_failed_clear_cache_inventory_read_leaves_no_older_detection_to_import(self, client, librenms):
         """The Clear Cache read of a cached stack fails; the search and the import must not use the older members."""
