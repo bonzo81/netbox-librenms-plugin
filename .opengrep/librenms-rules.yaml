@@ -2077,6 +2077,25 @@ rules:
                       $OBS = observe_module_write(..., subtree_roots=$ROOTS, ...)
                       ...
           - pattern: lock_module_write($OBS, ...)
+      # A local Move observation without the occupant root claims what the same inline observation claims.
+      - patterns:
+          - pattern-inside: |
+              class MoveModuleView(...):
+                  ...
+          - pattern-either:
+              - pattern-inside: |
+                  $OBS = observe_module_write(..., subtree_roots=[conflict_module_id], ...)
+                  ...
+              - pattern-inside: |
+                  $OBS = observe_module_write(..., subtree_roots=$SAME if same_device_move else [conflict_module_id], ...)
+                  ...
+              - pattern-inside: |
+                  $OBS = observe_module_write(..., subtree_roots=[] if $C else $OTHER, ...)
+                  ...
+              - pattern-inside: |
+                  $OBS = observe_module_write(..., subtree_roots=$OTHER if $C else [], ...)
+                  ...
+          - pattern: lock_module_write($OBS, ...)
       # In Update Serial and Replace, a local observation with an empty literal root list releases no serial either.
       - patterns:
           - pattern-either:

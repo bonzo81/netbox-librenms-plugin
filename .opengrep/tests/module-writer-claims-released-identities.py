@@ -139,6 +139,31 @@ class MoveModuleView(View):
         )
 
 
+class MoveModuleView(View):
+    def post_with_a_local_observation_without_the_occupant(self):
+        observation = observe_module_write(device_ids=[target_device.pk], subtree_roots=[conflict_module_id])
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observation, rules=rules)
+
+    def post_with_a_local_observation_of_an_empty_branch(self):
+        observation = observe_module_write(
+            device_ids=[target_device.pk],
+            subtree_roots=[] if same_device_move else [conflict_module_id, occupant_id],
+            observed_ids=[conflict_module_id] if same_device_move else [],
+        )
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observation, rules=rules)
+
+    def post_with_a_local_observation_of_both_roots(self):
+        observation = observe_module_write(
+            device_ids=[target_device.pk],
+            subtree_roots=[occupant_id] if same_device_move else [conflict_module_id, occupant_id],
+            observed_ids=[conflict_module_id] if same_device_move else [],
+        )
+        # ok: module-writer-claims-released-identities
+        lock_module_write(observation, rules=rules)
+
+
 class InstallModuleView(View):
     def post(self):
         # ok: module-writer-claims-released-identities
