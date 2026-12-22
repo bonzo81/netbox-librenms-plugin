@@ -548,6 +548,9 @@ class _Attribution:
             result = (None, "default")
         elif (member := self._serial_claim(row)) is not None:
             result = (member, "serial")
+        elif row.get("entPhysicalIndex") == self.stack.root_index and self._serial_names_no_one_member(row):
+            # The walk of _in_stack starts below the root, so the root's own contradicting serial is read here.
+            result = (None, UNATTRIBUTED_SOURCE)
         else:
             result = self._in_stack(row)
         self.results[id(row)] = result
