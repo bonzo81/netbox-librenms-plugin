@@ -202,7 +202,11 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         def job_chassis_models(device_id):
             # The job keeps only successful reads; a row without one can need a read after a NetBox change.
             read = entry["chassis_models"]
-            return read[device_id] if device_id in read else read_chassis_models(self._librenms_api, device_id)
+            return (
+                read[device_id]
+                if device_id in read
+                else read_chassis_models(self._librenms_api, device_id, use_cache=True)
+            )
 
         validated_devices = []
         serial_rules = SerialRules.load()

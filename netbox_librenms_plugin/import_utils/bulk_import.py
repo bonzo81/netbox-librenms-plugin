@@ -32,7 +32,6 @@ from .cache import (
     device_row,
     fetch_time,
     get_cache_index_key,
-    get_chassis_inventory_cache_key,
     get_cache_metadata_key,
     read_lifetime_left,
     search_entry_lock,
@@ -48,6 +47,7 @@ from .device_operations import (
     effective_import_device_type,
     import_permissions,
     import_single_device,
+    read_chassis_models,
     validate_device_for_import,
 )
 from .filters import DeviceListRead, _safe_disabled, read_librenms_devices_for_import
@@ -885,10 +885,6 @@ def process_device_filters(  # noqa: C901
         job.logger.warning("Job was stopped before VC pre-fetch")
         return _empty_return(return_cache_status)
 
-    if clear_cache and libre_devices:
-        # The DeviceType fallback reads the chassis inventory again, as the VC prefetch reads the stacks again.
-        cache.delete_many([get_chassis_inventory_cache_key(d["device_id"], api.server_key) for d in libre_devices])
-
     # The prefetch and the validation read one rule snapshot, so validation reads the detections that the prefetch read.
     serial_rules = serial_rules or SerialRules.load()
 
@@ -911,6 +907,9 @@ def process_device_filters(  # noqa: C901
     total = len(libre_devices)
     numbering_rules = load_numbering_rules()
     serial_discoveries = search_serial_discoveries(libre_devices, serial_rules)
+    if chassis_models is None:
+        # A search reads the cached chassis inventory; Clear Cache reads it again, as the VC prefetch does.
+        chassis_models = functools.partial(read_chassis_models, api, use_cache=not clear_cache)
 
     # Always pass api so validate_device_for_import can run hardware/chassis lookups.
     # vc_detection_enabled only gates VC-specific paths inside that function.

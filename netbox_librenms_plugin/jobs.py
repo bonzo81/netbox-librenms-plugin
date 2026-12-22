@@ -118,7 +118,7 @@ class FilterDevicesJob(JobRunner):
         chassis_models = {}
 
         def read_and_keep_chassis_models(device_id):
-            models = read_chassis_models(api, device_id)
+            models = read_chassis_models(api, device_id, use_cache=not clear_cache)
             # A failed read is not kept, so the results page reads it again.
             if models is not None:
                 chassis_models[device_id] = models
