@@ -358,14 +358,14 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, repl
         return
     try:
         with _device_rows_lock(server_key, DEVICE_ROW_LOCK_WAIT):
-            # A row lives only for the rest of the lifetime of its read, so a reopened search never extends it.
-            remaining = read_lifetime_left(fetched_at, timeout)
             stored = cache.get_many(list(keyed))
             newer = {
                 key: device_row(row, fetched_at)
                 for key, row in keyed.items()
                 if fetched_at >= row_fetched_at(stored.get(key)) and (key in stored or not replace_only)
             }
+            # A row lives only for the rest of the lifetime of its read, read after the copy that can use it up.
+            remaining = read_lifetime_left(fetched_at, timeout)
             if remaining > 0:
                 if newer:
                     # No rounding up: a row holds no lifetime that its reader can check.

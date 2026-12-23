@@ -380,6 +380,23 @@ class TestAnEntryLivesOnlyForItsRead:
             # The Redis timeout is the 200 s left of the read, not the whole lifetime of 300 s.
             assert 190_000 < cache.pttl(key) <= 200_000
 
+    def test_a_shared_row_whose_read_lifetime_ends_while_it_is_built_is_not_stored(self, server_key, monkeypatch):
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+
+        read_at = 1000.0
+        copied = []
+        build_row = cache_module.device_row
+        monkeypatch.setattr(f"{cache_module.__name__}.device_row", lambda *args: copied.append(1) or build_row(*args))
+        # The clock is the only boundary: the lifetime has 0.5 s left before the copy and none after it.
+        monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + (301.0 if copied else 299.5))
+
+        cache_module.store_device_rows(
+            [{"device_id": 174, "hostname": "lifetime-copy-device"}], read_at, server_key, 300
+        )
+
+        assert copied
+        assert cache_module.cached_device_rows([174], server_key) == {}
+
     def test_a_job_entry_whose_read_lifetime_ends_while_it_is_built_is_not_stored(self, monkeypatch):
         from netbox_librenms_plugin.import_utils import cache as cache_module
 
