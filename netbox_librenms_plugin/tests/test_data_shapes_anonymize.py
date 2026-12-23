@@ -1577,6 +1577,8 @@ def test_vendor_default_near_miss_pseudonymized(custom):
         ("1:1 to core-rtr01", "1:1"),
         ("1 to core-rtr01", "1"),
         ("Mgmt to oob-sw01", "Mgmt"),
+        ("ether1.100", "ether1.100"),
+        ("2:48.100", "2:48.100"),
     ],
 )
 def test_vendor_default_port_token_keeps_only_the_token(raw, token):
@@ -1589,6 +1591,9 @@ def test_vendor_default_port_token_keeps_only_the_token(raw, token):
 @pytest.mark.parametrize(
     "value",
     [
+        "10.20",
+        "192.168",
+        "1.5",
         "192.168.1",
         "10.20.30",
         "172.16.5",
