@@ -420,14 +420,20 @@ def _chassis_inventory(api, device_id, *, use_cache: bool):
             return True, cached
     # The device is a listed LibreNMS row, so a 404 means that it has no inventory.
     success, inventory = api.get_inventory_filtered(device_id, ent_physical_class="chassis", missing_is_empty=True)
-    if success and api.cache_timeout:
-        try:
-            cache.set(cache_key, inventory, timeout=api.cache_timeout)
-        except RedisError:
-            logger.warning("Chassis inventory cache write failed for device %s", device_id, exc_info=True)
-            # Redis can refuse a write and accept a delete, so an older read does not outlive this one.
-            with suppress(RedisError):
-                cache.delete(cache_key)
+    if not api.cache_timeout:
+        return success, inventory
+    if not success:
+        # A failed read keeps no older read either: a Clear Cache search whose delete failed must not leave one.
+        with suppress(RedisError):
+            cache.delete(cache_key)
+        return success, inventory
+    try:
+        cache.set(cache_key, inventory, timeout=api.cache_timeout)
+    except RedisError:
+        logger.warning("Chassis inventory cache write failed for device %s", device_id, exc_info=True)
+        # Redis can refuse a write and accept a delete, so an older read does not outlive this one.
+        with suppress(RedisError):
+            cache.delete(cache_key)
     return success, inventory
 
 
