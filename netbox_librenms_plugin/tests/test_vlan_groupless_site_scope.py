@@ -20,7 +20,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
-from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
 from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
 
 LIBRENMS_ID = 4300
@@ -274,9 +274,44 @@ def test_the_vlan_tab_renames_only_the_vlan_at_the_device_site_after_confirmatio
         {**form, "confirm_conflicts": "1", "force_conflict": ["1"], "conflict_intent": [conflicts[0]["intent"]]},
     )
 
-    assert [conflict["current_name"] for conflict in conflicts] == ["old"]
+    assert [(conflict["current_name"], conflict["group"]) for conflict in conflicts] == [("old", device.site.name)]
     assert confirmed.status_code == 302
     local.refresh_from_db()
     other.refresh_from_db()
     assert (local.name, other.name) == ("new", "old")
     assert VLAN.objects.filter(vid=1).count() == 2
+
+
+@pytest.mark.django_db
+def test_a_missing_vlan_grant_does_not_stop_the_vlan_write_when_only_another_site_has_the_vlan(client):
+    """The device cannot use a VLAN without a group at another site, so a missing VLAN grant hides nothing from it."""
+    device = make_device("groupless-no-vlan-grant")
+    VLAN.objects.create(vid=1, name="default", site=_other_site())
+    seed_ports(device, [sync_port(10, "ether1", untagged_vlan=1, tagged_vlans=[])])
+    user = make_user_with_perms("groupless-no-vlan-grant-user", [("view", Device), ("view", VLANGroup)])
+    for action in ("view", "add", "change"):
+        user = grant(user, action, Interface)
+    client.force_login(user)
+
+    response = post_interface_sync(client, device, [10], htmx=False, exclude_columns=("mac_address",))
+
+    assert [level for level, _text in messages_on(response.wsgi_request)] == ["success"]
+    interface = _interface(device, "ether1")
+    assert (interface.mode, interface.untagged_vlan) == ("access", None)
+
+
+@pytest.mark.django_db
+def test_the_vlan_tab_group_check_shows_the_vlan_at_the_device_site_before_a_global_vlan(client):
+    """The check answers with the VLAN that the writer takes, so it names the VLAN at the device's site."""
+    device = make_device("groupless-check-prefer-site")
+    VLAN.objects.create(vid=1, name="global")
+    VLAN.objects.create(vid=1, name="local", site=device.site)
+    client.force_login(make_superuser("groupless-check-prefer-site-user"))
+
+    response = _verify(
+        client,
+        "verify_vlan_sync_group",
+        {"device_id": device.pk, "vid": "1", "name": "local", "vlan_group_id": None},
+    )
+
+    assert (response.json()["netbox_vlan_name"], response.json()["name_matches"]) == ("local", True)

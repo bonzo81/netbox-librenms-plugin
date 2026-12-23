@@ -253,7 +253,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
         }
         return {
             "vid": vlan.vid,
-            "group": str(vlan.group) if vlan.group is not None else "Global",
+            "group": str(vlan.group or vlan.site or "Global"),
             "group_id": vlan.group_id,
             "current_name": vlan.name,
             "proposed_name": proposed_name,
