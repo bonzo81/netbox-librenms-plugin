@@ -374,6 +374,14 @@ def _own_text(expr, scope, handlers, seen=frozenset()):
     if expr is None or (isinstance(expr, ast.Constant) and expr.value is None):
         return None
     if handlers and _reports_caught(expr, scope, handlers):
+        if isinstance(expr, ast.Name) and expr.id not in seen:
+            # An alias of a formatted report: each value that reaches it can carry a field with own text.
+            texts = (
+                _own_text(value, scope, binding_handlers, seen | {expr.id})
+                for value, binding_handlers in scope.reaching(expr.id, expr)
+                if value is not _PROPAGATED
+            )
+            return next((text for text in texts if text is not None), None)
         # A re-report of the caught exception; another field of the same formatted report can still carry own text.
         fields = expr.values if isinstance(expr, ast.JoinedStr) else ()
         others = (
@@ -980,6 +988,31 @@ OWN_TEXT_CASES = {
                 messages.error(request, f"{reason} ({detail})")
         """,
         True,
+    ),
+    "a writer reason next to a caught exception in an aliased report": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                reason = "Module is gone"
+                detail = str(exc)
+                combined = f"{reason} ({detail})"
+                messages.error(request, combined)
+        """,
+        True,
+    ),
+    "an aliased report of a fixed prefix and the caught exception": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+                combined = f"Failed: {detail}"
+                messages.error(request, combined)
+        """,
+        False,
     ),
     "a fixed prefix with one caught exception field": (
         """
