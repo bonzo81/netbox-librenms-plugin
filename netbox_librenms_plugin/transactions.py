@@ -266,7 +266,17 @@ def _freeze_payload(event):
     """
     if not _refreshes_payload(event):
         return True
-    if "data" not in event:
+    # The UserDict backing dict: this read does not serialize the payload.
+    cached = event.data.get("data")
+    if (
+        cached is not None
+        and event._serialization_source is not None
+        and getattr(event, _DETACHED_PAYLOAD, None) is not cached
+    ):
+        # A payload read in the block can share a value that the instance changed later without a save.
+        del event.data["data"]
+        cached = None
+    if cached is None:
         # EventContext reads this source for the payload; the public "object" can be an older instance.
         source = event._serialization_source or event["object"]
         if not _holds_saved_state(event, source):

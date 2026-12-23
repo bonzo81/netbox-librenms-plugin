@@ -1692,12 +1692,19 @@ def _queued_device_payload(device):
 @pytest.mark.django_db
 @pytest.mark.parametrize("read_in_block", [False, True], ids=["lazy", "read-in-the-block"])
 @pytest.mark.parametrize("shape", [dict, tuple, list], ids=["dict", "dict-in-a-tuple", "dict-in-a-list"])
-def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_place(read_in_block, shape):
+@pytest.mark.parametrize("change_in_block", [False, True], ids=["change-after-the-block", "change-in-the-block"])
+def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_place(
+    read_in_block, shape, change_in_block
+):
     """The serializer returns the instance's own JSON value, so the frozen payload must not share it."""
     from netbox_librenms_plugin.tests.conftest import make_device
     from netbox_librenms_plugin.transactions import atomic_with_events
 
-    device = make_device(f"frozen-context-{read_in_block}-{shape.__name__}")
+    def change_without_a_save():
+        held = device.local_context_data["x"]
+        (held if shape is dict else held[0])["state"] = "not saved"
+
+    device = make_device(f"frozen-context-{read_in_block}-{shape.__name__}-{change_in_block}")
     with _netbox_request_context():
         with atomic_with_events():
             device.snapshot()
@@ -1706,8 +1713,10 @@ def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_pla
             device.save()
             if read_in_block:
                 _queued_device_payload(device)
-        held = device.local_context_data["x"]
-        (held if shape is dict else held[0])["state"] = "not saved"
+            if change_in_block:
+                change_without_a_save()
+        if not change_in_block:
+            change_without_a_save()
 
         payload = _queued_device_payload(device)
     frozen = payload["local_context_data"]["x"]
