@@ -459,6 +459,8 @@ def _synthetic_mac(value, salt):
 # untrusted), so a sloppy one like "^.+$" would otherwise preserve every free-text label verbatim.
 # Aggregate-numbered, no spaces and no '_' (both mark free text like "to_core-rtr Customer A").
 _LAG_NAME_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./:-]{0,30}\d$")
+# Three or more dotted numbers can hold part of an IPv4 address, so the ".N" split must not keep any part.
+_DOTTED_NUMBER_RE = re.compile(r"\d+(?:\.\d+){2,}")
 
 
 def _anon_interface_name(value, rules):
@@ -481,7 +483,7 @@ def _anon_interface_name(value, rules):
     """
     if ANON_INTERFACE_NAME_RE.fullmatch(value):
         return value
-    if _INTERFACE_IPV4_RE.search(value):
+    if _INTERFACE_IPV4_RE.search(value) or _DOTTED_NUMBER_RE.fullmatch(value):
         return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
     match = _PORT_TOKEN_RE.match(value)
     if match:

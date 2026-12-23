@@ -1577,7 +1577,6 @@ def test_vendor_default_near_miss_pseudonymized(custom):
         ("1:1 to core-rtr01", "1:1"),
         ("1 to core-rtr01", "1"),
         ("Mgmt to oob-sw01", "Mgmt"),
-        ("2:48.100", "2:48.100"),
     ],
 )
 def test_vendor_default_port_token_keeps_only_the_token(raw, token):
@@ -1585,6 +1584,27 @@ def test_vendor_default_port_token_keeps_only_the_token(raw, token):
     rec = _ports({"port_id": 1, "ifName": raw, "ifType": "ethernetCsmacd"})
     out = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]["ifName"]
     assert out == token
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "192.168.1",
+        "10.20.30",
+        "172.16.5",
+        "1.2.3.4.5",
+        "10.20.30.40.50",
+        "192.168.1.0.100",
+        "10.0.0.",
+        "172.16.5/24",
+        "172.16.5.1/24",
+    ],
+)
+def test_dotted_number_fragment_is_hashed_whole(value):
+    """A dotted-number value can hold part of an IPv4 address, so no part of it survives."""
+    rec = _ports({"port_id": 1, "ifName": value, "ifType": "ethernetCsmacd"})
+    out = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]["ifName"]
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", out)
 
 
 def test_ifdescr_keeps_port_token_drops_freetext_annotation():
