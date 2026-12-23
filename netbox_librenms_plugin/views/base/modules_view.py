@@ -25,6 +25,7 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     attribute_inventory,
     inventory_parents,
     inventory_row_key,
+    numbering_refusal_text,
     presentation_copy,
 )
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy, read_inventory_policy
@@ -1853,7 +1854,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "object": obj,
                 "cache_expiry": None,
                 "server_key": self._active_server_key,
-                "vc_numbering_error": str(exc),
+                "vc_numbering_error": numbering_refusal_text(exc),
             }
 
     def _build_table_context(
