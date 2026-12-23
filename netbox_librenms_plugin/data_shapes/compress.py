@@ -24,6 +24,7 @@ lockstep if that signature grows.
 """
 
 import re
+from collections import Counter
 
 from netbox_librenms_plugin.constants import INTERFACE_NAME_FIELDS
 from netbox_librenms_plugin.data_shapes.envelope import unwrap_response, wrap_response
@@ -277,6 +278,13 @@ def compress_recording(recording):
     referenced = _port_stack_referenced(recording) | _transceiver_referenced(recording)
     keep_ids = {str(p.get("port_id")) for p in dict_ports if str(p.get("port_id")) in referenced}
     _add_name_relationship_ports(dict_ports, name_indexes, keep_ids)
+    # The resolver drops each port ID that two rows share, so every row of such an ID stays.
+    id_counts = Counter(normalize_librenms_port_id(p.get("port_id")) for p in dict_ports)
+    keep_ids.update(
+        str(p.get("port_id"))
+        for p in dict_ports
+        if (port_id := normalize_librenms_port_id(p.get("port_id"))) is not None and id_counts[port_id] > 1
+    )
 
     # One representative per distinct fingerprint preserves every shape the signature reads while
     # collapsing redundant cardinality. Iterate in original order so the first ieee8023adLag port
