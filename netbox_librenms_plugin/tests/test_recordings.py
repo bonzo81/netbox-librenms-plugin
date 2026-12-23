@@ -739,7 +739,8 @@ def _assert_vlans(api, device_id, expected):
         vlan_data = api.parse_port_vlan_data(port)
         if mode := effective_vlan_mode(vlan_data):
             modes[mode] += 1
-        if vlan_data["untagged_vlan"] is not None:
+        # The VLAN writer skips a falsy untagged VID, as effective_vlan_mode does.
+        if vlan_data["untagged_vlan"]:
             untagged[str(vlan_data["untagged_vlan"])] += 1
         tagged.update({str(vid) for vid in vlan_data["tagged_vlans"]})
     assert {"modes": dict(modes), "untagged": dict(untagged), "tagged": dict(tagged)} == expected
@@ -755,6 +756,20 @@ def test_the_vlans_outcome_counts_a_port_once_per_vlan(recording_server):
     ports = recording["responses"][f"GET /api/v0/devices/{recording['device_id']}/ports"]["ports"]
     port = next(port for port in ports if any(row["vlan"] == 1023 for row in port["vlans"]))
     port["vlans"].append(next(row for row in port["vlans"] if row["vlan"] == 1023))
+    _server, api = recording_server(recording)
+
+    _assert_vlans(api, recording["device_id"], recording["expected"]["vlans"])
+
+
+def test_the_vlans_outcome_ignores_an_untagged_vlan_zero(recording_server):
+    """An untagged VLAN 0 row is no untagged VLAN to the interface sync, so the outcome must not count it."""
+    import copy
+
+    from netbox_librenms_plugin.tests.recordings import load_recording
+
+    recording = copy.deepcopy(load_recording("routeros-chr"))
+    ports = recording["responses"][f"GET /api/v0/devices/{recording['device_id']}/ports"]["ports"]
+    ports[0]["vlans"] = [{"vlan": 0, "untagged": 1}]
     _server, api = recording_server(recording)
 
     _assert_vlans(api, recording["device_id"], recording["expected"]["vlans"])
