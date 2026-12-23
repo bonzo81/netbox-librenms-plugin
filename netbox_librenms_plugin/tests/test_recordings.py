@@ -665,14 +665,23 @@ def _assert_virtual_chassis(api, device_id, expected):
         assert master["position"] == expected["master_position"]
 
 
+def _assert_valid_ports(api, device_id):
+    """Return the replayed ports and fail on a payload that the interface sync rejects."""
+    from netbox_librenms_plugin.utils import is_valid_ports_payload
+
+    ok, ports_data = api.get_ports(device_id)
+    assert ok, ports_data
+    assert is_valid_ports_payload(ports_data), f"malformed ports payload: {ports_data!r}"
+    return ports_data["ports"]
+
+
 def _assert_port_relationships(api, device_id, recording, expected):
-    ok_ports, ports_data = api.get_ports(device_id)
-    assert ok_ports, ports_data
+    ports = _assert_valid_ports(api, device_id)
     ok_stack, port_stack = api.get_port_stack(device_id)
     assert ok_stack, port_stack
 
     relationships = api.resolve_port_relationships(
-        ports_data["ports"],
+        ports,
         port_stack,
         # Normalize missing and explicit null patterns so resolution never touches the DB.
         compiled_lag_patterns=compile_lag_patterns(recording),
@@ -716,9 +725,7 @@ def _assert_oob(api, recording, expected):
     # `(meta or {})` not `meta, {}`: an explicit "meta": null returns None and .get would crash.
     oob_id = (recording.get("meta") or {}).get("oob_id")
     assert oob_id is not None, f"{recording['name']} declares oob outcome but no meta.oob_id"
-    ok, oob_data = api.get_ports(oob_id)
-    assert ok, oob_data
-    assert len(oob_data["ports"]) == expected["controller_ports"]
+    assert len(_assert_valid_ports(api, oob_id)) == expected["controller_ports"]
 
 
 def _assert_vlans(api, device_id, expected):
@@ -727,10 +734,8 @@ def _assert_vlans(api, device_id, expected):
 
     from netbox_librenms_plugin.utils import effective_vlan_mode
 
-    ok, ports_data = api.get_ports(device_id)
-    assert ok, ports_data
     modes, untagged, tagged = Counter(), Counter(), Counter()
-    for port in ports_data["ports"]:
+    for port in _assert_valid_ports(api, device_id):
         vlan_data = api.parse_port_vlan_data(port)
         if mode := effective_vlan_mode(vlan_data):
             modes[mode] += 1
@@ -753,6 +758,29 @@ def test_the_vlans_outcome_counts_a_port_once_per_vlan(recording_server):
     _server, api = recording_server(recording)
 
     _assert_vlans(api, recording["device_id"], recording["expected"]["vlans"])
+
+
+@pytest.mark.parametrize("malformed_ports", [{}, ""], ids=["object", "string"])
+@pytest.mark.parametrize("outcome", ["vlans", "port_relationships", "oob"])
+def test_a_port_outcome_rejects_a_malformed_ports_payload(recording_server, malformed_ports, outcome):
+    """A ports list that the interface sync rejects must not replay as a port outcome with no rows."""
+    import copy
+
+    from netbox_librenms_plugin.tests.recordings import load_recording
+
+    recording = copy.deepcopy(load_recording("linux-host-oob" if outcome == "oob" else "routeros-chr"))
+    device_id = recording["meta"]["oob_id"] if outcome == "oob" else recording["device_id"]
+    route = next(key for key in recording["responses"] if key.split("?", 1)[0].endswith(f"devices/{device_id}/ports"))
+    recording["responses"][route]["ports"] = malformed_ports
+    _server, api = recording_server(recording)
+
+    with pytest.raises(AssertionError, match="malformed ports payload"):
+        if outcome == "vlans":
+            _assert_vlans(api, device_id, recording["expected"]["vlans"])
+        elif outcome == "oob":
+            _assert_oob(api, recording, recording["expected"]["oob"])
+        else:
+            _assert_port_relationships(api, device_id, recording, recording["expected"])
 
 
 def test_assert_port_relationships_tolerates_explicit_null_meta():
