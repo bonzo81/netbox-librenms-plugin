@@ -18,7 +18,7 @@ _IMPORT_ROW_CONTROL_PREFIXES = (
 # A page shows and checks a row without an address with this choice; a write needs the posted one.
 PRESELECTED_DECLARED = Declared.HOST
 DECLARED_LABELS = {Declared.HOST: "Host", Declared.CONTROLLER: "Out-of-band controller"}
-_IMPORT_NAMING_CONTROL_SELECTORS = ("#use-sysname-toggle", "#strip-domain-toggle")
+IMPORT_NAMING_INCLUDE = "#use-sysname-toggle, #strip-domain-toggle"
 
 
 def import_row_hx_include(source_device_id: int) -> str:
@@ -27,7 +27,7 @@ def import_row_hx_include(source_device_id: int) -> str:
     # The modal can hold a control with the same name, so the row is the scope.
     row = f"#device-row-{source_device_id}"
     selectors = [f"{row} [name={prefix}_{source_device_id}]" for prefix in _IMPORT_ROW_CONTROL_PREFIXES]
-    return ", ".join((*selectors, *_IMPORT_NAMING_CONTROL_SELECTORS))
+    return ", ".join((*selectors, IMPORT_NAMING_INCLUDE))
 
 
 class ImportObjectType(StrEnum):

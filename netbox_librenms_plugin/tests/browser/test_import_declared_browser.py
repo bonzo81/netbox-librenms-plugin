@@ -97,7 +97,7 @@ def _import_row(declared, role=""):
         "reverse": lambda *args, **kwargs: UPDATE_URL,
         "urlencode": urlencode,
     }
-    selectors = {"_IMPORT_ROW_CONTROL_PREFIXES", "_IMPORT_NAMING_CONTROL_SELECTORS"}
+    selectors = {"_IMPORT_ROW_CONTROL_PREFIXES", "IMPORT_NAMING_INCLUDE"}
     _definitions("import_plan.py", selectors | {"import_row_hx_include"}, namespace)
     controls = {"render_netbox_role", "render_declared", "_row_update_attrs", "_has_declared_control"}
     _definitions("tables/device_status.py", controls | {"_details_button_attrs", "_details_url"}, namespace)

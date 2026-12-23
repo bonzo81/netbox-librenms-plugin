@@ -16,6 +16,7 @@ from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin.identity_rule import lacks_address
 from netbox_librenms_plugin.import_plan import (
+    IMPORT_NAMING_INCLUDE,
     DECLARED_LABELS,
     PRESELECTED_DECLARED,
     ImportObjectType,
@@ -1018,7 +1019,7 @@ class DeviceImportTable(tables.Table):
         )
         server_key = getattr(self, "server_key", None)
         params = {"server_key": server_key} if server_key else {}
-        # The dialog names the members with the naming of this row's validation.
+        # The live naming controls win over these values; the values stay for a page without the controls.
         naming = validation.get("naming_criteria") or {}
         params.update({key: str(bool(naming[key])).lower() for key in ("use_sysname", "strip_domain") if key in naming})
         if params:
@@ -1028,20 +1029,24 @@ class DeviceImportTable(tables.Table):
         if vc_data.get("detection_failed") or vc_data.get("detection_error"):
             return format_html(
                 '<button type="button" class="badge bg-yellow-lt border-0" '
-                'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace" '
+                'hx-get="{}" hx-include="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+                'hx-sync="#htmx-modal-content:replace" '
                 'title="View virtual chassis error details">'
                 '<i class="mdi mdi-alert"></i> Stack Error</button>',
                 vc_url,
+                IMPORT_NAMING_INCLUDE,
             )
 
         # Show member count button for valid multi-member stacks
         member_count = vc_data.get("member_count", 0)
         return format_html(
             '<button type="button" class="badge bg-cyan-lt border-0" '
-            'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace" '
+            'hx-get="{}" hx-include="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+            'hx-sync="#htmx-modal-content:replace" '
             'title="View virtual chassis details">'
             '<i class="mdi mdi-server-network"></i> Stack, {}</button>',
             vc_url,
+            IMPORT_NAMING_INCLUDE,
             member_count,
         )
 

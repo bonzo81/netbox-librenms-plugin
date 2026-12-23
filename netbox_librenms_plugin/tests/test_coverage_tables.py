@@ -678,6 +678,8 @@ class TestDeviceImportTable:
             assert "server_key=server+with+space" in html
             # A newer dialog request must end this one.
             assert 'hx-sync="#htmx-modal-content:replace"' in html
+            # The live naming controls reach the dialog, so a change after the render still names the members.
+            assert 'hx-include="#use-sysname-toggle, #strip-domain-toggle"' in html
 
     def test_validation_url_preserves_vm_cluster_intent_and_request_scope(self):
         """Preserve VM cluster placement and server scope in validation URLs."""
