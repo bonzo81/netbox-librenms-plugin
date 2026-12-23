@@ -102,6 +102,19 @@ def _cisco_recording(positions=None):
     return recording
 
 
+def test_a_numbering_refusal_carries_only_a_fixed_text():
+    """The modules verify answer shows the refusal text, so the exception cannot carry text from elsewhere."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import (
+        VC_NUMBERING_MISMATCH,
+        VCNumberingError,
+        numbering_refusal_text,
+    )
+
+    with pytest.raises(ValueError):
+        VCNumberingError("member 2 holds serial ABC123")
+    assert numbering_refusal_text(VCNumberingError(VC_NUMBERING_MISMATCH)) is VC_NUMBERING_MISMATCH
+
+
 def test_the_all_inventory_fallback_reads_containment_by_the_number_rule(live_librenms):
     """The filtered child request returns nothing, and /all reports the switches below "01"; that is root 1."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import detect_virtual_chassis_from_inventory

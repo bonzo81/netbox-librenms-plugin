@@ -373,13 +373,30 @@ VC_NUMBERING_NO_MASTER = (
 )
 
 
+_NUMBERING_TEXTS = (
+    VC_NUMBERING_INVALID,
+    VC_NUMBERING_RULE_INVALID,
+    VC_NUMBERING_MISMATCH,
+    VC_NUMBERING_UNRECOGNIZED,
+    VC_NUMBERING_NO_MASTER,
+)
+
+
 class VCNumberingError(Exception):
     """The member numbers of a stack cannot be decided; the message is one of the fixed ``VC_NUMBERING_*`` texts."""
+
+    def __init__(self, text: str):
+        if text not in _NUMBERING_TEXTS:
+            raise ValueError("A numbering refusal carries one of the fixed VC_NUMBERING texts.")
+        super().__init__(text)
 
 
 def numbering_refusal_text(exc) -> str:
     """Return the fixed text of a numbering refusal; a broken rule shows its details only through ``shown_to``."""
-    return str(exc) if isinstance(exc, VCNumberingError) else VC_NUMBERING_RULE_INVALID
+    if isinstance(exc, VCNumberingError):
+        # A pick by comparison returns the constant, so no text of the exception object reaches a response.
+        return next(text for text in _NUMBERING_TEXTS if exc.args == (text,))
+    return VC_NUMBERING_RULE_INVALID
 
 
 def load_numbering_rules() -> tuple:
