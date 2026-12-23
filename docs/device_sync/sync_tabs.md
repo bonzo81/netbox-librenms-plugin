@@ -34,6 +34,8 @@ When LibreNMS reports the address in a VRF, the row selects the NetBox VRF with 
 
 Available for Devices. This tab creates VLANs reported by LibreNMS. Each VLAN can use a suitable VLAN group based on NetBox scope, or remain global when no group is selected.
 
+A VLAN without a group matches only when it has no site or the device's site, as NetBox requires for the VLANs of an interface. This tab and the Interfaces tab use the same rule.
+
 Interface VLAN assignments are handled by the Interfaces tab rather than this tab.
 
 ## Modules

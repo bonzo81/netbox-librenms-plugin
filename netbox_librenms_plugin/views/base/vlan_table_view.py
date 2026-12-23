@@ -258,7 +258,7 @@ class BaseVLANTableView(
         )
 
         # Build lookup maps for VLAN matching
-        lookup_maps = self._build_vlan_lookup_maps(vlan_groups, user=vlan_scope_user)
+        lookup_maps = self._build_vlan_lookup_maps(vlan_groups, devices=[obj], user=vlan_scope_user)
 
         # `is not None` (not a bare truthiness check): an empty list is a valid successful refresh
         # (a device with no VLANs) and must still render an empty table — a truthy check would skip

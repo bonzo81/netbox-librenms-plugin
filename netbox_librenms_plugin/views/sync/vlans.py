@@ -31,6 +31,7 @@ from netbox_librenms_plugin.views.mixins import (
     LibreNMSAPIMixin,
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
+    groupless_vlan_q,
 )
 
 _VID_PREVIEW_LIMIT = 32
@@ -305,10 +306,10 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
     def _apply_confirmed_vlan_change(
         self,
         *,
-        vid,
         payload,
         proposed_name,
         row_vlan_group,
+        targets,
         changeable_vlans,
         user,
     ):
@@ -320,9 +321,9 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
         vlan = changeable_vlans.select_for_update(of=("self",)).filter(pk=payload.get("vlan_pk")).first()
         if vlan is None:
             raise ValueError("The existing VLAN is no longer available in your change scope.")
-        if vlan.vid != vid or vlan.group_id != target_group_id or payload.get("vlan_state") != self._vlan_state(vlan):
+        if not targets.filter(pk=vlan.pk).exists() or payload.get("vlan_state") != self._vlan_state(vlan):
             raise ValueError("The existing VLAN changed after confirmation. Refresh the VLAN data and try again.")
-        if VLAN.objects.filter(vid=vid, group=row_vlan_group).exclude(pk=vlan.pk).exists():
+        if targets.exclude(pk=vlan.pk).exists():
             raise ValueError("The VLAN scope is now ambiguous. Refresh the VLAN data and try again.")
 
         vlan.snapshot()
@@ -475,6 +476,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
         force_payload,
         proposed_name,
         row_vlan_group,
+        targets,
         changeable_vlans,
         outcome,
     ):
@@ -483,10 +485,10 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
             return False
         try:
             self._apply_confirmed_vlan_change(
-                vid=vid,
                 payload=force_payload,
                 proposed_name=proposed_name,
                 row_vlan_group=row_vlan_group,
+                targets=targets,
                 changeable_vlans=changeable_vlans,
                 user=request.user,
             )
@@ -504,11 +506,18 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
         return True
 
     @staticmethod
-    def _create_vlan(request, *, lookup, vid, name, outcome):
+    def _target_vlans(vid, row_vlan_group, device):
+        """Return the VLANs that a row may write for *device*, whatever the caller may view."""
+        if row_vlan_group is not None:
+            return VLAN.objects.filter(vid=vid, group=row_vlan_group)
+        return VLAN.objects.filter(groupless_vlan_q([device]), vid=vid)
+
+    @staticmethod
+    def _create_vlan(request, *, targets, group, vid, name, outcome):
         """Create one VLAN or resolve the row created by a concurrent request."""
         try:
             with transaction.atomic():
-                vlan = VLAN.objects.create(**lookup, name=name, status="active")
+                vlan = VLAN.objects.create(vid=vid, group=group, name=name, status="active")
                 if not saved_in_scope(vlan, request.user, "add"):
                     raise PermissionsViolation()
             return vlan, True
@@ -521,7 +530,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
             return None, False
         except IntegrityError:
             try:
-                return VLAN.objects.get(**lookup), False
+                return targets.get(), False
             except VLAN.MultipleObjectsReturned:
                 messages.error(
                     request,
@@ -530,7 +539,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
                 outcome.ambiguous_count += 1
             except VLAN.DoesNotExist:
                 # NetBox keeps VLAN names unique in a group, and a VLAN name rule can make two VIDs share a name.
-                if VLAN.objects.filter(group=lookup["group"], name=name).exists():
+                if VLAN.objects.filter(group=group, name=name).exists():
                     messages.error(request, f'VLAN {vid}: the VLAN group already has a VLAN named "{name}"; skipped.')
                     outcome.name_taken_count += 1
                 else:
@@ -541,11 +550,10 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
                     outcome.concurrent_change_count += 1
             return None, False
 
-    def _find_or_create_vlan(self, request, *, vid, row_vlan_group, name, outcome):
+    def _find_or_create_vlan(self, request, *, vid, row_vlan_group, targets, name, outcome):
         """Resolve one scoped VLAN or create it under the caller's constraints."""
-        lookup = {"vid": vid, "group": row_vlan_group}
         try:
-            return VLAN.objects.get(**lookup), False
+            return targets.get(), False
         except VLAN.MultipleObjectsReturned:
             messages.error(
                 request,
@@ -556,7 +564,8 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
         except VLAN.DoesNotExist:
             return self._create_vlan(
                 request,
-                lookup=lookup,
+                targets=targets,
+                group=row_vlan_group,
                 vid=vid,
                 name=name,
                 outcome=outcome,
@@ -617,6 +626,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
         row_vlan_group, group_is_valid = self._resolve_row_vlan_group(request, vid, force_payload, outcome)
         if not group_is_valid:
             return
+        targets = self._target_vlans(vid, row_vlan_group, obj)
         name = self._validated_vlan_name(request, vid, vlan_data, outcome, source_name)
         if name is None:
             return
@@ -629,6 +639,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
             force_payload=force_payload,
             proposed_name=name,
             row_vlan_group=row_vlan_group,
+            targets=targets,
             changeable_vlans=changeable_vlans,
             outcome=outcome,
         ):
@@ -638,6 +649,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
             request,
             vid=vid,
             row_vlan_group=row_vlan_group,
+            targets=targets,
             name=name,
             outcome=outcome,
         )

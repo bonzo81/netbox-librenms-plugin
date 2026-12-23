@@ -5,6 +5,7 @@ from urllib.parse import quote_plus
 from django.contrib import messages
 from django.contrib.auth.mixins import PermissionRequiredMixin
 from django.core.cache import cache
+from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import get_script_prefix
@@ -1106,6 +1107,17 @@ class CacheMixin(SyncSubjectClaimMixin):
         return sync_vlan_overrides_key(obj, server_key)
 
 
+def groupless_vlan_q(devices):
+    """Return the filter of the VLANs without a group that *devices* may use: no site, or the site of one of them."""
+    site_ids = {device.site_id for device in devices if device.site_id is not None}
+    return Q(group__isnull=True) & (Q(site__isnull=True) | Q(site_id__in=site_ids))
+
+
+def groupless_vlan_fits(vlan, device):
+    """Return whether *device* may use *vlan*, a VLAN without a group, by the rule of ``groupless_vlan_q``."""
+    return vlan.site_id is None or vlan.site_id == device.site_id
+
+
 class VlanAssignmentMixin:
     """
     Mixin providing VLAN assignment utilities for views.
@@ -1162,7 +1174,6 @@ class VlanAssignmentMixin:
             list[str]: The missing permission names, group before VLAN, or an empty list.
 
         """
-        from django.db.models import Q
         from ipam.models import VLAN, VLANGroup
 
         if user is None:
@@ -1180,7 +1191,7 @@ class VlanAssignmentMixin:
         if group_permission in missing and groups:
             hidden.append(group_permission)
         if vlan_permission in missing:
-            in_scope = Q(group__pk__in=[group.pk for group in groups]) | Q(group__isnull=True)
+            in_scope = Q(group__pk__in=[group.pk for group in groups]) | groupless_vlan_q(devices)
             if VLAN.objects.filter(in_scope).exists():
                 hidden.append(vlan_permission)
         return hidden
@@ -1223,8 +1234,8 @@ class VlanAssignmentMixin:
         def visible_count(scope_user):
             queryset = self._vlan_visible_queryset(VLAN, scope_user)
             in_groups = queryset.filter(group__pk__in=group_pks).count()
-            # The lookup maps read global VLANs too, so a hidden global VLAN is just as partial.
-            return in_groups + queryset.filter(group__isnull=True).count()
+            # The lookup maps read the VLANs without a group too, so a hidden one is just as partial.
+            return in_groups + queryset.filter(groupless_vlan_q(devices)).count()
 
         return visible_count(user) != visible_count(None)
 
@@ -1311,12 +1322,13 @@ class VlanAssignmentMixin:
             if group.scope_type_id is None or (group.scope_type_id, group.scope_id) in scope_keys
         ]
 
-    def _build_vlan_lookup_maps(self, vlan_groups, user=None):
+    def _build_vlan_lookup_maps(self, vlan_groups, *, devices, user=None):
         """
         Build lookup dictionaries for VLAN matching.
 
         Args:
             vlan_groups (list[VLANGroup]): The VLAN groups to include.
+            devices: The devices or VMs whose sites select the VLANs without a group.
             user: Restrict the VLANs to the ones this user may view. A caller that renders
                 IPAM data into a response must pass the requesting user.
 
@@ -1331,13 +1343,11 @@ class VlanAssignmentMixin:
         """
         from ipam.models import VLAN
 
-        # Get all VLANs from relevant groups and global VLANs
         group_pks = [g.pk for g in vlan_groups]
         visible_vlans = self._vlan_visible_queryset(VLAN, user)
         vlans = visible_vlans.filter(group__pk__in=group_pks).select_related("group")
-        # Also get global VLANs (no group)
-        global_vlans = visible_vlans.filter(group__isnull=True)
-        return self._index_vlans([*vlans, *global_vlans])
+        groupless_vlans = visible_vlans.filter(groupless_vlan_q(devices))
+        return self._index_vlans([*vlans, *groupless_vlans])
 
     @staticmethod
     def _index_vlans(vlans):
@@ -1378,14 +1388,14 @@ class VlanAssignmentMixin:
             "vid_name_to_vlan": vid_name_to_vlan,
         }
 
-    def restrict_vlan_lookup_maps(self, lookup_maps, vlan_groups):
-        """Restrict union lookup maps to the supplied device-relevant groups and globals."""
+    def restrict_vlan_lookup_maps(self, lookup_maps, vlan_groups, *, device):
+        """Restrict union lookup maps to the supplied groups of *device* and the VLANs without a group that it may use."""
         group_ids = {group.pk for group in vlan_groups}
         vlans = {
             vlan.pk: vlan
             for candidates in lookup_maps.get("vid_to_vlans", {}).values()
             for vlan in candidates
-            if vlan.group_id is None or vlan.group_id in group_ids
+            if (groupless_vlan_fits(vlan, device) if vlan.group_id is None else vlan.group_id in group_ids)
         }
         return self._index_vlans(vlans.values())
 
