@@ -19,7 +19,6 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import messages_on, shown_values
-from netbox_librenms_plugin.utils import advisory_lock_key
 
 SERVER_KEY = "default"
 
@@ -90,6 +89,8 @@ def test_two_sessions_that_assign_rule_equivalent_serials_store_one_of_them(libr
     The second session resolves after the first commits, sees the equivalent serial, and refuses.
     """
     from dcim.models import Device
+
+    from netbox_librenms_plugin.utils import advisory_lock_key
 
     _seeded_rule()
     first = seed_mapping(make_device("race-serial-first"), SERVER_KEY, own=9801)
