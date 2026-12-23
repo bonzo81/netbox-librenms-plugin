@@ -1118,6 +1118,17 @@ def groupless_vlan_fits(vlan, device):
     return vlan.site_id is None or vlan.site_id == device.site_id
 
 
+def preferred_groupless_vlans(vlans):
+    """Narrow *vlans*, the VLANs without a group of one device and VID, to the ones at its site, else the global ones."""
+    at_site = vlans.filter(site__isnull=False)
+    return at_site if at_site.exists() else vlans.filter(site__isnull=True)
+
+
+def _vlan_preference(vlan):
+    """Sort the grouped VLANs first, then the site VLANs without a group, then the global ones."""
+    return (vlan.group_id is None, vlan.group_id is None and vlan.site_id is None)
+
+
 class VlanAssignmentMixin:
     """
     Mixin providing VLAN assignment utilities for views.
@@ -1357,7 +1368,7 @@ class VlanAssignmentMixin:
         vid_to_vlans = {}
         vid_name_to_vlan = {}
 
-        for vlan in vlans:
+        for vlan in sorted(vlans, key=_vlan_preference):
             vid = vlan.vid
             group = vlan.group
             group_id = group.pk if group else None
@@ -1370,8 +1381,7 @@ class VlanAssignmentMixin:
                 if group not in vid_to_groups[vid]:
                     vid_to_groups[vid].append(group)
 
-            # Build (vid, group_id) to vlan lookup
-            vid_group_to_vlan[(vid, group_id)] = vlan
+            vid_group_to_vlan.setdefault((vid, group_id), vlan)
 
             # Build VID to all VLANs list (for dropdown options)
             if vid not in vid_to_vlans:

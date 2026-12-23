@@ -230,3 +230,53 @@ def test_the_interface_tab_group_check_finds_a_vlan_without_a_group_only_at_its_
 
     assert response.status_code == 200
     assert response.json()["is_missing"] is not available
+
+
+@pytest.mark.django_db
+def test_the_interface_sync_prefers_the_vlan_at_the_device_site_to_a_global_vlan(client):
+    """NetBox allows a global VLAN and a site VLAN with one VID; the VLAN at the device's site is the more specific."""
+    device = make_device("groupless-prefer-site")
+    VLAN.objects.create(vid=1, name="global")
+    local = VLAN.objects.create(vid=1, name="local", site=device.site)
+    seed_ports(device, [sync_port(10, "ether1", untagged_vlan=1, tagged_vlans=[1])])
+    client.force_login(make_superuser("groupless-prefer-site-user"))
+
+    response = post_interface_sync(client, device, [10], htmx=False, exclude_columns=("mac_address",))
+
+    assert response.status_code == 302
+    interface = _interface(device, "ether1")
+    assert (interface.untagged_vlan, list(interface.tagged_vlans.all())) == (local, [local])
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("other_site", ["global", "other"])
+def test_the_vlan_tab_renames_only_the_vlan_at_the_device_site_after_confirmation(client, other_site):
+    """A second VLAN without a group, global or at another site, neither blocks nor takes the confirmed rename."""
+    from django.core.cache import cache
+
+    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
+
+    device = make_device(f"groupless-rename-{other_site}", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    local = VLAN.objects.create(vid=1, name="old", site=device.site)
+    other = VLAN.objects.create(vid=1, name="old", site=_other_site() if other_site == "other" else None)
+    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), [{"vlan_vlan": 1, "vlan_name": "new"}], 60)
+    client.force_login(make_superuser(f"groupless-rename-{other_site}-user"))
+    url = reverse(
+        "plugins:netbox_librenms_plugin:sync_selected_vlans",
+        kwargs={"object_type": "device", "object_id": device.pk},
+    )
+    form = {"server_key": "default", "action": "create_vlans"}
+
+    disclosed = client.post(url, {**form, "select": ["1"], "vlan_group_1": "", "expected_vlan_name_1": "new"})
+    conflicts = disclosed.context["conflicts"]
+    confirmed = client.post(
+        url,
+        {**form, "confirm_conflicts": "1", "force_conflict": ["1"], "conflict_intent": [conflicts[0]["intent"]]},
+    )
+
+    assert [conflict["current_name"] for conflict in conflicts] == ["old"]
+    assert confirmed.status_code == 302
+    local.refresh_from_db()
+    other.refresh_from_db()
+    assert (local.name, other.name) == ("new", "old")
+    assert VLAN.objects.filter(vid=1).count() == 2

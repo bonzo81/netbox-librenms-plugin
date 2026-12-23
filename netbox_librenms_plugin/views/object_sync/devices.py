@@ -58,6 +58,7 @@ from ..mixins import (
     extract_cached_ports,
     groupless_vlan_q,
     parse_request_json,
+    preferred_groupless_vlans,
 )
 
 
@@ -752,7 +753,7 @@ class VerifyVlanSyncGroupView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
             vlan_group = self.restrict_object_or_404(VLANGroup, pk=selected_gid)
             netbox_vlan = visible_vlans.filter(vid=vid, group=vlan_group).first()
         else:
-            netbox_vlan = visible_vlans.filter(groupless_vlan_q([device]), vid=vid).first()
+            netbox_vlan = preferred_groupless_vlans(visible_vlans.filter(groupless_vlan_q([device]), vid=vid)).first()
 
         exists_in_netbox = bool(netbox_vlan)
         name_matches = netbox_vlan.name == librenms_name if netbox_vlan else False

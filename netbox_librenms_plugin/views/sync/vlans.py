@@ -32,6 +32,7 @@ from netbox_librenms_plugin.views.mixins import (
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
     groupless_vlan_q,
+    preferred_groupless_vlans,
 )
 
 _VID_PREVIEW_LIMIT = 32
@@ -510,7 +511,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
         """Return the VLANs that a row may write for *device*, whatever the caller may view."""
         if row_vlan_group is not None:
             return VLAN.objects.filter(vid=vid, group=row_vlan_group)
-        return VLAN.objects.filter(groupless_vlan_q([device]), vid=vid)
+        return preferred_groupless_vlans(VLAN.objects.filter(groupless_vlan_q([device]), vid=vid))
 
     @staticmethod
     def _create_vlan(request, *, targets, group, vid, name, outcome):
