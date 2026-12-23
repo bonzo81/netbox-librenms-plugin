@@ -1282,7 +1282,9 @@ def test_the_dialog_offers_move_only_into_a_bay_that_the_user_may_view(client, c
         # The installed module sits in a bay that the user may not view, so the row offers no dialog and no Move.
         row = _nim_row(render(client, device))
         assert 'data-action="replace"' not in row
-        assert str(bay.pk) not in row
+        # Each bay field and bay link of the row: a match on the whole row text also finds other numbers.
+        assert str(bay.pk) not in _posted_values(row, "module_bay_id") | _posted_values(row, "target_bay_id")
+        assert bay.get_absolute_url() not in row
         return
 
     html = _preview_html(client, device)
