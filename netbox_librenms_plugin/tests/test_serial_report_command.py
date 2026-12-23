@@ -197,6 +197,22 @@ class TestSerialReportCommand:
         assert "invalid replacement: X\\n\\1." in lines[0]
         assert lines[-1] == "1 row(s) reported."
 
+    def test_a_reported_row_escapes_terminal_control_characters(self):
+        """An ESC sequence in a device name or a stored rule value must not reach the terminal."""
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only(r"^(.+)$")
+        rule = NormalizationRule.objects.get(scope="serial")
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement="X\x1b[2J\\1")
+        device = make_device("report-\x1b[2Jclear", serial="ESC-SN1")
+
+        lines = _report()
+
+        assert not any("\x1b" in line for line in lines)
+        assert lines[0].startswith(f"device {device.pk} (report-\\x1b[2Jclear): stored 'ESC-SN1' ")
+        assert "X\\x1b[2J\\1" in lines[0]
+
     def test_a_rule_that_matches_its_own_output_can_stop_a_legacy_row_from_matching(self):
         """The documented limit: the original "00ABC12" no longer finds its stored rule output "0ABC12"."""
         from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
