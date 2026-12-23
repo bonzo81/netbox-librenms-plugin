@@ -736,8 +736,23 @@ def _assert_vlans(api, device_id, expected):
             modes[mode] += 1
         if vlan_data["untagged_vlan"] is not None:
             untagged[str(vlan_data["untagged_vlan"])] += 1
-        tagged.update(str(vid) for vid in vlan_data["tagged_vlans"])
+        tagged.update({str(vid) for vid in vlan_data["tagged_vlans"]})
     assert {"modes": dict(modes), "untagged": dict(untagged), "tagged": dict(tagged)} == expected
+
+
+def test_the_vlans_outcome_counts_a_port_once_per_vlan(recording_server):
+    """A VLAN row that LibreNMS repeats on one port must not count that port twice."""
+    import copy
+
+    from netbox_librenms_plugin.tests.recordings import load_recording
+
+    recording = copy.deepcopy(load_recording("xos-x670v"))
+    ports = recording["responses"][f"GET /api/v0/devices/{recording['device_id']}/ports"]["ports"]
+    port = next(port for port in ports if any(row["vlan"] == 1023 for row in port["vlans"]))
+    port["vlans"].append(next(row for row in port["vlans"] if row["vlan"] == 1023))
+    _server, api = recording_server(recording)
+
+    _assert_vlans(api, recording["device_id"], recording["expected"]["vlans"])
 
 
 def test_assert_port_relationships_tolerates_explicit_null_meta():
