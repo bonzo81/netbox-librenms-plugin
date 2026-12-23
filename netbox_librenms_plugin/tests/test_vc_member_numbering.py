@@ -491,6 +491,37 @@ class TestPreviews:
         for preview in (table, details, confirm):
             assert sorted((m["position"], m["suggested_name"]) for m in preview["members"]) == written
 
+    def test_the_details_dialog_names_members_with_the_live_naming_controls(self, client, live_librenms):
+        """The user turns on sysName after the table renders; the dialog follows the controls, not the row's URL."""
+        from html import unescape
+        from urllib.parse import urlencode
+
+        from netbox_librenms_plugin.import_plan import IMPORT_NAMING_INCLUDE
+        from netbox_librenms_plugin.tables.device_status import DeviceImportTable
+
+        cisco_type = _cisco_type()
+        _rule(manufacturer=cisco_type.manufacturer)
+        row = _serve(live_librenms.server, _cisco_recording(), "live-naming", CISCO_MODEL)
+        row.update(hostname="live-stack.example.com", sysName="live-sysname.example.com")
+        live_librenms.server.register(
+            f"/api/v0/devices/{row['device_id']}", {"status": "ok", "devices": [row]}, method="GET"
+        )
+        user = make_superuser("vc-numbering-live-naming")
+        client.force_login(user)
+        validation = _validation(live_librenms.api, row, use_sysname=False, strip_domain=True)
+        record = {**row, "_validation": validation}
+        button = str(DeviceImportTable([record], server_key="default", user=user).render_virtual_chassis(None, record))
+        assert f'hx-include="{IMPORT_NAMING_INCLUDE}"' in button
+
+        # htmx adds the hidden "off" input and the checked box of each included control.
+        live = {"use-sysname-toggle": ["off", "on"], "strip-domain-toggle": ["off", "on"]}
+        details_url = unescape(button.split('hx-get="')[1].split('"')[0])
+        details = client.get(f"{details_url}&{urlencode(live, doseq=True)}").context["vc_data"]
+
+        assert sorted(member["suggested_name"] for member in details["members"]) == [
+            f"live-sysname-M{position}" for position in (1, 2, 3)
+        ]
+
     def test_without_a_device_type_the_numbers_are_unavailable(self, live_librenms):
         row = _serve(live_librenms.server, _cisco_recording(), "cisco-no-type", "UNMATCHED-HARDWARE")
 
