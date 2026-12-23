@@ -2000,6 +2000,61 @@ class TestDeviceValidationDetailsView:
         assert ('name="action" value="update"' in content) is fits
         assert ('id="force-host-action-1"' in content) is fits
 
+    @pytest.mark.parametrize("match", ["primary_ip", "serial"])
+    def test_a_chassis_member_link_keeps_its_force_checkbox_when_the_serial_does_not_fit(self, match):
+        """Link writes no serial, so a serial of 51 characters leaves Link and its force checkbox on a type mismatch."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests._html_helpers import open_tags
+        from netbox_librenms_plugin.tests.conftest import ip_on, make_virtual_chassis
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+        from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
+
+        if match == "serial":
+            NormalizationRule.objects.get_or_create(
+                scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+            )
+            existing = make_device(f"details-member-force-{match}", serial="N" * 47)
+            serial = f"S/N {'N' * 47}"
+        else:
+            existing = make_device(f"details-member-force-{match}", serial="OLD-SERIAL-1")
+            serial = "N" * 51
+        make_virtual_chassis(f"details-member-force-chassis-{match}", existing)
+        ip = ip_on(existing, "198.18.21.39/24", "management")
+        Device.objects.filter(pk=existing.pk).update(primary_ip4=ip)
+        reported_type = DeviceType.objects.create(
+            manufacturer=Manufacturer.objects.create(name=f"Member force {match}", slug=f"member-force-{match}"),
+            model=f"Member force {match}",
+            slug=f"member-force-type-{match}",
+            part_number=f"MEMBER-FORCE-{match}".upper(),
+        )
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname=f"reported-member-force-{match}",
+            hardware=reported_type.part_number,
+            os="ios",
+            serial=serial,
+            ip=str(ip.address.ip),
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        (form,) = [
+            form
+            for form in re.findall(r"<form\b.*?</form>", response.content.decode(), re.S)
+            if "force-host-action-1" in form
+        ]
+        controls = [tag for tag in open_tags(form, "input") + open_tags(form, "button") if "name" in tag]
+        data = {tag["name"]: tag["value"] for tag in controls if tag.get("type") in {"hidden", "submit"}}
+        assert data["action"] == "link"
+        request = make_view_request("post", {**data, "force": "on"}, user=make_superuser(), HTTP_HX_REQUEST="true")
+        response = post_view(DeviceConflictActionView(), request, device_id=1)
+
+        assert response.status_code == 200
+        assert stored_mapping_for_test(Device.objects.get(pk=existing.pk)) is not None
+
     @pytest.mark.parametrize("identity", [True, False])
     def test_update_serial_and_link_checks_the_serial_identity_under_the_type_that_it_saves(self, client, identity):
         """Under the reported maker's rule "TAG-AB" keeps only "AB", which has no identity, so the update has no serial."""
