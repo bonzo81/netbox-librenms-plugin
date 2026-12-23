@@ -721,6 +721,25 @@ def _assert_oob(api, recording, expected):
     assert len(oob_data["ports"]) == expected["controller_ports"]
 
 
+def _assert_vlans(api, device_id, expected):
+    """Count the ports per NetBox 802.1Q mode and per VLAN number, as the interface sync reads them."""
+    from collections import Counter
+
+    from netbox_librenms_plugin.utils import effective_vlan_mode
+
+    ok, ports_data = api.get_ports(device_id)
+    assert ok, ports_data
+    modes, untagged, tagged = Counter(), Counter(), Counter()
+    for port in ports_data["ports"]:
+        vlan_data = api.parse_port_vlan_data(port)
+        if mode := effective_vlan_mode(vlan_data):
+            modes[mode] += 1
+        if vlan_data["untagged_vlan"] is not None:
+            untagged[str(vlan_data["untagged_vlan"])] += 1
+        tagged.update(str(vid) for vid in vlan_data["tagged_vlans"])
+    assert {"modes": dict(modes), "untagged": dict(untagged), "tagged": dict(tagged)} == expected
+
+
 def test_assert_port_relationships_tolerates_explicit_null_meta():
     """An explicit meta: null recording must normalize to {} in the replay assert, not AttributeError."""
     from types import SimpleNamespace
@@ -787,6 +806,9 @@ def test_recording_outcomes(recording, recording_server):
 
     if "oob" in expected:
         _assert_oob(api, recording, expected["oob"])
+
+    if "vlans" in expected:
+        _assert_vlans(api, device_id, expected["vlans"])
 
 
 @pytest.mark.django_db

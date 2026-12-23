@@ -29,6 +29,7 @@ SUPPORTED_EXPECTED_OUTCOMES = frozenset(
         "transceivers",
         "serial_ports",
         "oob",
+        "vlans",
     }
 )
 # meta[SERIAL_SENSORS_META_KEY] marks a capture whose sensor table failed: serial ports are unknown.

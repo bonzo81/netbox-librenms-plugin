@@ -98,12 +98,16 @@ recorded data. It must not publish or rewrite private labels and regular express
    "expected": {
      "virtual_chassis": {"is_stack": true, "member_count": 2, "member_serials": ["SN-…", "SN-…"]},
      "lag_members": {"<member_port_id>": "<aggregate_port_id>"},
-     "sub_interfaces": {"<child_port_id>": "<parent_port_id>"}
+     "sub_interfaces": {"<child_port_id>": "<parent_port_id>"},
+     "vlans": {"modes": {"access": 2, "tagged": 1}, "untagged": {"1": 2}, "tagged": {"20": 1}}
    }
    ```
 
+   `vlans` counts the ports per NetBox 802.1Q mode, and the ports per untagged and tagged VLAN
+   number, as the interface sync reads them from the ports response.
+
    Supported keys are `virtual_chassis`, `lag_members`, `sub_interfaces`, `transceivers`,
-   `serial_ports`, and `oob`. Include only what the shape exercises. The validator rejects
+   `serial_ports`, `oob`, and `vlans`. Include only what the shape exercises. The validator rejects
    unknown keys so a typo cannot silently skip the outcome assertion. Capture submissions can
    omit `expected`; every recording promoted into the bundled test set must include it.
 3. Validate and refresh the novelty manifest:
