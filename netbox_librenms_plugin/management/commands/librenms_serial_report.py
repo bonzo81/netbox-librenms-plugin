@@ -19,13 +19,13 @@ from django.core.management.base import BaseCommand
 
 from netbox_librenms_plugin.serial_identity import report_rows
 
-# The characters that str.splitlines() breaks a line at.
-_LINE_BREAKS = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+# The control characters, and the line breaks that str.splitlines() breaks a line at.
+_CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def _one_line(text) -> str:
-    """Return *text* with each line break as its escape, so one row stays on one line."""
-    return _LINE_BREAKS.sub(lambda found: repr(found.group())[1:-1], str(text))
+    """Return *text* with each control character as its escape, so one row stays on one line and a terminal shows it."""
+    return _CONTROLS.sub(lambda found: repr(found.group())[1:-1], str(text))
 
 
 class Command(BaseCommand):
