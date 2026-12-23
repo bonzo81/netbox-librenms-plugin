@@ -281,7 +281,7 @@ _IP_EXEMPT_KEYS = (
     | MODEL_KEYS
 )
 
-# Known interface-name prefixes (junos / cisco ios-xe-xr / nokia / cumulus-arcos / linux). A name
+# Known interface-name prefixes (junos / cisco ios-xe-xr / nokia / cumulus-arcos / linux / routeros). A name
 # is a "real port" iff it's slot notation (1/1/c31/3, A/1) or one of these prefixes immediately
 # followed by an optional '-' and a digit. Anything else (custom names like "AORTA-SSP-CUSTOMER-1",
 # "to_core-rtr", "IXIA") is pseudonymized. Alternation backtracks, so prefix order doesn't matter.
@@ -292,9 +292,10 @@ _IF_PREFIXES = (
     "ge|xe|et|fe|ae|irb|lo|em|fxp|gr|ip|lt|mt|pp|st|vcp|vme|fab|gre|ipip|pime|pimd|cbp|pip|esi|"
     "fti|sp|dsc|lsi|mtun|vt|esa|lag|demux|"
     "swp|bond|eth|ens|eno|enp|veth|mgmt|vni|br|"
-    "Gi|Te|Fa|Hu|Fo|Twe|Eth|Po|BE|Lo|Tu|Se|nve|BVI|Null"
+    "Gi|Te|Fa|Hu|Fo|Twe|Eth|Po|BE|Lo|Tu|Se|nve|BVI|Null|"
+    "ether|sfp|sfp-sfpplus|sfpplus|qsfpplus|qsfp28|qsfp56-dd|combo|wlan|wifi|lte"
 )
-# Junos pseudo-interfaces whose base name carries no slot/digit (irb, jsrv, dsc, ...). Without a
+# Junos pseudo-interfaces (and the XOS "Mgmt" port) whose base name carries no slot/digit. Without a
 # dedicated rule the general "prefix + digit" shape below never matches them, so a base/sub-unit
 # pair like jsrv <-> jsrv.1 anonymizes to two unrelated iface-<hash> values and the resolver's
 # name-based sub-unit pairing (low_name startswith high_name + '.') is lost. Match the bare base
@@ -302,7 +303,7 @@ _IF_PREFIXES = (
 # text like "jsrv-customer" is still pseudonymized rather than preserved verbatim (which would leak
 # it. Making the trailing digit optional would also preserve any value that starts with a short
 # prefix such as "ip" or "lo".
-_DIGITLESS_IF_NAMES = "jsrv|irb|dsc|lsi|mtun|pimd|pime|tap|gre|ipip|esi|mif|rbeb|vtep"
+_DIGITLESS_IF_NAMES = "jsrv|irb|dsc|lsi|mtun|pimd|pime|tap|gre|ipip|esi|mif|rbeb|vtep|Mgmt"
 # systemd "predictable" Linux names (eno1np0, ens3f1, enp2s0f1np0): the n<phys_port> / f<function>
 # segments are letters+digits that the general "stop at the first letter" run below would truncate,
 # collapsing siblings like …np0 / …np1 onto one preserved token and breaking name-based correlation
@@ -323,13 +324,16 @@ _LINUX_PREDICTABLE_IF_RE = r"(?:eno\d+|ens\d+(?:f\d+)?|enp\d+s\d+(?:f\d+)?)(?:np
 # dropped the ambiguous token. The rest (sit0, tunl0, erspan0) matched no rule at all and were
 # hashed, losing the pairing a tunnel name carries. Matched first so the full name survives.
 _LINUX_TUNNEL_IF_RE = r"(?:ip6gretap|ip6gre|ip6tnl|gretap|erspan|tunl|sit|ipip|gre)\d+"
+# XOS port number or slot:port as a complete token; the bounds keep circuit IDs, MACs and IPv6 out.
+_XOS_PORT_RE = r"[1-9]\d{0,2}(?::[1-9]\d{0,2})?(?![\w/.:-])"
 
 _PORT_TOKEN_RE = re.compile(
     rf"^(?:(?:{_DIGITLESS_IF_NAMES})(?:\.\d+)?(?![\w/.:-])"
     rf"|(?:swp\d+s\d+)[\d/.:-]*"
     rf"|(?:{_LINUX_TUNNEL_IF_RE})[\d/.:-]*"
     rf"|(?:{_LINUX_PREDICTABLE_IF_RE})[\d/.:-]*"
-    rf"|(?:[A-Za-z]?\d+(?:/[A-Za-z]*\d+)+|[A-Za-z]/\d+|(?:{_IF_PREFIXES})-?\d)[\d/.:-]*)"
+    rf"|(?:[A-Za-z]?\d+(?:/[A-Za-z]*\d+)+|[A-Za-z]/\d+|(?:{_IF_PREFIXES})-?\d)[\d/.:-]*"
+    rf"|{_XOS_PORT_RE})"
 )
 
 

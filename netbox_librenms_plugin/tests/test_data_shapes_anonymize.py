@@ -1504,6 +1504,89 @@ def test_port_token_underscore_annotation_is_dropped(raw, token):
     assert raw.split("_", 1)[1] not in out  # the annotation tail is gone
 
 
+_VENDOR_DEFAULT_PORT_NAMES = [
+    # RouterOS default interface names.
+    "ether1",
+    "ether24",
+    "sfp1",
+    "sfp-sfpplus1",
+    "sfpplus1",
+    "sfp28-1",
+    "qsfpplus1-1",
+    "qsfp28-1-1",
+    "qsfp56-dd-1-1",
+    "combo1",
+    "wlan1",
+    "wlan60-1",
+    "wifi1",
+    "lte1",
+    # Extreme XOS: slot:port on a stack or chassis, a bare port number on a standalone switch.
+    "1:1",
+    "2:48",
+    "1",
+    "48",
+    "Mgmt",
+]
+
+
+@pytest.mark.parametrize("name", _VENDOR_DEFAULT_PORT_NAMES)
+def test_vendor_default_port_name_preserved_verbatim(name):
+    """A RouterOS or XOS default port name identifies nobody, so it survives anonymization unchanged."""
+    rec = _ports({"port_id": 1, "ifName": name, "ifDescr": name, "ifType": "ethernetCsmacd"})
+    port = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]
+    assert port["ifName"] == name
+    assert port["ifDescr"] == name
+
+
+@pytest.mark.parametrize(
+    "custom",
+    [
+        "ether-uplink-to-acme",
+        "bridge-customerX",
+        "vlan-acme",
+        "sfp-uplink-acme",
+        "wlan-guest-acme",
+        "lte-backup-acme",
+        "combo-office",
+        "Mgmt-acme",
+        "Mgmtacme",
+        "1:1:1",
+        "1-acme",
+        "1:1-acme",
+        # Long or zero-led numbers can be circuit IDs or MAC/IPv6 parts, not port numbers.
+        "4471",
+        "0011",
+        "00:11:22:33:44:55",
+        "2620:0:2d0:200::7",
+        "200:1::7",
+    ],
+)
+def test_vendor_default_near_miss_pseudonymized(custom):
+    """Free text that only starts like a RouterOS or XOS port name is still hashed."""
+    rec = _ports({"port_id": 1, "ifName": custom, "ifType": "ethernetCsmacd"})
+    out = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]["ifName"]
+    assert out.startswith("iface-")
+    assert custom not in out
+
+
+@pytest.mark.parametrize(
+    "raw, token",
+    [
+        ("ether1_customerA", "ether1"),
+        ("sfp-sfpplus1_isp-acme", "sfp-sfpplus1"),
+        ("1:1 to core-rtr01", "1:1"),
+        ("1 to core-rtr01", "1"),
+        ("Mgmt to oob-sw01", "Mgmt"),
+        ("2:48.100", "2:48.100"),
+    ],
+)
+def test_vendor_default_port_token_keeps_only_the_token(raw, token):
+    """A RouterOS or XOS port name with a free-text tail keeps only the port name."""
+    rec = _ports({"port_id": 1, "ifName": raw, "ifType": "ethernetCsmacd"})
+    out = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]["ifName"]
+    assert out == token
+
+
 def test_ifdescr_keeps_port_token_drops_freetext_annotation():
     """An ifDescr with a leading port token + free-text annotation keeps only the token (no infra leak)."""
     rec = _ports(
