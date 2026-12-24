@@ -41,6 +41,19 @@
 
 {% block content %}
 
+{% if identity_refusal %}
+<div class="alert alert-danger d-flex align-items-start" role="alert" data-identity-refusal="{{ identity_refusal_reason }}">
+    <i class="mdi mdi-link-variant-off me-2 fs-3"></i>
+    <div>
+        <strong>The LibreNMS device is not this object.</strong>
+        {{ identity_refusal }}
+        <div class="text-muted small mt-1">
+            The plugin writes no name, serial, type, platform or location from this LibreNMS device.
+        </div>
+    </div>
+</div>
+{% endif %}
+
 {% if server_selection_error %}
 <div class="alert {% if server_selection_state == 'selection_required' %}alert-info{% else %}alert-danger{% endif %}"
      role="alert" id="librenms-server-selection-error">
@@ -197,7 +210,9 @@
                     {% endif %}
                 </td>
                 <td>
-                    {% if mapping.device_url %}
+                    {% if not mapping.device_id %}
+                    <span class="text-muted">Linked on another chassis member</span>
+                    {% elif mapping.device_url %}
                     <a href="{{ mapping.device_url }}" target="_blank" rel="noopener noreferrer"
                        class="text-decoration-none">
                         ID {{ mapping.device_id }}
@@ -326,6 +341,8 @@
                         </tr>
 
                         {% if found_in_librenms %}
+                        {# The link can be on a chassis member that the viewer may not see. #}
+                        {% if librenms_device_id %}
                         <!-- LibreNMS ID Row -->
                         <tr>
                             <th scope="row" style="padding-left: 1rem;">ID</th>
@@ -357,6 +374,7 @@
                                 {% endif %}
                             </td>
                         </tr>
+                        {% endif %}
 
                         <!-- Hostname Row -->
                         <tr>
@@ -462,6 +480,7 @@
                         {% endif %}
                         {% endwith %}
 
+                        {% if librenms_device_url %}
                         <!-- LibreNMS URL Row -->
                         <tr>
                             <th scope="row" style="padding-left: 1rem;">LibreNMS Link</th>
@@ -471,6 +490,7 @@
                                 </a>
                             </td>
                         </tr>
+                        {% endif %}
                         {% elif not device_info_unavailable %}
                         <!-- Add to LibreNMS -->
                         <tr>
@@ -754,7 +774,7 @@
         </div>
     </div>
     {% endif %}
-{% elif librenms_device_id or migrated_to_marker or librenms_lookup_error %}
+{% elif has_librenms_id or migrated_to_marker %}
 {% comment %}
 A migrated donor has its active librenms_id cleared (so it is never found_in_librenms), but the
 banner above directs the user to the per-row "Move to winner" actions that live in these tabs.
@@ -771,19 +791,12 @@ that may well be correct.
     <div>
         <strong>LibreNMS lookup failed:</strong>
         {{ librenms_lookup_error.message }}
-        {% if librenms_device_id %}
-        Whether LibreNMS has the device with <code>librenms_id</code> <code>{{ librenms_device_id }}</code> is unknown.
+        Whether LibreNMS has the device{% if librenms_device_id %} with <code>librenms_id</code> <code>{{ librenms_device_id }}</code>{% endif %} is unknown.
         <hr class="my-2">
         <span class="text-muted">
             Leave the custom field as it is and retry once LibreNMS answers again. If this
             continues, check the LibreNMS server and its logs for that device.
         </span>
-        {% else %}
-        <hr class="my-2">
-        <span class="text-muted">
-            The discovered mapping was not stored. Resolve the reported conflict, then retry.
-        </span>
-        {% endif %}
     </div>
 </div>
 {% endif %}
@@ -911,7 +924,11 @@ that may well be correct.
         <i class="mdi mdi-alert me-2"></i>
         <div>
             <strong>Device not found:</strong>
+            {% if librenms_device_id %}
             Device has custom field <code>librenms_id</code> set to <code>{{ librenms_device_id }}</code> but was not found in LibreNMS.
+            {% else %}
+            LibreNMS does not have the device that another chassis member links to.
+            {% endif %}
             <hr class="my-2">
             <span class="text-muted">
                 <strong>Options to resolve:</strong>
@@ -932,7 +949,7 @@ that may well be correct.
 
 </div>
 {% endif %}
-{% else %}
+{% elif not identity_refusal %}
 <div class="alert alert-warning">
     <div>
         <strong>Device not found in LibreNMS.</strong> To match a device, use one of these methods:
@@ -980,8 +997,8 @@ that may well be correct.
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
-                <p>No matching value was found between the NetBox device and the linked LibreNMS device
-                    (ID: <code>{{ librenms_device_id }}</code>).</p>
+                <p>No matching value was found between the NetBox device and the linked LibreNMS device{% if librenms_device_id %}
+                    (ID: <code>{{ librenms_device_id }}</code>){% endif %}.</p>
                 <table class="table table-sm table-bordered mb-3">
                     <thead>
                         <tr>

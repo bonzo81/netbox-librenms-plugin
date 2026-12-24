@@ -1,8 +1,12 @@
 """
-A Sync page write takes facts only from a LibreNMS row that can be the NetBox object.
+The Sync page takes facts only from a LibreNMS row that can be the NetBox object.
 
-Each test posts to a real view, with the database and the LibreNMS stub behind it.
+A write refuses another row, and the page shows the refusal. Each test goes through a real view, the
+database and the LibreNMS stub.
 """
+
+import re
+from html import unescape
 
 import pytest
 from dcim.models import Device, DeviceType, Manufacturer, Platform
@@ -296,3 +300,147 @@ class TestALinkThatChangesDuringTheReadWritesNothing:
 
         assert _written(before, _state(device)) == {"mapping"}
         assert texts == [REFUSALS[Reason.IDENTITY_CHANGED]]
+
+
+SECONDARY = "secondary"
+# Values that occur nowhere else in a page.
+HIDDEN_ID = 6204321
+HIDDEN_OTHER_ID = 6205432
+HIDDEN_PK = 7654321
+
+
+def _page(client, user, device, **query):
+    client.force_login(user)
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]), query)
+    assert response.status_code == 200
+    return unescape(response.content.decode())
+
+
+def _banner(page):
+    """Return the reason of the identity banner of *page*, or None without a banner."""
+    found = re.findall(r'data-identity-refusal="([a-z_]*)"', page)
+    assert len(found) <= 1
+    return found[0] if found else None
+
+
+@pytest.mark.django_db
+class TestTheIdentityBanner:
+    def test_a_foreign_controller_shows_once_and_costs_one_device_read(self, client, stub):
+        other = _set_oob_ip(make_device("banner-foreign-owner"))
+        device = _linked("banner-foreign-target")
+        _row(stub)
+        user = make_user_with_perms("banner-foreign-user", [("view", Device)], constraints={"pk": device.pk})
+
+        page = _page(client, user, device)
+
+        assert _banner(page) == Reason.FOREIGN_CONTROLLER_ADDRESS
+        assert page.count(REFUSALS[Reason.FOREIGN_CONTROLLER_ADDRESS]) == 1
+        assert other.name not in page
+        assert [request["path"] for request in stub.requests].count(f"/api/v0/devices/{HOST_ID}") == 1
+
+    def test_an_accepted_link_without_an_address_shows_no_banner(self, client, stub):
+        device = _linked("banner-no-address")
+        _row(stub, ip=None)
+
+        assert _banner(_page(client, make_superuser("banner-no-address-user"), device)) is None
+
+    def test_a_device_that_librenms_polls_at_its_own_oob_ip_shows_no_banner(self, client, stub):
+        device = _set_oob_ip(_linked("banner-own-oob-ip"))
+        _row(stub)
+
+        assert _banner(_page(client, make_superuser("banner-own-oob-ip-user"), device)) is None
+
+    def test_a_chassis_that_librenms_polls_at_the_oob_ip_of_another_member_shows_no_banner(self, client, stub):
+        _chassis, (source, member) = make_virtual_chassis_members("banner-chassis-oob-ip")
+        seed_stored_mapping(source, {SERVER: HOST_ID}, save=True)
+        _set_oob_ip(member)
+        _row(stub)
+
+        assert _banner(_page(client, make_superuser("banner-chassis-oob-ip-user"), source)) is None
+
+    def test_a_refused_discovery_shows_the_banner_and_offers_no_add(self, client, stub):
+        """LibreNMS has a row for the name, so an add would make a duplicate."""
+        device = _set_oob_ip(make_device("banner-discovery-refused"))
+        stub.register_device_row(device.name, HOST_ID, ip=ADDRESS)
+
+        page = _page(client, make_superuser("banner-discovery-refused-user"), device)
+
+        assert _banner(page) == Reason.OWN_CONTROLLER_ADDRESS
+        assert page.count(REFUSALS[Reason.OWN_CONTROLLER_ADDRESS]) == 1
+        assert 'data-bs-target="#add-device-modal"' not in page
+        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) is None
+
+    @pytest.mark.parametrize(("may_change", "stored"), [(True, {SERVER: HOST_ID}), (False, None)])
+    def test_the_page_stores_a_discovered_id_only_for_a_user_who_may_change_the_device(
+        self, client, stub, may_change, stored
+    ):
+        device = make_device(f"banner-discovery-{may_change}")
+        stub.register_device_row(device.name, HOST_ID, ip=ADDRESS, hostname=device.name)
+        grants = [("view", Device), *([("change", Device)] if may_change else [])]
+
+        page = _page(client, make_user_with_perms(f"banner-discovery-user-{may_change}", grants), device)
+
+        assert _banner(page) is None
+        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == stored
+
+
+@pytest.mark.django_db
+class TestAHiddenSyncMemberStaysHidden:
+    """A member page delegates to a sync member that the viewer may not see."""
+
+    @pytest.fixture
+    def member(self, settings, stub):
+        """Return the visible member of a chassis whose hidden member holds the links."""
+        servers = settings.PLUGINS_CONFIG["netbox_librenms_plugin"]["servers"]
+        servers[SECONDARY] = {**servers[SERVER], "display_name": "Secondary"}
+        chassis, (member,) = make_virtual_chassis_members("hidden-sync", count=1)
+        shared = {"device_type": member.device_type, "role": member.role, "site": member.site}
+        self.hidden = Device.objects.create(
+            pk=HIDDEN_PK, name="hidden-sync-owner", virtual_chassis=chassis, vc_position=7, **shared
+        )
+        return member
+
+    def _assert_nothing_of_the_hidden_member(self, page):
+        assert self.hidden.name not in page
+        for value in (HIDDEN_ID, HIDDEN_OTHER_ID, HIDDEN_PK):
+            assert str(value) not in page, page[page.index(str(value)) - 200 :][:400]
+
+    def _viewer(self, member):
+        return make_user_with_perms(
+            "hidden-sync-viewer", [("view", Device), ("change", Device)], constraints={"pk": member.pk}
+        )
+
+    @pytest.mark.parametrize("answer", ["refused", "accepted", "missing", "failed"])
+    @pytest.mark.parametrize("legacy", [False, True], ids=["mapping", "legacy"])
+    def test_the_member_page_shows_no_id_url_or_pk(self, client, stub, member, answer, legacy):
+        stored = HIDDEN_ID if legacy else {SERVER: HIDDEN_ID, SECONDARY: HIDDEN_OTHER_ID, "_preferred_server": SERVER}
+        seed_stored_mapping(self.hidden, stored, save=True)
+        if answer == "refused":
+            _set_oob_ip(make_device("hidden-sync-controller-owner"))
+        if answer in ("refused", "accepted"):
+            stub.register_device_row(HIDDEN_ID, HIDDEN_ID, ip=ADDRESS, hostname="hidden-row", serial="HIDDEN-SERIAL")
+        else:
+            status = 404 if answer == "missing" else 500
+            stub.register(f"/api/v0/devices/{HIDDEN_ID}", {"status": "error"}, status=status, method="GET")
+
+        page = _page(client, self._viewer(member), member)
+
+        self._assert_nothing_of_the_hidden_member(page)
+        assert _banner(page) == (Reason.FOREIGN_CONTROLLER_ADDRESS if answer == "refused" else None)
+        assert f"/api/v0/devices/{HIDDEN_ID}" in [request["path"] for request in stub.requests]
+
+    def test_the_blocked_page_shows_no_id_url_or_pk(self, client, stub, member):
+        seed_stored_mapping(self.hidden, {SERVER: HIDDEN_ID, "retired": HIDDEN_OTHER_ID}, save=True)
+
+        page = _page(client, self._viewer(member), member, server_key="retired")
+
+        self._assert_nothing_of_the_hidden_member(page)
+        assert 'id="librenms-server-selector"' in page
+
+    def test_a_viewer_who_may_see_the_sync_member_still_gets_its_link(self, client, stub, member):
+        seed_stored_mapping(self.hidden, {SERVER: HIDDEN_ID}, save=True)
+        stub.register_device_row(HIDDEN_ID, HIDDEN_ID, ip=ADDRESS, hostname="hidden-row")
+
+        page = _page(client, make_superuser("hidden-sync-superuser"), member)
+
+        assert f"/device/device={HIDDEN_ID}/" in page
