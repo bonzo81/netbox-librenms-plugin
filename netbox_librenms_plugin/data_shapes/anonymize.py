@@ -464,14 +464,15 @@ _LAG_NAME_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./:-]{0,30}\d$")
 _DOTTED_NUMBER_RE = re.compile(r"(?:\d+:)?\d+(?:\.\d+)+")
 # A name keeps at most one ".N" sub-unit part: two or more trailing parts can hold IPv4 octets.
 _TWO_SUB_UNITS_RE = re.compile(r"\.\d+\.\d+\Z")
-# Final check: no kept name may hold three or more dotted numbers anywhere.
+# Final check: no kept name may hold three or more dotted numbers, or MAC or IPv6 text, anywhere.
 _DOTTED_RUN_RE = re.compile(r"(?<!\d)\d+(?:\.\d+){2,}")
+_COLON_RUN_RE = re.compile(r"(?<![0-9A-Fa-f:])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}")
 
 
 def _anon_interface_name(value, rules):
-    """Anonymize an ifName/ifDescr, and hash it whole when the result still holds a dotted-number run."""
+    """Anonymize an ifName/ifDescr, and hash it whole when the result still holds address text."""
     name = _anon_interface_name_parts(value, rules)
-    if _DOTTED_RUN_RE.search(name):
+    if _DOTTED_RUN_RE.search(name) or _COLON_RUN_RE.search(name) or _MAC_RE.search(name):
         return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
     return name
 

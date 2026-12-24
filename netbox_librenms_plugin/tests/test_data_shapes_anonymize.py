@@ -1667,7 +1667,25 @@ def test_name_with_two_sub_unit_parts_is_hashed_whole(value):
     assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
 
 
-@pytest.mark.parametrize("name", ["ge-0/0/0.100", "Gi0/0/0.100", "ether1.100", "1:1", "1"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sfp-00:11:22:33:44:55",
+        "sfp-2001:4860:4860::8888",
+        "ge-00:11:22:33:44:55",
+        "eth0-00-11-22-33-44-55",
+        "ether1:2001:db8:1",
+        "ether1-00:11:22 to core-rtr01",
+    ],
+)
+def test_name_with_mac_or_ipv6_text_is_hashed_whole(value):
+    """A port prefix followed by MAC or IPv6 text keeps no part of it."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
+
+
+@pytest.mark.parametrize(
+    "name", ["ge-0/0/0.100", "Gi0/0/0.100", "ether1.100", "1:1", "1", "sfp-1", "xe-0/0/0:1", "qsfp28-1-1"]
+)
 def test_name_with_one_sub_unit_part_or_none_is_kept(name):
     """A port name with at most one ".N" sub-unit part survives unchanged."""
     assert _anonymized_if_names([name])[name] == name
