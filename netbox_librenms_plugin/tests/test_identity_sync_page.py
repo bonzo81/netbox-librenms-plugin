@@ -302,6 +302,49 @@ class TestALinkThatChangesDuringTheReadWritesNothing:
         assert texts == [REFUSALS[Reason.IDENTITY_CHANGED]]
 
 
+DELETED_TEXT = "The object that was looked up in LibreNMS no longer exists."
+
+
+@transactional_db_with_all_apps()
+class TestADeviceThatIsDeletedDuringItsDiscovery:
+    @pytest.fixture
+    def device(self, stub):
+        """Return an unlinked Device that another session deletes while LibreNMS answers its lookup."""
+        device = make_device("discovery-deleted")
+        row = {"device_id": HOST_ID, "ip": ADDRESS, "hostname": "from-librenms", "serial": "FROM-LIBRENMS"}
+        row |= {"hardware": HARDWARE, "os": OS_NAME}
+
+        def delete_then_answer(**_request):
+            try:
+                Device.objects.filter(pk=device.pk).delete()
+            finally:
+                connections.close_all()
+            return 200, {"status": "ok", "devices": [row]}
+
+        stub.register(f"/api/v0/devices/{device.name}", delete_then_answer)
+        return device
+
+    @pytest.mark.parametrize(
+        ("view_name", "data"),
+        [
+            *((view_name, {}) for view_name in FIELD_WRITERS),
+            ("create_and_assign_platform", {"platform_name": "Deleted OS", "librenms_os": OS_NAME}),
+        ],
+    )
+    def test_a_field_write_says_that_it_no_longer_exists(self, client, device, view_name, data):
+        texts = _post(client, make_superuser("discovery-deleted-user"), view_name, device, data)
+
+        assert not Device.objects.filter(pk=device.pk).exists()
+        assert not Platform.objects.filter(name="Deleted OS").exists()
+        assert texts == [DELETED_TEXT]
+
+    def test_the_page_says_that_it_no_longer_exists(self, client, device):
+        page = _page(client, make_superuser("discovery-deleted-page-user"), device)
+
+        assert not Device.objects.filter(pk=device.pk).exists()
+        assert DELETED_TEXT in page
+
+
 SECONDARY = "secondary"
 # Values that occur nowhere else in a page.
 HIDDEN_ID = 6204321

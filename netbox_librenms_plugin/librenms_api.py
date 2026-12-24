@@ -175,7 +175,7 @@ def refused_row_error(obj, checked):
     from netbox_librenms_plugin.identity_rule import Reason
 
     verdict = checked.verdict
-    if verdict.reason is not Reason.IDENTITY_OWNED:
+    if verdict is None or verdict.reason is not Reason.IDENTITY_OWNED:
         return LibreNMSIDConflictError(checked.message)
     owners = identity_owners(verdict.server, verdict.device_id, exclude=[(type(obj), obj.pk)])
     if len(owners) != 1:
