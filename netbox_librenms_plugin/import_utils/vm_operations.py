@@ -16,6 +16,7 @@ from ..import_validation_helpers import (
 )
 from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
 from ..platform_versions import PlatformFacts, import_platform, platform_version_tracking_enabled
+from ..librenms_ids import row_identity_matches
 from ..server_mappings import (
     IDENTITY_BUSY_MESSAGE,
     IdentityBusy,
@@ -23,7 +24,7 @@ from ..server_mappings import (
     lock_librenms_id_assignment,
     persist_mapping,
 )
-from ..utils import exception_text_for, row_identity_matches
+from ..utils import exception_text_for
 from .bulk_import import _is_job_cancelled
 from .device_operations import (
     _determine_device_name,

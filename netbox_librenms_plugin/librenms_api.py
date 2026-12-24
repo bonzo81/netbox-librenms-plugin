@@ -18,6 +18,7 @@ from netbox_librenms_plugin.constants import (
     LIBRENMS_PORTS_COLUMNS,
     RELATIONSHIP_KINDS,
 )
+from netbox_librenms_plugin.librenms_ids import row_identity_matches
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     assign_own,
@@ -28,7 +29,6 @@ from netbox_librenms_plugin.server_mappings import (
     persist_mapping,
     read_mapping,
 )
-from netbox_librenms_plugin.utils import row_identity_matches
 
 # HTTP request timeout constants (in seconds)
 DEFAULT_API_TIMEOUT = 10
