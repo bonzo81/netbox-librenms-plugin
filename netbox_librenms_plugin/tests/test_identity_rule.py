@@ -240,9 +240,16 @@ class TestAddressRules:
 
         assert _verdict(device, Signal.STORED).reasons == {Reason.FOREIGN_CONTROLLER_ADDRESS}
 
-    @pytest.mark.parametrize("signal", list(Signal))
-    def test_a_row_without_an_address_is_unknown(self, signal):
-        assert _verdict(make_device("rule-no-address"), signal, ip=None).reasons == {Reason.ADDRESS_UNKNOWN}
+    def test_a_new_row_without_an_address_is_unknown(self):
+        assert _verdict(make_device("rule-no-address"), Signal.NEW, ip=None).reasons == {Reason.ADDRESS_UNKNOWN}
+
+    @pytest.mark.parametrize("signal", [Signal.STORED, Signal.CACHED])
+    def test_a_link_is_not_refused_for_a_missing_address(self, signal):
+        """A missing address contradicts nothing; a controller type does."""
+        device = make_device("rule-linked-no-address")
+
+        assert _verdict(device, signal, ip=None).allowed
+        assert _verdict(device, signal, ip=None, os="drac").reasons == {Reason.CONTROLLER_TYPE}
 
 
 @pytest.mark.django_db
