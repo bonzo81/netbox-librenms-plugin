@@ -1121,13 +1121,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Python, serving a snapshot post() would fail closed on) and rejects a string-backed
         # id ("10" != 10, emptying the table until a manual refresh). None (unlinked or
         # uncoercible) never matches — post() can't cache without a valid id.
-        if getattr(self, "cache_only", False):
-            # The tab status reads the same host ID, so both reach one verdict.
-            current_librenms_id = module_snapshot_host_id(sync_device, scoped_server)
-        else:
-            current_librenms_id, lookup_error = self.resolve_librenms_id(sync_device)
-            if lookup_error is not None:
-                messages.error(request, self.scoped_lookup_message(lookup_error))
+        # The tab status reads the same host ID, so both reach one verdict.
+        current_librenms_id = module_snapshot_host_id(sync_device, scoped_server)
         # The linked OOB controller must match too: merged inventory built for another link is stale.
         if not module_inventory_snapshot_matches(cached_payload, sync_device, scoped_server, current_librenms_id):
             cache.delete(cache_key)

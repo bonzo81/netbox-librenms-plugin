@@ -54,6 +54,17 @@
 </div>
 {% endif %}
 
+{% if found_but_not_linked %}
+<div class="alert alert-info d-flex align-items-start" role="alert" data-librenms-not-linked>
+    <i class="mdi mdi-link-variant me-2 fs-3"></i>
+    <div>
+        <strong>LibreNMS has this device, but it is not linked to this object.</strong>
+        You do not have permission to link it. Ask a user who may change this object to open this page.
+        After that, the sync tabs show here.
+    </div>
+</div>
+{% endif %}
+
 {% if server_selection_error %}
 <div class="alert {% if server_selection_state == 'selection_required' %}alert-info{% else %}alert-danger{% endif %}"
      role="alert" id="librenms-server-selection-error">
@@ -329,7 +340,9 @@
                             <th scope="row" style="width: 40%; padding-left: 1rem;">Status</th>
                             <td>
                                 <span class="{% if device_info_unavailable %}text-warning{% elif found_in_librenms %}text-success{% else %}text-danger{% endif %}">
-                                    {% if device_info_unavailable %}
+                                    {% if found_but_not_linked %}
+                                    <i class="mdi mdi-link-variant"></i> Not linked
+                                    {% elif device_info_unavailable %}
                                     <i class="mdi mdi-alert-circle-outline"></i> Details unavailable
                                     {% elif found_in_librenms %}
                                     <i class="mdi mdi-check-circle"></i> Found
@@ -949,7 +962,7 @@ that may well be correct.
 
 </div>
 {% endif %}
-{% elif not identity_refusal %}
+{% elif not identity_refusal and not found_but_not_linked %}
 <div class="alert alert-warning">
     <div>
         <strong>Device not found in LibreNMS.</strong> To match a device, use one of these methods:

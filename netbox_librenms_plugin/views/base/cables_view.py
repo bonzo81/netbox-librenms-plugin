@@ -70,6 +70,7 @@ from netbox_librenms_plugin.views.mixins import (
     NetBoxObjectPermissionMixin,
     extract_cached_ports,
     parse_request_json,
+    NotLinkedError,
 )
 
 logger = logging.getLogger(__name__)
@@ -1298,6 +1299,9 @@ class BaseCableTableView(
         # passed to get_device_links()/get_ports() as device id 1 (int(True)) — fetching a
         # stranger's links. Mirrors the GET/interfaces-POST contract.
         self.librenms_id, lookup_error = self.resolve_librenms_id(lookup_device)
+        # A device that links only its OOB controller has cable rows for every user.
+        if isinstance(lookup_error, NotLinkedError) and read_mapping(lookup_device).has_oob(server_key):
+            lookup_error = None
         # A refused discovery is a device without a host ID: its OOB rows stay, and post() shows the refusal.
         self._host_refusal = self.scoped_lookup_message(lookup_error) if lookup_error is not None else None
         self._links_fetch_error = self._host_refusal

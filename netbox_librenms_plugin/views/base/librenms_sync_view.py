@@ -191,12 +191,10 @@ class BaseLibreNMSSyncView(
             self.librenms_id = None
         else:
             self._host_row = self._read_host_row(librenms_lookup_device)
-            self.librenms_id = self._host_row.device_id
-            if self.librenms_id is None:
-                # A failed read answers nothing about the link, so the page keeps its ID and its tabs.
-                self.librenms_id = coerce_librenms_id(
-                    stored_librenms_id(librenms_lookup_device, self.librenms_api.server_key)
-                )
+            # A failed read answers nothing about the link, so the page keeps its ID and its tabs.
+            self.librenms_id = coerce_librenms_id(
+                stored_librenms_id(librenms_lookup_device, self.librenms_api.server_key)
+            )
 
         context = self.get_context_data(request, obj)
 
@@ -217,10 +215,16 @@ class BaseLibreNMSSyncView(
         verdict = self._host_row.verdict if self._host_row is not None else None
         return None if verdict is None or verdict.allowed else verdict
 
+    @property
+    def _found_but_not_linked(self):
+        """Whether LibreNMS has the device of an object that this user may not link."""
+        return self.librenms_id is None and self._host_row is not None and self._host_row.host_id is not None
+
     def _identity_banner(self, lookup_device):
-        """Return the banner context: the reason and the text of a refused host row, or None for both."""
+        """Return the banner context: the reason and the text of a refused host row, or that nobody linked it."""
         verdict = self._refused_verdict
         return {
+            "found_but_not_linked": self._found_but_not_linked,
             "identity_refusal_reason": verdict and verdict.reason.value,
             "identity_refusal": verdict and self.host_row_refusal(lookup_device, self._host_row),
         }
@@ -745,8 +749,9 @@ class BaseLibreNMSSyncView(
 
                 librenms_device_details["netbox_dns_name"] = netbox_dns_name or "-"
 
-        # A refused discovery found a row, so the page must not offer to add the device.
-        if lookup_error is not None or (self.librenms_id is None and self._refused_verdict is not None):
+        # A refused or read-only discovery found a row, so the page must not offer to add the device.
+        found_unlinked = self.librenms_id is None and self._host_row is not None and self._host_row.verdict is not None
+        if lookup_error is not None or found_unlinked:
             device_info_unavailable = True
 
         if lookup_error is not None:
