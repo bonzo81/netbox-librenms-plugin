@@ -143,6 +143,10 @@ def librenms_id_owned_message(librenms_id):
     return f"LibreNMS ID {librenms_id} is already assigned to another NetBox object."
 
 
+# It names neither the owner nor the LibreNMS ID: the owner search is unrestricted.
+LIBRENMS_ID_OWNED_MESSAGE = "This LibreNMS device is already assigned to another NetBox object."
+
+
 class LibreNMSIDConflictError(ValueError):
     """A LibreNMS device ID is already assigned to another NetBox object."""
 
