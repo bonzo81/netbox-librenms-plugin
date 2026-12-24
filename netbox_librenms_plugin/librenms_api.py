@@ -642,9 +642,10 @@ class LibreNMSAPI:
 
     def _device_row(self, identifier):
         """Return the LibreNMS device row that answers to an IP address or a hostname, or None."""
+        # A "?" or "#" in a name must not cut it to another identifier.
         try:
             response = _session.get(
-                f"{self.librenms_url}/api/v0/devices/{identifier}",
+                f"{self.librenms_url}/api/v0/devices/{urllib.parse.quote(str(identifier), safe=':')}",
                 headers=self.headers,
                 timeout=DEFAULT_API_TIMEOUT,
                 verify=self.verify_ssl,

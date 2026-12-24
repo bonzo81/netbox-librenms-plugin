@@ -66,6 +66,34 @@ def _stored(obj):
 
 
 @pytest.mark.django_db
+class TestDiscoveryLookups:
+    """What LibreNMS is asked for, and what it answers."""
+
+    @pytest.mark.parametrize("name", [str(FOUND_ID), f"{FOUND_ID}?x", f"{FOUND_ID}#x"])
+    def test_a_name_that_is_a_device_id_finds_no_device(self, client, stub, name):
+        """LibreNMS reads digits as a device ID, so the answer is a device with another name."""
+        device = make_device(name)
+        _answer(stub, str(FOUND_ID), ip=ADDRESS, hostname="other.example.net")
+
+        _status_list(client, device, make_superuser("discovery-digits-user"))
+
+        assert _stored(device) is None
+
+    def test_a_dns_name_that_is_a_device_id_finds_no_device(self, client, stub):
+        device = make_device("discovery-digits-dns")
+        address = ip_on(device, f"{ADDRESS}/32", "eth0")
+        address.dns_name = str(FOUND_ID)
+        address.save()
+        device.primary_ip4 = address
+        device.save()
+        _answer(stub, str(FOUND_ID), ip="198.51.100.77", hostname="other.example.net")
+
+        _status_list(client, device, make_superuser("discovery-digits-dns-user"))
+
+        assert _stored(device) is None
+
+
+@pytest.mark.django_db
 class TestDiscoveryRefusesARowThatIsNotTheObject:
     """The four discovery defects: a chassis second link, an own controller, a foreign controller."""
 
