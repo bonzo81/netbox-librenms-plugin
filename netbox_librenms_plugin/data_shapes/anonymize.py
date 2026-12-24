@@ -876,11 +876,8 @@ def _anon_value(key, value, rules, container=None):  # noqa: C901
         # and non-strings (ints, bools, null) untouched so logic-bearing numerics survive.
         return value
     if key in INTERFACE_NAME_KEYS:
-        name = _anon_interface_name(value, rules)
-        # Hash a shortened name that two raw names would share: name lookups drop a name that two ports hold.
-        if name != value and key in rules.interface_name_uses and rules.interface_name_uses[key][name] > 1:
-            return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, salt)}"
-        return name
+        names = rules.interface_names.get(key, {})
+        return names[value] if value in names else _anon_interface_name(value, rules)
     if key in SERIAL_LABEL_KEYS:
         return _anon_serial_label(value, rules)
     if key in VRF_NAME_KEYS:
@@ -938,8 +935,8 @@ class _Rules(NamedTuple):
     # across recordings: anonymize_recording always passes a fresh dict, and None means "no
     # recording context", which only a direct _Rules() in a test produces.
     doc_ips: dict | None = None
-    # For each name field, how many different raw names of the recording give each anonymized name.
-    interface_name_uses: Mapping[str, Counter] = MappingProxyType({})
+    # For each interface-name key, the anonymized name of each raw port name in the recording.
+    interface_names: Mapping[str, Mapping[str, str]] = MappingProxyType({})
 
 
 # A serial port_name_pattern is a short template like "ttyS{N}" / "Line {N}" (the model caps it at
@@ -979,6 +976,37 @@ def _compile_serial_default_labels(recording):
         body += re.escape(tails[-1])
         compiled.append(re.compile(rf"^{body}(?: Status)?$", re.IGNORECASE))
     return tuple(compiled)
+
+
+def _map_interface_names(names, rules):
+    """
+    Map each raw name of one name field to its anonymized name.
+
+    Two raw names never share a shortened name, because name lookups drop a name that two ports
+    hold. A port and its sub-units keep their names only when the recording can keep all of them.
+    Otherwise the port is hashed whole, and each sub-unit takes that pseudonym and its own ".N".
+
+    Args:
+        names (set[str]): The different raw names that the recording holds in the field.
+        rules (_Rules): The recording-derived rules.
+
+    Returns:
+        dict[str, str]: The anonymized name of each raw name.
+
+    """
+    mapped = {name: _anon_interface_name(name, rules) for name in names}
+    uses = Counter(mapped.values())
+    hashed = {name for name, kept in mapped.items() if kept != name and uses[kept] > 1}
+    sub_units = {}
+    for name in names:
+        base, _, unit = name.rpartition(".")
+        if base in names and unit.isdigit() and not _TWO_SUB_UNITS_RE.search(name):
+            sub_units[name] = (base, unit)
+            if mapped[name] != f"{mapped[base]}.{unit}":
+                hashed.add(base)
+    mapped.update({name: f"{ANON_INTERFACE_NAME_PREFIX}{_hash(name, rules.salt)}" for name in hashed})
+    mapped.update({name: f"{mapped[base]}.{unit}" for name, (base, unit) in sub_units.items()})
+    return mapped
 
 
 def _collect_strings(obj, found):
@@ -1043,11 +1071,10 @@ def anonymize_recording(recording, *, salt="", serial_key=None):
     )
     raw_names = {field: set() for field in INTERFACE_NAME_FIELDS}
     _collect_strings(recording.get("responses"), raw_names)
-    rules = rules._replace(
-        interface_name_uses={
-            field: Counter(_anon_interface_name(name, rules) for name in names) for field, names in raw_names.items()
-        }
-    )
+    interface_names = {field: _map_interface_names(names, rules) for field, names in raw_names.items()}
+    # A device can be its own neighbour, so a remote port name takes the name of the recorded port.
+    interface_names["remote_port"] = interface_names["ifDescr"] | interface_names["ifName"]
+    rules = rules._replace(interface_names=interface_names)
     out["responses"] = {
         database_ids.route(key): _walk(body, rules) for key, body in recording.get("responses", {}).items()
     }

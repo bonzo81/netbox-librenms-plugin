@@ -1636,7 +1636,9 @@ def test_no_kept_name_carries_two_sub_units_or_dotted_numbers():
     token_only_bases = [*number_bases, "Mgmt"]  # XOS names take no ".N" part
     named_bases = ["ge-0/0/0", "Gi0/0/0", "ether1", "eth0", "1/1", "1/1/1", "A/1", "irb", "xyz"]
     tails = ("", ".100", ".20.30", ".168.1.10", ".1.2.3.4")
-    anonymized = _anonymized_if_names([f"{base}{tail}" for base in token_only_bases + named_bases for tail in tails])
+    # One recording for each name, because a port with the base name makes ".N" a sub-unit.
+    names = [f"{base}{tail}" for base in token_only_bases + named_bases for tail in tails]
+    anonymized = {name: _anonymized_if_names([name])[name] for name in names}
     kept = {base for base in token_only_bases + named_bases if anonymized[base] == base}
     # "1000" is not an XOS port number, and "xyz" has no known prefix.
     assert kept == {base for base in token_only_bases if "1000" not in base} | set(named_bases) - {"xyz"}
@@ -2035,6 +2037,68 @@ def test_names_with_the_same_token_stay_distinct(field, names):
     )
     assert first != second
     assert all(re.fullmatch(r"iface-[0-9a-f]{6}", name) for name in (first, second))
+
+
+@pytest.mark.parametrize("field", ["ifName", "ifDescr"])
+@pytest.mark.parametrize(
+    "base",
+    [
+        "ether1-customer",
+        "ether1_customer",
+        "ether1-cafe",
+        "5",  # Prisma SD-WAN port with a VLAN sub-interface
+        "wlan-1-1",  # Zyxel SSID interface
+    ],
+)
+def test_sub_unit_stays_paired_when_its_name_is_not_kept(recording_server, field, base):
+    """A port and its sub-unit take one pseudonym when the recording cannot keep both names."""
+    rec = _ports(
+        *({"port_id": i, field: name, "ifType": "ethernetCsmacd"} for i, name in ((1, base), (2, f"{base}.100")))
+    )
+    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
+
+    def resolve(recording):
+        _server, api = recording_server(recording)
+        _ports_ok, ports = api.get_ports(recording["device_id"])
+        _stack_ok, stack = api.get_port_stack(recording["device_id"])
+        return api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})["sub_interfaces"]
+
+    anonymized = anonymize_recording(rec)
+    parent, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
+
+    assert resolve(rec) == {2: 1}
+    assert resolve(anonymized) == {child["port_id"]: parent["port_id"]}
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", parent[field])
+    assert child[field] == f"{parent[field]}.100"
+
+
+@pytest.mark.parametrize("base", ["10.20", "ge-0/0/0.10", "ether1-customer.10"])
+def test_second_sub_unit_part_is_hashed_whole_when_its_base_is_a_port(base):
+    """A port with the base name does not make a second ".N" part a sub-unit to keep."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([base, f"{base}.30"])[f"{base}.30"])
+
+
+@pytest.mark.parametrize("names", [("ether1-red", "ether1-blue"), ("ether1-acme", "ether1")])
+def test_remote_port_of_a_recorded_device_takes_the_name_of_that_port(recording_server, names):
+    """A link back to the recorded device still finds its port by name when it has no remote port ID."""
+    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+
+    ports = [{"port_id": i, "ifName": name, "ifDescr": name, "ifType": "other"} for i, name in enumerate(names, 1)]
+    rec = _ports(*ports)
+    link = {"id": 1, "local_port_id": 2, "remote_device_id": 1, "remote_port_id": None, "remote_port": names[0]}
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+
+    def matched_port(recording):
+        view = BaseCableTableView()
+        _server, view._librenms_api = recording_server(recording)
+        rows = [dict(_response(recording, "GET /api/v0/devices/1/links")["links"][0])]
+        view._attach_remote_port_aliases(rows)
+        return rows[0].get("remote_port_key")
+
+    anonymized = anonymize_recording(rec)
+
+    assert matched_port(rec) == 1
+    assert matched_port(anonymized) == _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]["port_id"]
 
 
 def test_one_annotated_name_in_two_responses_keeps_its_token():
