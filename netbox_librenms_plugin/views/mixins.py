@@ -14,7 +14,6 @@ from utilities.permissions import get_permission_for_model
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
 from netbox_librenms_plugin.identity_rule import (
-    Discovery,
     Signal,
     can_store,
     checked_host_row,
@@ -28,6 +27,7 @@ from netbox_librenms_plugin.librenms_api import (
     LibreNMSIDConflictError,
     LibreNMSLookupError,
     refused_row_error,
+    stored_librenms_id,
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode, is_list_of_dicts
@@ -559,6 +559,15 @@ class NetBoxObjectPermissionMixin:
         return self.require_object_permissions_json(method)
 
 
+NOT_LINKED_MESSAGE = (
+    "This object is not linked to a LibreNMS device. A user who may change it must open its LibreNMS Sync page first."
+)
+
+
+class NotLinkedError(LibreNMSLookupError):
+    """The object holds no LibreNMS ID, and this user may not store one."""
+
+
 class LibreNMSAPIMixin:
     """
     A mixin class that provides access to the LibreNMS API.
@@ -600,12 +609,16 @@ class LibreNMSAPIMixin:
 
     def resolve_librenms_id(self, obj, *, store=None):
         """
-        Return ``(LibreNMS ID, None)``, or ``(None, lookup error)`` for a discovery that the identity rule refuses.
+        Return ``(LibreNMS ID, None)``, or ``(None, lookup error)`` when *obj* has none that this request can use.
 
-        *store* is whether a discovered ID is stored; by default, whether this user may store it on *obj*.
+        A discovery stores the ID. A user who may not store it gets no discovery and a :class:`NotLinkedError`.
+        A caller that only shows the ID passes *store* False to discover it without a write.
         """
         if store is None:
             store = can_store(self.request.user, obj)
+            if not store:
+                librenms_id = coerce_librenms_id(stored_librenms_id(obj, self.librenms_api.server_key))
+                return librenms_id, NotLinkedError(NOT_LINKED_MESSAGE) if librenms_id is None else None
         try:
             return coerce_librenms_id(self.librenms_api.get_librenms_id(obj, store=store)), None
         except LibreNMSIDConflictError as exc:

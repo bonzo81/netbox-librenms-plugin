@@ -612,7 +612,7 @@ class TestPrepareContextIncompleteRefresh:
             {"status": "ok", "devices": [{"device_id": 8801}]},
             method="GET",
         )
-        user = make_user_with_perms("ctx-ambiguous-user", [])
+        user = make_user_with_perms("ctx-ambiguous-user", [("change", Device)], plugin_write=True)
         user = grant(user, "view", Device)
         view = _api_view(user, server_key)
         cache_key = view.get_cache_key(target, "links", server_key)

@@ -5,21 +5,25 @@ Each test goes through a real view, the database and the LibreNMS stub.
 """
 
 import pytest
-from dcim.models import Device
+from dcim.models import Device, Interface
 from django.contrib.messages import get_messages
+from django.core.cache import cache
 from django.urls import reverse
 from virtualization.models import VirtualMachine
 
+from netbox_librenms_plugin.sync_cache import TAB_SPECS, sync_snapshot_key
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     ip_on,
     make_device,
+    make_interface,
     make_superuser,
     make_virtual_chassis_members,
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping, stored_mapping_for_test
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+from netbox_librenms_plugin.views.mixins import NOT_LINKED_MESSAGE
 
 SERVER = "default"
 FOUND_ID = 5501
@@ -210,3 +214,129 @@ class TestDiscoveryStoresAValidRow:
         assert _status_list(client, obj, user) == []
 
         assert _stored(obj) is None
+
+
+DEVICE_TABS = ["interface", "cable", "ipaddress", "module", "vlan"]
+CONTROLLER_ID = 5502
+
+
+def _make(kind, name):
+    return make_vm(name) if kind == "vm" else make_device(name)
+
+
+def _sync_page(client, obj):
+    kind = "device" if isinstance(obj, Device) else "vm"
+    response = client.get(reverse(f"plugins:netbox_librenms_plugin:{kind}_librenms_sync", args=[obj.pk]))
+    assert response.status_code == 200
+    return response.content.decode()
+
+
+def _refresh(client, obj, tab):
+    """Refresh one tab through its real endpoint and return its message texts."""
+    kind = "device" if isinstance(obj, Device) else "vm"
+    response = client.post(
+        reverse(f"plugins:netbox_librenms_plugin:{kind}_{tab}_sync", args=[obj.pk]),
+        {"server_key": SERVER},
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 200
+    return [str(message) for message in get_messages(response.wsgi_request)]
+
+
+def _snapshots(obj):
+    """Return the tab data types that hold a snapshot of *obj*."""
+    types = [spec.data_type for spec in TAB_SPECS.values()]
+    return [data_type for data_type in types if cache.get(sync_snapshot_key(obj, data_type, SERVER)) is not None]
+
+
+@pytest.mark.django_db
+class TestAUserWhoMayNotLinkTheObject:
+    """An unlinked object has no sync tabs until a user who may change it links it."""
+
+    @pytest.fixture
+    def login(self, client):
+        """Log in a user who may view the object and write its interfaces, but not change the object."""
+        grants = [("view", Device), ("view", VirtualMachine)]
+        grants += [(action, Interface) for action in ("view", "add", "change")]
+        user = make_user_with_perms("unlinked-reader", grants)
+        client.force_login(user)
+        return user
+
+    @pytest.mark.parametrize("kind", ["device", "vm"])
+    def test_the_page_tells_that_the_object_is_not_linked_and_has_no_tabs(self, client, stub, login, kind):
+        obj = _make(kind, f"unlinked-page-{kind}")
+        _answer(stub, obj.name, ip=ADDRESS)
+
+        page = _sync_page(client, obj)
+
+        assert "data-librenms-not-linked" in page
+        assert 'id="librenms-sync-tabs"' not in page
+        assert 'data-bs-target="#add-device-modal"' not in page
+        assert _stored(obj) is None
+
+    def test_the_page_keeps_the_text_for_a_device_that_librenms_does_not_have(self, client, stub, login):
+        page = _sync_page(client, make_device("unlinked-absent"))
+
+        assert "data-librenms-not-linked" not in page
+        assert 'data-bs-target="#add-device-modal"' in page
+
+    def test_the_page_shows_a_refused_device_as_refused(self, client, stub, login):
+        device = make_device("unlinked-refused")
+        _set_oob_ip(device)
+        _answer(stub, device.name, ip=ADDRESS)
+
+        page = _sync_page(client, device)
+
+        assert "data-librenms-not-linked" not in page
+        assert "data-identity-refusal" in page
+
+    @pytest.mark.parametrize(
+        ("kind", "tab"), [*(("device", tab) for tab in DEVICE_TABS), ("vm", "interface"), ("vm", "ipaddress")]
+    )
+    def test_a_tab_refresh_looks_nothing_up_and_caches_nothing(self, client, stub, login, kind, tab):
+        obj = _make(kind, f"unlinked-refresh-{kind}-{tab}")
+        _answer(stub, obj.name, ip=ADDRESS)
+
+        texts = _refresh(client, obj, tab)
+
+        assert [text for text in texts if NOT_LINKED_MESSAGE in text], texts
+        assert stub.requests == []
+        assert _snapshots(obj) == []
+        assert _stored(obj) is None
+
+    def test_the_tabs_work_after_another_user_opened_the_page(self, client, stub, login):
+        device = make_device("unlinked-then-linked")
+        make_interface(device, "Ethernet1", iface_type="1000base-t")
+        row = {"device_id": FOUND_ID, "ip": ADDRESS, "hostname": device.name}
+        _answer(stub, device.name, **row)
+        _answer(stub, FOUND_ID, **row)
+        port = {"port_id": 55010, "ifName": "Ethernet1", "ifDescr": "Ethernet1", "ifAlias": "from LibreNMS"}
+        port |= {"ifType": "ethernetCsmacd", "ifAdminStatus": "up", "ifSpeed": 1000000000, "ifMtu": 1500}
+        stub.ports_response(FOUND_ID, [{**port, "ifPhysAddress": None, "ifVlan": None, "ifTrunk": None}])
+        client.force_login(make_superuser("unlinked-then-linked-owner"))
+        assert 'id="librenms-sync-tabs"' in _sync_page(client, device)
+        client.force_login(login)
+
+        assert 'id="librenms-sync-tabs"' in _sync_page(client, device)
+        _refresh(client, device, "interface")
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:sync_selected_interfaces", args=["device", device.pk]),
+            {"server_key": SERVER, "interface_name_field": "ifName", "select": "55010", "exclude_columns": "vlans"},
+        )
+
+        texts = [str(message) for message in get_messages(response.wsgi_request)]
+        assert Interface.objects.get(device=device).description == "from LibreNMS", texts
+
+    def test_a_device_with_only_a_controller_link_keeps_the_cables_of_the_controller(self, client, stub, login):
+        device = make_device("unlinked-controller", librenms_cf={SERVER: {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}})
+        _answer(stub, device.name, ip=ADDRESS)
+        stub.ports_response(CONTROLLER_ID, [{"port_id": 55020, "ifName": "bmc0", "ifDescr": "bmc0"}])
+        link = {"id": 1, "local_port_id": 55020, "local_device_id": CONTROLLER_ID, "protocol": "lldp"}
+        link |= {"remote_hostname": "leaf-1", "remote_port": "Ethernet9", "remote_port_id": 9, "remote_device_id": 0}
+        stub.register(f"/api/v0/devices/{CONTROLLER_ID}/links", {"status": "ok", "links": [link]})
+
+        texts = _refresh(client, device, "cable")
+
+        rows = cache.get(sync_snapshot_key(device, "links", SERVER))
+        assert [row["remote_device"] for row in rows["links"]] == ["leaf-1"], texts
+        assert not [text for text in texts if NOT_LINKED_MESSAGE in text]
