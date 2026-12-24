@@ -28,6 +28,7 @@
 
   {% for entry in devices %}
     {% with vc=entry.validation.virtual_chassis %}
+      <div id="bulk-entry-{{ entry.device_id }}">
       <div class="border rounded-3 p-2 mb-2">
         {% if vc.is_stack and vc.members %}
           <button class="d-flex flex-wrap align-items-center gap-2 w-100 text-start border-0 bg-transparent p-0 collapsed"
@@ -73,6 +74,26 @@
             </span>
           {% endif %}
         </div>
+
+        {% if entry.needs_declared %}
+          <div class="d-flex flex-wrap align-items-center gap-2 mt-2">
+            <label class="small text-muted" for="confirm-declared-{{ entry.device_id }}">LibreNMS reports no IP address, import as</label>
+            <select class="form-select form-select-sm w-auto"
+                    id="confirm-declared-{{ entry.device_id }}"
+                    name="declared_{{ entry.device_id }}"
+                    form="bulk-import-confirm-form"
+                    hx-post="{% url 'plugins:netbox_librenms_plugin:bulk_import_confirm' %}"
+                    hx-trigger="change"
+                    hx-target="#bulk-entry-{{ entry.device_id }}"
+                    hx-select="#bulk-entry-{{ entry.device_id }} > div"
+                    hx-swap="innerHTML">
+              {% if not entry.declared %}<option value="" selected>Select</option>{% endif %}
+              {% for declared, label in declared_choices %}
+                <option value="{{ declared.value }}"{% if declared == entry.declared %} selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        {% endif %}
 
         {% if vc.is_stack and not vc.master_identified %}
           <div class="alert alert-warning py-2 px-3 mt-3 mb-0 small">
@@ -124,6 +145,7 @@
             Unable to display virtual chassis members: {{ vc.detection_error }}
           </div>
         {% endif %}
+      </div>
       </div>
     {% endwith %}
   {% endfor %}

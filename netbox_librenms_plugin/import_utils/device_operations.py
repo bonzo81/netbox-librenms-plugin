@@ -11,7 +11,7 @@ from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
-from ..identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, CheckedRow, Kind, Signal, Verdict, check_row
+from ..identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, CheckedRow, Declared, Kind, Signal, Verdict, check_row
 from ..import_validation_helpers import (
     apply_merge_candidates,
     apply_oob_detection_result,
@@ -592,6 +592,7 @@ def validate_device_for_import(  # noqa: C901
     serial_key_for=vc_serial_key,
     serial_lookup=devices_with_serial,
     candidate_keys=None,
+    declared: Declared | None = None,
 ) -> dict:
     """
     Validate if a LibreNMS device can be imported to NetBox.
@@ -619,6 +620,7 @@ def validate_device_for_import(  # noqa: C901
         serial_key_for: Returns the :func:`vc_serial_key` of a Manufacturer; a batch passes one memoized callable.
         serial_lookup: Find serial holders with a batch-local rule snapshot.
         candidate_keys: Returns :func:`candidate_vc_serial_keys` for VC detection; a batch passes one memoized callable.
+        declared: What the user says a row without an address is. None withholds the import of such a row.
 
     Returns:
         dict: Validation result with structure (the key set is pinned by
@@ -1612,7 +1614,7 @@ def validate_device_for_import(  # noqa: C901
         if not hostname:
             result["issues"].append("Device has no hostname")
         if not result["existing_device"]:
-            set_new_object_refusal(result, libre_device, server_key)
+            set_new_object_refusal(result, libre_device, server_key, declared)
 
         # 7. Virtual chassis detection (only for devices, not VMs)
         if include_vc_detection and not import_as_vm and api is not None:
@@ -1710,17 +1712,25 @@ def validate_device_for_import(  # noqa: C901
 _NEW_OBJECT_REFUSALS = (ANOTHER_DEVICE_ROW, *REFUSALS.values())
 
 
-def new_object_check(obj, server_key: str, device_id, libre_device: dict) -> CheckedRow:
+def new_object_check(obj, server_key: str, device_id, libre_device: dict, declared: Declared | None) -> CheckedRow:
     """
     Check that the LibreNMS row *libre_device* may become the new, unsaved Device or VM *obj*.
 
     The import preview and the import itself both call it, so an offered import is one that the write accepts.
     *obj* has the platform and the device type that the import gives it.
     """
-    return check_row(obj, server_key, libre_device, signal=Signal.NEW, kind=Kind.IMPORT, requested_id=device_id)
+    return check_row(
+        obj,
+        server_key,
+        libre_device,
+        signal=Signal.NEW,
+        kind=Kind.IMPORT,
+        requested_id=device_id,
+        declared=declared,
+    )
 
 
-def new_object_verdict(obj, server_key: str, device_id, libre_device: dict) -> Verdict:
+def new_object_verdict(obj, server_key: str, device_id, libre_device: dict, declared: Declared | None) -> Verdict:
     """
     Return the verdict of :func:`new_object_check` for the write of the unsaved *obj*.
 
@@ -1728,13 +1738,13 @@ def new_object_verdict(obj, server_key: str, device_id, libre_device: dict) -> V
         ValueError: *libre_device* is not the row of *device_id*, so there is no verdict.
 
     """
-    checked = new_object_check(obj, server_key, device_id, libre_device)
+    checked = new_object_check(obj, server_key, device_id, libre_device, declared)
     if checked.verdict is None:
         raise ValueError(checked.message)
     return checked.verdict
 
 
-def set_new_object_refusal(validation: dict, libre_device: dict, server_key: str) -> None:
+def set_new_object_refusal(validation: dict, libre_device: dict, server_key: str, declared: Declared | None) -> None:
     """Give *validation* of a row without a NetBox match the refusal of its import as a new object, if there is one."""
     platform = (validation.get("platform") or {}).get("platform")
     if validation.get("import_as_vm"):
@@ -1743,7 +1753,7 @@ def set_new_object_refusal(validation: dict, libre_device: dict, server_key: str
         device_type = effective_import_device_type((validation.get("device_type") or {}).get("device_type"))
         new_object = Device(name=validation.get("resolved_name"), device_type=device_type, platform=platform)
     remove_new_object_refusal(validation)
-    checked = new_object_check(new_object, server_key, libre_device.get("device_id"), libre_device)
+    checked = new_object_check(new_object, server_key, libre_device.get("device_id"), libre_device, declared)
     # Only a fixed text can become an issue: the validation result has no viewer.
     validation["issues"].extend(text for text in _NEW_OBJECT_REFUSALS if text == checked.message)
 
@@ -1810,6 +1820,7 @@ def import_single_device(  # noqa: C901
             - device_type_id: NetBox DeviceType ID
             - device_role_id: NetBox DeviceRole ID
             - rack_id: NetBox Rack ID (optional)
+            - declared: What the user says a row without an address is (optional)
         sync_options: Sync options (optional):
             - sync_interfaces: bool (default True)
             - sync_cables: bool (default True)
@@ -1836,6 +1847,7 @@ def import_single_device(  # noqa: C901
             }
 
     """
+    declared = (manual_mappings or {}).get("declared")
     try:
         api = LibreNMSAPI(server_key=server_key)
 
@@ -1864,6 +1876,7 @@ def import_single_device(  # noqa: C901
                 use_sysname=use_sysname_opt,
                 strip_domain=strip_domain_opt,
                 server_key=api.server_key,
+                declared=declared,
             )
 
         if validation.get("virtual_chassis", {}).get("detection_failed"):
@@ -2062,7 +2075,7 @@ def import_single_device(  # noqa: C901
 
             # Create the device with its mapping: the claim and the owner check come before the insert.
             device = Device(**device_data)
-            verdict = new_object_verdict(device, api.server_key, device_id, libre_device)
+            verdict = new_object_verdict(device, api.server_key, device_id, libre_device, declared)
             persist_mapping(
                 device, assign_own(device, api.server_key, device_id, verdict=verdict), write=_validate_and_insert
             )

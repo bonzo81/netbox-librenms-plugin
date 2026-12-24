@@ -8,6 +8,7 @@ from typing import List
 from dcim.models import Device, VirtualChassis
 from django.core.cache import cache
 
+from ..import_plan import PRESELECTED_DECLARED
 from ..import_validation_helpers import (
     apply_cluster_to_validation,
     apply_role_to_validation,
@@ -503,9 +504,11 @@ def bulk_import_devices_shared(  # noqa: C901
 
             use_sysname_opt = sync_options.get("use_sysname", True) if sync_options else True
             strip_domain_opt = sync_options.get("strip_domain", False) if sync_options else False
+            manual_mappings = (manual_mappings_per_device or {}).get(device_id, {})
             validation = validate_device_for_import(
                 libre_device,
                 api=api,
+                declared=manual_mappings.get("declared"),
                 use_sysname=use_sysname_opt,
                 strip_domain=strip_domain_opt,
                 server_key=api.server_key,
@@ -552,8 +555,7 @@ def bulk_import_devices_shared(  # noqa: C901
                 device_mappings["device_type_id"] = validation["device_type"]["device_type"].id
 
             # Override with any manual mappings provided for this device
-            if manual_mappings_per_device and device_id in manual_mappings_per_device:
-                device_mappings.update(manual_mappings_per_device[device_id])
+            device_mappings.update(manual_mappings)
 
             # The master is matched with the serial rules of the DeviceType this row imports as.
             try:
@@ -1297,7 +1299,7 @@ def _refresh_existing_device(  # noqa: C901
             # just cleared above, its create-time role/placement blocker was lost; re-add it so the
             # row can't flip to importable while still missing a required selection.
             _reassert_new_import_blockers(validation)
-            set_new_object_refusal(validation, libre_device, server_key)
+            set_new_object_refusal(validation, libre_device, server_key, PRESELECTED_DECLARED)
             recalculate_validation_status(validation, is_vm=import_as_vm)
     except AmbiguousLibreNMSIdError as exc:
         # An ambiguous librenms_id (matching multiple records) must block import rather
@@ -1514,6 +1516,7 @@ def process_device_filters(  # noqa: C901
         validation = validate_device_for_import(
             device,
             api=api,
+            declared=PRESELECTED_DECLARED,
             include_vc_detection=vc_detection_enabled,
             force_vc_refresh=False,
             server_key=api.server_key,

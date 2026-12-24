@@ -74,9 +74,9 @@ def _serve(server, seed, **row):
     return {"device_id": ROW_ID, "ip": ADDRESS, **row}
 
 
-def _dialog(client, *, as_vm=False):
+def _dialog(client, *, as_vm=False, **data):
     """Open the validation dialog and return its text."""
-    query = {"server_key": SERVER}
+    query = {"server_key": SERVER, **data}
     if as_vm:
         query |= {f"object_type_{ROW_ID}": "virtualmachine", f"vm_placement_{ROW_ID}": "site"}
     url = reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[ROW_ID])
@@ -85,11 +85,11 @@ def _dialog(client, *, as_vm=False):
     return unescape(response.content.decode())
 
 
-def _confirm(client, role):
+def _confirm(client, role, **data):
     """Open the bulk import confirmation and return its text."""
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
-        {"select": [str(ROW_ID)], "server_key": SERVER, f"role_{ROW_ID}": str(role.pk)},
+        {"select": [str(ROW_ID)], "server_key": SERVER, f"role_{ROW_ID}": str(role.pk), **data},
         headers={"HX-Request": "true"},
     )
     return unescape(response.content.decode())
@@ -106,7 +106,7 @@ def _import(client, role, **data):
     return unescape(response.content.decode())
 
 
-def _import_vm(client, role, cluster):
+def _import_vm(client, role, cluster, **data):
     return _import(
         client,
         role,
@@ -114,6 +114,7 @@ def _import_vm(client, role, cluster):
             f"object_type_{ROW_ID}": "virtualmachine",
             f"vm_placement_{ROW_ID}": "cluster",
             f"cluster_{ROW_ID}": str(cluster.pk),
+            **data,
         },
     )
 
@@ -394,3 +395,226 @@ def test_a_cached_search_row_gets_and_loses_the_refusal_with_its_match(api, libr
     _refresh_existing_device(validation, row, SERVER)
     assert validation["existing_device"] is not None
     assert CONTROLLER_TEXT not in validation["issues"]
+
+
+UNKNOWN_TEXT = REFUSALS[Reason.ADDRESS_UNKNOWN]
+
+
+def _declare(value):
+    return {f"declared_{ROW_ID}": value}
+
+
+def _refresh_row(client, **data):
+    """Post a change of the import row, as its controls do, and return the new row."""
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_import_plan_update", args=[ROW_ID]),
+        {"server_key": SERVER, **data},
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 200
+    return response.content.decode()
+
+
+def _choice(html):
+    """Return the selected value of the row's choice, or None without the control."""
+    from lxml import html as lxml_html
+
+    control = lxml_html.fromstring(f"<table>{html}</table>").xpath(f"//select[@name='declared_{ROW_ID}']")
+    return control[0].xpath("string(.//option[@selected]/@value)") if control else None
+
+
+def _model_controller():
+    platform = Platform.objects.create(name="Dell iDRAC", slug="dell-idrac")
+    PlatformMapping.objects.create(librenms_os="custom", netbox_platform=platform)
+
+
+def _run_job(user, plan):
+    from uuid import uuid4
+
+    from core.models import Job
+
+    from netbox_librenms_plugin.jobs import ImportDevicesJob
+
+    job = Job.objects.create(name="identity import", user=user, job_id=uuid4(), data={})
+    ImportDevicesJob(job).run(request=queued_request(user), import_plans=[plan], server_key=SERVER)
+    job.refresh_from_db()
+    return job.data
+
+
+@pytest.mark.django_db
+class TestRowWithoutAnAddress:
+    """LibreNMS reports no IP address, so the user says whether the row is a host or a controller."""
+
+    @pytest.fixture
+    def seed(self, api, librenms_server, user):
+        seed = _prerequisites()
+        _serve(librenms_server, seed, os="custom", ip="")
+        return seed
+
+    def test_the_search_offers_the_row_as_a_host(self, client, librenms_server, seed):
+        """The first render needs no action of the user."""
+        row = _serve(librenms_server, seed, os="custom", ip="")
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:librenms_import"),
+            {"server_key": SERVER, "apply_filters": "1", "librenms_hostname": NAME},
+        )
+
+        html = response.content.decode()
+        assert response.status_code == 200
+        assert _choice(html) == "host"
+        assert UNKNOWN_TEXT not in unescape(html)
+
+    def test_the_dialog_of_the_first_render_checks_the_row_as_a_host(self, client, seed):
+        assert UNKNOWN_TEXT not in _dialog(client)
+        assert CONTROLLER_TEXT not in _dialog(client)
+
+    @pytest.mark.parametrize("as_vm", [False, True])
+    def test_the_host_choice_imports_the_row_and_the_link_works(self, client, api, seed, as_vm):
+        if as_vm:
+            _import_vm(client, seed["role"], make_cluster("identity-import-host-cluster"), **_declare("host"))
+            imported = _imported(VirtualMachine)
+        else:
+            _import(client, seed["role"], **_declare("host"))
+            imported = _imported()
+
+        assert imported is not None
+        assert checked_host_row(api, imported, live=True, discovery=Discovery.NONE).host_id == ROW_ID
+
+    def test_the_first_write_of_the_sync_page_accepts_the_imported_device(self, client, librenms_server, seed):
+        _import(client, seed["role"], **_declare("host"))
+        device = _imported()
+        _serve(librenms_server, seed, os="custom", ip="", sysName="identity-renamed.example.net")
+
+        client.post(
+            reverse("plugins:netbox_librenms_plugin:update_device_name", args=[device.pk]), {"server_key": SERVER}
+        )
+
+        device.refresh_from_db()
+        assert device.name == "identity-renamed.example.net"
+
+    @pytest.mark.parametrize("as_vm", [False, True])
+    def test_a_controller_needs_its_platform(self, client, api, seed, as_vm):
+        def import_row():
+            if as_vm:
+                cluster = make_cluster("identity-import-declared-cluster")
+                _import_vm(client, seed["role"], cluster, **_declare("controller"))
+            else:
+                _import(client, seed["role"], **_declare("controller"))
+            return _imported(VirtualMachine if as_vm else Device)
+
+        assert import_row() is None
+        _model_controller()
+
+        imported = import_row()
+
+        assert imported.platform.name == "Dell iDRAC"
+        assert checked_host_row(api, imported, live=True, discovery=Discovery.NONE).host_id == ROW_ID
+
+    def test_a_chosen_value_stays_over_a_refresh_and_applies_its_rule(self, client, seed):
+        """Another control of the row posts the choice again."""
+        row = _refresh_row(client, **_declare("controller"))
+        assert _choice(row) == "controller"
+
+        row = _refresh_row(client, **_declare("controller"), **{f"role_{ROW_ID}": str(seed["role"].pk)})
+
+        assert _choice(row) == "controller"
+        assert CONTROLLER_TEXT in _dialog(client, **_declare("controller"))
+        assert _choice(_refresh_row(client, **_declare("host"))) == "host"
+
+    @pytest.mark.parametrize("declared", ["host", "controller"])
+    def test_the_confirmation_posts_the_choice_of_the_row(self, client, seed, declared):
+        text = _confirm(client, seed["role"], **_declare(declared))
+
+        assert _choice(text) == declared
+        assert (CONTROLLER_TEXT in text) == (declared == "controller")
+
+    def test_a_write_without_the_field_is_refused(self, client, user, seed):
+        """The server does not fill in the preselected value for a write."""
+        plan = {"source_device_id": ROW_ID, "object_type": "device", "role_id": seed["role"].pk, "rack_id": None}
+
+        assert UNKNOWN_TEXT in _confirm(client, seed["role"])
+        _import(client, seed["role"])
+        _import_vm(client, seed["role"], make_cluster("identity-import-silent-cluster"))
+        data = _run_job(user, plan)
+
+        assert data["success_count"] == 0
+        assert UNKNOWN_TEXT in data["errors"][0]["error"]
+        assert _imported() is None
+        assert _imported(VirtualMachine) is None
+
+    @pytest.mark.parametrize("declared", ["host", "controller"])
+    @pytest.mark.parametrize("as_vm", [False, True])
+    def test_the_serialized_plan_of_a_job_carries_the_choice(self, user, seed, as_vm, declared):
+        """The job reads the value that the POST wrote into its plan."""
+        import json
+
+        from django.http import QueryDict
+
+        from netbox_librenms_plugin.import_plan import parse_import_row_plan, serialize_import_plans
+
+        query = f"declared_{ROW_ID}={declared}&role_{ROW_ID}={seed['role'].pk}"
+        if as_vm:
+            cluster = make_cluster("identity-import-plan-cluster")
+            query += f"&object_type_{ROW_ID}=virtualmachine&vm_placement_{ROW_ID}=cluster&cluster_{ROW_ID}={cluster.pk}"
+        [plan] = json.loads(json.dumps(serialize_import_plans([parse_import_row_plan(QueryDict(query), ROW_ID)])))
+
+        data = _run_job(user, plan)
+
+        imported = _imported(VirtualMachine if as_vm else Device)
+        if declared == "host":
+            assert imported is not None
+        else:
+            assert imported is None
+            assert CONTROLLER_TEXT in data["errors"][0]["error"]
+
+    def test_an_invalid_choice_writes_nothing(self, client, user, seed):
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+            {
+                "select": [str(ROW_ID)],
+                "server_key": SERVER,
+                f"role_{ROW_ID}": str(seed["role"].pk),
+                **_declare("switch"),
+            },
+            headers={"HX-Request": "true"},
+        )
+
+        assert response.status_code == 400
+        assert _imported() is None
+        with pytest.raises(ValueError):
+            _run_job(user, {"source_device_id": ROW_ID, "object_type": "device", "declared": "switch"})
+        assert _imported() is None
+
+    def test_the_host_choice_hides_no_controller_type(self, client, librenms_server, seed):
+        _serve(librenms_server, seed, os="drac", ip="")
+
+        _import(client, seed["role"], **_declare("host"))
+
+        assert CONTROLLER_TEXT in _dialog(client, **_declare("host"))
+        assert _imported() is None
+
+    @pytest.mark.parametrize("declared", ["host", "controller"])
+    def test_a_choice_for_a_row_with_an_address_is_ignored(self, client, librenms_server, seed, declared):
+        """The OOB IP of another Device refuses; the row alone passes with each choice."""
+        other = make_device("identity-import-declared-owner")
+        other.oob_ip = ip_on(other, f"{ADDRESS}/32", "mgmt0")
+        seed_stored_mapping(other, {SERVER: {"oob": {"id": 6602, "type": "bmc"}}})
+        other.save()
+        _serve(librenms_server, seed, os="custom", ip="", hostname=ADDRESS)
+
+        _import(client, seed["role"], **_declare(declared))
+        assert _choice(_refresh_row(client, **_declare(declared))) is None
+        assert _imported() is None
+
+        _serve(librenms_server, seed, os="custom", ip="198.51.100.67")
+        cache.clear()
+        _import(client, seed["role"], **_declare(declared))
+
+        assert _imported() is not None
+
+    def test_a_matched_row_has_no_choice(self, client, seed):
+        make_device("identity-import-matched", librenms_cf={SERVER: ROW_ID})
+
+        assert _choice(_refresh_row(client)) is None
