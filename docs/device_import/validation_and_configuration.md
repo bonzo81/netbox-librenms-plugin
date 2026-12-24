@@ -71,10 +71,12 @@ The import is also withheld when the device answers at the out-of-band IP addres
 
 ### Import a device without an IP address
 
-When LibreNMS reports no IP address for a device, the plugin cannot tell a host from an out-of-band controller. If such a row matches no NetBox object, the import row and the import confirmation show a choice:
+When LibreNMS reports no IP address for a device, the plugin cannot tell a host from an out-of-band controller. If the row is not linked to a NetBox object yet, the import row shows a choice. The import confirmation shows it for a new object, and the validation details show it for a row that matches a NetBox object:
 
 - **Host** (preselected): the import continues. A device that has the operating system or the hardware of a controller is still withheld.
 - **Out-of-band controller**: the import needs a controller platform or device type, as [above](#import-a-controller-as-its-own-device).
+
+For a row that matches a NetBox object, the choice decides which actions the validation details offer. A **Host** can be linked to the object or promoted to its host. An **Out-of-band controller** can be added as the controller of the object. The choice answers only for the missing address: every other rule still applies. When you change the choice in the validation details, the details show the actions for the new choice.
 
 A device with an IP address has no such choice.
 
