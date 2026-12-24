@@ -1389,7 +1389,7 @@ class VlanAssignmentMixin:
             vid_to_vlans[vid].append(vlan)
 
             # Build (vid, name) to vlan lookup
-            vid_name_to_vlan[(vid, name)] = vlan
+            vid_name_to_vlan.setdefault((vid, name), vlan)
 
         return {
             "vid_to_groups": vid_to_groups,

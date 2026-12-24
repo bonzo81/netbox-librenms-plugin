@@ -366,3 +366,15 @@ def test_the_vlan_tab_targets_fall_back_to_the_global_vlan_when_the_site_vlan_go
     local.delete()
 
     assert list(targets) == [global_vlan]
+
+
+@pytest.mark.django_db
+def test_the_name_map_keeps_the_vlan_at_the_device_site_before_a_global_vlan_with_the_same_name():
+    """Every map prefers the VLAN at the device's site, so the VID and name map agrees with the group map."""
+    device = make_device("groupless-name-map")
+    VLAN.objects.create(vid=1, name="office")
+    local = VLAN.objects.create(vid=1, name="office", site=device.site)
+
+    maps = VlanAssignmentMixin()._build_vlan_lookup_maps([], devices=[device])
+
+    assert (maps["vid_group_to_vlan"][(1, None)], maps["vid_name_to_vlan"][(1, "office")]) == (local, local)
