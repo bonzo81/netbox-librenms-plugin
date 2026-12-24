@@ -17,6 +17,7 @@ Use find_pii to check the result for residual identifying data.
 import hashlib
 import ipaddress
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import NamedTuple
@@ -876,8 +877,8 @@ def _anon_value(key, value, rules, container=None):  # noqa: C901
         return value
     if key in INTERFACE_NAME_KEYS:
         name = _anon_interface_name(value, rules)
-        # A shortened name must not take the name of another port: name lookups drop a name that two ports share.
-        if name != value and name in rules.interface_names.get(key, ()):
+        # Hash a shortened name that two raw names would share: name lookups drop a name that two ports hold.
+        if name != value and key in rules.interface_name_uses and rules.interface_name_uses[key][name] > 1:
             return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, salt)}"
         return name
     if key in SERIAL_LABEL_KEYS:
@@ -937,8 +938,8 @@ class _Rules(NamedTuple):
     # across recordings: anonymize_recording always passes a fresh dict, and None means "no
     # recording context", which only a direct _Rules() in a test produces.
     doc_ips: dict | None = None
-    # The raw interface names of the recording, by name field.
-    interface_names: Mapping = MappingProxyType({})
+    # For each name field, how many different raw names of the recording give each anonymized name.
+    interface_name_uses: Mapping[str, Counter] = MappingProxyType({})
 
 
 # A serial port_name_pattern is a short template like "ttyS{N}" / "Line {N}" (the model caps it at
@@ -1031,8 +1032,6 @@ def anonymize_recording(recording, *, salt="", serial_key=None):
     out["device_id"] = database_ids.remap("device", recording["device_id"])
     # The recording's own LAG / serial-label patterns decide which names are logic-bearing, so they
     # are compiled once here and threaded through the walk.
-    interface_names = {field: set() for field in INTERFACE_NAME_FIELDS}
-    _collect_strings(recording.get("responses"), interface_names)
     rules = _Rules(
         salt=salt,
         serial_key=serial_key,
@@ -1041,7 +1040,13 @@ def anonymize_recording(recording, *, salt="", serial_key=None):
         lag_patterns=tuple(compile_lag_patterns(recording)),
         serial_default_labels=_compile_serial_default_labels(recording),
         doc_ips={},
-        interface_names=interface_names,
+    )
+    raw_names = {field: set() for field in INTERFACE_NAME_FIELDS}
+    _collect_strings(recording.get("responses"), raw_names)
+    rules = rules._replace(
+        interface_name_uses={
+            field: Counter(_anon_interface_name(name, rules) for name in names) for field, names in raw_names.items()
+        }
     )
     out["responses"] = {
         database_ids.route(key): _walk(body, rules) for key, body in recording.get("responses", {}).items()

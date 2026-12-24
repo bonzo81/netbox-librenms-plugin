@@ -2018,6 +2018,34 @@ def test_annotated_name_does_not_take_the_name_of_another_port(recording_server,
     assert re.fullmatch(r"iface-[0-9a-f]{6}", annotated[field])
 
 
+@pytest.mark.parametrize("field", ["ifName", "ifDescr"])
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("wlan60-station-1", "wlan60-station-2"),  # RouterOS 60 GHz stations
+        ("MgmtEth0/RSP0/CPU0/0", "MgmtEth0/RSP0/CPU0/1"),  # IOS-XR management ports
+        ("ether1-red", "ether1-blue"),
+    ],
+)
+def test_names_with_the_same_token_stay_distinct(field, names):
+    """Two names that shorten to one token are both hashed, also when no port has the token as its name."""
+    rec = _ports(*({"port_id": i, field: name, "ifType": "ethernetCsmacd"} for i, name in enumerate(names, 1)))
+    first, second = (
+        port[field] for port in _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"]
+    )
+    assert first != second
+    assert all(re.fullmatch(r"iface-[0-9a-f]{6}", name) for name in (first, second))
+
+
+def test_one_annotated_name_in_two_responses_keeps_its_token():
+    """The same name in the port list and in the port detail is one name, not a conflict."""
+    port = {"port_id": 1, "ifName": "ether1-customer", "ifType": "ethernetCsmacd"}
+    rec = _ports(dict(port))
+    rec["responses"]["GET /api/v0/ports/1"] = {"status": "ok", "port": [dict(port)]}
+    responses = anonymize_recording(rec)["responses"].values()
+    assert [p["ifName"] for body in responses for p in body.get("ports", body.get("port"))] == ["ether1", "ether1"]
+
+
 def test_annotated_description_keeps_the_token_of_its_own_port():
     """The ifName of a port does not make the shortened ifDescr of the same port a conflict."""
     rec = _ports({"port_id": 1, "ifName": "ether1", "ifDescr": "ether1-customer", "ifType": "ethernetCsmacd"})
