@@ -315,3 +315,39 @@ def test_the_vlan_tab_group_check_shows_the_vlan_at_the_device_site_before_a_glo
     )
 
     assert (response.json()["netbox_vlan_name"], response.json()["name_matches"]) == ("local", True)
+
+
+@pytest.mark.django_db
+def test_the_vlan_tab_refuses_a_confirmed_rename_after_the_disclosed_site_of_the_vlan_changes(client):
+    """The disclosure names the site of the VLAN, so a VLAN made global after it needs a new confirmation."""
+    from django.core.cache import cache
+
+    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
+
+    device = make_device("groupless-rename-site-cleared", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    local = VLAN.objects.create(vid=1, name="old", site=device.site)
+    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), [{"vlan_vlan": 1, "vlan_name": "new"}], 60)
+    client.force_login(make_superuser("groupless-rename-site-cleared-user"))
+    url = reverse(
+        "plugins:netbox_librenms_plugin:sync_selected_vlans",
+        kwargs={"object_type": "device", "object_id": device.pk},
+    )
+    form = {"server_key": "default", "action": "create_vlans"}
+
+    disclosed = client.post(url, {**form, "select": ["1"], "vlan_group_1": "", "expected_vlan_name_1": "new"})
+    local.site = None
+    local.save()
+    confirmed = client.post(
+        url,
+        {
+            **form,
+            "confirm_conflicts": "1",
+            "force_conflict": ["1"],
+            "conflict_intent": [disclosed.context["conflicts"][0]["intent"]],
+        },
+    )
+
+    assert confirmed.status_code == 302
+    local.refresh_from_db()
+    assert (local.name, local.site) == ("old", None)
+    assert [level for level, _text in messages_on(confirmed.wsgi_request)] == ["error", "warning"]

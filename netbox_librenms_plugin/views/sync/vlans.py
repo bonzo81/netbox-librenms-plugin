@@ -236,6 +236,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
         return {
             "vid": vlan.vid,
             "group_id": vlan.group_id,
+            "site_id": vlan.site_id,
             "name": vlan.name,
         }
 
