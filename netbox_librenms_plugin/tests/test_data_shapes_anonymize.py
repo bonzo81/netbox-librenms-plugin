@@ -1676,6 +1676,10 @@ def test_name_with_two_sub_unit_parts_is_hashed_whole(value):
         "eth0-00-11-22-33-44-55",
         "ether1:2001:db8:1",
         "ether1-00:11:22 to core-rtr01",
+        # A hex letter at the end of the prefix must not hide the address text after it.
+        "lte2001:4860:4860::8888",
+        "lte00:11:22:33:44:55",
+        "lte00-11-22-33-44-55",
     ],
 )
 def test_name_with_mac_or_ipv6_text_is_hashed_whole(value):
@@ -1684,7 +1688,7 @@ def test_name_with_mac_or_ipv6_text_is_hashed_whole(value):
 
 
 @pytest.mark.parametrize(
-    "name", ["ge-0/0/0.100", "Gi0/0/0.100", "ether1.100", "1:1", "1", "sfp-1", "xe-0/0/0:1", "qsfp28-1-1"]
+    "name", ["ge-0/0/0.100", "Gi0/0/0.100", "ether1.100", "1:1", "1", "sfp-1", "xe-0/0/0:1", "qsfp28-1-1", "lte1"]
 )
 def test_name_with_one_sub_unit_part_or_none_is_kept(name):
     """A port name with at most one ".N" sub-unit part survives unchanged."""

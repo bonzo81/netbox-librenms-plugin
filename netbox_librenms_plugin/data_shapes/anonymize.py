@@ -466,13 +466,15 @@ _DOTTED_NUMBER_RE = re.compile(r"(?:\d+:)?\d+(?:\.\d+)+")
 _TWO_SUB_UNITS_RE = re.compile(r"\.\d+\.\d+\Z")
 # Final check: no kept name may hold three or more dotted numbers, or MAC or IPv6 text, anywhere.
 _DOTTED_RUN_RE = re.compile(r"(?<!\d)\d+(?:\.\d+){2,}")
-_COLON_RUN_RE = re.compile(r"(?<![0-9A-Fa-f:])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}")
+# No start boundary: a prefix such as "lte" ends in a hex letter, so a boundary would hide "lte2001:...".
+_COLON_RUN_RE = re.compile(r"[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}")
+_INTERFACE_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
 
 
 def _anon_interface_name(value, rules):
     """Anonymize an ifName/ifDescr, and hash it whole when the result still holds address text."""
     name = _anon_interface_name_parts(value, rules)
-    if _DOTTED_RUN_RE.search(name) or _COLON_RUN_RE.search(name) or _MAC_RE.search(name):
+    if _DOTTED_RUN_RE.search(name) or _COLON_RUN_RE.search(name) or _INTERFACE_MAC_RE.search(name):
         return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
     return name
 
