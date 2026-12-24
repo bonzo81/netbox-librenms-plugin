@@ -4,6 +4,7 @@ from urllib.parse import quote_plus
 import django_tables2 as tables
 from dcim.models import Device
 from dcim.tables import DeviceTable
+from django.forms.utils import flatatt
 from django.urls import reverse
 from django.utils.html import escape, format_html, format_html_join
 from django.utils.safestring import mark_safe
@@ -155,24 +156,6 @@ class DeviceImportTable(tables.Table):
         # Since we're working with dictionaries, not QuerySets, we handle sorting manually
         if self.order_by:
             self._sort_data()
-
-    def _server_key_hx_vals(self):
-        """
-        hx-vals attribute carrying the import page's server_key on row-update posts.
-
-        The role/cluster/rack selects hx-post to DeviceRole/Cluster/RackUpdateView, which
-        rebind to the POSTed server_key before re-fetching/re-validating the row. Without
-        this value the rebind falls back to the global selected server. With overlapping
-        device_ids across servers that live-fetches and caches the WRONG server's device.
-
-        Returns:
-            str: The escaped hx-vals attribute, or an empty string when no server key is set.
-
-        """
-        server_key = getattr(self, "server_key", None)
-        if not server_key:
-            return ""
-        return f"hx-vals='{escape(json.dumps({'server_key': str(server_key)}))}' "
 
     def _sort_data(self):
         """Sort table data based on order_by parameter."""
@@ -502,25 +485,33 @@ class DeviceImportTable(tables.Table):
         return format_html(
             '<label class="import-source-label text-secondary mt-1" for="declared_{id}" '
             'title="LibreNMS reports no IP address for this device">No IP address, import as</label>'
-            '<select class="form-select form-select-sm import-setup-select" id="declared_{id}" name="declared_{id}" '
-            'hx-post="{url}" hx-trigger="change" hx-sync="this:replace" hx-swap="none" {vals}'
-            'hx-include="{include}">{options}</select>',
+            '<select class="form-select form-select-sm import-setup-select" id="declared_{id}" name="declared_{id}"'
+            "{attrs}>{options}</select>",
             id=device_id,
-            url=self._row_update_url(device_id, validation),
-            vals=mark_safe(self._server_key_hx_vals()),
-            include=import_row_hx_include(device_id),
+            attrs=flatatt(self._row_update_attrs(device_id, validation)),
             options=options,
         )
 
-    def _row_update_url(self, device_id, validation):
-        """Return the shared row-update URL with virtual-chassis state."""
+    def _row_update_attrs(self, device_id, validation):
+        """Return the HTMX attributes of a control that posts its import row to the row update view."""
         update_url = reverse(
             "plugins:netbox_librenms_plugin:device_import_plan_update",
             kwargs={"device_id": device_id},
         )
         if validation.get("_vc_detection_enabled"):
-            return f"{update_url}?enable_vc_detection=true"
-        return update_url
+            update_url = f"{update_url}?enable_vc_detection=true"
+        attrs = {
+            "hx-post": update_url,
+            "hx-trigger": "change",
+            # The response replaces the row with all its controls, so only the last request of the row may answer.
+            "hx-sync": "closest tr:replace",
+            "hx-swap": "none",
+            "hx-include": import_row_hx_include(device_id),
+        }
+        if self.server_key:
+            # Without the key, the view cannot tell which LibreNMS server the row comes from.
+            attrs["hx-vals"] = json.dumps({"server_key": str(self.server_key)})
+        return attrs
 
     def render_object_type(self, value, record):
         """Render the explicit NetBox object-type selector."""
@@ -543,9 +534,8 @@ class DeviceImportTable(tables.Table):
             options.append(f'<option value="{object_type.value}"{selected}>{label}</option>')
         return mark_safe(
             f'<select class="form-select form-select-sm import-option-select" '
-            f'id="object_type_{device_id}" name="object_type_{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" hx-trigger="change" hx-swap="none" '
-            f'{self._server_key_hx_vals()}hx-include="{import_row_hx_include(device_id)}">'
+            f'id="object_type_{device_id}" name="object_type_{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}</select>"
         )
 
@@ -575,9 +565,8 @@ class DeviceImportTable(tables.Table):
             options.append(f'<option value="{option.value}"{selected}>{escape(label)}</option>')
         return mark_safe(
             f'<select class="form-select form-select-sm import-option-select" '
-            f'id="vm_placement_{device_id}" name="vm_placement_{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" hx-trigger="change" hx-swap="none" '
-            f'{self._server_key_hx_vals()}hx-include="{import_row_hx_include(device_id)}">'
+            f'id="vm_placement_{device_id}" name="vm_placement_{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}</select>"
         )
 
@@ -630,12 +619,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm cluster-select import-setup-select" '
             f'id="cluster_{device_id}" name="cluster_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )
@@ -662,14 +647,9 @@ class DeviceImportTable(tables.Table):
             {
                 "id": field_name,
                 "class": "api-select form-select form-select-sm import-setup-select",
-                "hx-post": self._row_update_url(device_id, validation),
-                "hx-trigger": "change",
-                "hx-swap": "none",
-                "hx-include": import_row_hx_include(device_id),
+                **self._row_update_attrs(device_id, validation),
             }
         )
-        if self.server_key:
-            field.widget.attrs["hx-vals"] = json.dumps({"server_key": str(self.server_key)})
         form.fields[field_name] = field
         if selected_host is not None:
             form.initial[field_name] = selected_host.pk
@@ -732,12 +712,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm device-role-select import-setup-select" '
             f'id="role_{device_id}" name="role_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )
@@ -802,12 +778,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm rack-select import-option-select" '
             f'id="rack_{device_id}" name="rack_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )

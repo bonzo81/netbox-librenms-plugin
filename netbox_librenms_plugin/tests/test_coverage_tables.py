@@ -503,7 +503,36 @@ class TestDeviceImportTable:
 
         assert f'value="{selected.pk}" selected' in html
         assert "?enable_vc_detection=true" in html
-        assert "hx-vals='{&quot;server_key&quot;: &quot;secondary&quot;}'" in html
+        assert 'hx-vals="{&quot;server_key&quot;: &quot;secondary&quot;}"' in html
+
+    @pytest.mark.parametrize(
+        ("validation", "names"),
+        [
+            ({}, {"role", "rack", "object_type", "declared"}),
+            (
+                {"import_as_vm": True, "vm_placement": {"method": "cluster"}},
+                {"role", "cluster", "vm_placement", "object_type", "declared"},
+            ),
+            (
+                {"import_as_vm": True, "vm_placement": {"method": "host"}},
+                {"role", "host_device", "vm_placement", "object_type", "declared"},
+            ),
+        ],
+        ids=["device", "VM on a cluster", "VM on a host"],
+    )
+    def test_each_control_of_a_row_replaces_the_running_request_of_the_row(self, validation, names):
+        """The request that stays posts the present value of every control."""
+        from netbox_librenms_plugin.tests._html_helpers import open_tags
+
+        site = make_device("import-row-controls").site
+        record = {**_import_record(site={"found": True, "site": site}, **validation), "ip": ""}
+
+        controls = open_tags(str(self._table().render_import_setup(None, record)), "select")
+
+        assert {control["name"] for control in controls} == {f"{name}_4101" for name in names}
+        assert {control["hx-sync"] for control in controls} == {"closest tr:replace"}
+        for control in controls:
+            assert {f"[name={name}_4101]" for name in names} <= set(control["hx-include"].split(", "))
 
     def test_existing_role_uses_the_real_role_color(self):
         from dcim.models import DeviceRole
