@@ -510,8 +510,10 @@ def _lookup_values(obj) -> list[str]:
     """Return what LibreNMS can know *obj* by: its primary IP, the DNS name of that IP, and its name."""
     primary_ip = getattr(obj, "primary_ip", None)
     address = getattr(getattr(primary_ip, "address", None), "ip", None)
-    values = (str(address) if address else None, getattr(primary_ip, "dns_name", None), getattr(obj, "name", None))
-    return list(dict.fromkeys(value for value in values if value))
+    names = [getattr(primary_ip, "dns_name", None), getattr(obj, "name", None)]
+    # LibreNMS reads a value of only digits as a device ID.
+    names = [name for name in names if name and not (name.isascii() and name.isdigit())]
+    return list(dict.fromkeys(([str(address)] if address else []) + names))
 
 
 def discover_host(api, obj, *, store: bool) -> CheckedRow:
