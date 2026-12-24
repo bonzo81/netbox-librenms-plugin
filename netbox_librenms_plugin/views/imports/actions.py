@@ -28,7 +28,7 @@ from netbox_librenms_plugin.identity_replacement import (
     load_identity_replacement_intent,
     sign_identity_replacement_intent,
 )
-from netbox_librenms_plugin.identity_rule import Kind, Signal, check_row, lacks_address, slots_of
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, Kind, Signal, check_row, lacks_address, slots_of
 from netbox_librenms_plugin.import_plan import (
     DECLARED_LABELS,
     PRESELECTED_DECLARED,
@@ -137,6 +137,7 @@ from netbox_librenms_plugin.utils import (
     normalize_serial,
     normalize_stack_serial,
     resolve_naming_preferences,
+    row_identity_matches,
     same_host,
     save_interface_name_preference,
     save_user_pref,
@@ -1205,7 +1206,6 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         devices = []
         errors = []
         seen_ids = set()
-        cache_expired_count = 0
         serial_lookup = DeviceSerialLookup()
         serial_key_for = serial_lookup.key_for
         candidate_keys = functools.cache(candidate_vc_serial_keys)
@@ -1223,13 +1223,8 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
 
             # Try to use cached device data from table load or role changes
             libre_device = fetch_device_with_cache(device_id, self.librenms_api)
-            from_cache = libre_device is not None
-
-            if not from_cache:
-                cache_expired_count += 1
-
             if not libre_device:
-                errors.append(f"Device ID {device_id} not found in LibreNMS")
+                errors.append(f"Device ID {device_id}: {ANOTHER_DEVICE_ROW}")
                 continue
 
             try:
@@ -1359,48 +1354,18 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             )
 
         if not devices:
-            # All branches return 200 (not 400): this is HTMX modal content swapped into
-            # #htmx-modal-content, and htmx does not swap 4xx responses by default.
-            # Check if this is due to cache expiration
-            if cache_expired_count > 0 and cache_expired_count == len(seen_ids):
-                return HttpResponse(
-                    '<div class="alert alert-warning mb-0">'
-                    '<i class="mdi mdi-clock-alert"></i> '
-                    "<strong>Filter results have expired.</strong><br>"
-                    "The device data is no longer available in cache (5-minute timeout). "
-                    'Please <a href="javascript:window.location.reload();" class="alert-link">refresh the page</a> '
-                    "or re-run your filter to reload device data."
-                    "</div>"
-                )
-            elif cache_expired_count > 0:
-                # Partial expiration - some devices lost their selections
-                return HttpResponse(
-                    '<div class="alert alert-warning mb-0">'
-                    '<i class="mdi mdi-clock-alert"></i> '
-                    f"<strong>Some device data has expired.</strong><br>"
-                    f"{cache_expired_count} of {len(seen_ids)} selected devices had expired cache data and may be missing role/rack selections. "
-                    'Please <a href="javascript:window.location.reload();" class="alert-link">refresh the page</a> '
-                    "or re-run your filter to reload device data."
-                    "</div>"
-                )
-            else:
-                # Generic error - validation failed for all devices
-                return HttpResponse(
-                    '<div class="alert alert-danger mb-0">'
-                    "No valid devices selected. "
-                    f"{len(errors)} error(s) occurred: {' '.join(escape(e) for e in errors) if errors else 'Please check device validation status.'}"
-                    "</div>"
-                )
+            # 200, not 400: this is modal content, and htmx does not swap 4xx responses by default.
+            return HttpResponse(
+                '<div class="alert alert-danger mb-0">'
+                "No valid devices selected. "
+                f"{len(errors)} error(s) occurred: {' '.join(escape(e) for e in errors) if errors else 'Please check device validation status.'}"
+                "</div>"
+            )
 
         context = {
             "devices": devices,
             "device_count": len(devices),
             "errors": errors,
-            # Surface partial cache-expiry: when SOME rows survive (devices non-empty) the
-            # all-expired / partial-expired warnings above are skipped, so without this the modal
-            # hides that N selected rows were dropped to stale cache and shows only generic errors.
-            "cache_expired_count": cache_expired_count,
-            "selected_count": len(seen_ids),
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
@@ -1898,7 +1863,7 @@ class DeviceVCDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             # swap on a 4xx (routing the body through error handling instead), so the inline
             # alert would never render in place.
             return HttpResponse(
-                '<div class="alert alert-danger">Device not found in LibreNMS</div>',
+                format_html('<div class="alert alert-danger">{}</div>', ANOTHER_DEVICE_ROW),
                 status=200,
             )
 
@@ -1994,7 +1959,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             # 200, not 404 — HTMX fragment swapped into the validation-details modal; a 4xx makes
             # HTMX skip the swap, so the inline alert would never appear in place.
             return HttpResponse(
-                '<div class="alert alert-danger">Device not found in LibreNMS</div>',
+                format_html('<div class="alert alert-danger">{}</div>', ANOTHER_DEVICE_ROW),
                 status=200,
             )
 
@@ -2163,7 +2128,7 @@ class DeviceImportPlanUpdateView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Devi
             return _htmx_error_response(str(exc))
 
         if not libre_device:
-            return _htmx_error_response("Device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         return self.render_device_row(request, libre_device, validation, intent)
 
@@ -2244,7 +2209,7 @@ class DeviceConflictActionView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         # Verify the POSTed existing_device_id matches the validated conflict target.
         # Require a confirmed conflict target: if validation has no existing_device, the
@@ -2265,14 +2230,11 @@ class DeviceConflictActionView(
         if validation.get("device_type_mismatch") and force:
             librenms_device_type = validation.get("device_type", {}).get("device_type")
 
-        # coerce_librenms_id centralizes the bool/int/str/positive checks (rejects bools,
-        # non-numeric strings, zero/negatives) in one place.
-        librenms_id = coerce_librenms_id(libre_device.get("device_id"))
-        if librenms_id is None:
-            return _htmx_error_response("Invalid or missing LibreNMS device_id in payload")
+        # The reader returns only the row of the requested device.
+        librenms_id = device_id
 
-        # The confirmation names one proposed host ID; a LibreNMS payload that no longer reports it
-        # would replace the mapping with something the user never saw.
+        # The confirmation names one proposed host ID; another requested device would replace the
+        # mapping with something the user never saw.
         if replacement_intent is not None and librenms_id != replacement_intent.proposed_host_id:
             return _htmx_error_response(
                 f"The proposed LibreNMS host ID changed from {replacement_intent.proposed_host_id} "
@@ -2567,7 +2529,7 @@ class AddDeviceTypeMappingView(
 
         libre_device = fetch_device_with_cache(device_id, self.librenms_api)
         if not libre_device:
-            return _htmx_error_response("Device not found in LibreNMS.")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         hardware = (libre_device.get("hardware") or "").strip()
         if not hardware or hardware == "-":
@@ -2717,7 +2679,7 @@ class CreatePlatformFromImportView(
             # 200, not 404 — HTMX fragment; a 4xx makes HTMX skip the swap so this inline alert
             # would never render in place.
             return HttpResponse(
-                '<div class="alert alert-danger">Device not found in LibreNMS.</div>',
+                format_html('<div class="alert alert-danger">{}</div>', ANOTHER_DEVICE_ROW),
                 status=200,
             )
 
@@ -2787,7 +2749,7 @@ class CreatePlatformFromImportView(
             )
             return _htmx_error_response("Unable to confirm the target object for platform assignment.")
         if validated_device is None:
-            return _htmx_error_response("Device not found in LibreNMS.")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
         target = self._assignment_target(request, validation)
         target_model = None if target is None else type(target)
         if error := self._require_create_permissions(request, target_model):
@@ -2854,7 +2816,12 @@ class CreatePlatformFromImportView(
         if not found and row is not None:
             return None, None, "Failed to retrieve device info from LibreNMS."
         checked = _checked_import_row(self, target, row, device_id) if found and target is not None else None
-        refusal = "Device not found in LibreNMS." if not found else checked and self.host_row_refusal(target, checked)
+        if not found:
+            refusal = "Device not found in LibreNMS."
+        elif not row_identity_matches(row, device_id):
+            refusal = ANOTHER_DEVICE_ROW
+        else:
+            refusal = checked and self.host_row_refusal(target, checked)
         if refusal:
             self._forget_import_row(device_id)
         return row, checked, refusal
@@ -2974,7 +2941,7 @@ class AddAsOOBView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         oob_candidate = validation.get("oob_candidate") if validation else None
         if not oob_candidate:
@@ -3005,11 +2972,7 @@ class AddAsOOBView(
         ):
             return _htmx_error_response("Existing device not found")
 
-        # coerce_librenms_id centralizes the bool/int/str/positive checks (rejects bools,
-        # non-numeric strings, zero/negatives) in one place.
-        librenms_id = coerce_librenms_id(libre_device.get("device_id"))
-        if librenms_id is None:
-            return _htmx_error_response("Invalid or missing LibreNMS device_id")
+        librenms_id = device_id
 
         # Reject legacy bare-int librenms_id (the reader's rule, shared with DeviceConflictActionView and
         # assign_own, so the three can't drift on what counts as legacy).
@@ -3630,7 +3593,7 @@ class PromoteToHostView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         promote = validation.get("promote_to_host") if validation else None
         if not promote:
@@ -3643,14 +3606,10 @@ class PromoteToHostView(
 
         from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 
-        # coerce_librenms_id centralizes the bool/int/str/positive checks (rejects bools,
-        # non-numeric strings, zero/negatives) in one place — same guard used elsewhere.
-        new_host_id = coerce_librenms_id(libre_device.get("device_id"))
-        if new_host_id is None:
-            return _htmx_error_response("Invalid or missing LibreNMS device_id")
+        new_host_id = device_id
 
         # Use coerce_librenms_id (not int()) so a boolean True/False in the JSON CF can't be
-        # coerced to 1/0 and treated as a real device id — mirrors the new_host_id guard above.
+        # coerced to 1/0 and treated as a real device id.
         existing_libre_id = coerce_librenms_id(promote.get("existing_libre_id"))
         if existing_libre_id is None:
             return _htmx_error_response("Invalid existing LibreNMS id in promotion data")
@@ -3808,7 +3767,7 @@ class MergeNetBoxDevicesView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         candidate_pks = merge_candidate_pks(validation)
         # Derive the donor from the selected winner. The merge is always between this fixed pair
@@ -4162,7 +4121,7 @@ class AddPlatformMappingView(
 
         libre_device = fetch_device_with_cache(device_id, self.librenms_api)
         if not libre_device:
-            return _htmx_error_response("Device not found in LibreNMS.")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         librenms_os = (libre_device.get("os") or "").strip()
         if not librenms_os or librenms_os == "-":

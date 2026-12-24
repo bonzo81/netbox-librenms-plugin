@@ -24,7 +24,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_device,
     make_superuser,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping, stored_mapping_for_test
 from netbox_librenms_plugin.tests.view_test_helpers import queued_request
 
 SERVER = "default"
@@ -618,3 +618,104 @@ class TestRowWithoutAnAddress:
         make_device("identity-import-matched", librenms_cf={SERVER: ROW_ID})
 
         assert _choice(_refresh_row(client)) is None
+
+
+def _update_row(client):
+    return client.post(
+        reverse("plugins:netbox_librenms_plugin:device_import_plan_update", args=[ROW_ID]), {"server_key": SERVER}
+    )
+
+
+def _open(client, view_name):
+    return client.get(reverse(f"plugins:netbox_librenms_plugin:{view_name}", args=[ROW_ID]), {"server_key": SERVER})
+
+
+def _confirm_row(client):
+    return client.post(
+        reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"), {"select": [str(ROW_ID)], "server_key": SERVER}
+    )
+
+
+ROW_READERS = {
+    "dialog": lambda client: _open(client, "device_validation_details"),
+    "chassis dialog": lambda client: _open(client, "device_vc_details"),
+    "platform dialog": lambda client: _open(client, "create_platform_from_import"),
+    "confirmation": _confirm_row,
+    "row update": _update_row,
+}
+
+
+def _act(client, view_name, target, **data):
+    """Post one import action of the row for *target* and return its text."""
+    target_fields = {"existing_device_id": str(target.pk), "device_pk": str(target.pk)}
+    response = client.post(
+        reverse(f"plugins:netbox_librenms_plugin:{view_name}", args=[ROW_ID]),
+        {"server_key": SERVER, **target_fields, **data},
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 200
+    return unescape(response.content.decode())
+
+
+@pytest.mark.django_db
+class TestAnswerForAnotherDevice:
+    """LibreNMS answers the ID of the row with the row of another device."""
+
+    OTHER_ID = ROW_ID + 1
+    CACHE_KEY = get_import_device_cache_key(ROW_ID, SERVER)
+
+    @pytest.fixture
+    def target(self, api, librenms_server, user):
+        """Link a Device to the other LibreNMS device, whose row answers for both IDs."""
+        device = make_device("identity-import-other", librenms_cf={SERVER: self.OTHER_ID})
+        row = {"hostname": "other.example.net", "sysName": "other.example.net", "os": "other-os", "version": "1.0"}
+        row |= {"serial": "OTHER-SERIAL", "hardware": device.device_type.model, "location": device.site.name}
+        for identifier in (ROW_ID, self.OTHER_ID):
+            librenms_server.register_device_row(identifier, self.OTHER_ID, ip=ADDRESS, **row)
+            librenms_server.vc_inventory_callable(identifier, [], {})
+        Platform.objects.create(name="other-os", slug="other-os")
+        return device
+
+    @pytest.mark.parametrize("read", ROW_READERS.values(), ids=ROW_READERS)
+    def test_no_view_shows_it_as_the_row(self, client, target, read):
+        text = unescape(read(client).content.decode())
+
+        assert ANOTHER_DEVICE_ROW in text
+        assert "other.example.net" not in text
+        assert cache.get(self.CACHE_KEY) is None
+
+    def test_a_cached_row_of_another_device_is_read_again(self, client, librenms_server, target):
+        cache.set(self.CACHE_KEY, {"device_id": self.OTHER_ID, "hostname": "other.example.net"}, 300)
+        librenms_server.register_device_row(ROW_ID, ROW_ID, ip=ADDRESS, hostname=NAME, sysName=NAME)
+
+        assert NAME in _dialog(client)
+        assert cache.get(self.CACHE_KEY)["device_id"] == ROW_ID
+
+    @pytest.mark.parametrize(
+        ("view_name", "data"),
+        [
+            ("device_conflict_action", {"action": "sync_platform"}),
+            ("device_conflict_action", {"action": "sync_name"}),
+            ("device_conflict_action", {"action": "sync_serial"}),
+            ("device_conflict_action", {"action": "update"}),
+            ("create_platform_from_import", {"platform_name": "New other OS", "librenms_os": "other-os"}),
+        ],
+    )
+    def test_no_action_writes_it(self, client, target, view_name, data):
+        text = _act(client, view_name, target, **data)
+
+        stored = Device.objects.get(pk=target.pk)
+        assert ANOTHER_DEVICE_ROW in text
+        assert (stored.name, stored.serial, stored.platform) == (target.name, target.serial, None)
+        assert stored_mapping_for_test(stored) == {SERVER: self.OTHER_ID}
+        assert not Platform.objects.filter(name="New other OS").exists()
+        assert cache.get(self.CACHE_KEY) is None
+
+    def test_no_platform_is_created_from_its_live_row_for_a_row_without_a_match(self, client, target):
+        """The cached row is the requested device, and only the live answer is another one."""
+        cache.set(self.CACHE_KEY, {"device_id": ROW_ID, "hostname": NAME, "os": "other-os", "ip": "198.51.100.67"}, 300)
+
+        text = _act(client, "create_platform_from_import", target, platform_name="New other OS", librenms_os="other-os")
+
+        assert ANOTHER_DEVICE_ROW in text
+        assert not Platform.objects.filter(name="New other OS").exists()

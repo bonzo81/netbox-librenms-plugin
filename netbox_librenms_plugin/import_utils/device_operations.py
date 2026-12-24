@@ -2133,16 +2133,16 @@ def get_librenms_device_by_id(api: LibreNMSAPI, device_id: int, use_cache: bool 
             data rather than the 60s get_device_info snapshot a sync-tab render may have seeded.
 
     Returns:
-        Device dictionary or None if not found
+        Device dictionary, or None when LibreNMS does not answer with the row of *device_id*
 
     """
     try:
         # Use the dedicated API endpoint to get device by ID
         success, device = api.get_device_info(device_id, use_cache=use_cache)
-        if success and device:
+        if success and row_identity_matches(device, device_id):
             return device
 
-        logger.warning(f"Device {device_id} not found in LibreNMS")
+        logger.warning("LibreNMS did not answer with the row of device %s", device_id)
         return None
     except Exception as e:
         logger.exception("Failed to get device %s from LibreNMS: %s", device_id, e)
@@ -2173,7 +2173,7 @@ def fetch_device_with_cache(
         libre_devices_cache: Optional pre-fetched device cache dict
 
     Returns:
-        Device dict from LibreNMS, or None if not found
+        Device dict from LibreNMS, or None when neither a cache nor LibreNMS has the row of *device_id*
 
     Example:
         >>> # Simple usage
@@ -2186,7 +2186,7 @@ def fetch_device_with_cache(
         >>> libre_device = fetch_device_with_cache(123, api, libre_devices_cache=cache_dict)
 
     """
-    # A pre-fetched row serves only the device that it names; any other row falls through to the reads below.
+    # A cached row serves only the device that it names; any other row falls through to the reads below.
     cached_row = libre_devices_cache.get(device_id) if libre_devices_cache else None
     if row_identity_matches(cached_row, device_id):
         return cached_row
@@ -2195,7 +2195,7 @@ def fetch_device_with_cache(
     cache_key = get_import_device_cache_key(device_id, server_key or api.server_key)
     libre_device = cache.get(cache_key)
 
-    if not libre_device:
+    if not row_identity_matches(libre_device, device_id):
         # Fallback to API fetch. Read LIVE: both this function's caches (the pre-fetched dict and the
         # import Django cache) have already missed, so the fallback must reflect current LibreNMS
         # state — not the separate 60s get_device_info snapshot a sync-tab render may have populated —
