@@ -6,7 +6,7 @@
   <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
 </div>
 <div class="modal-body">
-  <p class="mb-3">Review the devices that will be created in NetBox.</p>
+  <p class="mb-3">{% if devices %}Review the devices that will be created in NetBox.{% else %}No valid devices selected.{% endif %}</p>
 
   {% if errors %}
     <div class="alert alert-warning" role="alert">
@@ -15,10 +15,25 @@
     </div>
   {% endif %}
 
+  {% for device_id, error in refused %}
+    <div id="bulk-entry-{{ device_id }}">
+      <div class="alert alert-warning mb-2" role="alert"><i class="mdi mdi-alert"></i> {{ error }}</div>
+    </div>
+  {% endfor %}
+
   {% for entry in devices %}
     {% with vc=entry.validation.virtual_chassis %}
       <div id="bulk-entry-{{ entry.device_id }}">
       <div class="border rounded-3 p-2 mb-2">
+        {# These fields are in the card, so a card that an update refuses takes its device out of the import. #}
+        <input type="hidden" form="bulk-import-confirm-form" name="select" value="{{ entry.device_id }}">
+        <input type="hidden" form="bulk-import-confirm-form" name="object_type_{{ entry.device_id }}" value="{{ entry.object_type }}">
+        {% if entry.placement_method %}<input type="hidden" form="bulk-import-confirm-form" name="vm_placement_{{ entry.device_id }}" value="{{ entry.placement_method }}">{% endif %}
+        {% if entry.role %}<input type="hidden" form="bulk-import-confirm-form" name="role_{{ entry.device_id }}" value="{{ entry.role.pk }}">{% endif %}
+        {% if entry.cluster %}<input type="hidden" form="bulk-import-confirm-form" name="cluster_{{ entry.device_id }}" value="{{ entry.cluster.pk }}">{% endif %}
+        {% if entry.host_device %}<input type="hidden" form="bulk-import-confirm-form" name="host_device_{{ entry.device_id }}" value="{{ entry.host_device.pk }}">{% endif %}
+        {% if entry.rack %}<input type="hidden" form="bulk-import-confirm-form" name="rack_{{ entry.device_id }}" value="{{ entry.rack.pk }}">{% endif %}
+
         {% if vc.is_stack and vc.members %}
           <button class="d-flex flex-wrap align-items-center gap-2 w-100 text-start border-0 bg-transparent p-0 collapsed"
                   type="button"
@@ -76,6 +91,7 @@
                     hx-sync="this:replace"
                     hx-target="#bulk-entry-{{ entry.device_id }}"
                     hx-select="#bulk-entry-{{ entry.device_id }} > div"
+                    hx-select-oob="#bulk-import-confirm-submit"
                     hx-swap="innerHTML">
               {% if not entry.declared %}<option value="" selected>Select</option>{% endif %}
               {% for declared, label in declared_choices %}
@@ -165,20 +181,11 @@
     {% csrf_token %}
     <input type="hidden" name="server_key" value="{{ server_key }}">
     <input type="hidden" name="vc_detection_enabled" value="{{ vc_detection_enabled|yesno:'on,off' }}">
-    {% for entry in devices %}
-      <input type="hidden" name="select" value="{{ entry.device_id }}">
-      <input type="hidden" name="object_type_{{ entry.device_id }}" value="{{ entry.object_type }}">
-      {% if entry.placement_method %}<input type="hidden" name="vm_placement_{{ entry.device_id }}" value="{{ entry.placement_method }}">{% endif %}
-      {% if entry.role %}<input type="hidden" name="role_{{ entry.device_id }}" value="{{ entry.role.pk }}">{% endif %}
-      {% if entry.cluster %}<input type="hidden" name="cluster_{{ entry.device_id }}" value="{{ entry.cluster.pk }}">{% endif %}
-      {% if entry.host_device %}<input type="hidden" name="host_device_{{ entry.device_id }}" value="{{ entry.host_device.pk }}">{% endif %}
-      {% if entry.rack %}<input type="hidden" name="rack_{{ entry.device_id }}" value="{{ entry.rack.pk }}">{% endif %}
-    {% endfor %}
     <input type="hidden" name="use_sysname" value="{{ use_sysname|yesno:'true,false' }}">
     <input type="hidden" name="strip_domain" value="{{ strip_domain|yesno:'true,false' }}">
     <input type="hidden" name="enable_vc_detection" value="{{ vc_detection_enabled|yesno:'true,false' }}">
     <input type="hidden" name="use_background_job" id="use-background-job-hidden" value="on">
-    <button type="submit" class="btn btn-success d-inline-flex align-items-center gap-1" data-bulk-confirm-submit>
+    <button type="submit" id="bulk-import-confirm-submit" class="btn btn-success d-inline-flex align-items-center gap-1" data-bulk-confirm-submit{% if not devices %} disabled{% endif %}>
       <span data-state="idle" class="d-inline-flex align-items-center gap-1">
         <i class="mdi mdi-download"></i>
         Import {{ device_count }} device{{ device_count|pluralize }}

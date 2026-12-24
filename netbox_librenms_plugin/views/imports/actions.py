@@ -1205,6 +1205,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
 
         devices = []
         errors = []
+        refused = []
         seen_ids = set()
         serial_lookup = DeviceSerialLookup()
         serial_key_for = serial_lookup.key_for
@@ -1224,13 +1225,13 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             # Try to use cached device data from table load or role changes
             libre_device = fetch_device_with_cache(device_id, self.librenms_api)
             if not libre_device:
-                errors.append(f"Device ID {device_id}: {ANOTHER_DEVICE_ROW}")
+                refused.append((device_id, f"Device ID {device_id}: {ANOTHER_DEVICE_ROW}"))
                 continue
 
             try:
                 plan = parse_import_row_plan(request.POST, device_id)
             except InvalidImportIntent as exc:
-                errors.append(str(exc))
+                refused.append((device_id, str(exc)))
                 continue
             is_vm = plan.is_vm
 
@@ -1273,7 +1274,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             role_id = target.role_id
             role = DeviceRole.objects.restrict(request.user, "view").filter(pk=role_id).first() if role_id else None
             if role_id and role is None:
-                errors.append(f"Device ID {device_id} has an unavailable role selection")
+                refused.append((device_id, f"Device ID {device_id} has an unavailable role selection"))
                 continue
             rack = None
             cluster = None
@@ -1286,7 +1287,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     else None
                 )
                 if target.rack_id and rack is None:
-                    errors.append(f"Device ID {device_id} has an unavailable rack selection")
+                    refused.append((device_id, f"Device ID {device_id} has an unavailable rack selection"))
                     continue
             else:
                 placement_method = (
@@ -1311,13 +1312,13 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     )
 
                 if isinstance(target.placement, MatchedSitePlacement) and not validation.get("site", {}).get("found"):
-                    errors.append(f"Device ID {device_id} has no matching NetBox site for VM placement")
+                    refused.append((device_id, f"Device ID {device_id} has no matching NetBox site for VM placement"))
                     continue
                 if isinstance(target.placement, ClusterPlacement) and cluster is None:
-                    errors.append(f"Device ID {device_id} has an unavailable cluster selection")
+                    refused.append((device_id, f"Device ID {device_id} has an unavailable cluster selection"))
                     continue
                 if isinstance(target.placement, HostPlacement) and host_device is None:
-                    errors.append(f"Device ID {device_id} has an unavailable host-device selection")
+                    refused.append((device_id, f"Device ID {device_id} has an unavailable host-device selection"))
                     continue
 
             if is_vm:
@@ -1353,19 +1354,11 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 }
             )
 
-        if not devices:
-            # 200, not 400: this is modal content, and htmx does not swap 4xx responses by default.
-            return HttpResponse(
-                '<div class="alert alert-danger mb-0">'
-                "No valid devices selected. "
-                f"{len(errors)} error(s) occurred: {' '.join(escape(e) for e in errors) if errors else 'Please check device validation status.'}"
-                "</div>"
-            )
-
         context = {
             "devices": devices,
             "device_count": len(devices),
             "errors": errors,
+            "refused": refused,
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
@@ -1383,10 +1376,12 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             # status makes HTMX skip the swap and route the body through
             # htmx:responseError -> showErrorToast(), which would dump the
             # collision template as raw text in a toast.
+            # The update of one card shows only that card, so there the whole dialog goes out of band.
+            updates_card = (request.htmx.target or "").startswith("bulk-entry-")
             return render(
                 request,
                 "netbox_librenms_plugin/htmx/bulk_import_collision.html",
-                {"collisions": collisions},
+                {"collisions": collisions, "oob": updates_card},
             )
 
         return render(

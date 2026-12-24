@@ -1244,7 +1244,12 @@ class TestBulkImportConfirmViewIntegration:
         assert b"Import 2 devices" in response.content
         assert view_message_texts(request, "error") == []
 
-    def test_colliding_rows_render_the_collision_block(self, settings, librenms_server):
+    @pytest.mark.parametrize(
+        ("hx_target", "out_of_band"),
+        [("htmx-modal-content", False), ("bulk-entry-71", True)],
+        ids=["dialog", "update of one card"],
+    )
+    def test_colliding_rows_render_the_collision_block(self, settings, librenms_server, hx_target, out_of_band):
         """Two LibreNMS rows that resolve to one NetBox device are blocked by the collision gate."""
         server_key = "confirm-integration-collision"
         target = make_device("confirm-integration-collision-target")
@@ -1270,6 +1275,7 @@ class TestBulkImportConfirmViewIntegration:
             },
             user=user,
             HTTP_HX_REQUEST="true",
+            HTTP_HX_TARGET=hx_target,
         )
 
         response = post_view(view, request)
@@ -1278,6 +1284,7 @@ class TestBulkImportConfirmViewIntegration:
         assert b"Bulk import blocked" in response.content
         assert target.name.encode() in response.content
         assert b"Confirm Import" not in response.content
+        assert (b'id="htmx-modal-content" hx-swap-oob="innerHTML"' in response.content) is out_of_band
 
 
 @pytest.mark.django_db

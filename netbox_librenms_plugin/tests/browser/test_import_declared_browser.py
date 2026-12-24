@@ -26,8 +26,8 @@ CHOOSE = """(select, value) => {
 }"""
 
 
-def _confirmation(declared):
-    """Render the production confirmation with one device and its choice."""
+def _confirmation(declared, device_ids=(7,), refused=()):
+    """Render the production confirmation with the devices, their choice and the refused devices."""
     from django.conf import settings
     from django.template import Context, Engine, Library
 
@@ -37,16 +37,20 @@ def _confirmation(declared):
     urls.simple_tag(lambda name, **kwargs: UPDATE_URL, name="url")
     engine = Engine(dirs=[PLUGIN_ROOT / "templates"])
     engine.template_builtins.append(urls)
-    entry = {
-        "device_id": 7,
-        "device_name": "no-address",
-        "needs_declared": True,
-        "declared": declared,
-        "validation": {"virtual_chassis": {}, "issues": []},
-    }
+    entries = [
+        {
+            "device_id": device_id,
+            "device_name": "no-address",
+            "object_type": "device",
+            "needs_declared": True,
+            "declared": declared,
+            "validation": {"virtual_chassis": {}, "issues": []},
+        }
+        for device_id in device_ids
+    ]
     choices = [(SimpleNamespace(value=value), label) for value, label in LABELS.items()]
     html = engine.get_template("netbox_librenms_plugin/htmx/bulk_import_confirm.html").render(
-        Context({"devices": [entry], "device_count": 1, "declared_choices": choices})
+        Context({"devices": entries, "device_count": len(entries), "refused": refused, "declared_choices": choices})
     )
     # The template compares the enum member with the declared value of the entry.
     return html.replace(f'<option value="{declared}">', f'<option value="{declared}" selected>')
@@ -179,3 +183,33 @@ def test_a_quick_second_change_of_an_import_row_keeps_every_choice(page, changes
     shown = {name: page.locator(f'[name="{name}"]').input_value() for name in expected}
     assert shown == expected
     assert posted[-1] == expected
+
+
+@pytest.mark.parametrize("others", [(8,), ()], ids=["one of two devices", "the only device"])
+def test_a_refused_card_shows_the_error_and_leaves_the_import(page, others):
+    """The update of a card finds no row for its device."""
+    posted = []
+
+    def answer(route):
+        posted.append(parse_qs(route.request.post_data))
+        body = _confirmation("host", others, refused=[(7, "No row for this device.")])
+        route.fulfill(content_type="text/html", body=body)
+
+    page.route(UPDATE_URL, answer)
+    page.set_content(_confirmation("host", (7, *others)))
+    page.add_script_tag(path=HTMX_PATH)
+    submit = page.locator("[data-bulk-confirm-submit]")
+
+    page.locator('[name="declared_7"]').select_option("controller")
+
+    expect(page.locator("#bulk-entry-7")).to_have_text("No row for this device.")
+    expect(page.locator('[name="declared_7"]')).to_have_count(0)
+    if not others:
+        expect(submit).to_be_disabled()
+        return
+    expect(submit).to_contain_text("Import 1 device")
+    with page.expect_response(UPDATE_URL):
+        submit.click()
+    assert posted[0]["select"] == ["7", "8"]
+    assert posted[1]["select"] == ["8"]
+    assert not [name for name in posted[1] if name.endswith("_7")]
