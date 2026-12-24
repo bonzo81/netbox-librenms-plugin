@@ -461,9 +461,21 @@ def _synthetic_mac(value, salt):
 _LAG_NAME_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./:-]{0,30}\d$")
 # Dotted numbers, alone or after an XOS slot:port, can hold IPv4 octets: the ".N" split must keep no part.
 _DOTTED_NUMBER_RE = re.compile(r"(?:\d+:)?\d+(?:\.\d+)+")
+# A name keeps at most one ".N" sub-unit part: two or more trailing parts can hold IPv4 octets.
+_TWO_SUB_UNITS_RE = re.compile(r"\.\d+\.\d+\Z")
+# Final check: no kept name may hold three or more dotted numbers anywhere.
+_DOTTED_RUN_RE = re.compile(r"(?<!\d)\d+(?:\.\d+){2,}")
 
 
 def _anon_interface_name(value, rules):
+    """Anonymize an ifName/ifDescr, and hash it whole when the result still holds a dotted-number run."""
+    name = _anon_interface_name_parts(value, rules)
+    if _DOTTED_RUN_RE.search(name):
+        return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
+    return name
+
+
+def _anon_interface_name_parts(value, rules):
     """
     Anonymize an ifName/ifDescr while preserving the logic-bearing port-name token.
 
@@ -481,6 +493,8 @@ def _anon_interface_name(value, rules):
         str: The preserved token, or a stable pseudonym.
 
     """
+    if _TWO_SUB_UNITS_RE.search(value):
+        return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
     if ANON_INTERFACE_NAME_RE.fullmatch(value):
         return value
     if _INTERFACE_IPV4_RE.search(value) or _DOTTED_NUMBER_RE.fullmatch(value):

@@ -1617,18 +1617,62 @@ def test_dotted_number_fragment_is_hashed_whole(value):
     assert re.fullmatch(r"iface-[0-9a-f]{6}", out)
 
 
-def test_no_kept_number_token_carries_dotted_numbers():
-    """Every digits-and-colons name the anonymizer keeps is hashed whole once ".N" parts follow it."""
-    numbers = ["1", "9", "10", "48", "100", "192", "999", "1000"]
-    bases = numbers + [f"{a}:{b}" for a in numbers for b in numbers]
-    names = [f"{base}{tail}" for base in bases for tail in ("", ".100", ".20.30", ".168.1.10")]
+def _anonymized_if_names(names):
+    """Anonymize *names* as ifName values of one recording and map each raw name to its output."""
     ports = [{"port_id": i, "ifName": name, "ifType": "ethernetCsmacd"} for i, name in enumerate(names, 1)]
     out = _response(anonymize_recording(_ports(*ports)), "GET /api/v0/devices/1/ports")["ports"]
-    anonymized = dict(zip(names, (port["ifName"] for port in out), strict=True))
-    kept = [base for base in bases if anonymized[base] == base]
-    assert kept  # without a kept number token the check below proves nothing
-    leaked = {name: value for name, value in anonymized.items() if "." in name and not value.startswith("iface-")}
+    return dict(zip(names, (port["ifName"] for port in out), strict=True))
+
+
+def test_no_kept_name_carries_two_sub_units_or_dotted_numbers():
+    """A kept name has at most one ".N" part, and a kept number token has none."""
+    numbers = ["1", "9", "10", "48", "100", "192", "999", "1000"]
+    number_bases = numbers + [f"{a}:{b}" for a in numbers for b in numbers]
+    named_bases = ["ge-0/0/0", "Gi0/0/0", "ether1", "eth0", "1/1", "1/1/1", "A/1", "irb", "Mgmt", "xyz"]
+    tails = ("", ".100", ".20.30", ".168.1.10", ".1.2.3.4")
+    anonymized = _anonymized_if_names([f"{base}{tail}" for base in number_bases + named_bases for tail in tails])
+    kept = {base for base in number_bases + named_bases if anonymized[base] == base}
+    assert {"1", "1:1", "ge-0/0/0", "1/1", "ether1"} <= kept  # the grid must reach every kept base shape
+    whole = re.compile(r"iface-[0-9a-f]{6}")
+    leaked = {
+        name: value
+        for name, value in anonymized.items()
+        if (name.count(".") >= 2 or (name.count(".") == 1 and name.split(".")[0] in number_bases))
+        and not whole.fullmatch(value)
+    }
     assert leaked == {}
+    sub_units = {base: anonymized[f"{base}.100"] for base in kept - set(number_bases)}
+    assert sub_units == {base: f"{base}.100" for base in kept - set(number_bases)}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ge-0/0/0.10.20.30.40",
+        "1/1.10.20",
+        "xyz.10.20",
+        "Gi0/0/0.1.2",
+        "ge-0/0/0.10.20 to core-rtr01",
+        "iface-abc123.10.20",
+    ],
+)
+def test_name_with_two_sub_unit_parts_is_hashed_whole(value):
+    """Two or more ".N" parts can hold IPv4 octets, so no part of the name survives."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
+
+
+@pytest.mark.parametrize("name", ["ge-0/0/0.100", "Gi0/0/0.100", "ether1.100", "1:1", "1"])
+def test_name_with_one_sub_unit_part_or_none_is_kept(name):
+    """A port name with at most one ".N" sub-unit part survives unchanged."""
+    assert _anonymized_if_names([name])[name] == name
+
+
+def test_hashed_base_keeps_its_one_sub_unit_part():
+    """A hashed base followed by one ".N" part keeps that part, also when the hash hex ends in digits."""
+    names = [f"custom-{i}.5" for i in range(200)]
+    outputs = list(_anonymized_if_names(names).values())
+    assert all(re.fullmatch(r"iface-[0-9a-f]{6}\.5", out) for out in outputs)
+    assert any(out[-3].isdigit() for out in outputs)  # some hash hex ends in a digit
 
 
 def test_ifdescr_keeps_port_token_drops_freetext_annotation():
