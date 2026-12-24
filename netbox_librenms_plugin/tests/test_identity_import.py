@@ -250,6 +250,35 @@ class TestControllerRowWithoutAMatch:
 
 
 @pytest.mark.django_db
+def test_a_switch_with_the_generic_word_in_its_management_name_is_imported(client, api, librenms_server, user):
+    seed = _prerequisites()
+    _serve(librenms_server, seed, os="linux", hostname="identity-import-oob.example.net")
+
+    assert CONTROLLER_TEXT not in _dialog(client)
+    _import(client, seed["role"])
+
+    assert _imported() is not None
+
+
+@pytest.mark.django_db
+def test_a_controller_with_a_version_platform_is_imported(client, api, librenms_server, user):
+    """The version platform has only the version as its name, so its parent names the controller type."""
+    from netbox_librenms_plugin.models import LibreNMSSettings
+
+    LibreNMSSettings.objects.update_or_create(pk=1, defaults={"platform_version_tracking": True})
+    seed = _prerequisites()
+    parent = Platform.objects.create(name="Dell iDRAC", slug="dell-idrac")
+    Platform.objects.create(name="7.10.50", slug="7-10-50", parent=parent)
+    PlatformMapping.objects.create(librenms_os="drac", netbox_platform=parent)
+    _serve(librenms_server, seed, version="7.10.50")
+
+    assert CONTROLLER_TEXT not in _dialog(client)
+    _import(client, seed["role"])
+
+    assert _imported().platform.name == "7.10.50"
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("answer", [{}, {"device_id": ROW_ID + 1}])
 def test_a_row_of_no_requested_device_has_one_text_in_the_preview_and_the_write(api, librenms_server, answer):
     """The row names no device ID or another one."""

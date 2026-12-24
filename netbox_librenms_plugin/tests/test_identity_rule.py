@@ -341,6 +341,45 @@ class TestControllerTypeRules:
 
         assert modelled_as_controller(vm)
 
+    def test_a_version_platform_is_modelled_by_its_operating_system_platform(self):
+        """A version platform can have only the version as its name."""
+        device = make_device("rule-version-platform")
+        parent = _platform("Dell iDRAC")
+        middle = Platform.objects.create(name="7.10", slug="7-10", parent=parent)
+        device.platform = Platform.objects.create(name="7.10.50", slug="7-10-50", parent=middle)
+        device.save()
+
+        assert _verdict(device, os="drac").allowed
+
+    def test_an_ordinary_row_reads_no_ancestor_platforms(self):
+        """The list pages check many rows, and only a row that looks like a controller needs the platform."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        device = make_device("rule-query-plain")
+
+        def queries():
+            with CaptureQueriesContext(connection) as captured:
+                _verdict(device, os="linux")
+            return len(captured)
+
+        device.platform = _platform("Linux")
+        without_parent = queries()
+        device.platform = Platform.objects.create(name="6.1", slug="6-1", parent=device.platform)
+
+        assert queries() == without_parent
+
+    def test_the_generic_word_in_a_foreign_name_is_evidence_but_no_refusal(self):
+        """A switch can have "oob" in its management name."""
+        device = make_device("sw1.example.com")
+
+        verdict = _verdict(device, hostname="sw1-oob.example.com")
+
+        assert verdict.allowed
+        assert verdict.controller_evidence
+        assert not _verdict(device, hostname="sw1.mgmt.example.com").controller_evidence
+        assert _verdict(device, hostname="sw1-oob-idrac.example.com").reasons == {Reason.CONTROLLER_TYPE}
+
     def test_the_generic_token_models_no_controller(self):
         """An out-of-band switch can have "oob" in the name of its platform."""
         device = make_device("rule-generic")

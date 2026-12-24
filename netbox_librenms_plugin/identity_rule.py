@@ -279,15 +279,23 @@ def _require_device_or_vm(obj) -> None:
         raise TypeError(f"A {type(obj).__name__} has no LibreNMS device identity.")
 
 
+def _names_vendor_type(*names) -> bool:
+    return any(normalize_oob_type(name) not in (None, GENERIC_OOB_TYPE) for name in names if name)
+
+
 def modelled_as_controller(obj) -> bool:
     """
-    Return whether the platform or the device type of *obj* names a vendor controller type.
+    Return whether the device type of *obj*, its platform or an ancestor of that platform names a vendor controller type.
 
     The generic "oob" does not count: an out-of-band switch can carry it. The object's name is no evidence.
     """
-    platform = getattr(getattr(obj, "platform", None), "name", None)
-    device_type = getattr(getattr(obj, "device_type", None), "model", None)
-    return normalize_oob_type(platform, device_type) not in (None, GENERIC_OOB_TYPE)
+    platform = getattr(obj, "platform", None)
+    if _names_vendor_type(getattr(getattr(obj, "device_type", None), "model", None), getattr(platform, "name", None)):
+        return True
+    # A version platform can have only the version as its name.
+    return getattr(platform, "parent_id", None) is not None and _names_vendor_type(
+        *platform.get_ancestors().values_list("name", flat=True)
+    )
 
 
 def address_scope(obj, server: str) -> frozenset[int]:
@@ -329,14 +337,15 @@ def _short_name(name: str) -> str:
     return name.lower() if _address_text(name) else name.split(".")[0].lower()
 
 
-def _foreign_name_is_a_controller(obj, names: Iterable[str]) -> bool:
-    """Return whether a row name that is not the own name of *obj*, with or without its domain, names an OOB type."""
+def _foreign_name_types(obj, names: Iterable[str]) -> set[str]:
+    """Return the OOB types in the row names that are not the own name of *obj*, with or without its domain."""
     own_full, own_short = (obj.name or "").lower(), _short_name(obj.name or "")
-    return any(
-        normalize_oob_type(name) is not None
+    types = {
+        normalize_oob_type(name)
         for name in names
         if own_full not in (name.lower(), _short_name(name)) and name.lower() != own_short
-    )
+    }
+    return types - {None}
 
 
 def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal) -> Verdict:
@@ -374,10 +383,12 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal) -> Verdic
         if signal is Signal.NEW and any(pk in scope and not also_primary for pk, also_primary in holders):
             evidence.add(Reason.OWN_CONTROLLER_ADDRESS)
 
-    if not modelled_as_controller(obj) and (
-        normalize_oob_type(facts.os, facts.hardware) is not None
-        or (signal is Signal.NEW and _foreign_name_is_a_controller(obj, facts.names))
-    ):
+    name_types = _foreign_name_types(obj, facts.names) if signal is Signal.NEW else set()
+    typed = normalize_oob_type(facts.os, facts.hardware) is not None
+    # A switch can have "oob" in its management name, so the generic word there is evidence but no refusal.
+    refused_type = typed or bool(name_types - {GENERIC_OOB_TYPE})
+    looks_like_controller = (typed or bool(name_types)) and not modelled_as_controller(obj)
+    if looks_like_controller and refused_type:
         evidence.add(Reason.CONTROLLER_TYPE)
 
     model, pk, instance_id = _target_of(obj)
@@ -391,7 +402,7 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal) -> Verdic
         slots_after=slots_after,
         mapping_seen=mapping,
         reasons=frozenset(reasons | evidence),
-        controller_evidence=bool(evidence),
+        controller_evidence=bool(evidence) or looks_like_controller,
     )
 
 
