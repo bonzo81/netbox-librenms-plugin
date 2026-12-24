@@ -639,6 +639,15 @@ def test_recording_has_required_schema(recording):
     assert not (errors := recording_schema_errors(recording)), f"{recording.get('name')}: {errors}"
 
 
+@pytest.mark.parametrize("recording", _RECORDINGS, ids=_ids)
+def test_a_recording_with_vlan_ports_declares_the_vlans_outcome(recording):
+    """A shape that the manifest marks as VLAN-bearing must assert its VLAN outcome."""
+    from netbox_librenms_plugin.data_shapes.signature import compute_shape_signature
+
+    if compute_shape_signature(recording)["vlans"]:
+        assert "vlans" in recording["expected"], f"{recording['name']} has VLAN ports but no vlans outcome"
+
+
 def _assert_virtual_chassis(api, device_id, expected):
     from netbox_librenms_plugin.import_utils.virtual_chassis import (
         detect_virtual_chassis_from_inventory,

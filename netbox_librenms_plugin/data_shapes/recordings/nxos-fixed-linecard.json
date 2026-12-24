@@ -5070,6 +5070,15 @@
     "sub_interfaces": {},
     "transceivers": {
       "count": 31
+    },
+    "vlans": {
+      "modes": {
+        "access": 1
+      },
+      "untagged": {
+        "50": 1
+      },
+      "tagged": {}
     }
   }
 }

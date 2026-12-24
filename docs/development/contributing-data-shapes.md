@@ -104,7 +104,8 @@ recorded data. It must not publish or rewrite private labels and regular express
    ```
 
    `vlans` counts the ports per NetBox 802.1Q mode, and the ports per untagged and tagged VLAN
-   number, as the interface sync reads them from the ports response.
+   number, as the interface sync reads them from the ports response. A bundled recording whose
+   ports carry VLAN data must declare it.
 
    Supported keys are `virtual_chassis`, `lag_members`, `sub_interfaces`, `transceivers`,
    `serial_ports`, `oob`, and `vlans`. Include only what the shape exercises. The validator rejects

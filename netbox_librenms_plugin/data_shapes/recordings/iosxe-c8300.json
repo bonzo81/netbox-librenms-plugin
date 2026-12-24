@@ -3803,6 +3803,15 @@
     "serial_ports": {
       "count": 16,
       "configured": 16
+    },
+    "vlans": {
+      "modes": {
+        "access": 1
+      },
+      "untagged": {
+        "1": 1
+      },
+      "tagged": {}
     }
   }
 }
