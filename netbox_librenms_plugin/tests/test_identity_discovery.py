@@ -11,6 +11,7 @@ from django.core.cache import cache
 from django.urls import reverse
 from virtualization.models import VirtualMachine
 
+from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
 from netbox_librenms_plugin.sync_cache import TAB_SPECS, sync_snapshot_key
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
@@ -379,6 +380,22 @@ class TestAUserWhoMayNotLinkTheObject:
 
         texts = [str(message) for message in get_messages(response.wsgi_request)]
         assert Interface.objects.get(device=device).description == "from LibreNMS", texts
+
+    def test_the_location_update_finds_the_device_and_stores_no_link(self, client, stub):
+        device = make_device("unlinked-location")
+        _answer(stub, device.name, ip=ADDRESS)
+        _answer(stub, FOUND_ID, ip=ADDRESS)
+        stub.register(f"/api/v0/devices/{FOUND_ID}", {"status": "ok"}, method="PATCH")
+        # This user may change the object, so only the view decides that nothing is stored.
+        client.force_login(make_superuser("unlinked-location-user"))
+
+        url = reverse("plugins:netbox_librenms_plugin:update_device_location", args=[device.pk])
+        client.post(url, {"server_key": SERVER})
+
+        patched = [request["path"] for request in stub.requests if request["method"] == "PATCH"]
+        assert patched == [f"/api/v0/devices/{FOUND_ID}"]
+        assert _stored(device) is None
+        assert cache.get(librenms_id_cache_key(device, SERVER)) is None
 
     def test_a_controller_entry_without_an_id_is_no_link(self, client, stub, login):
         """The hidden console server port makes the cable refresh skip a source without an error."""
