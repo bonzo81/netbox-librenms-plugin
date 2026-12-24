@@ -590,20 +590,17 @@ def _point_at(settings, url, server_key=SERVER_KEY):
 
 @pytest.mark.django_db
 class TestPrepareContextIncompleteRefresh:
-    """A refresh that cannot establish the device's identity must not render a table."""
+    """A refresh that misses a source must not hide it."""
 
-    def test_an_ambiguous_librenms_id_returns_the_refresh_incomplete_context(self, librenms_server, settings):
-        """Two owners of one id is a conflict, so the tab reports it instead of rendering rows.
-
-        The short circuit sits after the fetch-failure guard, so it is only reached when
-        get_links_data still returns a list. A device whose console ports the viewer cannot
-        read does exactly that, so the row carries both conditions.
-        """
+    def test_a_refused_host_discovery_without_oob_rows_is_a_failed_refresh(self, librenms_server, settings):
+        """Two owners hold the found ID; the skipped serial source of this viewer does not make it a success."""
         from dcim.models import Device
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.conftest import make_serial_device
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+        from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
 
         server_key = _point_at(settings, librenms_server.url)
         make_device("ctx-ambiguous-owner-a", librenms_cf={server_key: 8801})
@@ -623,15 +620,8 @@ class TestPrepareContextIncompleteRefresh:
 
         context = view._prepare_context(view.request, target, fetch_fresh=True, server_key=server_key)
 
-        # Precondition: the conflict really fired, rather than the fetch failing for another reason.
-        assert view._librenms_id_unresolved is True
-        assert context == {
-            "table": None,
-            "object": target,
-            "cache_expiry": None,
-            "server_key": server_key,
-            "refresh_incomplete": True,
-        }
+        assert context is None
+        assert view._links_fetch_error == LIBRENMS_ID_OWNED_MESSAGE
         assert cache.get(cache_key) is None, "the stale snapshot must not survive an unresolved refresh"
 
     def test_a_skipped_serial_source_carries_the_previous_serial_rows_forward(self, librenms_server, settings):

@@ -6,6 +6,7 @@ import pytest
 from django.core.cache import cache
 from django.db import connection
 
+from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     ip_on,
@@ -1821,7 +1822,7 @@ class TestImportSingleDevice:
 
         assert result["success"] is False
         # The claim search is unrestricted and this path takes no user, so the owner stays unnamed.
-        assert result["error"] == "LibreNMS ID 5605 is already assigned to another NetBox object."
+        assert result["error"] == LIBRENMS_ID_OWNED_MESSAGE
         assert owner.name not in result["error"]
 
     def test_vm_assignment_conflict_does_not_name_the_owner_model(self, librenms_api):
@@ -1841,7 +1842,7 @@ class TestImportSingleDevice:
 
         assert result["success"] is False
         # The model type alone would tell the caller that a VM outside its scope exists.
-        assert result["error"] == "LibreNMS ID 5609 is already assigned to another NetBox object."
+        assert result["error"] == LIBRENMS_ID_OWNED_MESSAGE
         assert owner.name not in result["error"]
 
     def test_empty_resolved_name_recomputes_from_sync_preferences(self, librenms_api):

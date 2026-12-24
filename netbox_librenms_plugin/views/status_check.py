@@ -11,6 +11,7 @@ from netbox_librenms_plugin.forms import (
     DeviceStatusFilterForm,
     VirtualMachineStatusFilterForm,
 )
+from netbox_librenms_plugin.identity_rule import storable_pks
 from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
 from netbox_librenms_plugin.tables.VM_status import VMStatusTable
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, TransactionConflict, classify_conflict
@@ -19,12 +20,6 @@ from netbox_librenms_plugin.views.mixins import LibreNMSAPIMixin, LibreNMSGeneri
 logger = logging.getLogger(__name__)
 
 
-# The conflict lookup behind LibreNMSIDConflictError uses an unrestricted queryset, so its
-# message names an object the viewer may not be allowed to see. These list views report the
-# conflict generically; the object page resolves it through the scope-checked path.
-DISCOVERY_CONFLICT_MESSAGE = (
-    "A discovered LibreNMS ID is already assigned to another NetBox object. Open the object to resolve the conflict."
-)
 # A row whose discovery meets another operation's claim is Unknown (None), never "not found".
 BUSY_CLAIM_MESSAGE = "Another operation is linking some of these objects. Refresh to see their status."
 
@@ -73,12 +68,13 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             queryset = self.filterset(self.request.GET, queryset=queryset).qs
 
             # Check LibreNMS status for each device
+            storable = storable_pks(request.user, Device, [device.pk for device in queryset])
             for device in queryset:
                 try:
-                    librenms_id, lookup_error = self.resolve_librenms_id(device)
+                    librenms_id, lookup_error = self.resolve_librenms_id(device, store=device.pk in storable)
                     if lookup_error is not None:
-                        # Another object claims the discovered ID, so the status stays unknown.
-                        lookup_errors.add(DISCOVERY_CONFLICT_MESSAGE)
+                        # A row that is not this object was found, so the status stays unknown.
+                        lookup_errors.add(lookup_error.message)
                         continue
                     device_status_map[device.pk] = bool(librenms_id)
                 except TransactionConflict:
@@ -141,12 +137,13 @@ class VMStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic
             queryset = self.filterset(self.request.GET, queryset=queryset).qs
 
             # Check LibreNMS status for each VM
+            storable = storable_pks(request.user, VirtualMachine, [vm.pk for vm in queryset])
             for vm in queryset:
                 try:
-                    librenms_id, lookup_error = self.resolve_librenms_id(vm)
+                    librenms_id, lookup_error = self.resolve_librenms_id(vm, store=vm.pk in storable)
                     if lookup_error is not None:
-                        # Another object claims the discovered ID, so the status stays unknown.
-                        lookup_errors.add(DISCOVERY_CONFLICT_MESSAGE)
+                        # A row that is not this object was found, so the status stays unknown.
+                        lookup_errors.add(lookup_error.message)
                         continue
                     vm_status_map[vm.pk] = bool(librenms_id)
                 except TransactionConflict:

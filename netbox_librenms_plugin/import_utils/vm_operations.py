@@ -14,7 +14,7 @@ from ..import_validation_helpers import (
     apply_role_to_validation,
     vm_host_placement_issue,
 )
-from ..librenms_api import LibreNMSAPI, librenms_id_owned_message
+from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
 from ..platform_versions import PlatformFacts, import_platform, platform_version_tracking_enabled
 from ..server_mappings import (
     IDENTITY_BUSY_MESSAGE,
@@ -30,6 +30,7 @@ from .device_operations import (
     _validate_and_insert,
     fetch_device_with_cache,
     import_platform_warnings,
+    new_object_check,
     validate_device_for_import,
 )
 from .permissions import require_permissions
@@ -165,7 +166,7 @@ def create_vm_from_librenms(
             # The claim search is unrestricted and this helper takes no user, so it cannot check
             # who may see the owner. Naming it here would disclose an object outside the caller's
             # scope; the permission-checked callers name it through _visible_conflict_label().
-            raise ValueError(f"VM cannot be imported: {librenms_id_owned_message(librenms_device_id)}")
+            raise ValueError(f"VM cannot be imported: {LIBRENMS_ID_OWNED_MESSAGE}")
         platform_plan = import_platform(
             PlatformFacts.from_librenms(libre_device.get("os"), libre_device.get("version")),
             tracking=platform_version_tracking_enabled(),
@@ -181,7 +182,8 @@ def create_vm_from_librenms(
             comments=f"Imported from LibreNMS (device_id={librenms_device_id}) by netbox-librenms-plugin on {import_time}",
         )
         # The mapping goes on before the one save: a second save would log an update without a before-state.
-        persist_mapping(vm, assign_own(vm, server_key, librenms_device_id), write=_validate_and_insert)
+        verdict = new_object_check(vm, server_key, librenms_device_id, libre_device).verdict
+        persist_mapping(vm, assign_own(vm, server_key, librenms_device_id, verdict=verdict), write=_validate_and_insert)
 
     logger.info(f"Created VM {vm.name} (ID: {vm.pk}) from LibreNMS device {libre_device['device_id']}")
     return vm, import_platform_warnings(f"VM {librenms_device_id}", platform_plan, text_viewer)

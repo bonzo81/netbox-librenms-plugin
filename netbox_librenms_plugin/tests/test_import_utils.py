@@ -2486,6 +2486,7 @@ def test_device_and_vm_imports_serialize_one_librenms_id_claim(settings):
         libre_device = {
             "device_id": librenms_id,
             "hostname": "claim-race-device",
+            "ip": "198.18.0.13",
             "sysName": "claim-race-device",
             "hardware": "TestDT",
             "serial": "-",
@@ -2515,6 +2516,7 @@ def test_device_and_vm_imports_serialize_one_librenms_id_claim(settings):
                 {
                     "device_id": librenms_id,
                     "hostname": "claim-race-vm",
+                    "ip": "198.18.0.13",
                     "_computed_name": "claim-race-vm",
                 },
                 validation,

@@ -421,9 +421,7 @@ class TestStatusListsShowABusyClaimAsUnknown:
         busy, found, missing = (make(f"{prefix}-{suffix}.example.test") for suffix in ("busy", "found", "missing"))
         seed_mapping(found, "default", own=5302, save=False)
         found.save()
-        live_librenms.server.register(
-            f"/api/v0/devices/{busy.name}", {"status": "ok", "devices": [{"device_id": 5301}]}
-        )
+        live_librenms.server.register_device_row(busy.name, 5301)
         live_librenms.server.register(f"/api/v0/devices/{missing.name}", {"status": "error"}, status=404)
         client.force_login(make_superuser(f"{prefix}-user"))
         url_name = "device_status_list" if object_type == "device" else "vm_status_list"

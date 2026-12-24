@@ -191,6 +191,14 @@ class MockLibreNMSServer:
         else:
             self._server.routes[key] = (status, body)
 
+    def register_device_row(self, identifier, device_id, *, ip="192.0.2.200", **row):
+        """Answer *identifier* (a name, an address or an ID) with one device row at the address *ip*."""
+        self.register(
+            f"/api/v0/devices/{identifier}",
+            {"status": "ok", "devices": [{"device_id": device_id, "ip": ip, **row}]},
+            method="GET",
+        )
+
     def register_raw(
         self,
         path: str,

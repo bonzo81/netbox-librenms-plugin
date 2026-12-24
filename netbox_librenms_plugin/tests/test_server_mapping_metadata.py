@@ -69,7 +69,7 @@ def test_identity_reader_and_writer_reject_reserved_metadata_key():
     with pytest.raises(ValueError, match="reserved for object metadata"):
         read_mapping(obj).own_id(PREFERRED_SERVER_FIELD)
     with pytest.raises(ValueError, match="reserved for object metadata"):
-        assign_own(obj, PREFERRED_SERVER_FIELD, 42)
+        assign_own(obj, PREFERRED_SERVER_FIELD, 42, verdict=None)
     assert stored_mapping_for_test(obj) == {PREFERRED_SERVER_FIELD: "primary"}
 
 

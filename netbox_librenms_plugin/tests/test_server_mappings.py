@@ -51,6 +51,8 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     apply_mapping_change,
+    own_id_change,
+    own_id_verdict,
     seed_mapping,
     seed_stored_mapping,
     seed_stored_mapping_row,
@@ -716,7 +718,7 @@ class TestPersistMapping:
     """``persist_mapping`` claims again, checks the owners and the baseline, and then calls the save once."""
 
     def test_a_held_claim_refuses_at_once_and_writes_nothing(self):
-        from netbox_librenms_plugin.server_mappings import IdentityBusy, assign_own, persist_mapping
+        from netbox_librenms_plugin.server_mappings import IdentityBusy, persist_mapping
         from netbox_librenms_plugin.tests.claim_race_helpers import held_device_claim
 
         device = _dev()
@@ -724,36 +726,37 @@ class TestPersistMapping:
         with held_device_claim("default", 7101), transaction.atomic():
             row = _locked(device)
             with pytest.raises(IdentityBusy):
-                persist_mapping(row, assign_own(row, "default", 7101), write=_record_writes(writes))
+                persist_mapping(row, own_id_change(row, "default", 7101), write=_record_writes(writes))
 
         assert writes == []
         device.refresh_from_db()
         assert read_mapping(device).own_id("default") is None
 
     def test_an_owner_of_the_other_model_is_refused(self):
-        from netbox_librenms_plugin.server_mappings import IdentityOwned, assign_own, persist_mapping
+        from netbox_librenms_plugin.server_mappings import IdentityOwned, persist_mapping
 
         device = _dev()
         owner = make_vm(f"persist-owner-{next(_counter)}")
-        seed_mapping(owner, "default", own=7102)
         writes = []
         with transaction.atomic():
             row = _locked(device)
+            change = own_id_change(row, "default", 7102)
+            seed_mapping(owner, "default", own=7102)
             with pytest.raises(IdentityOwned) as refused:
-                persist_mapping(row, assign_own(row, "default", 7102), write=_record_writes(writes))
+                persist_mapping(row, change, write=_record_writes(writes))
 
         assert refused.value.owner == owner
         assert writes == []
 
     def test_the_save_runs_once_with_the_mapping_and_the_writers_fields(self):
-        from netbox_librenms_plugin.server_mappings import assign_own, persist_mapping
+        from netbox_librenms_plugin.server_mappings import persist_mapping
 
         device = _dev({"other": 7103})
         writes = []
         with transaction.atomic():
             row = _locked(device)
             row.serial = "PERSIST-SERIAL"
-            persist_mapping(row, assign_own(row, "default", 7104), write=_record_writes(writes))
+            persist_mapping(row, own_id_change(row, "default", 7104), write=_record_writes(writes))
 
         assert len(writes) == 1
         device.refresh_from_db()
@@ -764,10 +767,10 @@ class TestPersistMapping:
         ]
 
     def test_a_mapping_that_changed_after_the_build_is_refused(self):
-        from netbox_librenms_plugin.server_mappings import MappingChanged, assign_own, persist_mapping
+        from netbox_librenms_plugin.server_mappings import MappingChanged, persist_mapping
 
         device = _dev({"other": 7105})
-        stale = assign_own(device, "default", 7106)
+        stale = own_id_change(device, "default", 7106)
         seed_stored_mapping_row(device, {"other": 7107})
         writes = []
         with transaction.atomic(), pytest.raises(MappingChanged):
@@ -776,10 +779,10 @@ class TestPersistMapping:
         assert writes == []
 
     def test_another_custom_field_is_not_a_mapping_change(self):
-        from netbox_librenms_plugin.server_mappings import assign_own, persist_mapping
+        from netbox_librenms_plugin.server_mappings import persist_mapping
 
         device = _dev({"other": 7108})
-        change = assign_own(device, "default", 7109)
+        change = own_id_change(device, "default", 7109)
         row = type(device).objects.get(pk=device.pk)
         row.custom_field_data["unrelated_field"] = "edited"
         type(device).objects.filter(pk=device.pk).update(custom_field_data=row.custom_field_data)
@@ -791,9 +794,9 @@ class TestPersistMapping:
         assert read_mapping(device).own_id("default") == 7109
 
     def test_a_change_persists_only_on_its_own_row(self):
-        from netbox_librenms_plugin.server_mappings import assign_own, persist_mapping
+        from netbox_librenms_plugin.server_mappings import persist_mapping
 
-        change = assign_own(_dev(), "default", 7110)
+        change = own_id_change(_dev(), "default", 7110)
         with transaction.atomic(), pytest.raises(ValueError, match="belongs to"):
             persist_mapping(_locked(_dev()), change, write=_record_writes([]))
 
@@ -807,7 +810,6 @@ def test_a_change_kept_across_a_savepoint_rollback_is_claimed_and_checked_again(
     from netbox_librenms_plugin.server_mappings import (
         IdentityBusy,
         IdentityOwned,
-        assign_own,
         lock_librenms_id_assignment,
         persist_mapping,
     )
@@ -827,7 +829,7 @@ def test_a_change_kept_across_a_savepoint_rollback_is_claimed_and_checked_again(
         try:
             with transaction.atomic():
                 lock_librenms_id_assignment(7201, "default")
-                change = assign_own(_locked(device), "default", 7201)
+                change = own_id_change(_locked(device), "default", 7201)
                 raise _RolledBack
         except _RolledBack:
             pass
@@ -1021,12 +1023,12 @@ class TestLegacyClassification:
 
 @pytest.mark.django_db
 class TestAssignOwn:
-    """Tests for assign_own(): the general setter returns a change and its outcome."""
+    """Tests for own_id_change(): the general setter returns a change and its outcome."""
 
     @pytest.mark.parametrize("stored", [42, "42"])
     def test_a_legacy_value_is_skipped_not_migrated(self, stored):
         """A legacy bare-int or numeric-string value is left untouched (no silent migration)."""
-        change = assign_own(_dev(stored), "primary", 99)
+        change = own_id_change(_dev(stored), "primary", 99)
 
         assert change.outcome is ChangeOutcome.SKIPPED_LEGACY
         assert change.changed is False
@@ -1034,12 +1036,12 @@ class TestAssignOwn:
 
     def test_stores_int_for_valid_device_id(self):
         dev = _dev(None)
-        apply_mapping_change(dev, assign_own(dev, "primary", 42))
+        apply_mapping_change(dev, own_id_change(dev, "primary", 42))
         assert stored_mapping_for_test(dev) == {"primary": 42}
 
     @pytest.mark.parametrize(("stored", "identity"), [(None, "not-an-int"), ({"primary": 10}, None), (None, True)])
     def test_an_invalid_id_is_skipped_and_claims_nothing(self, stored, identity):
-        change = assign_own(_dev(stored), "primary", identity)
+        change = own_id_change(_dev(stored), "primary", identity)
 
         assert change.outcome is ChangeOutcome.SKIPPED_INVALID_ID
         assert change.changed is False
@@ -1047,35 +1049,36 @@ class TestAssignOwn:
 
     def test_adds_new_server_key_to_existing_dict(self):
         dev = _dev({"primary": 5})
-        apply_mapping_change(dev, assign_own(dev, "secondary", 20))
+        apply_mapping_change(dev, own_id_change(dev, "secondary", 20))
         assert stored_mapping_for_test(dev) == {"primary": 5, "secondary": 20}
 
     def test_string_integer_is_coerced(self):
-        change = assign_own(_dev(), "primary", "42")
+        change = own_id_change(_dev(), "primary", "42")
         assert change.outcome is ChangeOutcome.APPLIED
         assert change.after.own_id("primary") == 42
 
     def test_unexpected_cf_type_reset_to_empty(self):
         dev = _dev("unexpected-string")
-        apply_mapping_change(dev, assign_own(dev, "primary", 5))
+        apply_mapping_change(dev, own_id_change(dev, "primary", 5))
         assert stored_mapping_for_test(dev) == {"primary": 5}
 
     def test_the_same_id_is_unchanged(self):
-        change = assign_own(_dev({"primary": 5}), "primary", 5)
+        change = own_id_change(_dev({"primary": 5}), "primary", 5)
         assert change.outcome is ChangeOutcome.UNCHANGED
         assert change.changed is False
 
     @pytest.mark.parametrize(("stored", "identity"), [({"primary": 5.0}, 5), ({"primary": True}, 1)])
     def test_a_stored_id_that_only_compares_equal_is_replaced(self, stored, identity):
-        change = assign_own(_dev(stored), "primary", identity)
+        change = own_id_change(_dev(stored), "primary", identity)
         assert change.outcome is ChangeOutcome.APPLIED
         assert change.changed is True
         assert change.after.own_id("primary") == identity
 
     def test_a_builder_runs_no_query_and_does_not_mutate(self, django_assert_num_queries):
         dev = _dev({"primary": 5})
+        verdict = own_id_verdict(dev, "primary", 6)
         with django_assert_num_queries(0):
-            change = assign_own(dev, "primary", 6)
+            change = assign_own(dev, "primary", 6, verdict=verdict)
         assert change.changed is True
         assert stored_mapping_for_test(dev) == {"primary": 5}
 
@@ -1166,7 +1169,7 @@ class TestLibreNMSIdAcceptedFormsContract:
         """assign_own refuses a legacy value, so it never resets a mapping the reader still resolves."""
 
         device = _dev(stored)
-        change = assign_own(device, "primary", 99)
+        change = own_id_change(device, "primary", 99)
         apply_mapping_change(device, change)
 
         assert change.outcome is ChangeOutcome.SKIPPED_LEGACY
@@ -2023,7 +2026,7 @@ class TestIdentitySpacesHaveOneBuilderEach:
 
     def test_a_device_identity_never_binds_to_an_interface(self):
         with pytest.raises(ValueError, match="Interface"):
-            assign_own(make_interface(_dev(), "Ethernet1"), "default", 42)
+            assign_own(make_interface(_dev(), "Ethernet1"), "default", 42, verdict=None)
 
     def test_a_port_binds_to_an_interface(self):
         change = assign_port(make_interface(_dev(), "Ethernet1"), "default", 42)

@@ -52,7 +52,7 @@ def _register_device(librenms_server, **overrides):
         "os": "ios",
         "hardware": "",
         "version": "",
-        "ip": "",
+        "ip": "198.18.0.14",
     }
     payload.update(overrides)
     librenms_server.register(
