@@ -1905,3 +1905,75 @@ rules:
               - pattern: validate_device_for_import(...)
               - pattern-not: validate_device_for_import(..., candidate_keys=$CANDIDATES, ...)
           - pattern: validate_device_for_import(..., candidate_keys=None, ...)
+
+  - id: identity-values-built-only-by-identity-rule
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This code builds or edits a Verdict or a CheckedRow outside identity_rule.py. Only the identity rule decides
+      whether a LibreNMS row is a NetBox object. Call check_row(), checked_host_row() or recheck().
+    metadata:
+      category: correctness
+      references:
+        - "netbox_librenms_plugin/identity_rule.py"
+    paths:
+      exclude:
+        - "**/identity_rule.py"
+        # A fixture seeds a state that the rule refuses.
+        - "**/netbox_librenms_plugin/tests/**"
+    pattern-either:
+      - pattern: Verdict(...)
+      - pattern: CheckedRow(...)
+      - pattern: $MODULE.Verdict(...)
+      - pattern: $MODULE.CheckedRow(...)
+      - pattern: replace(..., reasons=$REASONS, ...)
+      - pattern: replace(..., verdict=$VERDICT, ...)
+      - pattern: dataclasses.replace(..., reasons=$REASONS, ...)
+      - pattern: dataclasses.replace(..., verdict=$VERDICT, ...)
+
+  - id: librenms-id-through-identity-rule
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This code resolves or stores a LibreNMS ID outside the identity rule. A writer reads its row with
+      checked_host_row(live=True), and only discover_host() stores a discovered ID. Add a reader that only
+      shows data to the list of this rule.
+    metadata:
+      category: correctness
+      references:
+        - "netbox_librenms_plugin/identity_rule.py"
+    paths:
+      exclude:
+        - "**/netbox_librenms_plugin/tests/**"
+    pattern-either:
+      - patterns:
+          - pattern: $API._store_librenms_id(...)
+          - pattern-not-inside: |
+              def discover_host(...):
+                  ...
+      - patterns:
+          - pattern: $API.get_librenms_id(...)
+          - pattern-not-inside: |
+              def resolve_librenms_id(...):
+                  ...
+      - patterns:
+          - pattern: $VIEW.resolve_librenms_id(...)
+          # The readers of the tabs, the Sync page and the status lists.
+          - pattern-not-inside: |
+              class $READER(...):
+                  ...
+          - pattern-not-inside: |
+              def _live_platform_facts(...):
+                  ...
+      - patterns:
+          - pattern: $VIEW.resolve_librenms_id(...)
+          - pattern-inside: |
+              class $READER(...):
+                  ...
+          - metavariable-regex:
+              metavariable: $READER
+              regex: "^(?!\
+                (BaseLibreNMSSyncView|BaseInterfaceTableView|BaseCableTableView|BaseIPAddressTableView\
+                |BaseVLANTableView|BaseModuleTableView|DeviceStatusListView|VMStatusListView\
+                |SyncIPAddressesView\
+                |UpdateDeviceNameView|UpdateDeviceSerialView|UpdateDeviceTypeView|UpdateDeviceLocationView)$)"
