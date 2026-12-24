@@ -459,8 +459,8 @@ def _synthetic_mac(value, salt):
 # untrusted), so a sloppy one like "^.+$" would otherwise preserve every free-text label verbatim.
 # Aggregate-numbered, no spaces and no '_' (both mark free text like "to_core-rtr Customer A").
 _LAG_NAME_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./:-]{0,30}\d$")
-# Two or more dotted numbers can hold part of an IPv4 address, so the ".N" split must not keep any part.
-_DOTTED_NUMBER_RE = re.compile(r"\d+(?:\.\d+)+")
+# Dotted numbers, alone or after an XOS slot:port, can hold IPv4 octets: the ".N" split must keep no part.
+_DOTTED_NUMBER_RE = re.compile(r"(?:\d+:)?\d+(?:\.\d+)+")
 
 
 def _anon_interface_name(value, rules):

@@ -1578,7 +1578,6 @@ def test_vendor_default_near_miss_pseudonymized(custom):
         ("1 to core-rtr01", "1"),
         ("Mgmt to oob-sw01", "Mgmt"),
         ("ether1.100", "ether1.100"),
-        ("2:48.100", "2:48.100"),
     ],
 )
 def test_vendor_default_port_token_keeps_only_the_token(raw, token):
@@ -1603,6 +1602,12 @@ def test_vendor_default_port_token_keeps_only_the_token(raw, token):
         "10.0.0.",
         "172.16.5/24",
         "172.16.5.1/24",
+        # XOS has no ".N" sub-unit, and an XOS slot:port base can carry IPv4 octets.
+        "2:48.100",
+        "1:10.20.30",
+        "192:168.1.10",
+        "1:192.168",
+        "2:48.100 to core-rtr01",
     ],
 )
 def test_dotted_number_fragment_is_hashed_whole(value):
@@ -1610,6 +1615,20 @@ def test_dotted_number_fragment_is_hashed_whole(value):
     rec = _ports({"port_id": 1, "ifName": value, "ifType": "ethernetCsmacd"})
     out = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]["ifName"]
     assert re.fullmatch(r"iface-[0-9a-f]{6}", out)
+
+
+def test_no_kept_number_token_carries_dotted_numbers():
+    """Every digits-and-colons name the anonymizer keeps is hashed whole once ".N" parts follow it."""
+    numbers = ["1", "9", "10", "48", "100", "192", "999", "1000"]
+    bases = numbers + [f"{a}:{b}" for a in numbers for b in numbers]
+    names = [f"{base}{tail}" for base in bases for tail in ("", ".100", ".20.30", ".168.1.10")]
+    ports = [{"port_id": i, "ifName": name, "ifType": "ethernetCsmacd"} for i, name in enumerate(names, 1)]
+    out = _response(anonymize_recording(_ports(*ports)), "GET /api/v0/devices/1/ports")["ports"]
+    anonymized = dict(zip(names, (port["ifName"] for port in out), strict=True))
+    kept = [base for base in bases if anonymized[base] == base]
+    assert kept  # without a kept number token the check below proves nothing
+    leaked = {name: value for name, value in anonymized.items() if "." in name and not value.startswith("iface-")}
+    assert leaked == {}
 
 
 def test_ifdescr_keeps_port_token_drops_freetext_annotation():
