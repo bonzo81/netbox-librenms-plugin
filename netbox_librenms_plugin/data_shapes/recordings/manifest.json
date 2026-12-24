@@ -490,5 +490,89 @@
       "vrf": false,
       "oob": false
     }
+  },
+  {
+    "name": "routeros-chr",
+    "signature": {
+      "os": "os-935c42",
+      "virtual_chassis": {
+        "present": false,
+        "root_class": "chassis",
+        "member_count": 0,
+        "position_base": null,
+        "member_shape": null
+      },
+      "lag": {
+        "present": false,
+        "ieee8023ad": false,
+        "name_prefix": null
+      },
+      "sub_interfaces": {
+        "present": false,
+        "styles": []
+      },
+      "port_stack": false,
+      "vlans": false,
+      "transceivers": false,
+      "serial": false,
+      "vrf": false,
+      "oob": false
+    }
+  },
+  {
+    "name": "routeros-rb760igs",
+    "signature": {
+      "os": "os-935c42",
+      "virtual_chassis": {
+        "present": false,
+        "root_class": "chassis",
+        "member_count": 0,
+        "position_base": null,
+        "member_shape": null
+      },
+      "lag": {
+        "present": false,
+        "ieee8023ad": false,
+        "name_prefix": null
+      },
+      "sub_interfaces": {
+        "present": false,
+        "styles": []
+      },
+      "port_stack": false,
+      "vlans": true,
+      "transceivers": true,
+      "serial": false,
+      "vrf": false,
+      "oob": false
+    }
+  },
+  {
+    "name": "xos-x670v",
+    "signature": {
+      "os": "os-807519",
+      "virtual_chassis": {
+        "present": false,
+        "root_class": "chassis",
+        "member_count": 0,
+        "position_base": null,
+        "member_shape": null
+      },
+      "lag": {
+        "present": false,
+        "ieee8023ad": false,
+        "name_prefix": null
+      },
+      "sub_interfaces": {
+        "present": false,
+        "styles": []
+      },
+      "port_stack": false,
+      "vlans": true,
+      "transceivers": false,
+      "serial": false,
+      "vrf": false,
+      "oob": false
+    }
   }
 ]

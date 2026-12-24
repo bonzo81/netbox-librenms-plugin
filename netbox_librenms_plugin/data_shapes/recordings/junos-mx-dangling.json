@@ -4901,6 +4901,15 @@
     },
     "transceivers": {
       "count": 27
+    },
+    "vlans": {
+      "modes": {
+        "tagged": 2
+      },
+      "untagged": {},
+      "tagged": {
+        "100": 2
+      }
     }
   }
 }
