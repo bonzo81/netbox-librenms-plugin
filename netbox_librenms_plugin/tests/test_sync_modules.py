@@ -3180,13 +3180,13 @@ def test_refresh_drops_out_of_spec_oob_inventory(live_librenms, oob_index, oob_p
     """Negative OOB index fields prevent the refresh from caching an inventory snapshot."""
     from django.core.cache import cache
 
-    from netbox_librenms_plugin.server_mappings import attach_oob
+    from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
 
     from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     device = make_device("signed-inventory", librenms_cf={"default": 777})
-    apply_mapping_change(device, attach_oob(device, "default", 999, oob_type="idrac9"))
+    apply_mapping_change(device, oob_change(device, "default", 999, oob_type="idrac9"))
     device.save(update_fields=["custom_field_data"])
     # RFC 2737 defines entPhysicalIndex as 1..2147483647.
     # The old offset would shift the negative OOB index onto main index 1500.

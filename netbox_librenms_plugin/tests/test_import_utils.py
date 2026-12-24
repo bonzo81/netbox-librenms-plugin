@@ -1126,22 +1126,22 @@ class TestLegacyLibreNMSIdMigration:
         ],
     )
     def test_migration_helper_updates_real_shape(self, stored_value, expected_changed, expected_value):
-        from netbox_librenms_plugin.server_mappings import convert_legacy
+        from netbox_librenms_plugin.tests.mapping_fixtures import legacy_change
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.tests.conftest import make_device
 
         device = make_device("legacy-shape-device", librenms_cf=stored_value)
-        change = convert_legacy(device, "primary")
+        change = legacy_change(device, "primary")
 
         assert change.changed is expected_changed
         assert stored_mapping_for_test(apply_mapping_change(device, change)) == expected_value
 
     def test_migration_gate_and_writer_agree(self):
-        from netbox_librenms_plugin.server_mappings import convert_legacy
+        from netbox_librenms_plugin.tests.mapping_fixtures import legacy_change
         from netbox_librenms_plugin.tests.conftest import make_device
 
         device = make_device("legacy-gate-device", librenms_cf=" 42 ")
-        change = convert_legacy(device, "primary")
+        change = legacy_change(device, "primary")
 
         assert change.before.legacy.is_legacy is True
         assert change.changed is True

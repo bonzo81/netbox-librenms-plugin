@@ -747,7 +747,8 @@ def test_a_stale_merge_side_that_work_swallowed_is_still_retried():
     """A merge side that changed after the build records its conflict, so a broad handler cannot commit the attempt."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import merge_links, persist_mapping, persist_merge, read_mapping
+    from netbox_librenms_plugin.server_mappings import persist_mapping, persist_merge, read_mapping
+    from netbox_librenms_plugin.tests.mapping_fixtures import merge_change
     from netbox_librenms_plugin.tests.conftest import make_device
 
     suffix = uuid4().hex[:8]
@@ -758,7 +759,7 @@ def test_a_stale_merge_side_that_work_swallowed_is_still_retried():
     def work():
         calls.append(len(calls) + 1)
         rows = [Device.objects.get(pk=winner.pk), Device.objects.get(pk=donor.pk)]
-        merge = merge_links(*rows, "default")
+        merge = merge_change(*rows, "default")
         if len(calls) == 1:
             seed_stored_mapping_row(donor, {"default": {"id": 9407}})
 

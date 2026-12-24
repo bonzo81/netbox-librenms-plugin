@@ -180,7 +180,7 @@ def _share_locked_source(checked):
 
 def _require_host_row(checked, locked_source, destinations, values=None):
     """
-    Decide again, on locked rows, that the checked LibreNMS row may be written to *destinations*.
+    Decide again, on locked rows, that the checked LibreNMS row may be written to *destinations*; return the verdict.
 
     *values* are what the write gives *locked_source*.
     """
@@ -188,6 +188,7 @@ def _require_host_row(checked, locked_source, destinations, values=None):
     if not verdict.allowed:
         log_refusal(verdict)
         raise _WriteRefused(verdict.refusal)
+    return verdict
 
 
 def _write_device_field(view, request, pk, server_key, field, value, action, *, checked):
@@ -1055,8 +1056,8 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             locked_serial = (getattr(locked, "serial", None) or "").strip()
             if locked_id != librenms_id or locked_serial != netbox_serial:
                 raise _WriteRefused("Device data changed before lock was acquired; aborting conversion.")
-            _require_host_row(checked, locked, [locked])
-            change = convert_legacy(locked, server_key)
+            verdict = _require_host_row(checked, locked, [locked])
+            change = convert_legacy(locked, server_key, verdict=verdict)
             if not change.changed:
                 raise _WriteRefused("librenms_id is already in the server-scoped JSON format.", messages.WARNING)
             # The save claims the ID and reads its owners on both models.

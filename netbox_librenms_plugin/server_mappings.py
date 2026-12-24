@@ -831,6 +831,8 @@ class MergeChange:
     summary: dict
     winner: MappingChange
     donor: MappingChange
+    server: str
+    moves: tuple
 
     def change_for(self, row) -> MappingChange | None:
         """Return the change of the merge side that *row* is, or None."""
@@ -947,16 +949,21 @@ def assign_port(obj, server: str, port_id) -> MappingChange:
 NO_VERDICT = "The LibreNMS device was not checked for this object, so it is not linked."
 
 
-def _require_verdict(verdict, obj, server: str, identity, after: MappingState) -> None:
-    """Refuse a device binding without an allowed verdict for exactly this object, ID and mapping."""
+def _require_verdict(verdicts: Iterable, obj, server: str, identity, role: MappingRole, after, transfer=None) -> None:
+    """Refuse a device binding when *verdicts* has no allowed one for exactly this object, ID, role and transition."""
     from netbox_librenms_plugin.identity_rule import Verdict, slots_of
 
-    if not isinstance(verdict, Verdict) or not verdict.covers(
-        obj, server, identity, MappingRole.OWN, slots_of(after, server)
-    ):
+    slots = slots_of(after, server)
+    covering = [
+        verdict
+        for verdict in verdicts
+        if isinstance(verdict, Verdict) and verdict.covers(obj, server, identity, role, slots, transfer)
+    ]
+    if not covering:
         raise ValueError(NO_VERDICT)
-    if not verdict.allowed:
-        raise ValueError(verdict.refusal)
+    for verdict in covering:
+        if not verdict.allowed:
+            raise ValueError(verdict.refusal)
 
 
 def assign_own(obj, server: str, identity, *, verdict) -> MappingChange:
@@ -977,21 +984,28 @@ def assign_own(obj, server: str, identity, *, verdict) -> MappingChange:
     change = _assign_id(obj, server, identity)
     # A skipped change binds nothing, so it needs no verdict.
     if change.outcome in (ChangeOutcome.APPLIED, ChangeOutcome.UNCHANGED):
-        _require_verdict(verdict, obj, server, identity, change.after)
+        _require_verdict([verdict], obj, server, identity, MappingRole.OWN, change.after)
     return change
 
 
 def link_import(
-    obj, server: str, identity, *, configured_servers: Iterable[str], confirmed_replacement_of: int | None = None
+    obj,
+    server: str,
+    identity,
+    *,
+    configured_servers: Iterable[str],
+    verdict,
+    confirmed_replacement_of: int | None = None,
 ) -> MappingChange:
     """
     Build the change that adds one import mapping and keeps the object's established server choice.
 
     When the change adds a second usable mapping and the object stores no preference, the previous
-    sole mapping becomes preferred.
+    sole mapping becomes preferred. A refused *verdict* comes before the offer to replace a host ID.
 
     Raises:
-        ValueError: The identity is not a positive ID, or the stored value is legacy or invalid.
+        ValueError: The identity is not a positive ID, the stored value is legacy or invalid, or *verdict*
+            does not allow this binding.
         SameServerIdentityConflict: An unconfirmed change would replace a different host ID.
         StaleIdentityReplacement: *confirmed_replacement_of* is not the current host ID.
 
@@ -1010,11 +1024,8 @@ def link_import(
     existing_entry = current.server(server)
     existing_host_id = existing_entry.own_id if existing_entry is not None else None
     # The confirmation carries the host ID the user was shown, so a replay or a later change fails.
-    if confirmed_replacement_of is not None:
-        if existing_host_id != confirmed_replacement_of:
-            raise StaleIdentityReplacement(server, existing_host_id, confirmed_replacement_of)
-    elif existing_host_id is not None and existing_host_id != normalized_id:
-        raise SameServerIdentityConflict(server, existing_host_id, normalized_id)
+    if confirmed_replacement_of is not None and existing_host_id != confirmed_replacement_of:
+        raise StaleIdentityReplacement(server, existing_host_id, confirmed_replacement_of)
 
     configured_keys = set(configured_servers)
     previous_usable_keys = [
@@ -1023,7 +1034,11 @@ def link_import(
     value, _outcome = _with_own_id(stored, server, normalized_id, obj)
     if server not in previous_usable_keys and len(previous_usable_keys) == 1 and PREFERRED_SERVER_FIELD not in value:
         value[PREFERRED_SERVER_FIELD] = previous_usable_keys[0]
-    return _change(obj, value, claims=_claim_for(obj, server, normalized_id))
+    change = _change(obj, value, claims=_claim_for(obj, server, normalized_id))
+    _require_verdict([verdict], obj, server, normalized_id, MappingRole.OWN, change.after)
+    if confirmed_replacement_of is None and existing_host_id not in (None, normalized_id):
+        raise SameServerIdentityConflict(server, existing_host_id, normalized_id)
+    return change
 
 
 def _normalized_oob_type(oob_type) -> str:
@@ -1036,18 +1051,19 @@ def _normalized_oob_type(oob_type) -> str:
     return match.group(1).lower()
 
 
-def _with_oob(stored, server_key, oob_id, oob_type, obj):
-    """Return the stored value with an OOB entry on *server_key*; fail closed on a corrupt host ID."""
+def _with_oob(stored, server_key, oob_id, oob_type):
+    """Return the stored value with an OOB entry on *server_key*; fail closed on a legacy or corrupt host ID."""
     normalized_type = _normalized_oob_type(oob_type)
     if isinstance(oob_id, bool) or not isinstance(oob_id, (int, str)) or coerce_librenms_id(oob_id) is None:
         raise ValueError(f"oob_device_id must be a positive integer, got {oob_id!r}")
     value = copy.deepcopy(stored) or {}
     if not isinstance(value, dict):
-        # A legacy value is this server's host ID; the OOB attach promotes it to the scoped form.
-        legacy_id = coerce_librenms_id(value)
-        if legacy_id is None and str(value).strip():
-            raise ValueError(f"Cannot attach OOB: legacy librenms_id on {obj!r} is not a valid id: {value!r}")
-        value = {server_key: legacy_id} if legacy_id is not None else {}
+        # A legacy ID needs its own checked conversion: scoping it here would bind it without a verdict.
+        if _readable_legacy_id(value) is not None:
+            raise ValueError("Cannot attach OOB: convert the legacy LibreNMS mapping first.")
+        if str(value).strip():
+            raise ValueError("Cannot attach OOB: the existing LibreNMS mapping has an invalid format.")
+        value = {}
 
     entry = value.get(server_key)
     if isinstance(entry, int) and not isinstance(entry, bool):
@@ -1078,20 +1094,22 @@ def _with_oob(stored, server_key, oob_id, oob_type, obj):
     return value
 
 
-def attach_oob(obj, server: str, identity, *, oob_type: str) -> MappingChange:
+def attach_oob(owner, server: str, identity, *, oob_type: str, verdict) -> MappingChange:
     """
-    Build the change that attaches the OOB controller *identity* to *obj* on *server*.
+    Build the change that attaches the OOB controller *identity* to *owner* on *server*.
 
-    *oob_type* is a known OOB type or the generic ``"oob"``. A bare host ID becomes the
-    ``{"id": N, "oob": {...}}`` form.
+    *oob_type* is a known OOB type or the generic ``"oob"``. The scoped host ID of *owner* stays.
 
     Raises:
-        ValueError: The type or the ID is invalid, or the stored host ID is corrupt.
+        ValueError: The type or the ID is invalid, the stored host ID is legacy or corrupt, or *verdict* does
+            not allow this binding.
 
     """
     server = require_server_key(server)
-    value = _with_oob(_stored_value(obj), server, identity, oob_type, obj)
-    return _change(obj, value, claims=_claim_for(obj, server, identity))
+    value = _with_oob(_stored_value(owner), server, identity, oob_type)
+    change = _change(owner, value, claims=_claim_for(owner, server, identity))
+    _require_verdict([verdict], owner, server, identity, MappingRole.OOB, change.after)
+    return change
 
 
 def clear_oob(obj, server: str) -> MappingChange:
@@ -1105,20 +1123,26 @@ def clear_oob(obj, server: str) -> MappingChange:
     return _change(obj, value)
 
 
-def convert_legacy(obj, server: str) -> MappingChange:
+def convert_legacy(obj, server: str, *, verdict) -> MappingChange:
     """
-    Build the change that scopes a legacy value to *server*.
+    Build the change that scopes a legacy value to *server*, which binds its ID there.
 
     It reads the value under the wide legacy rule, so every value that the reader shows as legacy
     converts. The change claims the identity, so an owner of either model refuses it at persistence.
     A value that is not legacy gives an unchanged change.
+
+    Raises:
+        ValueError: *verdict* does not allow the legacy ID as the host of *obj* on *server*.
+
     """
     server = require_server_key(server)
     stored = _stored_value(obj)
     legacy_id = _readable_legacy_id(stored)
     if legacy_id is None:
         return _change(obj, stored)
-    return _change(obj, {server: legacy_id}, claims=_claim_for(obj, server, legacy_id))
+    change = _change(obj, {server: legacy_id}, claims=_claim_for(obj, server, legacy_id))
+    _require_verdict([verdict], obj, server, legacy_id, MappingRole.OWN, change.after)
+    return change
 
 
 def release_server(obj, server: str, *, clear_preference: bool) -> MappingChange:
@@ -1154,13 +1178,16 @@ def set_preference(obj, server: str) -> MappingChange:
     return _change(obj, value)
 
 
-def promote_to_host(obj, server: str, new_host, *, expected_host, oob_type: str) -> MappingChange:
+def promote_to_host(obj, server: str, new_host, *, expected_host, oob_type: str, verdicts: Iterable) -> MappingChange:
     """
     Build the change that makes *new_host* the host and moves the old host *expected_host* to the OOB entry.
 
+    *verdicts* has the host verdict of *new_host* and the OOB verdict of *expected_host*.
+
     Raises:
         StaleIdentityReplacement: The host on *server* is not *expected_host*.
-        ValueError: The server already has an OOB entry, or the OOB data is invalid.
+        ValueError: The server already has an OOB entry, the stored value is legacy, the OOB data is invalid, or
+            *verdicts* does not allow both bindings.
 
     """
     server = require_server_key(server)
@@ -1172,8 +1199,12 @@ def promote_to_host(obj, server: str, new_host, *, expected_host, oob_type: str)
     if current.has_oob(server):
         raise ValueError("The server already has an OOB link.")
     value, _outcome = _with_own_id(stored, server, new_host, obj)
-    value = _with_oob(value, server, expected_host, oob_type, obj)
-    return _change(obj, value, claims=_claim_for(obj, server, new_host))
+    value = _with_oob(value, server, expected_host, oob_type)
+    change = _change(obj, value, claims=_claim_for(obj, server, new_host))
+    verdicts = tuple(verdicts)
+    _require_verdict(verdicts, obj, server, new_host, MappingRole.OWN, change.after)
+    _require_verdict(verdicts, obj, server, expected_id, MappingRole.OOB, change.after)
+    return change
 
 
 def _donor_label(donor):
@@ -1312,121 +1343,168 @@ def _extract_oob_entry(owner_label, owner_name, entry, server_key):
     )
 
 
-def _merged_winner_value(winner_stored, donor_stored, winner, donor, server_key):
-    """
-    Return the winner's stored value with the donor's links merged in, and the summary.
+@dataclass(frozen=True)
+class MergeMove:
+    """One LibreNMS ID that a merge moves out of the donor, with its role before and after the move."""
 
-    Winner wins on a filled slot. A winner without a host ID takes the donor's. A winner with a host
-    ID takes a different donor host ID into its free OOB slot. A winner without an OOB takes the
-    donor's. A merge that would lose a donor link refuses.
-    """
-    summary = {"host_id_from_donor": None, "oob_from_donor": None, "donor_id_demoted_to_oob": None}
-    # Only an absent value is "no link"; a falsy corrupt value (False, 0) must fail closed below.
-    winner_cf = {} if winner_stored is None else copy.deepcopy(winner_stored)
-    donor_cf = {} if donor_stored is None else donor_stored
-    if not isinstance(winner_cf, dict) or not isinstance(donor_cf, dict):
+    device_id: int
+    from_role: MappingRole
+    to_role: MappingRole
+
+
+@dataclass(frozen=True)
+class MergeGeometry:
+    """What the merge of one winner and one donor changes on one server."""
+
+    moves: tuple[MergeMove, ...]
+    host_after: int | None
+    oob_after: int | None
+    # The OOB entry that the winner gets from the donor, or None.
+    oob_entry: dict | None
+
+    @property
+    def demotes_host(self) -> bool:
+        """Return whether the donor's host ID becomes the OOB controller of the winner."""
+        return any(move.from_role is MappingRole.OWN and move.to_role is MappingRole.OOB for move in self.moves)
+
+
+def _merge_entry(owner_label, owner, server_key) -> tuple[int | None, dict | None, int | None]:
+    """Return the host ID, the OOB entry and the OOB ID of one merge side; an empty OOB entry is a free slot."""
+    stored = _stored_value(owner)
+    # Only an absent value is "no link"; a falsy corrupt value (False, 0) must fail closed.
+    if stored is not None and not isinstance(stored, dict):
         raise ValueError("Cannot merge: one or both devices have a legacy bare-integer or corrupt librenms_id.")
-
-    winner_entry = _normalize_merge_entry(
-        winner_cf.get(server_key), owner_label="winner", owner_name=winner.name, server_key=server_key
+    name = owner.name
+    entry = _normalize_merge_entry(
+        (stored or {}).get(server_key), owner_label=owner_label, owner_name=name, server_key=server_key
     )
-    donor_entry = _normalize_merge_entry(
-        donor_cf.get(server_key), owner_label="donor", owner_name=donor.name, server_key=server_key
+    host_id = _coerce_link_id_or_raise(entry.get("id"), owner=owner_label, name=name, server_key=server_key, kind="id")
+    oob = _extract_oob_entry(owner_label, name, entry, server_key) or None
+    # A corrupt OOB ID would look like an occupied slot and lose the donor's controller.
+    oob_id = _coerce_link_id_or_raise(
+        (oob or {}).get("id"), owner=owner_label, name=name, server_key=server_key, kind="oob id"
     )
-    donor_oob = _extract_oob_entry("donor", donor.name, donor_entry, server_key)
-    # Coerce both IDs first, so a malformed but truthy winner ID never takes the demote path.
-    winner_id = _coerce_link_id_or_raise(
-        winner_entry.get("id"), owner="winner", name=winner.name, server_key=server_key, kind="id"
-    )
-    donor_id = _coerce_link_id_or_raise(
-        donor_entry.get("id"), owner="donor", name=donor.name, server_key=server_key, kind="id"
-    )
-    winner_oob = _extract_oob_entry("winner", winner.name, winner_entry, server_key)
-    # A corrupt winner OOB ID would look like an occupied slot and lose the donor's controller.
-    if winner_oob is not None:
-        _coerce_link_id_or_raise(
-            winner_oob.get("id"), owner="winner", name=winner.name, server_key=server_key, kind="oob id"
-        )
-
-    # A metadata-only donor OOB (no usable ID) is not a real controller link.
-    donor_oob_has_valid_id = False
-    donor_oob_id = None
-    if winner_oob is None and donor_oob is not None:
-        donor_oob_id = _coerce_link_id_or_raise(
-            donor_oob.get("id"), owner="donor", name=donor.name, server_key=server_key, kind="oob id"
-        )
-        donor_oob_has_valid_id = donor_oob_id is not None
-
-    # The winner has one free slot and the donor two distinct links: either choice orphans one.
-    if winner_id is not None and donor_id is not None and donor_id != winner_id and donor_oob_has_valid_id:
-        raise ValueError(
-            f"Cannot merge: donor '{donor.name}' has two distinct LibreNMS links but winner "
-            f"'{winner.name}' has only one free link slot. Unlink one donor link first."
-        )
-    # Both winner slots are full, so a distinct donor host ID has nowhere to go.
-    if winner_id is not None and donor_id is not None and donor_id != winner_id and winner_oob is not None:
-        raise ValueError(
-            f"Cannot merge: winner '{winner.name}' already holds both a LibreNMS host id and an "
-            f"OOB link, so donor '{donor.name}' host id {donor_id} has nowhere to move. "
-            "Unlink one side first."
-        )
-
-    if winner_id is None and donor_id is not None:
-        winner_entry["id"] = donor_id
-        summary["host_id_from_donor"] = donor_id
-    elif (
-        winner_id is not None
-        and donor_id is not None
-        and donor_id != winner_id
-        and winner_oob is None
-        and not donor_oob_has_valid_id
-    ):
-        # Demote the donor's host ID into the free OOB slot, and keep a metadata-only donor OOB's type.
-        demoted = dict(donor_oob) if donor_oob else {}
-        demoted.pop("id", None)
-        if not demoted.get("type"):
-            # A vendor token wins over the generic 'oob', as in the import's OOB detection.
-            demoted["type"] = normalize_oob_type(donor.name or "", "") or "oob"
-        demoted["id"] = donor_id
-        winner_entry["oob"] = demoted
-        summary["donor_id_demoted_to_oob"] = demoted
-        winner_oob = demoted
-
-    if donor_oob and winner_oob is None:
-        inherited_oob = dict(donor_oob)
-        if donor_oob_id is not None:
-            inherited_oob["id"] = donor_oob_id
-        else:
-            inherited_oob.pop("id", None)
-        # An empty OOB would read as an occupied slot and block a later demote.
-        if inherited_oob:
-            winner_entry["oob"] = dict(inherited_oob)
-            summary["oob_from_donor"] = dict(inherited_oob)
-
-    winner_cf[server_key] = winner_entry
-    return winner_cf, summary
+    return host_id, oob, oob_id
 
 
-def merge_links(winner, donor, server: str, *, at: str | None = None) -> MergeChange:
+def merge_geometry(winner, donor, server: str) -> MergeGeometry:
     """
-    Build the merge of *donor*'s links on *server* into *winner*, and the donor's migration marker.
+    Decide where the links of *donor* on *server* go when it merges into *winner*.
 
-    The two sides persist only together, through :func:`persist_merge`. A merge moves identities
-    between its two locked rows and binds no new one, so it claims nothing.
+    The winner wins on a filled slot. A winner without a host ID takes the donor's. A winner with a host
+    ID takes a different donor host ID into its free OOB slot. A winner without an OOB takes the donor's.
 
     Raises:
         ValueError: A side holds a legacy or corrupt value, or the merge would lose a donor link.
 
     """
     server = require_server_key(server)
-    winner_value, summary = _merged_winner_value(_stored_value(winner), _stored_value(donor), winner, donor, server)
+    winner_id, winner_oob, winner_oob_id = _merge_entry("winner", winner, server)
+    donor_id, donor_oob, donor_oob_id = _merge_entry("donor", donor, server)
+    own, oob = MappingRole.OWN, MappingRole.OOB
+    moves, oob_entry = [], None
+
+    if winner_id is not None and donor_id not in (None, winner_id):
+        # The winner has one free slot and the donor two distinct links: either choice orphans one.
+        if winner_oob is None and donor_oob_id is not None:
+            raise ValueError(
+                f"Cannot merge: donor '{donor.name}' has two distinct LibreNMS links but winner "
+                f"'{winner.name}' has only one free link slot. Unlink one donor link first."
+            )
+        # Both winner slots are full, so a distinct donor host ID has nowhere to go.
+        if winner_oob is not None:
+            raise ValueError(
+                f"Cannot merge: winner '{winner.name}' already holds both a LibreNMS host id and an "
+                f"OOB link, so donor '{donor.name}' host id {donor_id} has nowhere to move. "
+                "Unlink one side first."
+            )
+        # The demoted ID keeps the type of a metadata-only donor OOB; a vendor token wins over the generic 'oob'.
+        oob_entry = {"type": normalize_oob_type(donor.name or "", "") or "oob"}
+        oob_entry |= {
+            key: value for key, value in (donor_oob or {}).items() if key != "id" and (key != "type" or value)
+        }
+        oob_entry["id"] = donor_id
+        moves.append(MergeMove(donor_id, own, oob))
+    elif winner_id is None and donor_id is not None:
+        moves.append(MergeMove(donor_id, own, own))
+
+    if winner_oob is None and oob_entry is None and donor_oob is not None:
+        oob_entry = {key: value for key, value in donor_oob.items() if key != "id"}
+        if donor_oob_id is not None:
+            oob_entry["id"] = donor_oob_id
+            moves.append(MergeMove(donor_oob_id, oob, oob))
+    return MergeGeometry(
+        moves=tuple(moves),
+        host_after=winner_id if winner_id is not None else donor_id,
+        oob_after=winner_oob_id if winner_oob is not None else (oob_entry or {}).get("id"),
+        # An empty OOB would read as an occupied slot and block a later demote.
+        oob_entry=oob_entry or None,
+    )
+
+
+def _merged_winner_value(winner, server_key, geometry: MergeGeometry):
+    """Return the winner's stored value with the donor's links of *geometry* merged in, and the summary."""
+    value = copy.deepcopy(_stored_value(winner)) or {}
+    entry = _normalize_merge_entry(
+        value.get(server_key), owner_label="winner", owner_name=winner.name, server_key=server_key
+    )
+    host_moved = any(move.to_role is MappingRole.OWN for move in geometry.moves)
+    if host_moved:
+        entry["id"] = geometry.host_after
+    if geometry.oob_entry is not None:
+        entry["oob"] = copy.deepcopy(geometry.oob_entry)
+    value[server_key] = entry
+    return value, {
+        "host_id_from_donor": geometry.host_after if host_moved else None,
+        "oob_from_donor": None if geometry.demotes_host else copy.deepcopy(geometry.oob_entry),
+        "donor_id_demoted_to_oob": copy.deepcopy(geometry.oob_entry) if geometry.demotes_host else None,
+    }
+
+
+def merge_links(winner, donor, server: str, *, verdicts: Iterable, at: str | None = None) -> MergeChange:
+    """
+    Build the merge of *donor*'s links on *server* into *winner*, and the donor's migration marker.
+
+    The two sides persist only together, through :func:`persist_merge`. A merge moves identities
+    between its two locked rows and binds no new one, so it claims nothing. *verdicts* has the verdict of
+    each move of :func:`merge_geometry`, with its transfer out of *donor*.
+
+    Raises:
+        ValueError: A side holds a legacy or corrupt value, the merge would lose a donor link, or *verdicts*
+            does not allow each move.
+
+    """
+    server = require_server_key(server)
+    verdicts = tuple(verdicts)
+    geometry = merge_geometry(winner, donor, server)
+    winner_value, summary = _merged_winner_value(winner, server, geometry)
     donor_value = _with_migration_marker(_stored_value(donor), winner.pk, server, at, donor)
     group = object()
-    return MergeChange(
+    change = MergeChange(
         summary=summary,
         winner=_change(winner, winner_value, group=group),
         donor=_change(donor, donor_value, group=group),
+        server=server,
+        moves=geometry.moves,
     )
+    require_merge_verdicts(change, winner, verdicts)
+    return change
+
+
+def require_merge_verdicts(change: MergeChange, winner, verdicts: Iterable) -> None:
+    """
+    Require an allowed verdict of *verdicts* for each LibreNMS ID that *change* moves to *winner*.
+
+    Raises:
+        ValueError: A move has no covering verdict, or its verdict refuses.
+
+    """
+    from netbox_librenms_plugin.identity_rule import Transfer
+
+    verdicts = tuple(verdicts)
+    for move in change.moves:
+        transfer = Transfer(change.donor._model, change.donor._pk, move.device_id, move.from_role)
+        _require_verdict(verdicts, winner, change.server, move.device_id, move.to_role, change.winner.after, transfer)
 
 
 # Claims and persistence.

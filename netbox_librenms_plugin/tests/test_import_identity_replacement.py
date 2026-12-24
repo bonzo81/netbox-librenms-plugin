@@ -61,10 +61,9 @@ def secondary_server(settings, monkeypatch):
         yield server
 
 
-def _serve_secondary(server, librenms_device_id, hostname, *, serial="", reported_device_id=None):
+def _serve_secondary(server, librenms_device_id, hostname, *, serial="", reported_device_id=None, **row):
     """Serve one LibreNMS device from the secondary server."""
-    libre_device = librenms_device(librenms_device_id, hostname)
-    libre_device["serial"] = serial
+    libre_device = {**librenms_device(librenms_device_id, hostname), "serial": serial, **row}
     if reported_device_id is not None:
         libre_device["device_id"] = reported_device_id
 
