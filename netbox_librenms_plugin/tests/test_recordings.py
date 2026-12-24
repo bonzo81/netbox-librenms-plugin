@@ -304,6 +304,33 @@ def test_recording_schema_errors_rejects_malformed_present_expected(expected):
     assert any("non-empty object" in error for error in recording_schema_errors(recording))
 
 
+@pytest.mark.parametrize(
+    "vlans",
+    [
+        {"modes": {}, "untagged": {}, "tagged": {"1023": True}},
+        {"modes": {"tagged": 2.0}, "untagged": {}, "tagged": {}},
+        {"modes": {}, "untagged": {"1": 0}, "tagged": {}},
+        [],
+        {"modes": {}, "untagged": {}},
+        {"modes": {}, "untagged": {}, "tagged": []},
+    ],
+    ids=["bool-count", "float-count", "zero-count", "not-an-object", "missing-sub-key", "sub-key-not-an-object"],
+)
+def test_recording_schema_errors_rejects_a_malformed_vlans_outcome(vlans):
+    """A vlans outcome must hold modes, untagged and tagged objects of positive integer counts."""
+    from netbox_librenms_plugin.data_shapes.recordings_store import recording_schema_errors
+
+    recording = {
+        "schema_version": 1,
+        "name": "malformed-vlans",
+        "device_id": 1,
+        "responses": {"GET /api/v0/devices/1": {"status": "ok"}},
+        "expected": {"vlans": vlans},
+    }
+
+    assert any("vlans" in error for error in recording_schema_errors(recording))
+
+
 def test_recording_variant_handler_requires_exact_query():
     """The replay matcher must require EXACT query equality: a request carrying an extra unexpected param must NOT subset-match a recorded variant (which would let a request-shape regression false-pass) — it must fail closed with 404."""
     from netbox_librenms_plugin.tests.mock_librenms_server import _recording_variant_handler
@@ -756,7 +783,7 @@ def _assert_vlans(api, device_id, expected):
 
 
 def test_the_vlans_outcome_counts_a_port_once_per_vlan(recording_server):
-    """A VLAN row that LibreNMS repeats on one port must not count that port twice."""
+    """The _assert_vlans helper counts a port once per VLAN when LibreNMS repeats the VLAN row."""
     import copy
 
     from netbox_librenms_plugin.tests.recordings import load_recording

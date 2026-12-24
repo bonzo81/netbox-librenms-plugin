@@ -32,6 +32,7 @@ SUPPORTED_EXPECTED_OUTCOMES = frozenset(
         "vlans",
     }
 )
+VLANS_OUTCOME_TABLES = frozenset({"modes", "untagged", "tagged"})
 # meta[SERIAL_SENSORS_META_KEY] marks a capture whose sensor table failed: serial ports are unknown.
 SERIAL_SENSORS_META_KEY = "serial_sensors"
 SERIAL_SENSORS_UNAVAILABLE = "unavailable"
@@ -161,4 +162,21 @@ def recording_schema_errors(recording):
             unknown_outcomes = sorted(set(expected) - SUPPORTED_EXPECTED_OUTCOMES)
             if unknown_outcomes:
                 errors.append(f"expected contains unknown outcome keys: {', '.join(unknown_outcomes)}")
+            if "vlans" in expected and not _is_vlans_outcome(expected["vlans"]):
+                errors.append("expected vlans must map modes, untagged and tagged to string-keyed positive int counts")
     return errors
+
+
+def _is_vlans_outcome(vlans):
+    """Return True when a vlans outcome holds exactly the count tables that the replay compares."""
+    if not isinstance(vlans, dict) or set(vlans) != VLANS_OUTCOME_TABLES:
+        return False
+    # bool is an int subclass, and the replay compares with ==, so True would equal a count of 1.
+    return all(
+        isinstance(table, dict)
+        and all(
+            isinstance(key, str) and isinstance(count, int) and not isinstance(count, bool) and count > 0
+            for key, count in table.items()
+        )
+        for table in vlans.values()
+    )
