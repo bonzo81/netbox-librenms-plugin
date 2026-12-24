@@ -341,7 +341,7 @@ def _invalid_import_intent_response(request, device_id: int) -> HttpResponse | N
     return None
 
 
-def _render_identity_replacement_confirmation(request, obj, action, force, conflict) -> HttpResponse:
+def _render_identity_replacement_confirmation(request, obj, action, force, conflict, declared) -> HttpResponse:
     """
     Offer the signed confirmation for one blocked same-server identity replacement.
 
@@ -351,6 +351,7 @@ def _render_identity_replacement_confirmation(request, obj, action, force, confl
         action: The mapping action that was blocked.
         force: Whether the blocked action carried the device-type force flag.
         conflict: The raised :class:`SameServerIdentityConflict`.
+        declared (Declared | None): What the user said that a row without an address is.
 
     Returns:
         HttpResponse: The confirmation dialog, swapped over the open modal.
@@ -384,6 +385,7 @@ def _render_identity_replacement_confirmation(request, obj, action, force, confl
             "action_label": _MAPPING_ACTION_LABELS.get(action, action),
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
+            "declared": declared,
         },
     )
     # OOB-only payload: leave the row the action was posted from untouched.
@@ -2427,7 +2429,9 @@ class DeviceConflictActionView(
                         ),
                     )
                 except SameServerIdentityConflict as exc:
-                    return _render_identity_replacement_confirmation(request, existing_device, action, force, exc)
+                    return _render_identity_replacement_confirmation(
+                        request, existing_device, action, force, exc, selections.declared
+                    )
                 except ValueError as exc:
                     return _htmx_error_response(str(exc))
 
