@@ -11,7 +11,7 @@ from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
-from ..identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, CheckedRow, Kind, Signal, check_row
+from ..identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, CheckedRow, Kind, Signal, Verdict, check_row
 from ..import_validation_helpers import (
     apply_merge_candidates,
     apply_oob_detection_result,
@@ -1720,6 +1720,20 @@ def new_object_check(obj, server_key: str, device_id, libre_device: dict) -> Che
     return check_row(obj, server_key, libre_device, signal=Signal.NEW, kind=Kind.IMPORT, requested_id=device_id)
 
 
+def new_object_verdict(obj, server_key: str, device_id, libre_device: dict) -> Verdict:
+    """
+    Return the verdict of :func:`new_object_check` for the write of the unsaved *obj*.
+
+    Raises:
+        ValueError: *libre_device* is not the row of *device_id*, so there is no verdict.
+
+    """
+    checked = new_object_check(obj, server_key, device_id, libre_device)
+    if checked.verdict is None:
+        raise ValueError(checked.message)
+    return checked.verdict
+
+
 def set_new_object_refusal(validation: dict, libre_device: dict, server_key: str) -> None:
     """Give *validation* of a row without a NetBox match the refusal of its import as a new object, if there is one."""
     platform = (validation.get("platform") or {}).get("platform")
@@ -2048,7 +2062,7 @@ def import_single_device(  # noqa: C901
 
             # Create the device with its mapping: the claim and the owner check come before the insert.
             device = Device(**device_data)
-            verdict = new_object_check(device, api.server_key, device_id, libre_device).verdict
+            verdict = new_object_verdict(device, api.server_key, device_id, libre_device)
             persist_mapping(
                 device, assign_own(device, api.server_key, device_id, verdict=verdict), write=_validate_and_insert
             )

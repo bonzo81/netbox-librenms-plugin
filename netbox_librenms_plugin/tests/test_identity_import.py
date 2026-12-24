@@ -13,7 +13,7 @@ from django.core.cache import cache
 from django.urls import reverse
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.identity_rule import REFUSALS, Discovery, Reason, checked_host_row
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, Discovery, Reason, checked_host_row
 from netbox_librenms_plugin.import_utils import get_import_device_cache_key
 from netbox_librenms_plugin.models import PlatformMapping
 from netbox_librenms_plugin.tests.conftest import (
@@ -247,6 +247,27 @@ class TestControllerRowWithoutAMatch:
         assert CONTROLLER_TEXT in _dialog(client)
         _import(client, seed["role"])
         assert _imported() is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("answer", [{}, {"device_id": ROW_ID + 1}])
+def test_a_row_of_no_requested_device_has_one_text_in_the_preview_and_the_write(api, librenms_server, answer):
+    """The row names no device ID or another one."""
+    from netbox_librenms_plugin.import_utils import import_single_device, validate_device_for_import
+
+    seed = _prerequisites()
+    row = {"hostname": NAME, "hardware": seed["device_type"].model, "location": seed["site"].name, "ip": ADDRESS}
+    mappings = {"device_role_id": seed["role"].pk}
+    librenms_server.vc_inventory_callable(ROW_ID + 1, [], {})
+
+    preview = validate_device_for_import(row, server_key=SERVER)
+    result = import_single_device(
+        ROW_ID, server_key=SERVER, libre_device={**row, **answer}, manual_mappings=mappings, sync_options={}
+    )
+
+    assert ANOTHER_DEVICE_ROW in preview["issues"]
+    assert ANOTHER_DEVICE_ROW in result["error"]
+    assert _imported() is None
 
 
 def _map_hardware(hardware, device_type):
