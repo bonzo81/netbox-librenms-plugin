@@ -30,6 +30,7 @@ from netbox_librenms_plugin.librenms_api import (
     stored_librenms_id,
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.server_mappings import MappingRole
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode, is_list_of_dicts
 
 logger = logging.getLogger(__name__)
@@ -648,6 +649,16 @@ class LibreNMSAPIMixin:
         if checked.signal is Signal.NEW:
             return "Device not found in LibreNMS"
         return "Failed to retrieve device info from LibreNMS"
+
+    def identity_banner(self, obj, checked) -> dict | None:
+        """Return the banner for *checked*, the row of a stored link of *obj*, or None when the rule does not refuse it."""
+        if checked.verdict is None or checked.verdict.allowed:
+            return None
+        return {
+            "reason": checked.verdict.reason.value,
+            "is_controller": checked.role is MappingRole.OOB,
+            "text": self.host_row_refusal(obj, checked),
+        }
 
     def scoped_lookup_message(self, error):
         """Return a lookup message; it names the owner of a LibreNMS ID only to a user who may see that object."""

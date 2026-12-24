@@ -61,6 +61,7 @@ from .views import (
     DeviceValidationDetailsView,
     DeviceVCDetailsView,
     DeviceVLANTableView,
+    IdentityBannerView,
     InstallBranchView,
     InstallModuleView,
     InstallSelectedView,
@@ -216,6 +217,11 @@ urlpatterns = [
         "<str:object_type>/<int:pk>/sync-cache-status/",
         SyncCacheStatusView.as_view(),
         name="sync_cache_status",
+    ),
+    path(
+        "<str:object_type>/<int:pk>/identity-banner/",
+        IdentityBannerView.as_view(),
+        name="identity_banner",
     ),
     path(
         "<str:object_type>/<int:pk>/sync-cache-fragment/<str:tab>/",

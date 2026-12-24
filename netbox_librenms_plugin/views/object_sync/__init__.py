@@ -14,6 +14,7 @@ from .devices import (
     SingleVlanGroupVerifyView,
     VerifyVlanSyncGroupView,
 )
+from .identity_banner import IdentityBannerView
 from .vms import (
     VMInterfaceTableView,
     VMIPAddressTableView,

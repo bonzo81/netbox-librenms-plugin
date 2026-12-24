@@ -147,6 +147,7 @@ from .object_sync import (
     DeviceLibreNMSSyncView,
     DeviceModuleTableView,
     DeviceVLANTableView,
+    IdentityBannerView,
     SaveVlanGroupOverridesView,
     SingleInterfaceVerifyView,
     SingleModuleVerifyView,

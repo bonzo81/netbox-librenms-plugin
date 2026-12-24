@@ -10,7 +10,7 @@ from django.urls import reverse
 from netbox.views import generic
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
-from netbox_librenms_plugin.identity_rule import checked_host_row, discovery_for
+from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row, discovery_for
 from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
@@ -75,6 +75,8 @@ class BaseLibreNMSSyncView(
     _scoped_render_server_key = None
     # The checked LibreNMS row of the lookup device, read once per page; None when get() read no row.
     _host_row = None
+    # The checked LibreNMS row of the controller that the lookup device stores, or None as above.
+    _oob_row = None
 
     def get_object(self, pk):
         """Retrieve the object the user may view (same seam as the base table views)."""
@@ -191,6 +193,7 @@ class BaseLibreNMSSyncView(
             self.librenms_id = None
         else:
             self._host_row = self._read_host_row(librenms_lookup_device)
+            self._oob_row = checked_oob_row(self.librenms_api, librenms_lookup_device, live=False)
             # A failed read answers nothing about the link, so the page keeps its ID and its tabs.
             self.librenms_id = coerce_librenms_id(
                 stored_librenms_id(librenms_lookup_device, self.librenms_api.server_key)
@@ -228,14 +231,15 @@ class BaseLibreNMSSyncView(
             return False
         return read_mapping(device).oob_id(self.librenms_api.server_key) is not None
 
-    def _identity_banner(self, lookup_device):
-        """Return the banner context: the reason and the text of a refused host row, or that nobody linked it."""
-        verdict = self._refused_verdict
+    def _identity_context(self, lookup_device):
+        """Return the banner context: each refused row of the page, or that nobody linked the host row."""
+        rows = [row for row in (self._host_row, self._oob_row) if row is not None]
+        banners = [self.identity_banner(lookup_device, row) for row in rows]
         return {
             "found_but_not_linked": self._found_but_not_linked,
             "controller_rows_only": self._controller_rows_only,
-            "identity_refusal_reason": verdict and verdict.reason.value,
-            "identity_refusal": verdict and self.host_row_refusal(lookup_device, self._host_row),
+            "host_row_refused": self._refused_verdict is not None,
+            "identity_banners": [banner for banner in banners if banner is not None],
         }
 
     @staticmethod
@@ -458,7 +462,7 @@ class BaseLibreNMSSyncView(
                 "v3form": AddToLIbreSNMPV3(prefix="v3", server_key=render_server_key) if show_add_device else None,
                 # None also for a link of a chassis member that the viewer may not see.
                 "librenms_device_id": self.librenms_id if lookup_device_shown else None,
-                **self._identity_banner(_lookup_device or obj),
+                **self._identity_context(_lookup_device or obj),
                 "found_in_librenms": librenms_info.get("found_in_librenms"),
                 "device_info_unavailable": device_info_unavailable,
                 "librenms_device_details": librenms_info.get("librenms_device_details"),
