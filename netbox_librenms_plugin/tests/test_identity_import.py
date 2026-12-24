@@ -719,3 +719,50 @@ class TestAnswerForAnotherDevice:
 
         assert ANOTHER_DEVICE_ROW in text
         assert not Platform.objects.filter(name="New other OS").exists()
+
+
+@pytest.mark.django_db
+class TestAPlatformActionReadsTheLiveRow:
+    """The cached row can be the matched Device, and the live row cannot."""
+
+    @pytest.fixture
+    def target(self, api, librenms_server, user):
+        device = make_device(NAME, librenms_cf={SERVER: ROW_ID})
+        row = {"hostname": NAME, "sysName": NAME, "serial": "", "version": "", "hardware": device.device_type.model}
+        cached = {**row, "device_id": ROW_ID, "os": "accepted-os", "ip": "198.51.100.67", "location": device.site.name}
+        cache.set(get_import_device_cache_key(ROW_ID, SERVER), cached, 300)
+        librenms_server.vc_inventory_callable(ROW_ID, [], {})
+        for name in ("accepted-os", "drac"):
+            Platform.objects.create(name=name, slug=name)
+        self.live = {**row, "os": "accepted-os", "ip": ADDRESS}
+        self.server = librenms_server
+        return device
+
+    @pytest.fixture(params=["controller type", "OOB IP of another Device"])
+    def refusal(self, request, target):
+        """Serve a live row that the rule refuses, and return its text."""
+        if request.param == "controller type":
+            self.server.register_device_row(ROW_ID, ROW_ID, **{**self.live, "os": "drac"})
+            return CONTROLLER_TEXT
+        other = make_device("identity-import-live-owner")
+        other.oob_ip = ip_on(other, f"{ADDRESS}/32", "mgmt0")
+        other.save()
+        self.server.register_device_row(ROW_ID, ROW_ID, **self.live)
+        return REFUSALS[Reason.FOREIGN_CONTROLLER_ADDRESS]
+
+    def test_the_platform_sync_refuses_it(self, client, target, refusal):
+        text = _act(client, "device_conflict_action", target, action="sync_platform")
+
+        assert refusal in text
+        assert Device.objects.get(pk=target.pk).platform is None
+
+    @pytest.mark.parametrize("os", ["accepted-os", "drac"])
+    def test_the_create_platform_action_refuses_it(self, client, target, refusal, os):
+        text = _act(
+            client, "create_platform_from_import", target, platform_name="Live OS", librenms_os=os, create_mapping="1"
+        )
+
+        assert refusal in text
+        assert Device.objects.get(pk=target.pk).platform is None
+        assert not Platform.objects.filter(name="Live OS").exists()
+        assert not PlatformMapping.objects.exists()
