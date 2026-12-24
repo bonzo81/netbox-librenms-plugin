@@ -503,7 +503,8 @@ class DeviceImportTable(tables.Table):
             '<label class="import-source-label text-secondary mt-1" for="declared_{id}" '
             'title="LibreNMS reports no IP address for this device">No IP address, import as</label>'
             '<select class="form-select form-select-sm import-setup-select" id="declared_{id}" name="declared_{id}" '
-            'hx-post="{url}" hx-trigger="change" hx-swap="none" {vals}hx-include="{include}">{options}</select>',
+            'hx-post="{url}" hx-trigger="change" hx-sync="this:replace" hx-swap="none" {vals}'
+            'hx-include="{include}">{options}</select>',
             id=device_id,
             url=self._row_update_url(device_id, validation),
             vals=mark_safe(self._server_key_hx_vals()),

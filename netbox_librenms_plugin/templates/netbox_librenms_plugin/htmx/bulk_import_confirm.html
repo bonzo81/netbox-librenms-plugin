@@ -73,6 +73,7 @@
                     form="bulk-import-confirm-form"
                     hx-post="{% url 'plugins:netbox_librenms_plugin:bulk_import_confirm' %}"
                     hx-trigger="change"
+                    hx-sync="this:replace"
                     hx-target="#bulk-entry-{{ entry.device_id }}"
                     hx-select="#bulk-entry-{{ entry.device_id }} > div"
                     hx-swap="innerHTML">
