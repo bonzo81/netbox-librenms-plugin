@@ -13,10 +13,22 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from utilities.permissions import get_permission_for_model
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
-from netbox_librenms_plugin.identity_rule import can_store
+from netbox_librenms_plugin.identity_rule import (
+    Discovery,
+    Signal,
+    can_store,
+    checked_host_row,
+    discovery_for,
+    log_refusal,
+)
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.interface_sync import ApplicationResult, write_interface_row
-from netbox_librenms_plugin.librenms_api import LibreNMSAPI, LibreNMSIDConflictError, LibreNMSLookupError
+from netbox_librenms_plugin.librenms_api import (
+    LibreNMSAPI,
+    LibreNMSIDConflictError,
+    LibreNMSLookupError,
+    refused_row_error,
+)
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode, is_list_of_dicts
 
@@ -599,6 +611,31 @@ class LibreNMSAPIMixin:
         except LibreNMSIDConflictError as exc:
             return None, LibreNMSLookupError(str(exc), conflict=exc.conflict, named_message=exc.named_message)
 
+    def live_host_row(self, obj, *, discovery=None):
+        """
+        Return the LibreNMS row of *obj*, read live and checked, for a write from that row.
+
+        *discovery* is by default what this user may do: store a discovered ID on *obj*, or only read it.
+        """
+        if discovery is None:
+            discovery = discovery_for(self.request.user, obj)
+        return checked_host_row(self.librenms_api, obj, live=True, discovery=discovery)
+
+    def host_row_refusal(self, obj, checked):
+        """Return why *checked*, the LibreNMS row of *obj*, is no host row that a write can use, or None."""
+        if checked.host_id is not None:
+            return None
+        if checked.verdict is not None:
+            # A refused discovery is logged where it is refused.
+            if checked.device_id is not None:
+                log_refusal(checked.verdict)
+            return self.scoped_lookup_message(refused_row_error(obj, checked))
+        if checked.message is not None:
+            return checked.message
+        if checked.signal is Signal.NEW:
+            return "Device not found in LibreNMS"
+        return "Failed to retrieve device info from LibreNMS"
+
     def scoped_lookup_message(self, error):
         """Return a lookup message; it names the owner of a LibreNMS ID only to a user who may see that object."""
         message = getattr(error, "message", None) or str(error)
@@ -709,10 +746,9 @@ class LibreNMSAPIMixin:
         """
         Fetch LIVE LibreNMS device info for a write path (``use_cache=False``).
 
-        Device-mutating actions (name/serial/type/platform update, legacy-id convert, OOB IP
-        resolution) must persist current LibreNMS values, not the possibly-stale sync-tab render
-        snapshot cached for up to ``DEVICE_INFO_CACHE_TIMEOUT``. Centralizing this here keeps every
-        write path opting out of the cache the same way instead of repeating the rationale inline.
+        The primary IP and OOB IP writes must persist current LibreNMS values, not the snapshot that a page
+        render cached for up to ``DEVICE_INFO_CACHE_TIMEOUT``. A write from the host row uses
+        :meth:`live_host_row`, which also checks that the row is the object.
 
         Args:
             librenms_id: The device's LibreNMS id.

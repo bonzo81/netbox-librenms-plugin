@@ -170,20 +170,20 @@ class LibreNMSLookupError:
     named_message: str | None = None
 
 
-def _refused_discovery(obj, found):
-    """Return the error of a refused discovery; it carries the owner of an owned ID for a permission-checked caller."""
+def refused_row_error(obj, checked):
+    """Return the error of a row that the rule refuses; an owned ID carries its owner for a permission-checked caller."""
     from netbox_librenms_plugin.identity_rule import Reason
 
-    verdict = found.verdict
+    verdict = checked.verdict
     if verdict.reason is not Reason.IDENTITY_OWNED:
-        return LibreNMSIDConflictError(found.message)
+        return LibreNMSIDConflictError(checked.message)
     owners = identity_owners(verdict.server, verdict.device_id, exclude=[(type(obj), obj.pk)])
     if len(owners) != 1:
-        return LibreNMSIDConflictError(found.message)
+        return LibreNMSIDConflictError(checked.message)
     [owner] = owners
     label = "VM" if owner._meta.model_name == "virtualmachine" else "device"
     named = f"LibreNMS ID {verdict.device_id} is already assigned to {label} '{owner.name}'"
-    return LibreNMSIDConflictError(found.message, conflict=owner, named_message=named)
+    return LibreNMSIDConflictError(checked.message, conflict=owner, named_message=named)
 
 
 def configured_cache_timeout(server_key):
@@ -552,7 +552,7 @@ class LibreNMSAPI:
             return librenms_id
         found = discover_host(self, obj, store=store)
         if found.message is not None:
-            raise _refused_discovery(obj, found)
+            raise refused_row_error(obj, found)
         return found.device_id
 
     @staticmethod

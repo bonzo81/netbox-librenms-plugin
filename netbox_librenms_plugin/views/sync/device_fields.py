@@ -1,10 +1,11 @@
+import itertools
 import logging
 from urllib.parse import urlencode
 
 from dcim.models import Device, Manufacturer, Platform
 from django.contrib import messages
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
@@ -12,6 +13,7 @@ from django.utils.html import escape
 from django.views import View
 from virtualization.models import VirtualMachine
 
+from netbox_librenms_plugin.identity_rule import Discovery, log_refusal, recheck
 from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.virtual_chassis import _member_name, chassis_serial_key, serials_match
 from netbox_librenms_plugin.platform_versions import (
@@ -143,9 +145,53 @@ class _WriteRefused(Exception):
         self.level = level
 
 
-def _write_device_field(view, request, pk, server_key, field, value, action):
+def _checked_row_or_redirect(view, request, pk, source, server_key):
+    """
+    Read the live LibreNMS row of *source* for a write to the device *pk*, and report a refusal to *request*.
+
+    Returns:
+        tuple: ``(CheckedRow, None)``, or ``(None, redirect)`` when the row is not the host of *source*.
+
+    """
+    checked = view.live_host_row(source)
+    refusal = view.host_row_refusal(source, checked)
+    if refusal is None:
+        return checked, None
+    messages.error(request, refusal)
+    return None, _device_sync_redirect(request, pk, server_key)
+
+
+def _share_locked_source(checked):
+    """
+    Lock the object that *checked* was read for ``FOR SHARE``, and return it as it is now.
+
+    The user writes nothing to it, so the lock needs no permission on it.
+
+    Raises:
+        Model.DoesNotExist: The object was deleted.
+
+    """
+    model = checked.source_model
+    table = connection.ops.quote_name(model._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT 1 FROM {table} WHERE id = %s FOR SHARE", [checked.source_pk])
+    return model.objects.get(pk=checked.source_pk)
+
+
+def _require_host_row(checked, locked_source, destinations):
+    """Decide again, on locked rows, that the checked LibreNMS row may be written to *destinations*."""
+    verdict = recheck(checked, locked_source, destinations=destinations)
+    if not verdict.allowed:
+        log_refusal(verdict)
+        raise _WriteRefused(verdict.refusal)
+
+
+def _write_device_field(view, request, pk, server_key, field, value, action, *, checked):
     """
     Write *value* to *field* of the locked device, and report a failure to *request*.
+
+    *value* comes from *checked*, the LibreNMS row of the device or of the sync device of its chassis. The
+    identity rule decides that row again under the lock.
 
     Returns:
         tuple: ``(old_value, None)`` after the write, or ``(None, redirect)`` when the write failed.
@@ -153,14 +199,21 @@ def _write_device_field(view, request, pk, server_key, field, value, action):
     """
     old_values = []
 
-    def apply(row):
-        old_values.append(getattr(row, field))
-        setattr(row, field, value)
-
     try:
-        update_existing_row(view.restricted_queryset(Device, "change").filter(pk=pk), apply)
+        with transaction.atomic():
+            source = None if checked.source_pk == pk else _share_locked_source(checked)
+
+            def apply(row):
+                _require_host_row(checked, row if source is None else source, [row])
+                old_values.append(getattr(row, field))
+                setattr(row, field, value)
+
+            update_existing_row(view.restricted_queryset(Device, "change").filter(pk=pk), apply)
     except Device.DoesNotExist:
         messages.error(request, "Device no longer exists.")
+        return None, _device_sync_redirect(request, pk, server_key)
+    except _WriteRefused as refused:
+        messages.error(request, str(refused))
         return None, _device_sync_redirect(request, pk, server_key)
     except (ValidationError, IntegrityError) as e:
         if classify_conflict(e):
@@ -170,27 +223,23 @@ def _write_device_field(view, request, pk, server_key, field, value, action):
     return old_values[0], None
 
 
-def _live_platform_facts(view, subject, server_key):
+def _live_platform_row(view, subject, server_key):
     """
-    Return the live LibreNMS platform facts of *subject*, read through *view*'s bound server.
+    Read the live LibreNMS row that gives *subject* its platform, through *view*'s bound server.
 
-    A virtual chassis member reads the facts of the chassis sync device for *server_key*, as the sync page does.
+    A virtual chassis member uses the row of the chassis sync device for *server_key*, as the sync page does.
 
     Returns:
-        tuple: ``(PlatformFacts, FactsSource, None)``, or ``(None, None, text)`` when the lookup failed.
+        tuple: ``(CheckedRow, PlatformFacts, FactsSource, None)``, or ``(None, None, None, text)`` for a refused row.
 
     """
-    lookup_subject = get_librenms_sync_device(subject, server_key=server_key) or subject
-    source = FactsSource(lookup_subject.pk, getattr(subject, "virtual_chassis_id", None))
-    view.librenms_id, lookup_error = view.resolve_librenms_id(lookup_subject)
-    if lookup_error is not None:
-        return None, None, view.scoped_lookup_message(lookup_error)
-    if not view.librenms_id:
-        return None, None, "Device not found in LibreNMS"
-    success, device_info = view.get_live_device_info(view.librenms_id)
-    if not success or not device_info:
-        return None, None, "Failed to retrieve device info from LibreNMS"
-    return PlatformFacts.from_librenms(device_info.get("os"), device_info.get("version")), source, None
+    source = get_librenms_sync_device(subject, server_key=server_key) or subject
+    checked = view.live_host_row(source)
+    refusal = view.host_row_refusal(source, checked)
+    if refusal is not None:
+        return None, None, None, refusal
+    facts = PlatformFacts.from_librenms(checked.row.get("os"), checked.row.get("version"))
+    return checked, facts, FactsSource(getattr(subject, "virtual_chassis_id", None)), None
 
 
 def _add_reports(request, reports):
@@ -221,32 +270,12 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return _device_sync_redirect(request, pk, server_key)
 
-        # For VC members without their own librenms_id, use the VC sync device. Scope the
-        # resolution to the POST-rebound server_key so a multi-server VC picks the sibling
-        # linked to *this* server, not the server-agnostic "any member with any id" fallback
-        # (which would rename the device from a different server's LibreNMS device).
-        librenms_lookup_device = device
-        if hasattr(device, "virtual_chassis") and device.virtual_chassis:
-            if not read_mapping(device).has_recorded_state:
-                sync_device = get_librenms_sync_device(device, server_key=server_key)
-                if sync_device:
-                    librenms_lookup_device = sync_device
-
-        self.librenms_id, lookup_error = self.resolve_librenms_id(librenms_lookup_device)
-
-        if lookup_error is not None:
-            messages.error(request, self.scoped_lookup_message(lookup_error))
-            return _device_sync_redirect(request, pk, server_key)
-
-        if not self.librenms_id:
-            messages.error(request, "Device not found in LibreNMS")
-            return _device_sync_redirect(request, pk, server_key)
-
-        success, device_info = self.get_live_device_info(self.librenms_id)
-
-        if not success or not device_info:
-            messages.error(request, "Failed to retrieve device info from LibreNMS")
-            return _device_sync_redirect(request, pk, server_key)
+        # LibreNMS shows a chassis as one device: the member that holds its link on this server names the row.
+        source = get_librenms_sync_device(device, server_key=server_key) or device
+        checked, failed = _checked_row_or_redirect(self, request, pk, source, server_key)
+        if failed is not None:
+            return failed
+        device_info = checked.row
 
         # Bail out early when LibreNMS has no usable name – the fallback
         # names that _determine_device_name generates (e.g. "device-42")
@@ -279,7 +308,14 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             return _device_sync_redirect(request, pk, server_key)
 
         old_name, failed = _write_device_field(
-            self, request, pk, server_key, "name", resolved_name, f"update device name to '{resolved_name}'"
+            self,
+            request,
+            pk,
+            server_key,
+            "name",
+            resolved_name,
+            f"update device name to '{resolved_name}'",
+            checked=checked,
         )
         if failed is not None:
             return failed
@@ -313,30 +349,18 @@ class UpdateDeviceSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixi
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return _device_sync_redirect(request, pk, server_key)
 
-        self.librenms_id, lookup_error = self.resolve_librenms_id(device)
+        checked, failed = _checked_row_or_redirect(self, request, pk, device, server_key)
+        if failed is not None:
+            return failed
 
-        if lookup_error is not None:
-            messages.error(request, self.scoped_lookup_message(lookup_error))
-            return _device_sync_redirect(request, pk, server_key)
-
-        if not self.librenms_id:
-            messages.error(request, "Device not found in LibreNMS")
-            return _device_sync_redirect(request, pk, server_key)
-
-        success, device_info = self.get_live_device_info(self.librenms_id)
-
-        if not success or not device_info:
-            messages.error(request, "Failed to retrieve device info from LibreNMS")
-            return _device_sync_redirect(request, pk, server_key)
-
-        serial = normalize_serial(device_info.get("serial"))
+        serial = normalize_serial(checked.row.get("serial"))
 
         if not normalize_stack_serial(serial):
             messages.warning(request, "No serial number available in LibreNMS")
             return _device_sync_redirect(request, pk, server_key)
 
         old_serial, failed = _write_device_field(
-            self, request, pk, server_key, "serial", serial, f"update serial to '{serial}'"
+            self, request, pk, server_key, "serial", serial, f"update serial to '{serial}'", checked=checked
         )
         if failed is not None:
             return failed
@@ -376,23 +400,11 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return _device_sync_redirect(request, pk, server_key)
 
-        self.librenms_id, lookup_error = self.resolve_librenms_id(device)
+        checked, failed = _checked_row_or_redirect(self, request, pk, device, server_key)
+        if failed is not None:
+            return failed
 
-        if lookup_error is not None:
-            messages.error(request, self.scoped_lookup_message(lookup_error))
-            return _device_sync_redirect(request, pk, server_key)
-
-        if not self.librenms_id:
-            messages.error(request, "Device not found in LibreNMS")
-            return _device_sync_redirect(request, pk, server_key)
-
-        success, device_info = self.get_live_device_info(self.librenms_id)
-
-        if not success or not device_info:
-            messages.error(request, "Failed to retrieve device info from LibreNMS")
-            return _device_sync_redirect(request, pk, server_key)
-
-        hardware = device_info.get("hardware")
+        hardware = checked.row.get("hardware")
 
         if not hardware:
             messages.warning(request, "No hardware information available in LibreNMS")
@@ -416,7 +428,14 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
 
         device_type = match_result["device_type"]
         old_device_type, failed = _write_device_field(
-            self, request, pk, server_key, "device_type", device_type, f"update device type to '{device_type}'"
+            self,
+            request,
+            pk,
+            server_key,
+            "device_type",
+            device_type,
+            f"update device type to '{device_type}'",
+            checked=checked,
         )
         if failed is not None:
             return failed
@@ -451,7 +470,7 @@ class UpdateDevicePlatformView(LibreNMSPermissionMixin, NetBoxObjectPermissionMi
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return self._redirect(request, pk, server_key)
 
-        facts, source, lookup_failure = _live_platform_facts(self, subject, server_key)
+        checked, facts, source, lookup_failure = _live_platform_row(self, subject, server_key)
         if lookup_failure:
             messages.error(request, lookup_failure)
             return self._redirect(request, pk, server_key)
@@ -463,6 +482,7 @@ class UpdateDevicePlatformView(LibreNMSPermissionMixin, NetBoxObjectPermissionMi
             self.subject_model,
             pk,
             facts,
+            checked=checked,
             tracking=platform_version_tracking_enabled(),
             actor=request.user,
             source=source,
@@ -544,7 +564,7 @@ class CreateAndAssignPlatformView(LibreNMSPermissionMixin, NetBoxObjectPermissio
                 return self._sync_redirect(request, pk, self._active_key())
 
         # The OS and version come from LibreNMS, never from the posted form.
-        facts, source, lookup_failure = self._bound_live_facts(subject, server_key)
+        checked, facts, source, lookup_failure = self._bound_live_row(subject, server_key)
         if lookup_failure:
             messages.error(request, lookup_failure)
             return self._sync_redirect(request, pk, self._active_key())
@@ -560,6 +580,7 @@ class CreateAndAssignPlatformView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             self.subject_model,
             pk,
             facts,
+            checked=checked,
             tracking=platform_version_tracking_enabled(),
             actor=request.user,
             new_os_platform=named,
@@ -577,11 +598,11 @@ class CreateAndAssignPlatformView(LibreNMSPermissionMixin, NetBoxObjectPermissio
     def _active_key(self):
         return getattr(getattr(self, "_librenms_api", None), "server_key", None)
 
-    def _bound_live_facts(self, subject, server_key):
-        """Return the subject's live facts from the posted server, or why they cannot be read; never another server."""
+    def _bound_live_row(self, subject, server_key):
+        """Return the subject's live row from the posted server, or why it cannot be used; never another server."""
         if server_key is None:
-            return None, None, "Selected LibreNMS server is no longer configured."
-        return _live_platform_facts(self, subject, server_key)
+            return None, None, None, "Selected LibreNMS server is no longer configured."
+        return _live_platform_row(self, subject, server_key)
 
     def _sync_redirect(self, request, pk, fallback_server_key=None):
         """
@@ -638,8 +659,7 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             messages.error(request, "The VC Serials dialog is out of date. Reload the page and try again.")
             return _server_mapping_redirect("device", pk, active_server_key, active_sync_tab)
 
-        # One transaction for all members: a lock conflict rolls back every member, and the runner retries once.
-        assignments_made, errors = run_transaction(lambda: self._assign_serials(device, rows))
+        assignments_made, errors = self._write_serials(request, device, rows)
 
         if assignments_made > 0:
             messages.success(
@@ -656,21 +676,36 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
 
         return _server_mapping_redirect("device", pk, active_server_key, active_sync_tab)
 
-    def _assign_serials(self, device, rows):
+    def _write_serials(self, request, device, rows):
+        """Check the LibreNMS row of the chassis, then write the posted serials; return the count and the error texts."""
+        if not rows:
+            return 0, []
+        server_key = self.rebind_api_for_posted_server(request.POST)
+        if server_key is None:
+            return 0, ["Selected LibreNMS server is no longer configured."]
+        source = get_librenms_sync_device(device, server_key=server_key) or device
+        checked = self.live_host_row(source)
+        if refusal := self.host_row_refusal(source, checked):
+            return 0, [refusal]
+        # One transaction for all members: a lock conflict rolls back every member, and the runner retries once.
+        return run_transaction(lambda: self._assign_serials(device, rows, checked))
+
+    def _assign_serials(self, device, rows, checked):
         """Run one attempt: write each posted member serial; return the count of writes and the error texts."""
+        try:
+            source = _share_locked_source(checked)
+        except Device.DoesNotExist:
+            return 0, ["The sync device of this virtual chassis no longer exists."]
         assignments_made = 0
         errors = []
-        for raw_serial, member_id in rows:
-            serial = normalize_serial(raw_serial)
-            if not member_id or not normalize_stack_serial(serial):
-                continue
+        for serial, member_id in rows:
             try:
                 member_pk = int(member_id)
             except ValueError:
                 errors.append(f"Device with ID {member_id} not found")
                 continue
             try:
-                error = self._assign_member_serial(device, member_pk, serial)
+                error = self._assign_member_serial(device, member_pk, serial, checked, source)
             except Device.DoesNotExist:
                 errors.append(f"Device with ID {member_id} not found")
                 continue
@@ -678,9 +713,9 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
                 errors.append(error)
             else:
                 assignments_made += 1
-        return assignments_made, errors
+        return assignments_made, list(dict.fromkeys(errors))
 
-    def _assign_member_serial(self, device, member_id, serial):
+    def _assign_member_serial(self, device, member_id, serial, checked, source):
         """Write *serial* to the locked member *member_id* of the chassis of *device*; return the error text, or None."""
         locked = []
 
@@ -688,6 +723,7 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             locked.append(member)
             if member.virtual_chassis_id != device.virtual_chassis_id:
                 raise _WriteRefused(f"{member.name} is not part of the same virtual chassis")
+            _require_host_row(checked, source, [member])
             member.serial = serial
 
         try:
@@ -703,18 +739,20 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
 
 def _posted_vc_serial_rows(data):
     """
-    Return ``[(LibreNMS serial, member id)]`` for each row of the VC Serials dialog, in row order.
+    Return ``[(LibreNMS serial, member id)]`` for each row of the VC Serials dialog that assigns a serial, in order.
 
     Each row posts ``member_id_N`` and the raw LibreNMS serial ``librenms_serial_N``. A row without
     the raw serial comes from a page rendered before the field existed, so None refuses the post.
     """
     rows = []
-    while f"member_id_{len(rows) + 1}" in data:
-        index = len(rows) + 1
+    for index in itertools.count(1):
+        if f"member_id_{index}" not in data:
+            return rows
         if f"librenms_serial_{index}" not in data:
             return None
-        rows.append((data[f"librenms_serial_{index}"], data[f"member_id_{index}"]))
-    return rows
+        serial, member_id = normalize_serial(data[f"librenms_serial_{index}"]), data[f"member_id_{index}"]
+        if member_id and normalize_stack_serial(serial):
+            rows.append((serial, member_id))
 
 
 def _has_removable_mapping(mapping, server_key):
@@ -982,17 +1020,16 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             return self._sync_url(object_type, pk)
         librenms_id = mapping.legacy.readable_id
 
-        # Verify serial match before converting — get_live_device_info reads live (uncached): the
-        # serial gate decides whether to rewrite the id, so it must not read a stale sync-tab snapshot.
-        success, device_info = self.get_live_device_info(librenms_id)
-        if not success or not device_info:
-            messages.error(request, "Could not retrieve device info from LibreNMS to verify serial.")
+        # The conversion binds the ID to one server, so the row must be this object there.
+        checked = self.live_host_row(obj, discovery=Discovery.NONE)
+        if refusal := self.host_row_refusal(obj, checked):
+            messages.error(request, refusal)
             return self._sync_url(object_type, pk)
 
         netbox_serial = (getattr(obj, "serial", None) or "").strip()
         # VMs have no serial field in NetBox; skip the serial gate for them.
         is_vm = object_type == "vm"
-        if not is_vm and not serials_match(netbox_serial, device_info.get("serial"), chassis_serial_key(obj)):
+        if not is_vm and not serials_match(netbox_serial, checked.row.get("serial"), chassis_serial_key(obj)):
             messages.error(
                 request,
                 "Serial number mismatch — cannot convert legacy ID without serial confirmation.",
@@ -1011,6 +1048,7 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             locked_serial = (getattr(locked, "serial", None) or "").strip()
             if locked_id != librenms_id or locked_serial != netbox_serial:
                 raise _WriteRefused("Device data changed before lock was acquired; aborting conversion.")
+            _require_host_row(checked, locked, [locked])
             change = convert_legacy(locked, server_key)
             if not change.changed:
                 raise _WriteRefused("librenms_id is already in the server-scoped JSON format.", messages.WARNING)

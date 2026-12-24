@@ -588,3 +588,8 @@ def storable_pks(user, model, pks: Iterable[int]) -> set[int]:
 def can_store(user, obj) -> bool:
     """Return whether a discovery for *user* may store the ID on *obj*; without it, discovery only reads."""
     return obj.pk in storable_pks(user, type(obj), [obj.pk])
+
+
+def discovery_for(user, obj) -> Discovery:
+    """Return how a request of *user* discovers the row of *obj*."""
+    return Discovery.STORE if can_store(user, obj) else Discovery.READ

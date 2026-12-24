@@ -335,8 +335,8 @@ def test_location_update_reports_a_discovered_id_conflict(client, librenms_serve
 
 
 @pytest.mark.django_db
-def test_location_update_answers_a_busy_identity_claim(client, librenms_server, settings):
-    """An identity claim that another transaction holds gives the try-again redirect and no LibreNMS write."""
+def test_a_name_sync_answers_a_busy_identity_claim(client, librenms_server, settings):
+    """A claim of the discovered ID that another transaction holds gives the try-again redirect and no write."""
     from netbox_librenms_plugin.middleware import TRY_AGAIN_MESSAGE
     from netbox_librenms_plugin.tests.claim_race_helpers import held_device_claim
 
@@ -347,13 +347,15 @@ def test_location_update_answers_a_busy_identity_claim(client, librenms_server, 
 
     with held_device_claim(server_key, CONFLICTING_DEVICE_ID):
         response = client.post(
-            reverse("plugins:netbox_librenms_plugin:update_device_location", args=[target.pk]),
+            reverse("plugins:netbox_librenms_plugin:update_device_name", args=[target.pk]),
             {"server_key": server_key},
         )
 
     assert response.status_code == 302
     assert [str(message) for message in get_messages(response.wsgi_request)] == [TRY_AGAIN_MESSAGE]
-    assert {request["method"] for request in librenms_server.requests} == {"GET"}, librenms_server.requests
+    before = (target.name, stored_mapping_for_test(target))
+    target.refresh_from_db()
+    assert (target.name, stored_mapping_for_test(target)) == before
 
 
 @pytest.mark.django_db

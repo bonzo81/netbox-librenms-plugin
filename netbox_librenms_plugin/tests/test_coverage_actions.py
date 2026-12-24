@@ -3290,7 +3290,7 @@ class TestDeviceConflictActionBranches:
             hardware=hardware,
             os=os,
             serial=serial,
-            ip="",
+            ip="192.0.2.200",
         )
         self.librenms_server.vc_inventory_callable(device_id, [], {})
 
@@ -3897,7 +3897,7 @@ class TestDeviceConflictActionBranches:
             os=os_platform.name,
             version="9.9",
             serial="",
-            ip="",
+            ip="192.0.2.200",
         )
         self.librenms_server.vc_inventory_callable(42, [], {})
         perms = [("change", Device)] + ([("add", Platform)] if may_add_platforms else [])

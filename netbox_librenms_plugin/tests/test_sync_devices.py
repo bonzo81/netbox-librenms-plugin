@@ -278,6 +278,7 @@ class TestUpdateDeviceLocationView:
             return 200, {"status": "ok"}
 
         librenms_server.register(f"/api/v0/devices/{device_id}", record_update, method="PATCH")
+        librenms_server.register_device_row(device_id, device_id, hostname=device.name)
         client.force_login(make_superuser("location-update-writer"))
 
         response = client.post(
