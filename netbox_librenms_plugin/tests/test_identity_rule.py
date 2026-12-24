@@ -1,4 +1,4 @@
-"""The identity rule: whether a LibreNMS row can be the host of a NetBox Device or VM."""
+"""The identity rule: whether a LibreNMS row can be the host, or the OOB controller, of a NetBox Device or VM."""
 
 import pytest
 from dcim.models import Device, DeviceType, Platform
@@ -8,21 +8,25 @@ from netbox_librenms_plugin.constants import OOB_TYPES
 from netbox_librenms_plugin.identity_rule import (
     PRECEDENCE,
     REFUSALS,
+    Declared,
     Discovery,
     Kind,
     Reason,
     RowFacts,
     Signal,
     Slots,
+    Transfer,
     address_scope,
     check_row,
     checked_host_row,
     host_verdict,
+    merge_trigger_verdict,
     modelled_as_controller,
+    oob_verdict,
     recheck,
     slots_of,
 )
-from netbox_librenms_plugin.server_mappings import assign_own, read_mapping
+from netbox_librenms_plugin.server_mappings import MappingRole, assign_own, read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     ip_on,
@@ -397,6 +401,135 @@ class TestControllerTypeRules:
         device.save()
 
         assert _verdict(device, os="drac").reasons == {Reason.CONTROLLER_TYPE}
+
+
+def _oob_verdict(owner, device_id=OOB_ID, *, signal=Signal.NEW, ip=ADDRESS, **kwargs):
+    return oob_verdict(owner, SERVER, RowFacts.from_row(_row(device_id, ip=ip)), signal=signal, **kwargs)
+
+
+@pytest.mark.django_db
+class TestControllerRole:
+    """Whether a row can be the OOB controller of the object that holds the links of its chassis."""
+
+    def test_a_free_slot_takes_a_controller_and_a_filled_slot_only_its_own(self):
+        device = _link(make_device("oob-slot"), {"id": HOST_ID})
+        assert _oob_verdict(device).slots_after == Slots(HOST_ID, OOB_ID)
+        assert _oob_verdict(device).allowed
+
+        _link(device, {"id": HOST_ID, "oob": {"id": OOB_ID, "type": "bmc"}})
+
+        assert _oob_verdict(device, signal=Signal.STORED).allowed
+        assert _oob_verdict(device, 41).reasons == {Reason.OOB_SLOT_TAKEN}
+
+    def test_the_chassis_rules_hold_for_the_controller_too(self):
+        _chassis, (first, second) = make_virtual_chassis_members("oob-chassis")
+        _link(first, {"id": HOST_ID})
+        assert _oob_verdict(second).reasons == {Reason.LINK_HELD_ELSEWHERE}
+
+        _link(second, {"id": 41})
+
+        assert _oob_verdict(first).reasons == {Reason.CHASSIS_SPLIT, Reason.LINK_HELD_ELSEWHERE}
+
+    def test_the_host_is_not_also_the_controller_except_after_a_promotion(self):
+        device = _link(make_device("oob-promote"), {"id": HOST_ID})
+
+        assert _oob_verdict(device, HOST_ID).reasons == {Reason.OWN_HOST_ID}
+        assert _oob_verdict(device, HOST_ID, slots_after=Slots(host=OOB_ID, oob=HOST_ID)).allowed
+
+    def test_an_id_that_another_object_holds_is_owned(self):
+        _link(make_vm("oob-owner"), {"id": OOB_ID})
+
+        assert _oob_verdict(make_device("oob-owned")).reasons == {Reason.IDENTITY_OWNED}
+
+    def test_a_new_row_without_an_address_needs_the_controller_answer(self):
+        device = make_device("oob-no-address")
+
+        assert _oob_verdict(device, ip="").reasons == {Reason.ADDRESS_UNKNOWN}
+        assert _oob_verdict(device, ip="", declared=Declared.HOST).reasons == {Reason.ADDRESS_UNKNOWN}
+        assert _oob_verdict(device, ip="", declared=Declared.CONTROLLER).allowed
+
+    def test_the_oob_ip_of_a_chassis_member_is_accepted_and_of_another_device_refuses(self):
+        _chassis, (owner, _second, third) = make_virtual_chassis_members("oob-address", count=3)
+        _set_oob_ip(third)
+        assert _oob_verdict(owner).allowed
+
+        _set_oob_ip(make_device("oob-address-other"), OTHER_ADDRESS)
+
+        assert _oob_verdict(owner, ip=OTHER_ADDRESS).reasons == {Reason.FOREIGN_CONTROLLER_ADDRESS}
+
+    def test_the_verdict_of_one_role_does_not_cover_the_other(self):
+        device = make_device("oob-role")
+        verdict = _oob_verdict(device)
+
+        assert verdict.covers(device, SERVER, OOB_ID, MappingRole.OOB, Slots(None, OOB_ID))
+        assert not verdict.covers(device, SERVER, OOB_ID, MappingRole.OWN, Slots(None, OOB_ID))
+
+    def test_a_recheck_decides_the_same_role_and_the_same_answer(self):
+        device = _link(make_device("oob-recheck"), {"id": HOST_ID})
+        checked = check_row(
+            device,
+            SERVER,
+            _row(OOB_ID, ip=""),
+            signal=Signal.NEW,
+            kind=Kind.IMPORT,
+            role=MappingRole.OOB,
+            expected_slots=Slots(HOST_ID, None),
+            declared=Declared.CONTROLLER,
+        )
+
+        assert checked.allowed
+        assert checked.host_id is None
+        assert recheck(checked, Device.objects.get(pk=device.pk)) == checked.verdict
+
+        _link(device, {"id": HOST_ID, "oob": {"id": 41}})
+
+        assert Reason.IDENTITY_CHANGED in recheck(checked, Device.objects.get(pk=device.pk)).reasons
+
+
+@pytest.mark.django_db
+class TestMergeTransfer:
+    """A merge moves an ID out of its donor, so the donor is no other owner of that ID."""
+
+    @pytest.mark.parametrize("decide", [host_verdict, oob_verdict])
+    def test_the_donor_and_its_oob_ip_do_not_refuse_the_moved_id(self, decide):
+        winner = make_device("transfer-winner")
+        donor = _set_oob_ip(_link(make_device("transfer-donor"), {"id": HOST_ID}))
+        facts = RowFacts.from_row(_row())
+        transfer = Transfer(Device, donor.pk, HOST_ID, MappingRole.OWN)
+
+        moved = decide(winner, SERVER, facts, signal=Signal.STORED, transfer=transfer)
+        taken = decide(winner, SERVER, facts, signal=Signal.STORED)
+
+        assert moved.allowed
+        assert taken.reasons == {Reason.IDENTITY_OWNED, Reason.FOREIGN_CONTROLLER_ADDRESS}
+
+    def test_the_controller_of_the_winner_does_not_become_its_host(self):
+        winner = _set_oob_ip(make_device("transfer-winner"))
+        donor = _link(make_device("transfer-donor"), {"id": HOST_ID})
+        transfer = Transfer(Device, donor.pk, HOST_ID, MappingRole.OWN)
+
+        verdict = host_verdict(winner, SERVER, RowFacts.from_row(_row()), signal=Signal.STORED, transfer=transfer)
+
+        assert verdict.reasons == {Reason.OWN_CONTROLLER_ADDRESS}
+
+    def test_a_transfer_of_another_id_is_a_caller_error(self):
+        device = make_device("transfer-other")
+        transfer = Transfer(Device, device.pk, OOB_ID, MappingRole.OWN)
+
+        with pytest.raises(ValueError):
+            host_verdict(device, SERVER, RowFacts.from_row(_row()), signal=Signal.STORED, transfer=transfer)
+
+    def test_the_row_that_suggests_a_merge_is_not_the_controller_of_a_third_device(self):
+        pair = [_set_oob_ip(make_device("trigger-winner")), make_device("trigger-donor")]
+        _set_oob_ip(make_device("trigger-third"), OTHER_ADDRESS)
+
+        def reasons(ip, **kwargs):
+            return merge_trigger_verdict(RowFacts.from_row(_row(ip=ip)), pair, SERVER, **kwargs).reasons
+
+        assert reasons(ADDRESS) == set()
+        assert reasons(OTHER_ADDRESS) == {Reason.FOREIGN_CONTROLLER_ADDRESS}
+        assert reasons("") == {Reason.ADDRESS_UNKNOWN}
+        assert reasons("", declared=Declared.HOST) == set()
 
 
 @pytest.mark.django_db

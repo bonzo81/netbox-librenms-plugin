@@ -951,7 +951,9 @@ def _require_verdict(verdict, obj, server: str, identity, after: MappingState) -
     """Refuse a device binding without an allowed verdict for exactly this object, ID and mapping."""
     from netbox_librenms_plugin.identity_rule import Verdict, slots_of
 
-    if not isinstance(verdict, Verdict) or not verdict.covers(obj, server, identity, slots_of(after, server)):
+    if not isinstance(verdict, Verdict) or not verdict.covers(
+        obj, server, identity, MappingRole.OWN, slots_of(after, server)
+    ):
         raise ValueError(NO_VERDICT)
     if not verdict.allowed:
         raise ValueError(verdict.refusal)
