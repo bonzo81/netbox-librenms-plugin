@@ -213,7 +213,7 @@ class ImportDevicesJob(JobRunner):
         with apply_request_processors(request):
             self._import(request.user, **payload)
 
-    def _import(self, user, import_plans, server_key, sync_options=None, libre_devices_cache=None):
+    def _import(self, user, import_plans, server_key, sync_options=None):
         """
         Import the planned devices and VMs and store the result in the job data.
 
@@ -223,7 +223,6 @@ class ImportDevicesJob(JobRunner):
             server_key: Exact configured LibreNMS server key.
             sync_options: Dict with sync_interfaces, sync_cables,
                 use_sysname, strip_domain, and vc_detection_enabled.
-            libre_devices_cache: Optional dict mapping device_id to pre-fetched device data.
 
         """
         from netbox_librenms_plugin.import_plan import deserialize_import_plans, partition_import_plans
@@ -274,6 +273,8 @@ class ImportDevicesJob(JobRunner):
         # gate. device_ids here excludes VM rows (split out upstream), so checking it alone would
         # let a VM-only batch, or a collision involving a VM row, slip through to bulk_import_vms().
         collision_check_ids = list(dict.fromkeys([*device_ids, *vm_imports]))
+        # The pre-check reads each row live and adds it here; the import then uses that row.
+        libre_devices_cache = {}
         # The shared block/skip decision (classify_bulk_precheck); None until the pre-check runs and
         # consulted by the VM section below so devices and VMs apply the SAME skip set.
         precheck_outcome = None

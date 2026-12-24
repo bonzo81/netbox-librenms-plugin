@@ -1518,24 +1518,6 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 return HttpResponse("", headers={"HX-Redirect": active_import_url})
             return redirect(active_import_url)
 
-        # Seed the shared device cache from ALREADY-cached entries only, before the
-        # background-vs-sync decision. Reading the Django cache directly (not
-        # fetch_device_with_cache, which falls through to the LibreNMS HTTP API on a miss)
-        # keeps this request handler from making one synchronous LibreNMS round-trip per
-        # selected device on a cold/expired cache — which would defeat the background path's
-        # whole point of returning fast. Misses are left out and fetched by whichever path
-        # runs: the background job (async, off the request) or the synchronous import (inline).
-        # One batched round-trip instead of one cache.get() per selected device: on Redis a bulk
-        # import of N devices otherwise issues N sequential GETs before the fast background path
-        # even starts. Map each cache key back to its device_id, then keep only the hits.
-        server_key = self.librenms_api.server_key
-        key_to_device_id = {get_import_device_cache_key(device_id, server_key): device_id for device_id in parsed_ids}
-        libre_devices_cache = {
-            key_to_device_id[key]: cached_device
-            for key, cached_device in cache.get_many(list(key_to_device_id)).items()
-            if cached_device
-        }
-
         # Check if we should use background job for import
         total_import_count = len(parsed_ids)
 
@@ -1560,7 +1542,6 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     import_plans=serialize_import_plans(import_plans),
                     server_key=self.librenms_api.server_key,
                     sync_options=sync_options,
-                    libre_devices_cache=libre_devices_cache,
                 )
 
                 logger.info(
@@ -1621,6 +1602,8 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         # distinct LibreNMS ids on one NetBox object), but the scan also fails a row closed when
         # its virtual-chassis inventory can't be read, and that check is per row.
         precheck_skip_msg = None
+        # The pre-check reads each row live and adds it here; the import and the row render use that row.
+        libre_devices_cache = {}
         if parsed_ids:
             collisions, unresolved = detect_collisions_for_device_ids(
                 parsed_ids,
@@ -1655,7 +1638,7 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 vm_ids_to_import = list(vm_imports.keys())
                 precheck_skip_msg = outcome.skip_message
 
-        # Synchronous import execution (reuses libre_devices_cache built above).
+        # Synchronous import execution (reuses the rows of the pre-check).
         # Import devices and VMs separately
         device_result = {
             "success": [],

@@ -11,7 +11,7 @@ from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
-from ..identity_rule import CheckedRow, Kind, Signal, check_row
+from ..identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, CheckedRow, Kind, Signal, check_row
 from ..import_validation_helpers import (
     apply_merge_candidates,
     apply_oob_detection_result,
@@ -1611,6 +1611,8 @@ def validate_device_for_import(  # noqa: C901
         # 6. Additional validations
         if not hostname:
             result["issues"].append("Device has no hostname")
+        if not result["existing_device"]:
+            set_new_object_refusal(result, libre_device, server_key)
 
         # 7. Virtual chassis detection (only for devices, not VMs)
         if include_vc_detection and not import_as_vm and api is not None:
@@ -1704,6 +1706,10 @@ def validate_device_for_import(  # noqa: C901
         return result
 
 
+# The texts that withhold the import of a row as a new object.
+_NEW_OBJECT_REFUSALS = (ANOTHER_DEVICE_ROW, *REFUSALS.values())
+
+
 def new_object_check(obj, server_key: str, device_id, libre_device: dict) -> CheckedRow:
     """
     Check that the LibreNMS row *libre_device* may become the new, unsaved Device or VM *obj*.
@@ -1712,6 +1718,28 @@ def new_object_check(obj, server_key: str, device_id, libre_device: dict) -> Che
     *obj* has the platform and the device type that the import gives it.
     """
     return check_row(obj, server_key, libre_device, signal=Signal.NEW, kind=Kind.IMPORT, requested_id=device_id)
+
+
+def set_new_object_refusal(validation: dict, libre_device: dict, server_key: str) -> None:
+    """Give *validation* of a row without a NetBox match the refusal of its import as a new object, if there is one."""
+    platform = (validation.get("platform") or {}).get("platform")
+    if validation.get("import_as_vm"):
+        new_object = VirtualMachine(name=validation.get("resolved_name"), platform=platform)
+    else:
+        device_type = effective_import_device_type((validation.get("device_type") or {}).get("device_type"))
+        new_object = Device(name=validation.get("resolved_name"), device_type=device_type, platform=platform)
+    remove_new_object_refusal(validation)
+    checked = new_object_check(new_object, server_key, libre_device.get("device_id"), libre_device)
+    # Only a fixed text can become an issue: the validation result has no viewer.
+    validation["issues"].extend(text for text in _NEW_OBJECT_REFUSALS if text == checked.message)
+
+
+def remove_new_object_refusal(validation: dict) -> None:
+    """Remove the refusal that :func:`set_new_object_refusal` added to *validation*."""
+    issues = validation.setdefault("issues", [])
+    for text in _NEW_OBJECT_REFUSALS:
+        if text in issues:
+            issues.remove(text)
 
 
 def _validate_and_insert(row, _mapping_fields=frozenset()):
