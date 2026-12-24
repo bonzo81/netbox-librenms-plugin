@@ -1720,6 +1720,11 @@ def test_name_with_one_sub_unit_part_or_none_is_kept(name):
         "lte001122334455",
         "lte00-11-22-33-44",
         "sfp-2001:4860",
+        # A hex letter that touches the last digit, also when other text follows the hex letters.
+        "lte0011223344aaz",
+        "lte0011.22aaz",
+        "ge001122aabbccz",
+        "eth0backup",
         # A customer name in a slot path.
         "1/acme5",
     ],
@@ -1737,6 +1742,7 @@ def test_token_outside_the_port_name_forms_is_hashed_whole(value):
         "ip6tnl0",
         "eno17395np0",
         "eth1-03",
+        "eth1-01.100",  # Check Point Gaia VLAN interface
         "eth0:1",
         "eth0.100:1",
         "lag-1:10.100",
@@ -1756,7 +1762,14 @@ def test_token_outside_the_port_name_forms_is_hashed_whole(value):
 )
 def test_each_port_name_form_is_kept(name):
     """A name in a listed port-name form survives unchanged, also before a free-text tail."""
-    assert _anonymized_if_names([name, f"{name} to core-rtr01"]) == {name: name, f"{name} to core-rtr01": name}
+    for value in (name, f"{name} to core-rtr01"):
+        assert _anonymized_if_names([value]) == {value: name}
+
+
+@pytest.mark.parametrize("value", ["ether1-10.20", "eth1-08.10.20", "eth1-10.100", "eth1-01-1.100"])
+def test_only_a_zero_padded_port_part_takes_a_sub_unit(value):
+    """A dash part without a leading zero can be an IPv4 octet, so it takes no ".N" part."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
 
 
 def test_hashed_base_keeps_its_one_sub_unit_part():
@@ -1979,6 +1992,37 @@ def test_anonymization_preserves_a_custom_base_subinterface_relationship(recordi
     assert resolve(anonymized) == {ports[1]["port_id"]: ports[0]["port_id"]}
     assert names[0].startswith("iface-") and names[1] == f"{names[0]}.100"
     assert "tenantlink" not in str(anonymized)
+
+
+@pytest.mark.parametrize("field", ["ifName", "ifDescr"])
+@pytest.mark.parametrize("base", ["ether1", "eth1"])
+@pytest.mark.parametrize("tail", ["-vlan200", "_customer", " to core-rtr01"])
+def test_annotated_name_does_not_take_the_name_of_another_port(recording_server, field, base, tail):
+    """A shortened name that another port holds is hashed, so a sub-unit still finds its parent."""
+    names = (base, f"{base}{tail}", f"{base}.100")
+    rec = _ports(*({"port_id": i, field: name, "ifType": "ethernetCsmacd"} for i, name in enumerate(names, 1)))
+    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
+
+    def resolve(recording):
+        _server, api = recording_server(recording)
+        _ports_ok, ports = api.get_ports(recording["device_id"])
+        _stack_ok, stack = api.get_port_stack(recording["device_id"])
+        return api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})["sub_interfaces"]
+
+    anonymized = anonymize_recording(rec)
+    parent, annotated, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
+
+    assert resolve(rec) == {3: 1}
+    assert resolve(anonymized) == {child["port_id"]: parent["port_id"]}
+    assert (parent[field], child[field]) == (base, f"{base}.100")
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", annotated[field])
+
+
+def test_annotated_description_keeps_the_token_of_its_own_port():
+    """The ifName of a port does not make the shortened ifDescr of the same port a conflict."""
+    rec = _ports({"port_id": 1, "ifName": "ether1", "ifDescr": "ether1-customer", "ifType": "ethernetCsmacd"})
+    port = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]
+    assert (port["ifName"], port["ifDescr"]) == ("ether1", "ether1")
 
 
 def test_transceiver_serial_and_model_pseudonymized_optics_preserved():

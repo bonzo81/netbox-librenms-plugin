@@ -17,11 +17,13 @@ Use find_pii to check the result for residual identifying data.
 import hashlib
 import ipaddress
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import NamedTuple
 
 from netbox_librenms_plugin.constants import (
     GENERIC_CONTAINER_MODELS,
+    INTERFACE_NAME_FIELDS,
     JUNOS_FPC_DESCR_PREFIX,
     JUNOS_FPC_LOCATOR_RE,
     JUNOS_FPC_MEMBER_DESCR_RE,
@@ -346,6 +348,8 @@ _KEPT_PORT_FORM_RE = re.compile(
     rf"|{_XOS_PORT_RE}"
     # Port and lane: sfp28-1, qsfp28-1-1.
     rf"|{_PREFIXED}-\d{{1,2}}(?:-[1-8])?"
+    # Check Point slot and port with a VLAN: eth1-01.100. The leading zero excludes an IPv4 octet.
+    rf"|{_PREFIXED}-0[1-9]\.{_NUM}"
     # A name without a slot path, with one sub-unit, one channel, or an alias of a sub-unit.
     rf"|(?:swp\d+s\d+|{_LINUX_TUNNEL_IF_RE}|{_LINUX_PREDICTABLE_IF_RE}|{_PREFIXED})"
     rf"(?:\.{_NUM})?(?::\d{{1,3}})?[/.:]?"
@@ -354,8 +358,9 @@ _KEPT_PORT_FORM_RE = re.compile(
     # A slot path, with one channel and one sub-unit: xe-0/0/0:1.100, ge100-0/0/38, 1/1/c31/3, A/1.
     rf"|(?:[A-Za-z]?{_NUM}|[A-Za-z]|{_PREFIXED}(?:-{_NUM})?)(?:/[A-Za-z]?{_NUM})+(?::{_NUM})?(?:\.{_NUM})?[/.:]?"
 )
-# Hex text directly after the token continues an address that the token cut: "lte00-11-22" + "aa".
-_HEX_CONTINUATION_RE = re.compile(r"[0-9A-Fa-f]+(?![0-9A-Za-z])")
+# Text that continues an address that the token cut: a hex letter that touches the last digit
+# ("lte0011" + "aaz"), or a whole hex group after a separator ("lte00-11-" + "aa").
+_HEX_CONTINUATION_RE = re.compile(r"(?<=\d)[0-9A-Fa-f]|[0-9A-Fa-f]+(?![0-9A-Za-z])")
 
 
 def _anon_oui(value, salt):
@@ -870,7 +875,11 @@ def _anon_value(key, value, rules, container=None):  # noqa: C901
         # and non-strings (ints, bools, null) untouched so logic-bearing numerics survive.
         return value
     if key in INTERFACE_NAME_KEYS:
-        return _anon_interface_name(value, rules)
+        name = _anon_interface_name(value, rules)
+        # A shortened name must not take the name of another port: name lookups drop a name that two ports share.
+        if name != value and name in rules.interface_names.get(key, ()):
+            return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, salt)}"
+        return name
     if key in SERIAL_LABEL_KEYS:
         return _anon_serial_label(value, rules)
     if key in VRF_NAME_KEYS:
@@ -928,6 +937,8 @@ class _Rules(NamedTuple):
     # across recordings: anonymize_recording always passes a fresh dict, and None means "no
     # recording context", which only a direct _Rules() in a test produces.
     doc_ips: dict | None = None
+    # The raw interface names of the recording, by name field.
+    interface_names: Mapping = MappingProxyType({})
 
 
 # A serial port_name_pattern is a short template like "ttyS{N}" / "Line {N}" (the model caps it at
@@ -969,6 +980,19 @@ def _compile_serial_default_labels(recording):
     return tuple(compiled)
 
 
+def _collect_strings(obj, found):
+    """Add each string below *obj* to the set that *found* holds for its key."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if isinstance(value, str) and key in found:
+                found[key].add(value)
+            else:
+                _collect_strings(value, found)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_strings(item, found)
+
+
 def _walk(obj, rules, container=None):
     """Recursively anonymize a parsed JSON body (dict/list/scalar)."""
     if isinstance(obj, dict):
@@ -1007,6 +1031,8 @@ def anonymize_recording(recording, *, salt="", serial_key=None):
     out["device_id"] = database_ids.remap("device", recording["device_id"])
     # The recording's own LAG / serial-label patterns decide which names are logic-bearing, so they
     # are compiled once here and threaded through the walk.
+    interface_names = {field: set() for field in INTERFACE_NAME_FIELDS}
+    _collect_strings(recording.get("responses"), interface_names)
     rules = _Rules(
         salt=salt,
         serial_key=serial_key,
@@ -1015,6 +1041,7 @@ def anonymize_recording(recording, *, salt="", serial_key=None):
         lag_patterns=tuple(compile_lag_patterns(recording)),
         serial_default_labels=_compile_serial_default_labels(recording),
         doc_ips={},
+        interface_names=interface_names,
     )
     out["responses"] = {
         database_ids.route(key): _walk(body, rules) for key, body in recording.get("responses", {}).items()
