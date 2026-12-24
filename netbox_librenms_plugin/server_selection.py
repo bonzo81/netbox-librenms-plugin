@@ -24,7 +24,8 @@ class ServerMapping:
     server_key: str
     display_name: str
     librenms_url: str | None
-    device_id: int
+    # None where a page must not show the ID.
+    device_id: int | None
     device_url: str | None
     is_configured: bool
     is_selectable: bool
