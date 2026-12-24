@@ -362,9 +362,10 @@ class DeviceImportTable(tables.Table):
         validation = record.get("_validation", {})
         existing = validation.get("existing_device")
         if existing:
-            return mark_safe(
+            return format_html(
                 '<span class="badge bg-yellow-lt">Review existing match</span>'
-                '<div class="small text-secondary">Import setup is not applicable</div>'
+                '<div class="small text-secondary">Import setup is not applicable</div>{}',
+                self.render_declared(None, record),
             )
 
         intent = validation.get("_import_intent")
@@ -468,11 +469,11 @@ class DeviceImportTable(tables.Table):
         )
 
     def render_declared(self, value, record):
-        """Render the choice between a host and a controller for a row without an address and without a match."""
-        if not lacks_address(record):
+        """Render the choice between a host and a controller for a row without an address and without a stored link."""
+        validation = record.get("_validation", {})
+        if not lacks_address(record) or validation.get("existing_match_type") in ("librenms_id", "librenms_oob"):
             return ""
         device_id = record.get("device_id")
-        validation = record.get("_validation", {})
         selected = getattr(validation.get("_import_intent"), "declared", None) or PRESELECTED_DECLARED
         options = format_html_join(
             "",
@@ -829,7 +830,7 @@ class DeviceImportTable(tables.Table):
             )
 
             # Add details/conflict button for conflict resolution actions
-            details_url = self._build_validation_details_url(device_id, validation)
+            details_url = self.validation_details_url(device_id, validation)
             match_type = validation.get("existing_match_type", "")
             serial_action = validation.get("serial_action")
             has_mismatch = validation.get("device_type_mismatch", False)
@@ -947,7 +948,7 @@ class DeviceImportTable(tables.Table):
             )
         elif is_ready:
             # Ready to import - show Import and Details buttons
-            details_url = self._build_validation_details_url(device_id, validation)
+            details_url = self.validation_details_url(device_id, validation)
 
             buttons.append(
                 f'<button type="button" '
@@ -970,7 +971,7 @@ class DeviceImportTable(tables.Table):
             )
         elif can_import:
             # Has warnings - show Review button with Details
-            details_url = self._build_validation_details_url(device_id, validation)
+            details_url = self.validation_details_url(device_id, validation)
 
             buttons.append(
                 f'<button type="button" '
@@ -984,7 +985,7 @@ class DeviceImportTable(tables.Table):
             )
         else:
             # Cannot import (usually missing role) - show Import button (disabled until role selected) and Details
-            details_url = self._build_validation_details_url(device_id, validation)
+            details_url = self.validation_details_url(device_id, validation)
 
             buttons.append(
                 f'<button type="button" '
@@ -1050,7 +1051,7 @@ class DeviceImportTable(tables.Table):
             member_count,
         )
 
-    def _build_validation_details_url(self, device_id: int, validation: dict) -> str:
+    def validation_details_url(self, device_id: int, validation: dict) -> str:
         """
         Build a validation-details URL that preserves the complete import intent.
 

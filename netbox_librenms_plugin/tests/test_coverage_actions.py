@@ -3,6 +3,7 @@
 import json
 from contextlib import contextmanager
 from functools import partial
+from html import unescape
 from itertools import chain
 from types import SimpleNamespace as Namespace
 
@@ -44,6 +45,13 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     post as post_view,
 )
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
+from netbox_librenms_plugin.views.imports.offers import (
+    CONVERT_FIRST,
+    FORCE_REQUIRED,
+    NOT_CHANGEABLE,
+    NOT_OFFERED,
+    VALUE_NOT_OFFERED,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -1617,7 +1625,7 @@ class TestDeviceValidationDetailsView:
         _view, response = self._get("default")
 
         assert response.status_code == 200
-        assert ANOTHER_DEVICE_ROW in response.content.decode()
+        assert "Device not found in LibreNMS." in response.content.decode()
         assert [request["path"] for request in self.primary_server.requests] == ["/api/v0/devices/1"]
 
     def test_get_with_existing_device_renders_sync_info(self):
@@ -2061,24 +2069,6 @@ class TestDeviceConflictActionView:
         assert result.status_code == 200
         assert result.headers.get("HX-Reswap") == "none"
         assert b"Missing action or existing_device_id" in result.content
-
-    def test_vm_with_unsupported_action_renders_htmx_error_toast(self):
-        view = self._make_view()
-        request = make_view_request(
-            "post",
-            {
-                "server_key": self.server_key,
-                "action": "update_serial",
-                "existing_device_id": "5",
-                "existing_device_type": "virtualmachine",
-            },
-            user=make_view_user("conflict-unsupported-vm-user", []),
-            HTTP_HX_REQUEST="true",
-        )
-        result = post_view(view, request, device_id=1)
-        assert result.status_code == 200
-        assert result.headers.get("HX-Reswap") == "none"
-        assert b"is not supported for virtual machines" in result.content
 
     def test_existing_device_not_found_renders_htmx_error_toast(self):
         from dcim.models import Device
@@ -2562,46 +2552,6 @@ class TestBulkImportDevicesViewErrorPaths:
         assert b"Invalid selection for object_type_1" not in response.content
 
 
-class TestDeviceConflictActionViewVMGuard:
-    """Tests for the DeviceConflictActionView VM action guard."""
-
-    @pytest.mark.django_db
-    def test_device_only_action_for_vm_renders_htmx_error_toast(self, client, settings):
-        """A VM cannot run a Device-only serial action."""
-        from django.urls import reverse
-        from virtualization.models import VirtualMachine
-
-        from netbox_librenms_plugin.tests.import_server_helpers import configure_servers
-        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
-
-        configure_servers(settings)
-        vm = make_vm("vm-device-only-action")
-        user = make_user_with_perms(
-            "vm-device-only-action-user",
-            [("change", VirtualMachine)],
-        )
-        client.force_login(user)
-        url = reverse(
-            "plugins:netbox_librenms_plugin:device_conflict_action",
-            kwargs={"device_id": 1},
-        )
-
-        response = client.post(
-            url,
-            {
-                "action": "update_serial",
-                "existing_device_id": vm.pk,
-                "existing_device_type": "virtualmachine",
-                "server_key": "secondary",
-            },
-            headers={"HX-Request": "true"},
-        )
-
-        assert response.status_code == 200
-        assert response.headers.get("HX-Reswap") == "none"
-        assert b"is not supported for virtual machines" in response.content
-
-
 @pytest.mark.django_db
 class TestApplyImportIntentToValidation:
     """Apply selected real NetBox rows and recalculate the validation state."""
@@ -2931,7 +2881,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
 
         assert response.status_code == 200
         assert response.headers.get("HX-Reswap") == "none"
-        assert b"already in JSON format" in response.content
+        assert NOT_OFFERED in response.content.decode()
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == {self.server_key: 42}
 
     def test_rejects_a_legacy_id_that_is_not_the_active_device_id(self):
@@ -2960,48 +2910,8 @@ class TestDeviceConflictActionMigrateLibreNMSId:
 
         assert response.status_code == 200
         assert response.headers.get("HX-Reswap") == "none"
-        assert b"does not match the active device ID" in response.content
-        assert b"already in JSON format" not in response.content
+        assert NOT_OFFERED in response.content.decode()
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == "+99"
-
-    def test_refuses_a_reader_only_legacy_form_even_when_a_rival_owns_the_id(self):
-        """Refuse the reader-only "4_2": under int() the rival's single match would pass the ambiguity guard."""
-        from dcim.models import Device
-
-        view = self._make_view()
-        device = make_device("migrate-reader-only-device", serial="MIGRATE-SERIAL", librenms_cf="4_2")
-        rival = make_device(
-            "migrate-reader-only-rival",
-            serial="RIVAL-SERIAL",
-            librenms_cf={self.server_key: 99},
-        )
-        self._register_device(42, "migrate-reader-only-device", serial="MIGRATE-SERIAL")
-        # Only an ID match sets serial_confirmed, and "4_2" matches no lookup, so force is required here.
-        request = make_view_request(
-            "post",
-            {
-                "server_key": self.server_key,
-                "action": "migrate_librenms_id",
-                "existing_device_id": str(device.pk),
-                "force": "on",
-            },
-            user=make_view_user("migrate-reader-only-device-user", [("change", Device)]),
-            HTTP_HX_REQUEST="true",
-        )
-
-        response = _post_after_step(
-            view,
-            request,
-            42,
-            lambda: seed_stored_mapping_row(rival, {self.server_key: 42}),
-        )
-
-        assert response.status_code == 200
-        assert response.headers.get("HX-Reswap") == "none"
-        assert b"is not a plain positive integer" in response.content
-        assert b"does not match the active device ID" not in response.content
-        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == "4_2"
-        assert stored_mapping_for_test(Device.objects.get(pk=rival.pk)) == {self.server_key: 42}
 
     def test_rejects_a_vm_migration_without_force_because_no_vm_confirms_a_serial(self):
         """VMs need force: only Device ID matches set serial_confirmed (import_utils/device_operations.py:802)."""
@@ -3036,7 +2946,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
 
         assert response.status_code == 200
         assert response.headers.get("HX-Reswap") == "none"
-        assert b"Serial number not confirmed" in response.content
+        assert FORCE_REQUIRED in response.content.decode()
         assert stored_mapping_for_test(VirtualMachine.objects.get(pk=vm.pk)) == 42
 
     def test_migrates_a_device_and_persists_the_dict_format(self):
@@ -3211,7 +3121,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
 
         assert response.status_code == 200
         assert response.headers.get("HX-Reswap") == "none"
-        assert b"already in JSON format" in response.content
+        assert REFUSALS[Reason.IDENTITY_CHANGED] in response.content.decode()
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == {self.server_key: 42}
 
     def test_fails_closed_when_the_legacy_id_changes_under_the_lock(self):
@@ -3241,7 +3151,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
 
         assert response.status_code == 200
         assert response.headers.get("HX-Reswap") == "none"
-        assert b"changed under lock" in response.content
+        assert REFUSALS[Reason.IDENTITY_CHANGED] in response.content.decode()
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == 99
 
     def test_fails_closed_when_a_rival_claims_the_id_under_the_lock(self):
@@ -3468,7 +3378,7 @@ class TestDeviceConflictActionBranches:
 
         self._assert_htmx_error(
             response,
-            "Device type mismatch detected. Check the force checkbox to proceed.",
+            FORCE_REQUIRED,
         )
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.device_type_id != reported_type.pk
@@ -3514,11 +3424,12 @@ class TestDeviceConflictActionBranches:
         assert reloaded.name == "branches-invalid-payload-id-target"
         assert stored_mapping_for_test(reloaded) is None
 
-    def test_rejects_a_legacy_mapping_inside_the_lock(self):
+    def test_rejects_a_legacy_id_of_another_librenms_device(self):
+        """The hostname matches; the ID is legacy, so the import cannot tell which server it is from."""
         from dcim.models import Device
 
         view = self._make_view()
-        target = make_device("branches-legacy-link-target", librenms_cf=42)
+        target = make_device("branches-legacy-link-target", librenms_cf=41)
         self._register_device(42, target.name)
         request = self._request(
             "link",
@@ -3528,16 +3439,12 @@ class TestDeviceConflictActionBranches:
 
         response = post_view(view, request, device_id=42)
 
-        self._assert_htmx_error(
-            response,
-            "Object has a legacy bare-integer librenms_id; use 'Convert mapping' "
-            "to migrate to the multi-server format before linking.",
-        )
+        self._assert_htmx_error(response, CONVERT_FIRST)
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.name == "branches-legacy-link-target"
-        assert stored_mapping_for_test(reloaded) == 42
+        assert stored_mapping_for_test(reloaded) == 41
 
-    def test_link_sets_the_name_mapping_and_device_type_then_renders_the_row(self):
+    def test_link_sets_the_mapping_and_device_type_then_renders_the_row(self):
         from dcim.models import Device, DeviceType
 
         view = self._make_view()
@@ -3550,7 +3457,7 @@ class TestDeviceConflictActionBranches:
         )
         self._register_device(
             42,
-            "branches-link-source-name",
+            target.name,
             serial="BRANCHES-LINK-SERIAL",
             hardware=reported_type.part_number,
         )
@@ -3565,19 +3472,15 @@ class TestDeviceConflictActionBranches:
 
         self._assert_success(response)
         reloaded = Device.objects.get(pk=target.pk)
-        assert reloaded.name == "branches-link-source-name"
+        assert reloaded.name == target.name
         assert reloaded.device_type_id == reported_type.pk
         assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
 
-    def test_update_sets_the_name_serial_mapping_and_device_type_then_renders_the_row(self):
+    def test_update_sets_the_name_mapping_and_device_type_then_renders_the_row(self):
         from dcim.models import Device, DeviceType
 
         view = self._make_view()
-        target = make_device(
-            "branches-update-target",
-            serial="BRANCHES-UPDATE-OLD",
-            librenms_cf={self.server_key: 42},
-        )
+        target = make_device("branches-update-target", serial="BRANCHES-UPDATE-SERIAL")
         reported_type = DeviceType.objects.create(
             manufacturer=target.device_type.manufacturer,
             model="Branches Update Type",
@@ -3587,7 +3490,7 @@ class TestDeviceConflictActionBranches:
         self._register_device(
             42,
             "branches-update-source-name",
-            serial="BRANCHES-UPDATE-NEW",
+            serial=target.serial,
             hardware=reported_type.part_number,
         )
         request = self._request(
@@ -3602,43 +3505,7 @@ class TestDeviceConflictActionBranches:
         self._assert_success(response)
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.name == "branches-update-source-name"
-        assert reloaded.serial == "BRANCHES-UPDATE-NEW"
         assert reloaded.device_type_id == reported_type.pk
-        assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
-
-    def test_update_reports_a_real_serial_conflict(self):
-        from dcim.models import Device
-
-        view = self._make_view()
-        target = make_device(
-            "branches-update-conflict-target",
-            serial="BRANCHES-UPDATE-CONFLICT-OLD",
-            librenms_cf={self.server_key: 42},
-        )
-        conflict = make_device(
-            "branches-update-conflict-owner",
-            serial="BRANCHES-UPDATE-CONFLICT-NEW",
-        )
-        self._register_device(
-            42,
-            "branches-update-conflict-source",
-            serial=conflict.serial,
-        )
-        request = self._request(
-            "update",
-            target,
-            "branches-update-conflict-user",
-        )
-
-        response = post_view(view, request, device_id=42)
-
-        self._assert_htmx_error(
-            response,
-            f"Serial conflict: '{conflict.serial}' is already assigned to device '{conflict.name}' (ID: {conflict.pk})",
-        )
-        reloaded = Device.objects.get(pk=target.pk)
-        assert reloaded.name == "branches-update-conflict-target"
-        assert reloaded.serial == "BRANCHES-UPDATE-CONFLICT-OLD"
         assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
 
     def test_update_serial_sets_the_serial_mapping_and_device_type_then_renders_the_row(self):
@@ -3648,7 +3515,6 @@ class TestDeviceConflictActionBranches:
         target = make_device(
             "branches-update-serial-target",
             serial="BRANCHES-UPDATE-SERIAL-OLD",
-            librenms_cf={self.server_key: 42},
         )
         reported_type = DeviceType.objects.create(
             manufacturer=target.device_type.manufacturer,
@@ -3658,7 +3524,7 @@ class TestDeviceConflictActionBranches:
         )
         self._register_device(
             42,
-            "branches-update-serial-source",
+            target.name,
             serial="BRANCHES-UPDATE-SERIAL-NEW",
             hardware=reported_type.part_number,
         )
@@ -3678,40 +3544,30 @@ class TestDeviceConflictActionBranches:
         assert reloaded.device_type_id == reported_type.pk
         assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
 
-    def test_update_serial_reports_a_real_serial_conflict(self):
+    def test_update_serial_refuses_a_serial_that_another_device_got_before_the_lock(self):
         from dcim.models import Device
+        from django.db import connection
 
         view = self._make_view()
-        target = make_device(
-            "branches-update-serial-conflict-target",
-            serial="BRANCHES-UPDATE-SERIAL-CONFLICT-OLD",
-            librenms_cf={self.server_key: 42},
-        )
-        conflict = make_device(
-            "branches-update-serial-conflict-owner",
-            serial="BRANCHES-UPDATE-SERIAL-CONFLICT-NEW",
-        )
-        self._register_device(
-            42,
-            "branches-update-serial-conflict-source",
-            serial=conflict.serial,
-        )
-        request = self._request(
-            "update_serial",
-            target,
-            "branches-update-serial-conflict-user",
-        )
+        serial = "BRANCHES-UPDATE-SERIAL-CONFLICT"
+        target = make_device("branches-update-serial-conflict-target", serial="BRANCHES-OLD")
+        self._register_device(42, target.name, serial=serial)
+        request = self._request("update_serial", target, "branches-update-serial-conflict-user")
+        owners = []
 
-        response = post_view(view, request, device_id=42)
+        def assign_at_the_row_lock(execute, sql, params, many, context):
+            if not owners and 'FROM "dcim_device"' in sql and "FOR UPDATE" in sql:
+                owners.append("branches-update-serial-conflict-owner")
+                make_device(owners[0], serial=serial)
+            return execute(sql, params, many, context)
 
-        self._assert_htmx_error(
-            response,
-            f"Serial conflict: '{conflict.serial}' is already assigned to device '{conflict.name}' (ID: {conflict.pk})",
-        )
+        with connection.execute_wrapper(assign_at_the_row_lock):
+            response = post_view(view, request, device_id=42)
+
+        self._assert_htmx_error(response, f"Serial conflict: '{serial}' is already assigned to device '{owners[0]}'")
         reloaded = Device.objects.get(pk=target.pk)
-        assert reloaded.name == "branches-update-serial-conflict-target"
-        assert reloaded.serial == "BRANCHES-UPDATE-SERIAL-CONFLICT-OLD"
-        assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
+        assert reloaded.serial == "BRANCHES-OLD"
+        assert stored_mapping_for_test(reloaded) is None
 
     def test_sync_name_sets_the_name_then_renders_the_row(self):
         from dcim.models import Device
@@ -3780,7 +3636,7 @@ class TestDeviceConflictActionBranches:
 
         response = post_view(view, request, device_id=42)
 
-        self._assert_htmx_error(response, "No LibreNMS device type available to update")
+        self._assert_htmx_error(response, NOT_OFFERED)
         assert Device.objects.get(pk=target.pk).device_type_id == original_type_id
 
     def test_sync_serial_sets_the_serial_then_renders_the_row(self):
@@ -3807,7 +3663,7 @@ class TestDeviceConflictActionBranches:
         self._assert_success(response)
         assert Device.objects.get(pk=target.pk).serial == "BRANCHES-SYNC-SERIAL-NEW"
 
-    def test_sync_serial_reports_a_real_save_error(self):
+    def test_sync_serial_refuses_a_serial_that_is_too_long(self):
         from dcim.models import Device
 
         view = self._make_view()
@@ -3825,7 +3681,7 @@ class TestDeviceConflictActionBranches:
 
         response = post_view(view, request, device_id=42)
 
-        self._assert_htmx_error(response, "Could not save: a field value is invalid")
+        self._assert_htmx_error(response, "serial")
         assert Device.objects.get(pk=target.pk).serial == "BRANCHES-SYNC-SERIAL-KEEP"
 
     def test_sync_serial_reports_when_librenms_has_no_valid_serial(self):
@@ -3845,7 +3701,7 @@ class TestDeviceConflictActionBranches:
 
         response = post_view(view, request, device_id=42)
 
-        self._assert_htmx_error(response, "No valid serial from LibreNMS")
+        self._assert_htmx_error(response, NOT_OFFERED)
         assert Device.objects.get(pk=target.pk).serial == "BRANCHES-SYNC-SERIAL-KEEP"
 
     def test_sync_serial_reports_when_the_row_is_deleted_before_the_lock(self):
@@ -3960,10 +3816,7 @@ class TestDeviceConflictActionBranches:
 
         response = post_view(view, request, device_id=42)
 
-        self._assert_htmx_error(
-            response,
-            f"No NetBox platform matches LibreNMS OS '{librenms_os}'.",
-        )
+        self._assert_htmx_error(response, NOT_OFFERED)
         assert Device.objects.get(pk=target.pk).platform_id is None
 
     def test_sync_platform_reports_real_case_insensitive_platform_ambiguity(self):
@@ -4019,56 +3872,6 @@ class TestDeviceConflictActionBranches:
 
         self._assert_htmx_error(response, f"Failed to assign platform '{platform.name}' to the device: ")
         assert Device.objects.get(pk=target.pk).platform_id is None
-
-    def test_sync_device_type_sets_the_matching_real_type_then_renders_the_row(self):
-        from dcim.models import Device, DeviceType
-
-        view = self._make_view()
-        target = make_device("branches-sync-device-type-target")
-        matched_type = DeviceType.objects.create(
-            manufacturer=target.device_type.manufacturer,
-            model="Branches Sync Device Type",
-            slug="branches-sync-device-type",
-            part_number="BRANCHES-SYNC-DEVICE-TYPE-HARDWARE",
-        )
-        self._register_device(
-            42,
-            target.name,
-            hardware=matched_type.part_number,
-        )
-        request = self._request(
-            "sync_device_type",
-            target,
-            "branches-sync-device-type-user",
-        )
-
-        response = post_view(view, request, device_id=42)
-
-        self._assert_success(response)
-        assert Device.objects.get(pk=target.pk).device_type_id == matched_type.pk
-
-    def test_sync_device_type_reports_when_no_real_type_matches(self):
-        from dcim.models import Device
-
-        view = self._make_view()
-        target = make_device("branches-sync-device-type-missing-target")
-        hardware = "BRANCHES-NO-MATCHING-DEVICE-TYPE"
-        original_type_id = target.device_type_id
-        self._register_device(
-            42,
-            target.name,
-            hardware=hardware,
-        )
-        request = self._request(
-            "sync_device_type",
-            target,
-            "branches-sync-device-type-missing-user",
-        )
-
-        response = post_view(view, request, device_id=42)
-
-        self._assert_htmx_error(response, f"No matching device type for '{hardware}'")
-        assert Device.objects.get(pk=target.pk).device_type_id == original_type_id
 
     def test_reports_when_librenms_deletes_the_device_before_post_action_revalidation(self):
         from dcim.models import Device
@@ -4614,13 +4417,6 @@ class TestAddDeviceTypeMappingIntegration:
         self.librenms_server.vc_inventory_callable(device_id, [], {})
         return cache_key
 
-    def _prewarm_vc_cache(self, device_id):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
-        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-
-        get_virtual_chassis_data(LibreNMSAPI(server_key=self.server_key), device_id)
-        self.librenms_server.requests.clear()
-
     def _post(self, device_id, device_type):
         from netbox_librenms_plugin.views.imports.actions import AddDeviceTypeMappingView
 
@@ -4632,38 +4428,20 @@ class TestAddDeviceTypeMappingIntegration:
         )
         return post_view(AddDeviceTypeMappingView(), request, device_id=device_id)
 
-    def test_post_reuses_cached_device_no_second_librenms_call(self):
+    def test_the_mapping_uses_the_live_hardware(self):
+        """The dialog that offers the mapping shows the live row, so the cached one does not decide."""
         from django.core.cache import cache
 
         from netbox_librenms_plugin.models import DeviceTypeMapping
 
-        device_id = 4242
         device_type = self._make_device_type()
-        cache_key = self._seed_device(device_id, "WS-C9300-66")
-        self._prewarm_vc_cache(device_id)
+        cache_key = self._seed_device(4242, "WS-C9300-66")
+        cache.set(cache_key, {**cache.get(cache_key), "hardware": "OLD-HARDWARE"}, 300)
 
-        response = self._post(device_id, device_type)
+        response = self._post(4242, device_type)
 
-        assert DeviceTypeMapping.objects.filter(librenms_hardware="ws-c9300-66").exists()
-        assert self.librenms_server.requests == []
-        assert b"no longer configured" not in response.content
-        assert cache.get(cache_key) is not None
         assert response.status_code == 200
-
-    def test_cache_repopulation_preserves_remaining_ttl_on_ttl_backends(self):
-        """The Redis-backed snapshot must keep its remaining TTL after repopulation."""
-        from django.core.cache import cache
-
-        device_id = 4444
-        device_type = self._make_device_type()
-        cache_key = self._seed_device(device_id, "WS-C9300-TTL", timeout=120)
-        ttl_before = cache.ttl(cache_key)
-
-        response = self._post(device_id, device_type)
-
-        ttl_after = cache.ttl(cache_key)
-        assert response.status_code == 200
-        assert 0 < ttl_after <= ttl_before <= 120
+        assert list(DeviceTypeMapping.objects.values_list("librenms_hardware", flat=True)) == ["ws-c9300-66"]
 
     def test_mapping_persisted_under_normalised_hardware_key(self):
         """The mapping must use the normalised hardware string."""
@@ -5301,7 +5079,7 @@ class TestAddAsOOBViewPost:
         response = post_view(view, request, device_id=99)
 
         assert response.status_code == 200
-        assert b"No OOB candidate" in response.content
+        assert NOT_OFFERED in response.content.decode()
         assert response["HX-Reswap"] == "none"
 
     def test_device_id_mismatch_returns_htmx_error(self):
@@ -5809,14 +5587,14 @@ class TestPromoteToHostViewPost:
         view._librenms_api = LibreNMSAPI(server_key=self.server_key)
         return view
 
-    def _register_host_device(self, device_id, hostname, *, serial):
+    def _register_host_device(self, device_id, hostname, *, serial, os="ios"):
         from dcim.models import Device
 
         self.librenms_server.device_info_response(
             device_id=device_id,
             hostname=hostname,
             hardware="Test chassis",
-            os="ios",
+            os=os,
             serial=serial,
             ip=ROW_ADDRESS,
         )
@@ -5902,7 +5680,7 @@ class TestPromoteToHostViewPost:
         response = post_view(view, request, device_id=17)
 
         assert response.status_code == 200
-        assert b"Promotion is not applicable" in response.content
+        assert NOT_OFFERED in response.content.decode()
         assert response["HX-Reswap"] == "none"
 
     def test_device_id_mismatch_returns_htmx_error(self):
@@ -6063,7 +5841,7 @@ class TestPromoteToHostViewPost:
         )
         assert bad_platform.manufacturer_id != existing_device.device_type.manufacturer_id
 
-        self._register_host_device(17, "promote-bad-platform-host", serial=existing_device.serial)
+        self._register_host_device(17, "promote-bad-platform-host", serial=existing_device.serial, os=bad_platform.name)
         request = make_view_request(
             "post",
             {
@@ -6077,11 +5855,9 @@ class TestPromoteToHostViewPost:
 
         response = post_view(view, request, device_id=17)
 
-        # Rejected by the SHARED _platform_device_type_mismatch() check inside _save_device()
-        # (not a now-removed inline duplicate); the promote is not committed.
         assert response.status_code == 200
         assert response["HX-Reswap"] == "none"
-        assert b"update the platform first" in response.content
+        assert b"Update the platform first" in response.content
         reloaded = Device.objects.get(pk=existing_device.pk)
         assert reloaded.platform_id is None  # the bad override was never persisted
         assert stored_mapping_for_test(reloaded)[self.server_key] == {"id": 10}  # host swap not committed
@@ -6422,8 +6198,7 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
 
         response = self._run_merge(winner=winner, donor=selected_member)
 
-        assert b"Donor device has a legacy bare-integer librenms_id" in response.content
-        assert b"Convert mapping" in response.content
+        assert CONVERT_FIRST in unescape(response.content.decode())
 
     def test_merge_locks_every_vc_member_before_resolving_the_sync_device(self):
         """The merge must lock every VC member (incl. bystanders) before resolving the sync device."""
@@ -6460,21 +6235,22 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
 
 @pytest.mark.django_db
 class TestMergeNetBoxDevicesViewFailClosed(_MergeViewHarness):
-    def test_a_donor_link_that_changed_before_the_lock_is_refused(self, monkeypatch):
+    def test_a_donor_link_that_changed_before_the_lock_is_refused(self):
         """The live row of the new ID was not read, so nothing says that it can be the controller of the winner."""
-        from netbox_librenms_plugin.views.imports.actions import MergeNetBoxDevicesView
+        from django.db import connection
 
         winner = make_device("merge-moved-winner", librenms_cf={self.server_key: {"id": 20}})
         donor = make_device("merge-moved-donor", librenms_cf={self.server_key: {"id": 30}})
-        check_moves = MergeNetBoxDevicesView._check_moves
+        relinked = []
 
-        def relink_after_the_check(view, *args):
-            result = check_moves(view, *args)
-            seed_stored_mapping_row(donor, {self.server_key: {"id": 31}})
-            return result
+        def relink_at_the_lock(execute, sql, params, many, context):
+            if not relinked and 'FROM "dcim_device"' in sql and "FOR UPDATE" in sql:
+                relinked.append(donor)
+                seed_stored_mapping_row(donor, {self.server_key: {"id": 31}})
+            return execute(sql, params, many, context)
 
-        monkeypatch.setattr(MergeNetBoxDevicesView, "_check_moves", relink_after_the_check)
-        response = self._post_merge(winner, donor)
+        with connection.execute_wrapper(relink_at_the_lock):
+            response = self._post_merge(winner, donor)
 
         assert REFUSALS[Reason.IDENTITY_CHANGED] in response.content.decode()
         for device, entry in ((winner, {"id": 20}), (donor, {"id": 31})):
@@ -6546,7 +6322,7 @@ class TestMergeNetBoxDevicesViewFailClosed(_MergeViewHarness):
 
         assert resp.status_code == 200
         assert resp["HX-Reswap"] == "none"
-        assert b"Cannot merge" in resp.content
+        assert b"expected a positive integer" in resp.content
         donor.refresh_from_db()
         entry = stored_mapping_for_test(donor)[self.server_key]
         assert entry == {"id": 5, "oob": {"id": "abc"}}
@@ -6602,7 +6378,7 @@ class TestMergeNetBoxDevicesViewFailClosed(_MergeViewHarness):
 
         assert resp.status_code == 200
         assert resp["HX-Reswap"] == "none"
-        assert b"Cannot merge" in resp.content
+        assert b"address is not assigned to an interface" in resp.content
         # Rolled back: donor keeps its oob_ip and link, winner never claimed it, no marker stamped.
         donor.refresh_from_db()
         winner.refresh_from_db()
@@ -7919,14 +7695,14 @@ class TestSerialActionsNormalizeAndLock:
             self.librenms_server = server
             yield
 
-    def _post_action(self, action, target, serial):
+    def _post_action(self, action, target, serial, *, hostname=None):
         """Drive the real conflict action through LibreNMS HTTP and ORM validation."""
         from dcim.models import Device
         from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
 
         self.librenms_server.device_info_response(
             device_id=10,
-            hostname=target.name,
+            hostname=hostname or target.name,
             hardware=target.device_type.model,
             os="ios",
             serial=serial,
@@ -8020,11 +7796,14 @@ class TestSerialActionsNormalizeAndLock:
     def test_update_action_serializes_on_the_serial_advisory_lock(self):
         """The update action's serial write takes the same advisory lock (same deadlock shape as sync_serial)."""
         from django.db import connection
+        from netbox_librenms_plugin.tests.conftest import ip_on
         from django.test.utils import CaptureQueriesContext
 
         target = make_device("ser-act-upd-lock")
+        target.primary_ip4 = ip_on(target, f"{ROW_ADDRESS}/32", "eth0")
+        target.save()
         with CaptureQueriesContext(connection) as ctx:
-            self._post_action("update", target, "SN-88")
+            self._post_action("update", target, "SN-88", hostname="ser-act-upd-lock-renamed")
         sqls = [q["sql"] for q in ctx.captured_queries]
         assert any("pg_advisory_xact_lock" in s for s in sqls)
         assert self._serial_row_locks(sqls) == []
@@ -8327,7 +8106,7 @@ class TestConflictActionsObjectScope:
 
         response = self._post_add_as_oob(user, selected)
 
-        assert b"Existing device not found" in response.content
+        assert NOT_CHANGEABLE in response.content.decode()
         sync_entry = stored_mapping_for_test(Device.objects.get(pk=sync.pk))["default"]
         assert sync_entry == {"id": 30}  # no OOB half written onto the unauthorized sibling
         assert stored_mapping_for_test(Device.objects.get(pk=selected.pk)) is None
@@ -8495,7 +8274,7 @@ class TestPromoteAndMergeObjectScope:
 
         response = self._post_promote(user, target, override_device_type_id=str(hidden_type.pk))
 
-        assert b"Invalid override_device_type_id" in response.content
+        assert VALUE_NOT_OFFERED in response.content.decode()
         assert Device.objects.get(pk=target.pk).device_type_id == target.device_type_id
 
     def test_promote_rejects_an_unviewable_platform_override(self):
@@ -8512,7 +8291,7 @@ class TestPromoteAndMergeObjectScope:
 
         response = self._post_promote(user, target, override_platform_id=str(hidden_platform.pk))
 
-        assert b"Invalid override_platform_id" in response.content
+        assert VALUE_NOT_OFFERED in response.content.decode()
         assert Device.objects.get(pk=target.pk).platform_id is None
 
     def test_merge_cannot_absorb_an_out_of_scope_donor(self):
@@ -8527,7 +8306,7 @@ class TestPromoteAndMergeObjectScope:
 
         # The disclosure gate withdraws the whole suggestion when either candidate is out of
         # scope, so the refusal now happens before the winner/donor pks are resolved.
-        assert b"does not match the validation result" in response.content
+        assert NOT_OFFERED in response.content.decode()
         assert "_migrated_to" not in stored_mapping_for_test(Device.objects.get(pk=donor.pk))["default"]
         assert "oob" not in stored_mapping_for_test(Device.objects.get(pk=winner.pk))["default"]
 
@@ -8540,7 +8319,7 @@ class TestPromoteAndMergeObjectScope:
 
         response = self._post_merge(make_superuser(), winner, donor)
 
-        assert b"Winner or donor device not found" not in response.content
+        assert NOT_CHANGEABLE not in response.content.decode()
         donor_entry = stored_mapping_for_test(Device.objects.get(pk=donor.pk))["default"]
         assert donor_entry["_migrated_to"]["device_id"] == winner.pk
 
@@ -8555,7 +8334,7 @@ class TestPromoteAndMergeObjectScope:
 
         response = self._post_merge(user, winner, m2)
 
-        assert b"Winner or donor device not found" in response.content
+        assert NOT_CHANGEABLE in response.content.decode()
         sync_entry = stored_mapping_for_test(Device.objects.get(pk=m1.pk))["default"]
         assert sync_entry["id"] == 30  # link not cleared
         assert "_migrated_to" not in sync_entry  # not stamped
@@ -8571,7 +8350,7 @@ class TestPromoteAndMergeObjectScope:
 
         response = self._post_merge(user, winner, m2)
 
-        assert b"Winner or donor device not found" not in response.content
+        assert NOT_CHANGEABLE not in response.content.decode()
         sync_entry = stored_mapping_for_test(Device.objects.get(pk=m1.pk))["default"]
         assert "id" not in sync_entry
         assert sync_entry["_migrated_to"]["device_id"] == winner.pk

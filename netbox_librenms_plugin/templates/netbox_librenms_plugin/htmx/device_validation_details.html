@@ -23,7 +23,8 @@
   <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
 </div>
 
-<div class="modal-body">
+{# Each request of the dialog carries the answer for a device without an IP address. #}
+<div class="modal-body"{% if declared_vals %} hx-vals="{{ declared_vals }}"{% endif %}>
 
   {# Compute existing device URL once for use throughout #}
   {% if validation.existing_device %}
@@ -68,12 +69,32 @@
                 <th style="padding-left: 0.75rem;">IP</th>
                 <td>{{ libre_device.ip|default:"—" }}</td>
               </tr>
-              {% if declared_label %}
+              {% if declared_label or declared_choices %}
               <tr data-declared>
-                <th style="padding-left: 0.75rem;">Import as</th>
+                <th style="padding-left: 0.75rem;">
+                  {% if declared_choices %}<label for="dialog-declared-{{ libre_device.device_id }}">Import as</label>{% else %}Import as{% endif %}
+                </th>
                 <td>
+                  {% if declared_choices %}
+                  <select class="form-select form-select-sm"
+                          id="dialog-declared-{{ libre_device.device_id }}"
+                          name="declared_{{ libre_device.device_id }}"
+                          hx-get="{{ declared_url }}"
+                          hx-trigger="change"
+                          hx-sync="this:replace"
+                          hx-target="#htmx-modal-content"
+                          hx-swap="innerHTML"
+                          hx-include="#use-sysname-toggle, #strip-domain-toggle"
+                          hx-vals="unset">
+                    {% for choice, label in declared_choices %}
+                      <option value="{{ choice.value }}"{% if choice == declared %} selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                  </select>
+                  <div class="small text-secondary">LibreNMS reports no IP address.</div>
+                  {% else %}
                   {{ declared_label }}
                   <div class="small text-secondary">LibreNMS reports no IP address. Change the choice in the import row.</div>
+                  {% endif %}
                 </td>
               </tr>
               {% endif %}
@@ -121,20 +142,10 @@
                     <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">
                       {{ validation.existing_device.name }}
                     </a>
-                    {% if validation.name_sync_available %}
-                      <form style="display:inline" class="ms-2"
-                            hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-                            hx-swap="none"
-                            hx-include="#use-sysname-toggle, #strip-domain-toggle">
-                        {% csrf_token %}
-                        {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-                        <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-                        <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-                        <input type="hidden" name="action" value="sync_name">
-                        <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-1" title="Sync name to {{ validation.suggested_name }}" aria-label="Sync name to {{ validation.suggested_name }}">
-                          <i class="mdi mdi-sync"></i>
-                        </button>
-                      </form>
+                    {% if offers.sync_name %}
+                    {% with title="Sync name to "|add:validation.suggested_name %}
+                    {% include "netbox_librenms_plugin/htmx/_field_action.html" with action="sync_name" offer=offers.sync_name %}
+                    {% endwith %}
                     {% endif %}
                   {% else %}
                     <span class="text-muted">New device</span>
@@ -254,39 +265,13 @@
                       {{ validation.existing_device.device_type }}
                       <i class="mdi mdi-alert-circle"></i>
                     </span>
-                    <form style="display:inline" class="ms-1"
-                          hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-                          hx-swap="none"
-                          hx-include="#use-sysname-toggle, #strip-domain-toggle">
-                      {% csrf_token %}
-                      {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-                      <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-                      <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-                      <input type="hidden" name="action" value="update_type">
-                      <input type="hidden" name="force" value="on">
-                      <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-1" title="Update to LibreNMS type" aria-label="Update to LibreNMS type">
-                        <i class="mdi mdi-sync"></i>
-                      </button>
-                    </form>
+                    {% include "netbox_librenms_plugin/htmx/_field_action.html" with action="update_type" offer=offers.update_type title="Update to LibreNMS type" button_class="btn-outline-danger" %}
                     {% if libre_device.hardware and libre_device.hardware != "-" %}
                       {% include "netbox_librenms_plugin/htmx/_dt_mapping_form.html" with preselect_device_type=validation.existing_device.device_type submit_label="Map LibreNMS hardware to current type" %}
                     {% endif %}
                   {% elif validation.existing_device and validation.existing_device.device_type %}
                     {{ validation.existing_device.device_type }}
-                    {% if sync_info and not sync_info.device_type_synced and sync_info.librenms_device_type %}
-                      <form style="display:inline" class="ms-1"
-                            hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-                            hx-swap="none">
-                        {% csrf_token %}
-                        {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-                        <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-                        <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-                        <input type="hidden" name="action" value="sync_device_type">
-                        <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-1" title="Sync device type" aria-label="Sync device type">
-                          <i class="mdi mdi-sync"></i>
-                        </button>
-                      </form>
-                    {% elif sync_info and not sync_info.device_type_synced and not sync_info.librenms_device_type and libre_device.hardware and libre_device.hardware != "-" %}
+                    {% if sync_info and not sync_info.device_type_synced and not sync_info.librenms_device_type and libre_device.hardware and libre_device.hardware != "-" %}
                       {# LibreNMS hardware has no NetBox mapping yet -- let the user create one, pre-selected to the existing device type so the common case is one click. #}
                       <div class="mt-1">
                         <span class="text-warning small d-block"><i class="mdi mdi-alert"></i> No mapping for LibreNMS hardware</span>
@@ -327,25 +312,8 @@
                     {% else %}
                       <span class="text-muted">Not set</span>
                     {% endif %}
-                    {% if sync_info and not sync_info.serial_synced %}
-                      {% if validation.serial_action == 'conflict' %}
-                        <span class="text-danger ms-1" title="Serial conflict — another device already has this serial">
-                          <i class="mdi mdi-alert-circle"></i>
-                        </span>
-                      {% else %}
-                      <form style="display:inline" class="ms-1"
-                            hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-                            hx-swap="none">
-                        {% csrf_token %}
-                        {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-                        <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-                        <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-                        <input type="hidden" name="action" value="sync_serial">
-                        <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-1" title="Sync serial from LibreNMS" aria-label="Sync serial from LibreNMS">
-                          <i class="mdi mdi-sync"></i>
-                        </button>
-                      </form>
-                      {% endif %}
+                    {% if offers.sync_serial %}
+                      {% include "netbox_librenms_plugin/htmx/_field_action.html" with action="sync_serial" offer=offers.sync_serial title="Sync serial from LibreNMS" %}
                     {% elif sync_info and sync_info.serial_synced and sync_info.librenms_serial != '-' %}
                       <span class="text-success"><i class="mdi mdi-check-circle"></i></span>
                     {% endif %}
@@ -394,21 +362,16 @@
                     {% with assessment=sync_info.platform_info.assessment %}
                     {% if assessment.state == "current" %}
                       {% if validation.existing_device.platform %}<span class="text-success"><i class="mdi mdi-check-circle"></i></span>{% endif %}
-                    {% elif assessment.state == "proposed" and assessment.operation != "create_os_platform" %}
-                      <form style="display:inline" class="ms-1"
-                            hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-                            hx-swap="none">
-                        {% csrf_token %}
-                        {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-                        <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-                        <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-                        <input type="hidden" name="action" value="sync_platform">
-                        <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-1"
-                                title="{% if assessment.operation == 'create_version_platform' %}Create version platform {{ sync_info.platform_info.target_label }} and set it{% else %}Set platform to {{ sync_info.platform_info.target_label }}{% endif %}"
-                                aria-label="Sync platform">
-                          <i class="mdi mdi-sync"></i>
-                        </button>
-                      </form>
+                    {% elif offers.sync_platform and assessment.state == "proposed" %}
+                      {% if assessment.operation == "create_version_platform" %}
+                        {% with title="Create version platform "|add:sync_info.platform_info.target_label|add:" and set it" %}
+                        {% include "netbox_librenms_plugin/htmx/_field_action.html" with action="sync_platform" offer=offers.sync_platform %}
+                        {% endwith %}
+                      {% else %}
+                        {% with title="Set platform to "|add:sync_info.platform_info.target_label %}
+                        {% include "netbox_librenms_plugin/htmx/_field_action.html" with action="sync_platform" offer=offers.sync_platform %}
+                        {% endwith %}
+                      {% endif %}
                     {% elif assessment.reason == "os_platform_missing" %}
                       <span class="text-muted ms-1" title="Platform '{{ sync_info.platform_info.librenms_os }}' not in NetBox">
                         <i class="mdi mdi-alert-outline"></i>
@@ -551,31 +514,28 @@
         {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
         <div class="mb-3">
           <div class="text-muted small mb-2">Choose the winner (kept). The other becomes the donor (absorbed):</div>
-          {% with host=validation.merge_candidates.host_named oob=validation.merge_candidates.oob_named %}
+          {% for direction in merge_directions %}
+          {% with candidate=direction.candidate offer=direction.offer %}
           <div class="form-check mb-1">
             <input class="form-check-input merge-winner-radio" type="radio" name="winner_pk"
-                   id="merge-winner-host-{{ libre_device.device_id }}"
-                   value="{{ host.pk }}"
-                   checked>
-            <label class="form-check-label" for="merge-winner-host-{{ libre_device.device_id }}">
-              <span class="badge bg-primary-lt me-1">Host name match</span>
-              <strong>{{ host.name }}</strong>
-              <span class="text-muted">— matches LibreNMS hostname{% if host.librenms_link.host_id %}, currently linked to LibreNMS device #{{ host.librenms_link.host_id }}{% if host.librenms_link.oob_id %} (OOB #{{ host.librenms_link.oob_id }}{% if host.librenms_link.oob_type %}, {{ host.librenms_link.oob_type }}{% endif %}){% endif %}{% elif host.librenms_link.oob_id %}, currently linked to LibreNMS as OOB #{{ host.librenms_link.oob_id }}{% if host.librenms_link.oob_type %} ({{ host.librenms_link.oob_type }}){% endif %}{% else %}, not linked to LibreNMS{% endif %}</span>
+                   id="merge-winner-{{ candidate.pk }}-{{ libre_device.device_id }}"
+                   value="{{ candidate.pk }}"
+                   {% if offer.withheld %}disabled{% elif direction.selected %}checked{% endif %}>
+            <label class="form-check-label" for="merge-winner-{{ candidate.pk }}-{{ libre_device.device_id }}">
+              {% if direction.by_name %}<span class="badge bg-primary-lt me-1">Host name match</span>{% else %}<span class="badge bg-purple text-white me-1">Serial match (OOB)</span>{% endif %}
+              <strong>{{ candidate.name }}</strong>
+              <span class="text-muted">{% if direction.by_name %}— matches LibreNMS hostname{% else %}— matches chassis serial{% endif %}{% if candidate.librenms_link.host_id %}, currently linked to LibreNMS device #{{ candidate.librenms_link.host_id }}{% if candidate.librenms_link.oob_id %} (OOB #{{ candidate.librenms_link.oob_id }}{% if candidate.librenms_link.oob_type %}, {{ candidate.librenms_link.oob_type }}{% endif %}){% endif %}{% elif candidate.librenms_link.oob_id %}, currently linked to LibreNMS as OOB #{{ candidate.librenms_link.oob_id }}{% if candidate.librenms_link.oob_type %} ({{ candidate.librenms_link.oob_type }}){% endif %}{% else %}, not linked to LibreNMS{% endif %}</span>
             </label>
-          </div>
-          <div class="form-check mb-1">
-            <input class="form-check-input merge-winner-radio" type="radio" name="winner_pk"
-                   id="merge-winner-oob-{{ libre_device.device_id }}"
-                   value="{{ oob.pk }}">
-            <label class="form-check-label" for="merge-winner-oob-{{ libre_device.device_id }}">
-              <span class="badge bg-purple text-white me-1">Serial match (OOB)</span>
-              <strong>{{ oob.name }}</strong>
-              <span class="text-muted">— matches chassis serial{% if oob.librenms_link.host_id %}, currently linked to LibreNMS device #{{ oob.librenms_link.host_id }}{% if oob.librenms_link.oob_id %} (OOB #{{ oob.librenms_link.oob_id }}{% if oob.librenms_link.oob_type %}, {{ oob.librenms_link.oob_type }}{% endif %}){% endif %}{% elif oob.librenms_link.oob_id %}, currently linked to LibreNMS as OOB #{{ oob.librenms_link.oob_id }}{% if oob.librenms_link.oob_type %} ({{ oob.librenms_link.oob_type }}){% endif %}{% else %}, not linked to LibreNMS{% endif %}</span>
-            </label>
+            {% if offer.withheld %}
+            <div class="small text-danger" data-offer-refusal{% if offer.reason %} data-identity-refusal="{{ offer.reason }}"{% endif %}>
+              <i class="mdi mdi-cancel" aria-hidden="true"></i> {{ offer.text }}
+            </div>
+            {% endif %}
           </div>
           {% endwith %}
+          {% endfor %}
         </div>
-        <button type="submit" class="btn btn-sm btn-warning">
+        <button type="submit" class="btn btn-sm btn-warning mb-3"{% if not can_merge %} disabled{% endif %}>
           <i class="mdi mdi-merge"></i> Merge donor into selected winner
         </button>
       </form>
@@ -608,7 +568,13 @@
           <span class="badge bg-warning-lt me-1"><i class="mdi mdi-database-alert"></i> Legacy ID format</span>
         {% endif %}
       </div>
-      {% if validation.librenms_id_needs_migration %}
+      {% if row_refusal %}
+      {% include "netbox_librenms_plugin/htmx/_offer_refusal.html" with offer=row_refusal %}
+      {% endif %}
+      {% with offer=offers.migrate_librenms_id %}
+      {% if offer.withheld %}
+      {% include "netbox_librenms_plugin/htmx/_offer_refusal.html" %}
+      {% elif offer %}
       <div class="mb-3">
         <form style="display:inline"
               hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
@@ -621,7 +587,7 @@
           {% if validation.existing_device.cluster %}
           <input type="hidden" name="cluster_{{ libre_device.device_id }}" value="{{ validation.existing_device.cluster.pk }}">
           {% endif %}
-          {% if not validation.serial_confirmed %}
+          {% if offer.force_required %}
             <div class="form-check mb-2">
               <input class="form-check-input" type="checkbox" name="force" id="force-migrate-{{ libre_device.device_id }}"
                      onchange="this.closest('form').querySelector('.migrate-btn').disabled = !this.checked">
@@ -630,12 +596,13 @@
               </label>
             </div>
           {% endif %}
-          <button type="submit" class="btn btn-sm btn-warning migrate-btn"{% if not validation.serial_confirmed %} disabled{% endif %}>
+          <button type="submit" class="btn btn-sm btn-warning migrate-btn"{% if offer.force_required %} disabled{% endif %}>
             <i class="mdi mdi-database-sync"></i> Migrate ID format
           </button>
         </form>
       </div>
       {% endif %}
+      {% endwith %}
 
     {% elif validation.existing_match_type == 'hostname' %}
       <div class="alert alert-warning py-2 mb-3 d-flex flex-wrap align-items-center gap-1">
@@ -655,46 +622,6 @@
           <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>{% include "netbox_librenms_plugin/htmx/_existing_librenms_link_status.html" %}
         </span>
       </div>
-      {% if validation.serial_action == 'conflict' %}
-        <div class="alert alert-danger py-2 mb-3">
-          <i class="mdi mdi-alert-circle"></i>
-          Import blocked: The incoming serial number is already assigned to another device in NetBox.
-          Resolve the duplicate serial before linking.
-        </div>
-      {% else %}
-      <div class="mb-3">
-        <form style="display:inline"
-              hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-              hx-swap="none"
-              hx-include="#use-sysname-toggle, #strip-domain-toggle">
-          {% csrf_token %}
-          {# server_key keeps the action scoped to the active LibreNMS server (issue #106). #}
-          <input type="hidden" name="server_key" value="{{ server_key }}">
-          <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-          <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-          {% if validation.device_type_mismatch %}
-            <div class="form-check mb-2">
-              <input class="form-check-input" type="checkbox" name="force" id="force-hostname-{{ libre_device.device_id }}"
-                     onchange="this.closest('form').querySelector('.force-action-btn').disabled = !this.checked">
-              <label class="form-check-label text-danger" for="force-hostname-{{ libre_device.device_id }}">
-                <i class="mdi mdi-alert-circle"></i> Device type mismatch — check to force
-              </label>
-            </div>
-          {% endif %}
-          {% if validation.serial_action == 'update_serial' %}
-            <input type="hidden" name="action" value="update_serial">
-            <button type="submit" class="btn btn-sm btn-warning{% if validation.device_type_mismatch %} force-action-btn{% endif %}"{% if validation.device_type_mismatch %} disabled{% endif %}>
-              <i class="mdi mdi-swap-horizontal"></i> Update Serial &amp; Link
-            </button>
-          {% else %}
-            <input type="hidden" name="action" value="link">
-            <button type="submit" class="btn btn-sm btn-primary{% if validation.device_type_mismatch %} force-action-btn{% endif %}"{% if validation.device_type_mismatch %} disabled{% endif %}>
-              <i class="mdi mdi-link-plus"></i> Link to LibreNMS
-            </button>
-          {% endif %}
-        </form>
-      </div>
-      {% endif %}
 
     {% elif validation.existing_match_type == 'serial' %}
       <div class="alert alert-warning py-2 mb-3 d-flex flex-wrap align-items-center gap-1">
@@ -720,7 +647,39 @@
           <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>{% include "netbox_librenms_plugin/htmx/_existing_librenms_link_status.html" %}
         </span>
       </div>
-      {% if validation.serial_role_choice_available %}
+
+    {% elif validation.existing_match_type == 'primary_ip' %}
+      <div class="alert alert-warning py-2 mb-3 d-flex flex-wrap align-items-center gap-1">
+        {% if validation.serial_action == 'oob_candidate' %}
+          <span class="badge bg-purple-lt me-1"><i class="mdi mdi-chip"></i> OOB Detected</span>
+        {% endif %}
+        <span class="badge bg-warning-lt me-1"><i class="mdi mdi-ip-network"></i> IP match</span>
+        <span class="text-muted ms-1">
+          Device with IP {{ libre_device.ip }} exists as
+          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>.
+        </span>
+      </div>
+
+    {% elif validation.existing_match_type == 'librenms_oob' %}
+      <div class="alert alert-info py-2 mb-3 d-flex flex-wrap align-items-center gap-1">
+        <span class="badge bg-info-lt me-1"><i class="mdi mdi-chip"></i> OOB linked</span>
+        <span class="text-muted ms-1">
+          — LibreNMS ID {{ libre_device.device_id }} is already linked as the OOB controller for
+          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>.
+        </span>
+      </div>
+
+    {% else %}
+      <div class="alert alert-info py-2 mb-3">
+        <i class="mdi mdi-link me-2"></i>
+        <div>
+          <strong>Exists</strong> — Device already exists as
+          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>.
+        </div>
+      </div>
+    {% endif %}
+    {# What the user can do with the match: each block shows one offer, or why it is withheld. #}
+      {% if role_choice %}
         <div class="mb-2 small d-flex flex-wrap align-items-center gap-2">
           <span class="text-muted">This LibreNMS device is the:</span>
           <div class="btn-group btn-group-sm" role="group" aria-label="LibreNMS device role">
@@ -729,7 +688,7 @@
                    id="serial-role-host-{{ libre_device.device_id }}-radio"
                    data-target="serial-role-host-{{ libre_device.device_id }}"
                    autocomplete="off"
-                   {% if validation.serial_action == 'promote_to_host' %}checked{% endif %}>
+                   {% if role_pane == 'host' %}checked{% endif %}>
             <label class="btn btn-outline-info" for="serial-role-host-{{ libre_device.device_id }}-radio">
               <i class="mdi mdi-server"></i> Host
             </label>
@@ -738,7 +697,7 @@
                    id="serial-role-oob-{{ libre_device.device_id }}-radio"
                    data-target="serial-role-oob-{{ libre_device.device_id }}"
                    autocomplete="off"
-                   {% if validation.serial_action == 'oob_candidate' %}checked{% endif %}>
+                   {% if role_pane == 'oob' %}checked{% endif %}>
             <label class="btn btn-outline-purple" for="serial-role-oob-{{ libre_device.device_id }}-radio">
               <i class="mdi mdi-chip"></i> OOB controller
             </label>
@@ -746,60 +705,13 @@
           <span class="text-muted small">(heuristic guess pre-selected -- flip if wrong)</span>
         </div>
       {% endif %}
-      {% if validation.promote_to_host %}
-      {% comment %}
-      Fallback Host pane. The full promote-to-host flow (side-by-side modal + the
-      device_promote_to_host endpoint) is introduced by the device-merge feature; probe its URL
-      with the 'as' form (never raises) — absent on this branch, so offer the legacy
-      'Update & Link' conflict action instead of leaving a promote-classified row with no action
-      (the Host radio above would otherwise toggle to an empty pane). On branches where the URL
-      IS registered the real pane renders and this whole block stays hidden.
-      {% endcomment %}
-      {% url 'plugins:netbox_librenms_plugin:device_promote_to_host' device_id=libre_device.device_id as promote_url %}
-      {% if not promote_url %}
-      <div id="serial-role-host-{{ libre_device.device_id }}"
-           {% if validation.serial_role_choice_available and validation.serial_action != 'promote_to_host' %}style="display:none"{% endif %}>
-        <div class="alert alert-info py-2 mb-3 small">
-          <i class="mdi mdi-server me-2"></i>
-          <div>
-            <strong>Host detected:</strong>
-            <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>
-            is currently linked to LibreNMS device #{{ validation.promote_to_host.existing_libre_id }}
-            ({{ validation.promote_to_host.existing_oob_type }}); this LibreNMS device
-            (#{{ libre_device.device_id }}) appears to be the real host.
-            <em>Update &amp; Link</em> re-points the NetBox device at it.
-          </div>
-        </div>
-        <div class="mb-3">
-          <form style="display:inline"
-                hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-                hx-swap="none"
-                hx-include="#use-sysname-toggle, #strip-domain-toggle">
-            {% csrf_token %}
-            <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-            <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-            {% comment %}Carry the modal's server scope (mirrors the Add-as-OOB form below).{% endcomment %}
-            <input type="hidden" name="server_key" value="{{ server_key }}">
-            {% if validation.device_type_mismatch %}
-              <div class="form-check mb-2">
-                <input class="form-check-input" type="checkbox" name="force" id="force-promote-{{ libre_device.device_id }}"
-                       onchange="this.closest('form').querySelector('.force-action-btn').disabled = !this.checked">
-                <label class="form-check-label text-danger" for="force-promote-{{ libre_device.device_id }}">
-                  <i class="mdi mdi-alert-circle"></i> Device type mismatch -- check to force
-                </label>
-              </div>
-            {% endif %}
-            <button type="submit" name="action" value="update" class="btn btn-sm btn-warning{% if validation.device_type_mismatch %} force-action-btn{% endif %}"{% if validation.device_type_mismatch %} disabled{% endif %}>
-              <i class="mdi mdi-pencil"></i> Update &amp; Link
-            </button>
-          </form>
-        </div>
-      </div>
-      {% endif %}
-      {% endif %}
-      {% if validation.oob_candidate %}
+      {% include "netbox_librenms_plugin/htmx/_host_action.html" %}
+      {% if offers.attach_oob %}
       <div id="serial-role-oob-{{ libre_device.device_id }}"
-           {% if validation.serial_role_choice_available and validation.serial_action != 'oob_candidate' %}style="display:none"{% endif %}>
+           {% if role_pane == 'host' %}style="display:none"{% endif %}>
+        {% if offers.attach_oob.withheld %}
+        {% include "netbox_librenms_plugin/htmx/_offer_refusal.html" with offer=offers.attach_oob %}
+        {% else %}
         <div class="alert alert-info py-2 mb-3 small">
           <div>
             <div class="d-flex align-items-center gap-2 mb-1">
@@ -828,7 +740,7 @@
                   <td class="py-0 pe-3"><span class="badge bg-purple-lt"><i class="mdi mdi-chip"></i> OOB</span></td>
                   <td class="py-0 pe-3 text-muted">--</td>
                   <td class="py-0 pe-3 text-muted"><i class="mdi mdi-arrow-right"></i></td>
-                  <td class="py-0">#{{ libre_device.device_id }} <span class="text-muted">({{ validation.oob_candidate.type }}{% if validation.oob_candidate.ip %}, {{ validation.oob_candidate.ip }}{% endif %})</span></td>
+                  <td class="py-0">#{{ libre_device.device_id }} <span class="text-muted">({{ offers.attach_oob.plan.oob_type }}{% if libre_device.ip %}, {{ libre_device.ip }}{% endif %})</span></td>
                 </tr>
               </tbody>
             </table>
@@ -841,11 +753,15 @@
         <div class="mb-3">
           {% include "netbox_librenms_plugin/htmx/_add_as_oob_form.html" %}
         </div>
+        {% endif %}
       </div>
       {% endif %}
-      {% if validation.promote_to_host %}
+      {% if promotion %}
       <div id="serial-role-host-{{ libre_device.device_id }}"
-           {% if validation.serial_role_choice_available and validation.serial_action != 'promote_to_host' %}style="display:none"{% endif %}>
+           {% if role_pane == 'oob' %}style="display:none"{% endif %}>
+        {% if promotion.offer.withheld %}
+        {% include "netbox_librenms_plugin/htmx/_offer_refusal.html" with offer=promotion.offer %}
+        {% else %}
         <div class="alert alert-info py-2 mb-3 small">
           <div>
             <div class="d-flex align-items-center gap-2 mb-1">
@@ -914,7 +830,7 @@
                     </p>
 
                     {# Name: use resolved_name so the sysName/strip_domain pipeline is respected #}
-                    {% with new_name=validation.resolved_name|default:libre_device.sysName|default:libre_device.hostname %}
+                    {% with new_name=validation.resolved_name %}
                     <fieldset class="mb-3">
                       <legend class="fs-6 mb-1">Name</legend>
                       <div class="form-check">
@@ -928,8 +844,8 @@
                         <input class="form-check-input" type="radio" name="_promote_name_choice"
                                id="promote-name-new-{{ libre_device.device_id }}" value="new"
                                data-override-target="override_name"
-                               data-override-value="{{ new_name }}"
-                               {% if not new_name or new_name == validation.existing_device.name %}disabled{% endif %}>
+                               data-override-value="{{ promotion.name|default:'' }}"
+                               {% if not promotion.name %}disabled{% endif %}>
                         <label class="form-check-label" for="promote-name-new-{{ libre_device.device_id }}">
                           Use <code>{{ new_name|default:"—" }}</code>
                         </label>
@@ -952,8 +868,8 @@
                         <input class="form-check-input" type="radio" name="_promote_dt_choice"
                                id="promote-dt-new-{{ libre_device.device_id }}" value="new"
                                data-override-target="override_device_type_id"
-                               data-override-value="{% if validation.device_type.device_type %}{{ validation.device_type.device_type.pk }}{% endif %}"
-                               {% if not validation.device_type.device_type or validation.existing_device.device_type_id == validation.device_type.device_type.pk %}disabled{% endif %}>
+                               data-override-value="{{ promotion.device_type_pk|default:'' }}"
+                               {% if not promotion.device_type_pk %}disabled{% endif %}>
                         <label class="form-check-label" for="promote-dt-new-{{ libre_device.device_id }}">
                           {% if validation.device_type.device_type %}
                             Use <code>{{ validation.device_type.device_type }}</code>
@@ -981,8 +897,8 @@
                         <input class="form-check-input" type="radio" name="_promote_pl_choice"
                                id="promote-pl-new-{{ libre_device.device_id }}" value="new"
                                data-override-target="override_platform_id"
-                               data-override-value="{{ platform_display.platform_pk|default_if_none:'' }}"
-                               {% if not platform_display.platform_pk or validation.existing_device.platform_id == platform_display.platform_pk %}disabled{% endif %}>
+                               data-override-value="{{ promotion.platform_pk|default:'' }}"
+                               {% if not promotion.platform_pk %}disabled{% endif %}>
                         <label class="form-check-label" for="promote-pl-new-{{ libre_device.device_id }}">
                           {% if validation.platform.platform %}
                             Use <code>{{ platform_display.platform }}</code>
@@ -996,6 +912,7 @@
                       <input type="hidden" name="override_platform_id" value="">
                     </fieldset>
                   </div>
+                  <div class="alert alert-danger py-2 mx-3 mb-2 small" role="alert" data-promote-refusal hidden></div>
                   <div class="modal-footer py-2">
                     <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Cancel</button>
                     <button type="submit" class="btn btn-sm btn-primary">
@@ -1007,6 +924,7 @@
             </div>
           </div>
 
+          {% with refusals_id="promote-refusals-"|add:device_id_text %}{{ promotion.refusals|json_script:refusals_id }}{% endwith %}
           <script>
             (function () {
               var modal = document.getElementById("promote-modal-{{ libre_device.device_id }}");
@@ -1015,12 +933,26 @@
               // its radios + override_* hidden inputs on close — otherwise a stale "Use
               // new" selection can submit even when the dialog shows "Keep current".
               var promoteForm = modal.querySelector("form");
+              // The text of each combination that the server refuses, by the values that it replaces.
+              var refusals = JSON.parse(
+                document.getElementById("promote-refusals-{{ libre_device.device_id }}").textContent
+              );
+              function showRefusal() {
+                var key = ["override_name", "override_device_type_id", "override_platform_id"].map(function (name) {
+                  return promoteForm.querySelector('input[type=hidden][name="' + name + '"]').value ? "1" : "0";
+                }).join("");
+                var box = promoteForm.querySelector("[data-promote-refusal]");
+                box.textContent = refusals[key] || "";
+                box.hidden = !refusals[key];
+                promoteForm.querySelector("[type=submit]").disabled = Boolean(refusals[key]);
+              }
               function resetPromoteForm() {
                 if (!promoteForm) return;
                 promoteForm.reset();
                 promoteForm.querySelectorAll('input[type="hidden"][name^="override_"]').forEach(function (input) {
                   input.value = "";
                 });
+                showRefusal();
               }
               if (!modal.dataset.promoteResetBound) {
                 modal.dataset.promoteResetBound = "1";
@@ -1054,125 +986,15 @@
                     // data-override-target) still clears the hidden instead of leaving the stale value.
                     hidden.value = r.checked ? (r.getAttribute("data-override-value") || "") : "";
                   });
+                  showRefusal();
                 });
               }
             })();
           </script>
         </div>
+        {% endif %}
       </div>
       {% endif %}
-      {% if validation.serial_action == 'link' or validation.serial_action == 'hostname_differs' %}
-      <div class="mb-3">
-        <form style="display:inline"
-              hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-              hx-swap="none"
-              hx-include="#use-sysname-toggle, #strip-domain-toggle">
-          {% csrf_token %}
-          <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-          <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-          {% comment %}
-          Carry the server the modal was rendered for (mirrors the Add-as-OOB form above) so a
-          multi-server link/update runs against that server, not the session/default one -- otherwise
-          the mapping is written under the wrong server namespace.
-          {% endcomment %}
-          {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-          {% if validation.device_type_mismatch %}
-            <div class="form-check mb-2">
-              <input class="form-check-input" type="checkbox" name="force" id="force-serial-{{ libre_device.device_id }}"
-                     onchange="this.closest('form').querySelector('.force-action-btn').disabled = !this.checked">
-              <label class="form-check-label text-danger" for="force-serial-{{ libre_device.device_id }}">
-                <i class="mdi mdi-alert-circle"></i> Device type mismatch -- check to force
-              </label>
-            </div>
-          {% endif %}
-          {% if validation.serial_action == 'link' %}
-            <input type="hidden" name="action" value="link">
-            <button type="submit" class="btn btn-sm btn-primary{% if validation.device_type_mismatch %} force-action-btn{% endif %}"{% if validation.device_type_mismatch %} disabled{% endif %}>
-              <i class="mdi mdi-link-plus"></i> Link to LibreNMS
-            </button>
-          {% elif validation.serial_action == 'hostname_differs' %}
-            <button type="submit" name="action" value="update" class="btn btn-sm btn-warning{% if validation.device_type_mismatch %} force-action-btn{% endif %}"{% if validation.device_type_mismatch %} disabled{% endif %}>
-              <i class="mdi mdi-pencil"></i> Update &amp; Link
-            </button>
-          {% endif %}
-        </form>
-      </div>
-      {% endif %}
-
-    {% elif validation.existing_match_type == 'primary_ip' %}
-      {# device_add_as_oob sets device.oob_ip (VMs lack it) — only offer OOB attach for real devices; a VM IP-match falls through to the info message below. #}
-      {% if validation.serial_action == 'oob_candidate' and existing_device_model_name != "virtualmachine" %}
-        <div class="alert alert-warning py-2 mb-3 d-flex flex-wrap align-items-center gap-1">
-          <span class="badge bg-purple-lt me-1"><i class="mdi mdi-chip"></i> OOB Detected</span>
-          <span class="text-muted ms-1">
-            — Exists as
-            <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>
-            (matched via IP {{ libre_device.ip }}).
-          </span>
-        </div>
-        <div class="alert alert-info py-2 mb-3">
-          <i class="mdi mdi-information-outline me-2"></i>
-          <div>
-            LibreNMS device <strong>{{ libre_device.sysName|default:libre_device.hostname }}</strong>
-            appears to be an OOB management controller
-            (<strong>{{ validation.oob_candidate.type }}</strong>
-            {% if validation.oob_candidate.ip %}— {{ validation.oob_candidate.ip }}{% endif %}).
-          </div>
-        </div>
-        <div class="mb-3">
-          {% include "netbox_librenms_plugin/htmx/_add_as_oob_form.html" %}
-        </div>
-      {% else %}
-      <div class="alert alert-warning py-2 mb-3 d-flex flex-wrap align-items-center gap-1">
-        <span class="badge bg-warning-lt me-1"><i class="mdi mdi-ip-network"></i> IP match</span>
-        <span class="text-muted ms-1">
-          Device with IP {{ libre_device.ip }} exists as
-          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>.
-        </span>
-      </div>
-      <div class="mb-3">
-        <form style="display:inline"
-              hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-              hx-swap="none"
-              hx-include="#use-sysname-toggle, #strip-domain-toggle">
-          {% csrf_token %}
-          {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-          <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
-          <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-          {% if validation.device_type_mismatch %}
-            <div class="form-check mb-2">
-              <input class="form-check-input" type="checkbox" name="force" id="force-primary-ip-{{ libre_device.device_id }}"
-                     onchange="this.closest('form').querySelector('.force-action-btn').disabled = !this.checked">
-              <label class="form-check-label text-danger" for="force-primary-ip-{{ libre_device.device_id }}">
-                <i class="mdi mdi-alert-circle"></i> Device type mismatch, check to force
-              </label>
-            </div>
-          {% endif %}
-          <button type="submit" name="action" value="update" class="btn btn-sm btn-warning{% if validation.device_type_mismatch %} force-action-btn{% endif %}"{% if validation.device_type_mismatch %} disabled{% endif %}>
-            <i class="mdi mdi-pencil"></i> Update &amp; Link
-          </button>
-        </form>
-      </div>
-      {% endif %}
-
-    {% elif validation.existing_match_type == 'librenms_oob' %}
-      <div class="alert alert-info py-2 mb-3 d-flex flex-wrap align-items-center gap-1">
-        <span class="badge bg-info-lt me-1"><i class="mdi mdi-chip"></i> OOB linked</span>
-        <span class="text-muted ms-1">
-          — LibreNMS ID {{ libre_device.device_id }} is already linked as the OOB controller for
-          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>.
-        </span>
-      </div>
-
-    {% else %}
-      <div class="alert alert-info py-2 mb-3">
-        <i class="mdi mdi-link me-2"></i>
-        <div>
-          <strong>Exists</strong> — Device already exists as
-          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>.
-        </div>
-      </div>
-    {% endif %}
 
   {% elif validation.is_ready %}
     <div class="alert alert-success py-2 mb-3">

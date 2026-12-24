@@ -4,6 +4,8 @@ import re
 from copy import deepcopy
 
 import pytest
+from django.db import connection
+from virtualization.models import VMInterface
 
 from netbox_librenms_plugin.identity_replacement import (
     INTENT_FIELD,
@@ -12,7 +14,7 @@ from netbox_librenms_plugin.identity_replacement import (
     sign_identity_replacement_intent,
 )
 from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, Reason
-from netbox_librenms_plugin.tests.conftest import make_device, make_superuser, make_vm
+from netbox_librenms_plugin.tests.conftest import ip_on, make_device, make_ip, make_superuser, make_vm
 from netbox_librenms_plugin.tests.import_server_helpers import librenms_device
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     seed_stored_mapping,
@@ -21,6 +23,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
 )
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
 
 _INTENT_PATTERN = re.compile(rf'name="{INTENT_FIELD}" value="([^"]+)"')
 _CANCEL_PATTERN = re.compile(r"<button[^>]*>(?:(?!</button>).)*?Cancel\s*</button>", re.DOTALL)
@@ -118,16 +121,26 @@ def _offered_token(response):
     return match.group(1)
 
 
+# The match of the row decides which mapping action the dialog offers: the row of each action for one Device.
+_ROW_OF_ACTION = {
+    "link": {"hostname": "replaced-device", "serial": "SN-REPLACED"},
+    "update": {"hostname": "renamed-device", "ip": "198.51.100.91"},
+    "update_serial": {"hostname": "replaced-device", "serial": "SN-OTHER"},
+}
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize("action", ["link", "update", "update_serial"])
 def test_a_blocked_action_offers_a_bound_replacement_confirmation(client, secondary_server, action):
     """Every mapping action blocked by a same-server identity offers a bound confirmation."""
-    device = make_device(f"replace-offer-{action}", librenms_cf={"secondary": 51301})
+    device = make_device("replaced-device", serial="SN-REPLACED", librenms_cf={"secondary": 51301})
+    device.primary_ip4 = ip_on(device, "198.51.100.91/32", "eth0")
+    device.save()
     user = make_superuser("identity-replacement-offer")
     client.force_login(user)
 
     response = _post_action(
-        client, 51401, device, action, server=_serve_secondary(secondary_server, 51401, device.name)
+        client, 51401, device, action, server=_serve_secondary(secondary_server, 51401, **_ROW_OF_ACTION[action])
     )
 
     assert response.status_code == 200
@@ -179,7 +192,6 @@ def test_the_confirmation_offers_a_cancel_control_that_writes_nothing(client, se
 @pytest.mark.django_db
 def test_a_confirmed_replacement_changes_only_the_active_server_identity(client, secondary_server):
     """Confirmation rewrites one host ID and keeps OOB, other servers, and the preference."""
-    from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
     device = make_device(
@@ -222,8 +234,10 @@ def test_a_vm_replacement_follows_the_same_confirmation_contract(client, seconda
         },
         save=True,
     )
+    make_ip("198.51.100.91/32", assigned_object=VMInterface.objects.create(virtual_machine=vm, name="eth0"))
     client.force_login(make_superuser("identity-replacement-vm"))
-    server = _serve_secondary(secondary_server, 52001, vm.name)
+    name = vm.name if action == "link" else "renamed-vm"
+    server = _serve_secondary(secondary_server, 52001, name, ip="198.51.100.91")
 
     blocked = _post_action(client, 52001, vm, action, server=server, object_type="virtualmachine")
     assert load_identity_replacement_intent(_offered_token(blocked)).object_type == "virtualmachine"
@@ -262,8 +276,6 @@ def test_a_stale_confirmation_fails_closed_against_a_concurrent_change(client, s
 @pytest.mark.django_db
 def test_a_stale_confirmation_is_detected_on_the_locked_row(client, secondary_server):
     """The confirmed host ID is compared after the target row is locked, not before."""
-    from django.db import connection
-
     device = make_device("replace-locked-stale-device", librenms_cf={"secondary": 52151})
     client.force_login(make_superuser("identity-replacement-locked-stale"))
     server = _serve_secondary(secondary_server, 52251, device.name)
@@ -302,7 +314,7 @@ def test_a_confirmation_cannot_be_replayed_after_it_has_been_applied(client, sec
     replay = _post_confirmation(client, 52401, token, server=server)
 
     assert replay.status_code == 200
-    assert b"no longer matches" in replay.content
+    assert NOT_OFFERED in replay.content.decode()
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 52401}
 
@@ -396,8 +408,6 @@ def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, sec
 @pytest.mark.django_db
 def test_a_confirmed_replacement_still_rechecks_the_cross_model_id_claim(client, secondary_server):
     """Another object claiming the proposed ID after validation blocks the replacement."""
-    from django.db import connection
-
     device = make_device("replace-collision-target", librenms_cf={"secondary": 52501})
     claimant = make_vm("replace-collision-claimant")
     client.force_login(make_superuser("identity-replacement-collision"))
@@ -423,15 +433,22 @@ def test_a_confirmed_replacement_still_rechecks_the_cross_model_id_claim(client,
 
 
 @pytest.mark.django_db
-def test_a_blocked_serial_leaves_the_confirmed_replacement_unwritten(client, secondary_server):
-    """An error after the mapping is applied in memory persists nothing."""
-    make_device("replace-serial-owner", serial="SN-REPLACE-1")
+def test_a_serial_that_another_device_got_leaves_the_confirmed_replacement_unwritten(client, secondary_server):
     device = make_device("replace-rollback-device", serial="SN-ORIGINAL", librenms_cf={"secondary": 52701})
     client.force_login(make_superuser("identity-replacement-rollback"))
     server = _serve_secondary(secondary_server, 52801, device.name, serial="SN-REPLACE-1")
 
-    token = _offered_token(_post_action(client, 52801, device, "update", server=server))
-    response = _post_confirmation(client, 52801, token, server=server)
+    token = _offered_token(_post_action(client, 52801, device, "update_serial", server=server))
+    owners = []
+
+    def assign_at_the_row_lock(execute, sql, params, many, context):
+        if not owners and 'FROM "dcim_device"' in sql and "FOR UPDATE" in sql:
+            owners.append("replace-serial-owner")
+            make_device(owners[0], serial="SN-REPLACE-1")
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(assign_at_the_row_lock):
+        response = _post_confirmation(client, 52801, token, server=server)
 
     assert response.status_code == 200
     assert b"Serial conflict" in response.content
@@ -443,23 +460,26 @@ def test_a_blocked_serial_leaves_the_confirmed_replacement_unwritten(client, sec
 @pytest.mark.django_db
 def test_a_database_failure_leaves_the_confirmed_replacement_unwritten(client, secondary_server):
     """A statement PostgreSQL rejects persists neither the mapping nor the serial."""
-    from dcim.models import Device
-
     device = make_device("replace-dberror-device", serial="SN-ORIGINAL", librenms_cf={"secondary": 54101})
     client.force_login(make_superuser("identity-replacement-dberror"))
-    # update writes custom_field_data, name, and serial in one statement, and save(update_fields=...)
-    # skips full_clean(), so an overlong LibreNMS serial reaches PostgreSQL and the statement fails.
-    overlong_serial = "S" * (Device._meta.get_field("serial").max_length + 1)
-    server = _serve_secondary(secondary_server, 54201, device.name, serial=overlong_serial)
+    server = _serve_secondary(secondary_server, 54201, device.name, serial="SN-REPLACE-2")
 
-    token = _offered_token(_post_action(client, 54201, device, "update", server=server))
-    response = _post_confirmation(client, 54201, token, server=server)
+    token = _offered_token(_post_action(client, 54201, device, "update_serial", server=server))
+    with connection.execute_wrapper(_overlong_serial_in_the_update):
+        response = _post_confirmation(client, 54201, token, server=server)
 
     assert response.status_code == 200
     assert b"too long" in response.content
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 54101}
     assert device.serial == "SN-ORIGINAL"
+
+
+def _overlong_serial_in_the_update(execute, sql, params, many, context):
+    """Let PostgreSQL refuse the statement that writes the serial."""
+    if sql.startswith('UPDATE "dcim_device"'):
+        params = tuple("S" * 51 if value == "SN-REPLACE-2" else value for value in params)
+    return execute(sql, params, many, context)
 
 
 @pytest.mark.django_db

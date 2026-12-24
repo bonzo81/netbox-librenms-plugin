@@ -6,7 +6,7 @@ user picks (or creates) the interface to hang the OOB IP on. The suggested
 interface (idrac/ilo/bmc-style by name) is pre-selected; the OOB IP is often not
 physically on the matched interface, so this is overridable.
 
-Context: libre_device, validation, oob_interfaces, oob_suggested_interface_id,
+Context: libre_device, oob_interfaces, oob_suggested_interface_id,
 oob_default_new_name.
 {% endcomment %}
 <div class="mb-2 text-start">
@@ -25,8 +25,8 @@ oob_default_new_name.
            value="{{ oob_default_new_name }}" placeholder="New interface name"
            {% if oob_suggested_interface_id %}disabled{% else %}required{% endif %}>
   </div>
-  {% if validation.oob_candidate.ip %}
-  <small class="text-muted d-block mt-1">On save, OOB IP {{ validation.oob_candidate.ip }} will be set as the device's OOB IP on the interface selected above.</small>
+  {% if libre_device.ip %}
+  <small class="text-muted d-block mt-1">On save, OOB IP {{ libre_device.ip }} will be set as the device's OOB IP on the interface selected above.</small>
   {% endif %}
 </div>
 {% comment %}
