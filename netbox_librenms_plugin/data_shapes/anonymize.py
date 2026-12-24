@@ -492,6 +492,7 @@ _DOTTED_NUMBER_RE = re.compile(r"(?:\d+:)?\d+(?:\.\d+)+")
 _TWO_SUB_UNITS_RE = re.compile(r"\.\d+\.\d+\Z")
 # Final check: no kept name may hold two or more ".N" parts, or MAC or IPv6 text, anywhere.
 _TWO_DOTTED_PARTS_RE = re.compile(r"\.\d.*\.\d")
+_SUB_UNIT_RE = re.compile(rf"(.+)\.({_NUM})")
 # No start boundary: a prefix such as "lte" ends in a hex letter, so a boundary would hide "lte2001:...".
 _COLON_RUN_RE = re.compile(r"[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}")
 _INTERFACE_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
@@ -999,9 +1000,9 @@ def _map_interface_names(names, rules):
     hashed = {name for name, kept in mapped.items() if kept != name and uses[kept] > 1}
     sub_units = {}
     for name in names:
-        base, _, unit = name.rpartition(".")
-        if base in names and unit.isdigit() and not _TWO_SUB_UNITS_RE.search(name):
-            sub_units[name] = (base, unit)
+        sub_unit = _SUB_UNIT_RE.fullmatch(name)
+        if sub_unit and sub_unit[1] in names and not _TWO_DOTTED_PARTS_RE.search(name):
+            base, unit = sub_units[name] = sub_unit.groups()
             if mapped[name] != f"{mapped[base]}.{unit}":
                 hashed.add(base)
     mapped.update({name: f"{ANON_INTERFACE_NAME_PREFIX}{_hash(name, rules.salt)}" for name in hashed})

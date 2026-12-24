@@ -2072,10 +2072,20 @@ def test_sub_unit_stays_paired_when_its_name_is_not_kept(recording_server, field
     assert child[field] == f"{parent[field]}.100"
 
 
-@pytest.mark.parametrize("base", ["10.20", "ge-0/0/0.10", "ether1-customer.10"])
-def test_second_sub_unit_part_is_hashed_whole_when_its_base_is_a_port(base):
-    """A port with the base name does not make a second ".N" part a sub-unit to keep."""
-    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([base, f"{base}.30"])[f"{base}.30"])
+@pytest.mark.parametrize(
+    ("base", "name"),
+    [
+        ("10.20", "10.20.30"),
+        ("ge-0/0/0.10", "ge-0/0/0.10.30"),
+        ("ether1-customer.10", "ether1-customer.10.30"),
+        ("ether1.10-20", "ether1.10-20.30"),
+        ("ether1", "ether1.001122334455"),
+        ("", "4471"),
+    ],
+)
+def test_number_that_is_no_sub_unit_is_hashed_whole_next_to_its_base(base, name):
+    """A port with the text before the number does not make address or circuit text a sub-unit."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([base, name])[name])
 
 
 @pytest.mark.parametrize("names", [("ether1-red", "ether1-blue"), ("ether1-acme", "ether1")])
