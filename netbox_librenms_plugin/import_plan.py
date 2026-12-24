@@ -24,7 +24,9 @@ _IMPORT_NAMING_CONTROL_SELECTORS = ("#use-sysname-toggle", "#strip-domain-toggle
 def import_row_hx_include(source_device_id: int) -> str:
     """Return the complete selector list for one import row's HTMX requests."""
     source_device_id = coerce_positive_int(source_device_id)
-    selectors = [f"[name={prefix}_{source_device_id}]" for prefix in _IMPORT_ROW_CONTROL_PREFIXES]
+    # The modal can hold a control with the same name, so the row is the scope.
+    row = f"#device-row-{source_device_id}"
+    selectors = [f"{row} [name={prefix}_{source_device_id}]" for prefix in _IMPORT_ROW_CONTROL_PREFIXES]
     return ", ".join((*selectors, *_IMPORT_NAMING_CONTROL_SELECTORS))
 
 

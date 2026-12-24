@@ -532,7 +532,7 @@ class TestDeviceImportTable:
         assert {control["name"] for control in controls} == {f"{name}_4101" for name in names}
         assert {control["hx-sync"] for control in controls} == {"closest tr:replace"}
         for control in controls:
-            assert {f"[name={name}_4101]" for name in names} <= set(control["hx-include"].split(", "))
+            assert {f"#device-row-4101 [name={name}_4101]" for name in names} <= set(control["hx-include"].split(", "))
 
     def test_existing_role_uses_the_real_role_color(self):
         from dcim.models import DeviceRole
