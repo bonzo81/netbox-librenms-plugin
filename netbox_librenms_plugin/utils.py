@@ -3342,31 +3342,6 @@ def coerce_positive_int(value) -> int | None:
     return coerce_librenms_id(value)
 
 
-def row_identity_matches(row, device_id) -> bool:
-    """
-    Decide whether a LibreNMS device payload verifiably describes *device_id*.
-
-    A real LibreNMS device read always returns a dict carrying its own ``device_id``, so
-    anything else (a non-dict payload, a missing or contradicting id, an un-coercible
-    requested id) fails closed. Shared by the pre-fetched rows, the collision pre-check
-    and the live-fetch fallback so a payload that fails this check is neither imported
-    nor written into the shared cache.
-
-    Args:
-        row: The fetched (or cached) payload to identity-check.
-        device_id: The LibreNMS device id the caller asked for.
-
-    Returns:
-        bool: True when the payload's own device_id equals the requested id.
-
-    """
-    requested_id = coerce_librenms_id(device_id)
-    if requested_id is None:
-        return False
-    row_id = coerce_librenms_id(row.get("device_id")) if isinstance(row, dict) else None
-    return row_id == requested_id
-
-
 class PortDisclosure:
     """
     The one rule that decides whether a refusal or a pill may name a LibreNMS port.

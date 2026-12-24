@@ -19,14 +19,13 @@ from ..import_validation_helpers import (
     reset_device_role,
 )
 from ..librenms_api import LibreNMSAPI
-from ..librenms_ids import coerce_librenms_id
+from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..transactions import classify_conflict
 from ..utils import (
     exception_text_for,
     normalize_serial,
     normalize_stack_serial,
     preload_normalization_rules,
-    row_identity_matches,
 )
 from .cache import (
     get_cache_index_key,

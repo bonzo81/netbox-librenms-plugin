@@ -19,7 +19,7 @@ from ..import_validation_helpers import (
 )
 from ..ip_addressing import parse_host_address
 from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
-from ..librenms_ids import coerce_librenms_id
+from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..models import RuleConfigurationError
 from ..platform_versions import (
     HIDDEN_PLATFORM,
@@ -42,7 +42,6 @@ from ..utils import (
     normalize_stack_serial,
     parse_location_for_import,
     resolve_location_mapping,
-    row_identity_matches,
 )
 from .cache import get_import_device_cache_key
 from .naming import _name_candidates, _resolve_device_name

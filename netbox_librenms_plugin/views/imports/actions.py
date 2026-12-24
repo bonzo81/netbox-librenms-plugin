@@ -88,7 +88,7 @@ from netbox_librenms_plugin.import_validation_helpers import (
 from netbox_librenms_plugin.ip_addressing import parse_host_address
 from netbox_librenms_plugin.ip_rules import ip_rules_for_request
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
 from netbox_librenms_plugin.platform_versions import (
     NewOSPlatform,
     PlatformFacts,
@@ -137,7 +137,6 @@ from netbox_librenms_plugin.utils import (
     normalize_serial,
     normalize_stack_serial,
     resolve_naming_preferences,
-    row_identity_matches,
     same_host,
     save_interface_name_preference,
     save_user_pref,
