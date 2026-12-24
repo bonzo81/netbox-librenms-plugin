@@ -573,7 +573,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
                 outcome=outcome,
             )
 
-    def _lock_changeable_vlan(self, request, *, vlan, vid, created, changeable_vlans, outcome):
+    def _lock_changeable_vlan(self, request, *, vlan, vid, created, targets, changeable_vlans, outcome):
         """Authorize and lock an existing VLAN before comparing its mutable state."""
         if created:
             return vlan
@@ -588,12 +588,14 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
             return None
 
         vlan = self.relock_scoped_row(VLAN, pk=vlan.pk)
-        if vlan is None:
+        # The VLAN can leave the scope of the row before the lock.
+        if vlan is None or not targets.filter(pk=vlan.pk).exists():
             messages.error(
                 request,
                 f"VLAN {vid}: the VLAN could not be resolved after a concurrent change; skipped.",
             )
             outcome.concurrent_change_count += 1
+            return None
         return vlan
 
     def _sync_selected_vlan(
@@ -662,6 +664,7 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
             vlan=vlan,
             vid=vid,
             created=created,
+            targets=targets,
             changeable_vlans=changeable_vlans,
             outcome=outcome,
         )

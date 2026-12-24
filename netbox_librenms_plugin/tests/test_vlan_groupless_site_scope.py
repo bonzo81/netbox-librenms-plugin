@@ -378,3 +378,50 @@ def test_the_name_map_keeps_the_vlan_at_the_device_site_before_a_global_vlan_wit
     maps = VlanAssignmentMixin()._build_vlan_lookup_maps([], devices=[device])
 
     assert (maps["vid_group_to_vlan"][(1, None)], maps["vid_name_to_vlan"][(1, "office")]) == (local, local)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("current_name", ["old", "new"], ids=["rename", "unchanged"])
+def test_the_vlan_tab_skips_a_vlan_that_moves_to_another_site_before_the_row_lock(client, current_name):
+    """The writer finds the VLAN, then locks it, so a VLAN that leaves the device's scope between the two is skipped."""
+    from django.core.cache import cache
+    from django.db import connection
+
+    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
+
+    device = make_device(f"groupless-moved-{current_name}", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    global_vlan = VLAN.objects.create(vid=1, name="global")
+    local = VLAN.objects.create(vid=1, name=current_name, site=device.site)
+    other_site = _other_site()
+    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), [{"vlan_vlan": 1, "vlan_name": "new"}], 60)
+    client.force_login(make_superuser(f"groupless-moved-{current_name}-user"))
+    moved = []
+
+    def move_before_the_vlan_lock(execute, sql, params, many, context):
+        if not moved and "FOR UPDATE" in sql and '"ipam_vlan"' in sql:
+            moved.append(True)
+            VLAN.objects.filter(pk=local.pk).update(site=other_site)
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(move_before_the_vlan_lock):
+        response = client.post(
+            reverse(
+                "plugins:netbox_librenms_plugin:sync_selected_vlans",
+                kwargs={"object_type": "device", "object_id": device.pk},
+            ),
+            {
+                "server_key": "default",
+                "action": "create_vlans",
+                "select": ["1"],
+                "vlan_group_1": "",
+                "expected_vlan_name_1": "new",
+            },
+        )
+
+    assert moved
+    assert response.status_code == 302
+    assert [level for level, _text in messages_on(response.wsgi_request)] == ["error", "warning"]
+    assert set(VLAN.objects.filter(vid=1).values_list("pk", "name", "site")) == {
+        (global_vlan.pk, "global", None),
+        (local.pk, current_name, other_site.pk),
+    }
