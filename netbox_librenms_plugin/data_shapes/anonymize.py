@@ -295,7 +295,7 @@ _IF_PREFIXES = (
     "Gi|Te|Fa|Hu|Fo|Twe|Eth|Po|BE|Lo|Tu|Se|nve|BVI|Null|"
     "ether|sfp|sfp-sfpplus|sfpplus|qsfpplus|qsfp28|qsfp56-dd|combo|wlan|wifi|lte"
 )
-# Junos pseudo-interfaces (and the XOS "Mgmt" port) whose base name carries no slot/digit. Without a
+# Junos pseudo-interfaces whose base name carries no slot/digit. Without a
 # dedicated rule the general "prefix + digit" shape below never matches them, so a base/sub-unit
 # pair like jsrv <-> jsrv.1 anonymizes to two unrelated iface-<hash> values and the resolver's
 # name-based sub-unit pairing (low_name startswith high_name + '.') is lost. Match the bare base
@@ -303,7 +303,7 @@ _IF_PREFIXES = (
 # text like "jsrv-customer" is still pseudonymized rather than preserved verbatim (which would leak
 # it. Making the trailing digit optional would also preserve any value that starts with a short
 # prefix such as "ip" or "lo".
-_DIGITLESS_IF_NAMES = "jsrv|irb|dsc|lsi|mtun|pimd|pime|tap|gre|ipip|esi|mif|rbeb|vtep|Mgmt"
+_DIGITLESS_IF_NAMES = "jsrv|irb|dsc|lsi|mtun|pimd|pime|tap|gre|ipip|esi|mif|rbeb|vtep"
 # systemd "predictable" Linux names (eno1np0, ens3f1, enp2s0f1np0): the n<phys_port> / f<function>
 # segments are letters+digits that the general "stop at the first letter" run below would truncate,
 # collapsing siblings like …np0 / …np1 onto one preserved token and breaking name-based correlation
@@ -324,8 +324,8 @@ _LINUX_PREDICTABLE_IF_RE = r"(?:eno\d+|ens\d+(?:f\d+)?|enp\d+s\d+(?:f\d+)?)(?:np
 # dropped the ambiguous token. The rest (sit0, tunl0, erspan0) matched no rule at all and were
 # hashed, losing the pairing a tunnel name carries. Matched first so the full name survives.
 _LINUX_TUNNEL_IF_RE = r"(?:ip6gretap|ip6gre|ip6tnl|gretap|erspan|tunl|sit|ipip|gre)\d+"
-# XOS port number or slot:port as a complete token; the bounds keep circuit IDs, MACs and IPv6 out.
-_XOS_PORT_RE = r"[1-9]\d{0,2}(?::[1-9]\d{0,2})?(?![\w/.:-])"
+# XOS port number, slot:port or Mgmt as a complete token; the bounds keep circuit IDs, MACs and IPv6 out.
+_XOS_PORT_RE = r"(?:[1-9]\d{0,2}(?::[1-9]\d{0,2})?|Mgmt)(?![\w/.:-])"
 
 _PORT_TOKEN_RE = re.compile(
     rf"^(?:(?:{_DIGITLESS_IF_NAMES})(?:\.\d+)?(?![\w/.:-])"
@@ -335,6 +335,7 @@ _PORT_TOKEN_RE = re.compile(
     rf"|(?:[A-Za-z]?\d+(?:/[A-Za-z]*\d+)+|[A-Za-z]/\d+|(?:{_IF_PREFIXES})-?\d)[\d/.:-]*"
     rf"|{_XOS_PORT_RE})"
 )
+_XOS_PORT_TOKEN_RE = re.compile(_XOS_PORT_RE)
 
 
 def _anon_oui(value, salt):
@@ -501,7 +502,8 @@ def _anon_interface_name_parts(value, rules):
         return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
     match = _PORT_TOKEN_RE.match(value)
     if match:
-        token = match.group(0)
+        # The slot-path run can end on the '-' of a free-text tail ("ether1-customer").
+        token = match.group(0).rstrip("-")
         # Whole value is a port name → keep it; otherwise it had a free-text tail → keep only
         # the token (e.g. "lag2, IP interface, ** core-rtr ae42 **" → "lag2").
         return token
@@ -513,7 +515,10 @@ def _anon_interface_name_parts(value, rules):
         return value
     base, separator, suffix = value.rpartition(".")
     if separator and suffix.isdigit() and base:
-        return f"{_anon_interface_name(base, rules)}.{suffix}"
+        kept_base = _anon_interface_name(base, rules)
+        # XOS has no ".N" sub-unit, so an XOS base does not keep one.
+        if not _XOS_PORT_TOKEN_RE.fullmatch(kept_base):
+            return f"{kept_base}.{suffix}"
     return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
 
 

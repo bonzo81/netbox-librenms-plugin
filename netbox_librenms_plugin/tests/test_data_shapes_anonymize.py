@@ -1550,6 +1550,7 @@ def test_vendor_default_port_name_preserved_verbatim(name):
         "combo-office",
         "Mgmt-acme",
         "Mgmtacme",
+        "Mgmt.100",
         "1:1:1",
         "1-acme",
         "1:1-acme",
@@ -1578,6 +1579,10 @@ def test_vendor_default_near_miss_pseudonymized(custom):
         ("1 to core-rtr01", "1"),
         ("Mgmt to oob-sw01", "Mgmt"),
         ("ether1.100", "ether1.100"),
+        ("ether1-customer", "ether1"),
+        ("qsfpplus1-1-uplink", "qsfpplus1-1"),
+        ("eth1-customer", "eth1"),
+        ("ge-0/0/0-uplink", "ge-0/0/0"),
     ],
 )
 def test_vendor_default_port_token_keeps_only_the_token(raw, token):
@@ -1628,21 +1633,22 @@ def test_no_kept_name_carries_two_sub_units_or_dotted_numbers():
     """A kept name has at most one ".N" part, and a kept number token has none."""
     numbers = ["1", "9", "10", "48", "100", "192", "999", "1000"]
     number_bases = numbers + [f"{a}:{b}" for a in numbers for b in numbers]
-    named_bases = ["ge-0/0/0", "Gi0/0/0", "ether1", "eth0", "1/1", "1/1/1", "A/1", "irb", "Mgmt", "xyz"]
+    token_only_bases = [*number_bases, "Mgmt"]  # XOS names take no ".N" part
+    named_bases = ["ge-0/0/0", "Gi0/0/0", "ether1", "eth0", "1/1", "1/1/1", "A/1", "irb", "xyz"]
     tails = ("", ".100", ".20.30", ".168.1.10", ".1.2.3.4")
-    anonymized = _anonymized_if_names([f"{base}{tail}" for base in number_bases + named_bases for tail in tails])
-    kept = {base for base in number_bases + named_bases if anonymized[base] == base}
-    assert {"1", "1:1", "ge-0/0/0", "1/1", "ether1"} <= kept  # the grid must reach every kept base shape
+    anonymized = _anonymized_if_names([f"{base}{tail}" for base in token_only_bases + named_bases for tail in tails])
+    kept = {base for base in token_only_bases + named_bases if anonymized[base] == base}
+    assert {"1", "1:1", "Mgmt", "ge-0/0/0", "1/1", "ether1"} <= kept  # the grid must reach every kept base shape
     whole = re.compile(r"iface-[0-9a-f]{6}")
     leaked = {
         name: value
         for name, value in anonymized.items()
-        if (name.count(".") >= 2 or (name.count(".") == 1 and name.split(".")[0] in number_bases))
+        if (name.count(".") >= 2 or (name.count(".") == 1 and name.split(".")[0] in token_only_bases))
         and not whole.fullmatch(value)
     }
     assert leaked == {}
-    sub_units = {base: anonymized[f"{base}.100"] for base in kept - set(number_bases)}
-    assert sub_units == {base: f"{base}.100" for base in kept - set(number_bases)}
+    sub_units = {base: anonymized[f"{base}.100"] for base in kept - set(token_only_bases)}
+    assert sub_units == {base: f"{base}.100" for base in kept - set(token_only_bases)}
 
 
 @pytest.mark.parametrize(
