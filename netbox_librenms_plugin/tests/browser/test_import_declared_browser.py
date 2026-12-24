@@ -14,11 +14,14 @@ UPDATE_URL = "https://plugin.example.com/import-choice"
 LABELS = {"host": "Host", "controller": "Controller"}
 COUNT_PENDING_REQUESTS = """() => {
     window.pendingRequests = 0;
-    document.body.addEventListener("htmx:beforeRequest", () => { window.pendingRequests += 1; });
-    document.body.addEventListener("htmx:afterRequest", () => { window.pendingRequests -= 1; });
+    document.body.addEventListener("htmx:beforeSend", event => {
+        window.pendingRequests += 1;
+        // The browser reports the end also for a control that a response removed.
+        event.detail.xhr.addEventListener("loadend", () => { window.pendingRequests -= 1; });
+    });
 }"""
-CHOOSE_CONTROLLER = """select => {
-    select.value = "controller";
+CHOOSE = """(select, value) => {
+    select.value = value;
     select.dispatchEvent(new Event("change", { bubbles: true }));
 }"""
 
@@ -49,32 +52,53 @@ def _confirmation(declared):
     return html.replace(f'<option value="{declared}">', f'<option value="{declared}" selected>')
 
 
-def _import_row(declared):
-    """Render the production choice of the import table in a row that a response swaps out of band."""
+def _definitions(path, names, namespace):
+    """Run the definitions with *names* of one production module, which cannot be imported without NetBox."""
+    tree = ast.parse((PLUGIN_ROOT / path).read_text(encoding="utf-8"))
+    nodes = [
+        node
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.FunctionDef) and node.name in names)
+        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in names)
+    ]
+    assert len(nodes) == len(names)
+    exec(compile(ast.Module(nodes, []), path, "exec"), namespace)
+    return namespace
+
+
+def _import_row(declared, role=""):
+    """Render the production role and choice of the import table in a row that a response swaps out of band."""
+    from django.forms.utils import flatatt
     from django.utils.html import format_html, format_html_join
     from django.utils.safestring import mark_safe
 
-    source = (PLUGIN_ROOT / "tables" / "device_status.py").read_text(encoding="utf-8")
-    [method] = [
-        node
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.FunctionDef) and node.name == "render_declared"
-    ]
     members = {value: SimpleNamespace(value=value) for value in LABELS}
     namespace = {
         "DECLARED_LABELS": SimpleNamespace(items=lambda: [(members[value], label) for value, label in LABELS.items()]),
         "PRESELECTED_DECLARED": members["host"],
+        "coerce_positive_int": int,
+        "flatatt": flatatt,
         "format_html": format_html,
         "format_html_join": format_html_join,
-        "import_row_hx_include": lambda device_id: f"[name=declared_{device_id}]",
         "lacks_address": lambda record: True,
         "mark_safe": mark_safe,
+        "reverse": lambda *args, **kwargs: UPDATE_URL,
     }
-    exec(compile(ast.Module([method], []), "device_status.py", "exec"), namespace)
-    table = SimpleNamespace(_row_update_url=lambda *args: UPDATE_URL, _server_key_hx_vals=lambda: "")
-    record = {"device_id": 7, "_validation": {"_import_intent": SimpleNamespace(declared=members[declared])}}
-    cell = namespace["render_declared"](table, None, record)
-    return f'<tr id="device-row-7" hx-swap-oob="true"><td>{cell}</td></tr>'
+    include = {"_IMPORT_ROW_CONTROL_PREFIXES", "_IMPORT_NAMING_CONTROL_SELECTORS", "import_row_hx_include"}
+    _definitions("import_plan.py", include, namespace)
+    controls = {"render_netbox_role", "render_declared", "_row_update_attrs"}
+    _definitions("tables/device_status.py", controls, namespace)
+    roles = [SimpleNamespace(pk=pk, name=f"Role {pk}") for pk in (1, 2)]
+    table = SimpleNamespace(server_key=None, _cached_roles=roles)
+    table._row_update_attrs = lambda *args: namespace["_row_update_attrs"](table, *args)
+    selected = next((item for item in roles if str(item.pk) == role), None)
+    validation = {
+        "_import_intent": SimpleNamespace(declared=members[declared]),
+        "device_role": {"found": selected is not None, "role": selected},
+    }
+    record = {"device_id": 7, "_validation": validation}
+    cells = [namespace[name](table, None, record) for name in ("render_netbox_role", "render_declared")]
+    return f'<tr id="device-row-7" hx-swap-oob="true"><td>{cells[0]}{cells[1]}</td></tr>'
 
 
 @pytest.mark.parametrize(
@@ -103,9 +127,55 @@ def test_the_last_of_two_quick_choices_stays(page, render, page_html):
     with page.expect_request(UPDATE_URL):
         choice.select_option("host")
     # Playwright waits for an enabled control, and a user does not.
-    choice.evaluate(CHOOSE_CONTROLLER)
+    choice.evaluate(CHOOSE, "controller")
     held[0].fulfill(content_type="text/html", body=render("host"))
     page.wait_for_function("window.pendingRequests === 0")
 
     expect(choice).to_have_value("controller")
     assert posted == ["host", "controller"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ([("role_7", "2"), ("declared_7", "controller")], {"role_7": "2", "declared_7": "controller"}),
+        ([("declared_7", "controller"), ("role_7", "2")], {"role_7": "2", "declared_7": "controller"}),
+        ([("role_7", "1"), ("role_7", "2")], {"role_7": "2", "declared_7": "host"}),
+    ],
+    ids=["role, then controller", "controller, then role", "two roles"],
+)
+def test_a_quick_second_change_of_an_import_row_keeps_every_choice(page, changes, expected):
+    """The second change comes before the plugin answered the first one."""
+    posted, held = [], []
+    first_answered = False
+
+    def answer(route, fields):
+        route.fulfill(content_type="text/html", body=_import_row(fields["declared_7"], fields.get("role_7", "")))
+
+    def receive(route):
+        fields = {name: value for name, [value] in parse_qs(route.request.post_data).items()}
+        posted.append(fields)
+        if first_answered:
+            answer(route, fields)
+        else:
+            held.append((route, fields))
+
+    page.route(UPDATE_URL, receive)
+    page.set_content(f"<table><tbody>{_import_row('host')}</tbody></table>")
+    page.add_script_tag(path=HTMX_PATH)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    (first, first_value), (second, second_value) = changes
+    with page.expect_request(UPDATE_URL):
+        page.locator(f'[name="{first}"]').evaluate(CHOOSE, first_value)
+    page.locator(f'[name="{second}"]').evaluate(CHOOSE, second_value)
+    answer(*held[0])
+    page.wait_for_function("window.pendingRequests <= 1")
+    first_answered = True
+    for request in held[1:]:
+        answer(*request)
+    page.wait_for_function("window.pendingRequests === 0")
+
+    shown = {name: page.locator(f'[name="{name}"]').input_value() for name in expected}
+    assert shown == expected
+    assert posted[-1] == expected
