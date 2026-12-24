@@ -64,17 +64,23 @@ The validation modal lists both candidates (hostname-matched and serial-matched)
 
 ### When an action is refused
 
-Each of these actions, and each **Link** action, reads the LibreNMS device again when you submit it. The action writes nothing and shows the reason when one of these is true:
+The validation details read the LibreNMS device when you open them, and show only the actions that can write. An action that LibreNMS or NetBox data does not allow shows its reason in place of its button. In a promotion, the modal shows the reason for a combination of values that cannot be saved together. In a merge, a device that you cannot keep is disabled and shows its reason.
+
+Each action, and each **Link** action, reads the LibreNMS device again when you submit it. The action writes nothing and shows the reason when one of these is true:
 
 - The LibreNMS device no longer matches the NetBox device by its name, serial number or IP address.
 - The LibreNMS device answers at the out-of-band IP address of a different NetBox device. The address of a member of the same Virtual Chassis, or of a device that was merged into this one, is not a different device.
 - The LibreNMS device would become the host, but it looks like a controller.
 - Another NetBox object already has the LibreNMS ID.
 - Another member of the same Virtual Chassis already has a link to that server. **Add as OOB** stores the controller on the member that has the link.
-- LibreNMS reports no IP address for a device that has no link yet.
+- LibreNMS reports no IP address for a device that has no link yet, and your selection of [host or controller](validation_and_configuration.md#import-a-device-without-an-ip-address) does not fit the action. A link that an action moves needs no address.
 - The NetBox device has a legacy LibreNMS ID. Convert it first, as described in [Custom Field Setup](../configuration/custom_field.md).
 
 **Promote to host** and **Merge** also read each LibreNMS device whose link they move, and apply the same rules to it.
+
+### When a stored link is wrong
+
+The page of a Device or a Virtual Machine shows a banner for each stored LibreNMS link that these rules refuse, for the host and for its controller. The LibreNMS Sync page shows the same banner for its server. Correct the link in the [custom field](../configuration/custom_field.md) of the object. You see the banner only when you may view the plugin and the object.
 
 ## Migrating a donor device after a merge
 
