@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
-from django.db.models import JSONField, Q
+from django.db.models import Func, JSONField, Q, TextField
+from django.db.models.fields.json import KeyTransform
 
 from netbox_librenms_plugin.constants import OOB_TYPE_PATTERN, OOB_TYPES, normalize_oob_type
 from netbox_librenms_plugin.librenms_ids import (
@@ -189,6 +190,8 @@ class ServerState:
     oob_id: int | None = None
     oob_type: object = None
     oob_recorded: bool = False
+    # An OOB value that is no dict: the entry holds something, and the decoder cannot read it.
+    oob_malformed: bool = False
     migration: MigrationState = MigrationState()
 
     @property
@@ -267,6 +270,7 @@ def _decode_entry(server_key: str, entry) -> ServerState:
         oob_id=oob_id,
         oob_type=copy.deepcopy(oob.get("type")) if isinstance(oob, dict) else None,
         oob_recorded=isinstance(oob, dict) and bool(oob),
+        oob_malformed=oob is not None and not isinstance(oob, dict),
         migration=MigrationState(recorded=isinstance(marker, dict), effective=effective),
     )
 
@@ -473,6 +477,111 @@ def find_mapping(queryset, *, server: str, identity, roles: Iterable[MappingRole
             f"different OOB pk={oob_match.pk} on server {server!r}"
         )
     return own_match or oob_match
+
+
+# Rows of one batch in the scan of the legacy text values.
+LEGACY_SCAN_BATCH = 500
+
+
+def _legacy_text_holders(model, identity: int):
+    """Yield the rows whose bare legacy text reads as *identity*; no lookup pattern matches a form such as "4_2"."""
+    stored_type = Func(KeyTransform(_MAPPING_KEY, _STORAGE_FIELD), function="jsonb_typeof", output_field=TextField())
+    rows = model.objects.annotate(_librenms_id_type=stored_type).filter(_librenms_id_type="string")
+    for row in rows.iterator(chunk_size=LEGACY_SCAN_BATCH):
+        if read_mapping(row).legacy.readable_id == identity:
+            yield row
+
+
+def identity_owners(server: str, device_id, *, exclude: Iterable = ()) -> list:
+    """
+    Return every Device and VM that holds *device_id* on *server*, as its own ID or as its OOB controller.
+
+    The one owner search of the identity rule and of persistence. *exclude* holds saved ``(model, pk)`` pairs.
+    """
+    from dcim.models import Device
+    from virtualization.models import VirtualMachine
+
+    server = require_server_key(server)
+    identity = coerce_librenms_id(device_id)
+    if identity is None:
+        raise ValueError(f"librenms_id {device_id!r} is not a positive integer")
+    excluded = set(exclude)
+    owners = []
+    for model in (Device, VirtualMachine):
+        matched = model.objects.filter(
+            identity_q(model, server=server, identities=[identity], roles=(MappingRole.OWN, MappingRole.OOB))
+        )
+        rows = {row.pk: row for row in (*matched, *_legacy_text_holders(model, identity))}
+        owners.extend(row for pk, row in sorted(rows.items()) if (model, pk) not in excluded)
+    return owners
+
+
+def _chassis_rows(obj):
+    """Return *obj* and the other members of its virtual chassis, with one query for the members."""
+    if getattr(obj, "virtual_chassis_id", None) is None:
+        return (obj,)
+    members = type(obj).objects.filter(virtual_chassis_id=obj.virtual_chassis_id).exclude(pk=obj.pk)
+    return (obj, *members.only("pk", _STORAGE_FIELD))
+
+
+@dataclass(frozen=True)
+class ChassisLinks:
+    """The pks of the rows of a chassis that hold a host ID, an OOB link, or a value that no reader decodes, on one server."""
+
+    host: frozenset
+    oob: frozenset
+    unreadable: frozenset
+
+    @property
+    def holders(self) -> frozenset:
+        """Return the rows that hold any link."""
+        return self.host | self.oob | self.unreadable
+
+
+def _holds_unreadable_link(mapping: MappingState, server: str) -> bool:
+    if mapping.container is ContainerStatus.INVALID:
+        return mapping.has_recorded_state
+    entry = mapping.server(server)
+    return entry is not None and entry.oob_malformed
+
+
+def link_holders(rows, server: str) -> ChassisLinks:
+    """Return which of *rows* hold a link on *server*; the one reader of the chassis link holders."""
+    server = require_server_key(server)
+    mappings = [(row.pk, read_mapping(row)) for row in rows]
+    return ChassisLinks(
+        host=frozenset(pk for pk, mapping in mappings if mapping.own_id(server) is not None),
+        oob=frozenset(pk for pk, mapping in mappings if mapping.has_oob(server)),
+        unreadable=frozenset(pk for pk, mapping in mappings if _holds_unreadable_link(mapping, server)),
+    )
+
+
+def chassis_links(obj, server: str) -> ChassisLinks:
+    """Return the link holders of the virtual chassis of *obj*, or of *obj* alone outside a chassis."""
+    return link_holders(_chassis_rows(obj), server)
+
+
+# It names no device, because the viewer may not see the member that holds the link.
+CHASSIS_LINK_HELD_ELSEWHERE = (
+    "Another member of this virtual chassis holds the LibreNMS link of the chassis. "
+    "Link the chassis through the member that holds its link."
+)
+
+
+def chassis_holder_refusal(holders: ChassisLinks, target_pk) -> str:
+    """Return the fixed refusal when a row other than *target_pk* holds a link of the chassis, else ""."""
+    return CHASSIS_LINK_HELD_ELSEWHERE if holders.holders - {target_pk} else ""
+
+
+def retired_donor_pks(pks: Iterable[int], server: str) -> frozenset[int]:
+    """Return the Devices whose effective migration marker on *server* names a Device of *pks*; one query."""
+    from dcim.models import Device
+
+    winners = frozenset(pks)
+    path = f"{_STORAGE_FIELD}__{_MAPPING_KEY}__{require_server_key(server)}__{MIGRATED_TO_FIELD}__device_id__in"
+    donors = Device.objects.filter(**{path: sorted(winners)}).only("pk", _STORAGE_FIELD)
+    # The query finds each recorded marker; a live link beside it makes the marker ineffective.
+    return frozenset(donor.pk for donor in donors if read_mapping(donor).migrated_to(server) is not None)
 
 
 def find_port_owner(port_id, *, server: str):
@@ -1318,16 +1427,12 @@ def claim_librenms_port_binding(port_id, server_key, *, using=None):
 
 def _device_identity_owner(server_key, librenms_id, *, exclude_model=None, exclude_pk=None):
     """Return a Device or VM, other than the excluded row, that owns the identity; read in new statements."""
-    from dcim.models import Device
-    from virtualization.models import VirtualMachine
-
-    for model in (Device, VirtualMachine):
-        owner = find_mapping(
-            model.objects.all(), server=server_key, identity=librenms_id, roles=(MappingRole.OWN, MappingRole.OOB)
-        )
-        if owner is not None and not (model is exclude_model and exclude_pk is not None and owner.pk == exclude_pk):
-            return owner
-    return None
+    owners = identity_owners(server_key, librenms_id)
+    for model in {type(owner) for owner in owners}:
+        matches = [owner for owner in owners if type(owner) is model]
+        if len(matches) > 1:
+            _raise_ambiguous(model.__name__, librenms_id, server_key, "owner", matches)
+    return next((owner for owner in owners if (type(owner), owner.pk) != (exclude_model, exclude_pk)), None)
 
 
 def lock_librenms_id_assignment(librenms_id, server_key: str, *, owner_queryset=None, owner_pk=None):

@@ -23,11 +23,14 @@ from netbox_librenms_plugin.server_mappings import (
     PreferenceStatus,
     assign_own,
     attach_oob,
+    chassis_holder_refusal,
+    chassis_links,
     clear_oob,
     convert_legacy,
     find_mapping,
     find_port_owner,
     port_holders,
+    identity_owners,
     identity_q,
     mapped_device_servers,
     mark_migrated,
@@ -36,6 +39,7 @@ from netbox_librenms_plugin.server_mappings import (
     read_mapping,
     read_mappings,
     resolve_device_port,
+    retired_donor_pks,
 )
 from netbox_librenms_plugin.tests.conftest import (
     make_device,
@@ -1891,3 +1895,118 @@ class TestMergeEntryNormalization:
         assert merge.summary["oob_from_donor"] == {"id": 7, "type": "ipmi"}
         assert stored_mapping_for_test(winner) == {"default": {"id": 5}}
         assert stored_mapping_for_test(donor) == {"default": {"oob": {"id": 7, "type": "ipmi"}}}
+
+
+@pytest.mark.django_db
+class TestIdentityOwners:
+    """The one owner search: both roles, both models, and the legacy text that no query matches."""
+
+    def test_it_returns_every_holder_in_either_role(self):
+        host = _dev({"default": 42})
+        controller_of = _dev({"default": {"id": 7, "oob": {"id": 42, "type": "bmc"}}})
+        vm = seed_stored_mapping(make_vm("owners-vm"), 42, save=True)
+        _dev({"secondary": 42})
+
+        assert identity_owners("default", 42) == [host, controller_of, vm]
+
+    @pytest.mark.parametrize("stored", [form for form, _ in TestLibreNMSIdAcceptedFormsContract.READER_ONLY])
+    def test_it_finds_the_legacy_text_that_the_lookup_misses(self, stored):
+        owner = _dev(stored)
+        _dev("abc")
+
+        assert identity_owners("default", read_mapping(owner).own_id("default")) == [owner]
+
+    def test_the_legacy_scan_has_no_row_limit(self, monkeypatch):
+        """The scan reads every eligible row, also past the first batch."""
+        monkeypatch.setattr("netbox_librenms_plugin.server_mappings.LEGACY_SCAN_BATCH", 2)
+        for number in range(5):
+            _dev(f"9_{number}")
+        owner = _dev("4_2")
+
+        assert identity_owners("default", 42) == [owner]
+
+    def test_an_excluded_row_is_no_owner(self):
+        from dcim.models import Device
+
+        owner = _dev("4_2")
+
+        assert identity_owners("default", 42, exclude=[(Device, owner.pk)]) == []
+
+    @pytest.mark.parametrize("target_model", ["device", "vm"])
+    def test_a_write_refuses_an_id_that_a_legacy_text_holds(self, target_model):
+        """The claim's owner check uses the same search, so no writer binds the ID a second time."""
+        from netbox_librenms_plugin.server_mappings import IdentityOwned, link_import, persist_mapping
+
+        owner = _dev("4_2")
+        target = make_vm("owners-target") if target_model == "vm" else _dev()
+
+        with transaction.atomic(), pytest.raises(IdentityOwned) as refused:
+            persist_mapping(
+                target,
+                link_import(target, "default", 42, configured_servers=["default"]),
+                write=lambda row, fields: row.save(update_fields=[*fields]),
+            )
+
+        assert refused.value.owner == owner
+
+
+@pytest.mark.django_db
+class TestChassisLinkHolders:
+    """Which members of a virtual chassis hold a link of the chassis on one server."""
+
+    @pytest.mark.parametrize(
+        ("stored", "held"),
+        [
+            (42, True),
+            ({"default": 42}, True),
+            ({"default": {"id": 42}}, True),
+            ({"default": {"oob": {"id": 7, "type": "bmc"}}}, True),
+            ({"default": {"oob": {"type": "bmc"}}}, True),
+            ({"default": {"oob": 7}}, True),
+            ({"default": {"oob": [7]}}, True),
+            ("abc", True),
+            ([42], True),
+            (None, False),
+            ("", False),
+            ({}, False),
+            ({"default": None}, False),
+            ({"default": {"oob": {}}}, False),
+            ({"default": {"oob": None}}, False),
+            ({"secondary": 42}, False),
+        ],
+        ids=repr,
+    )
+    def test_a_member_holds_a_link_when_it_stores_one_or_an_unreadable_one(self, stored, held):
+        _chassis, (holder, other) = make_virtual_chassis_members("link-holders")
+        seed_stored_mapping(holder, stored, save=True)
+
+        links = chassis_links(other, "default")
+
+        assert links.holders == ({holder.pk} if held else set())
+        assert bool(chassis_holder_refusal(links, other.pk)) is held
+        assert chassis_holder_refusal(links, holder.pk) == ""
+
+    def test_a_standalone_device_is_its_own_chassis(self):
+        device = _dev({"default": 42})
+        _dev({"default": 43})
+
+        assert chassis_links(device, "default").holders == {device.pk}
+
+
+@pytest.mark.django_db
+class TestRetiredDonors:
+    """The reverse lookup of the migration markers."""
+
+    @staticmethod
+    def _donor_of(winner, **entry):
+        marker = {"device_id": winner.pk, "server_key": "default", "at": "2026-01-01T00:00:00Z"}
+        return _dev({"default": {"_migrated_to": marker, **entry}})
+
+    def test_only_an_effective_marker_of_the_server_names_a_donor(self):
+        winner = _dev({"default": 42})
+        donor = self._donor_of(winner)
+        self._donor_of(winner, id=43)
+        self._donor_of(_dev())
+
+        assert retired_donor_pks([winner.pk], "default") == {donor.pk}
+        assert retired_donor_pks([winner.pk], "secondary") == frozenset()
