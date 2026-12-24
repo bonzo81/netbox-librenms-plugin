@@ -1778,13 +1778,13 @@ class TestPostInventoryRefresh:
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.view_test_helpers import make_request, message_texts, post
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
         server_key, _ = server_keys
         device = _mapped_device("module-refresh-oob-failure", server_key)
-        apply_mapping_change(device, attach_oob(device, server_key, 999, oob_type="idrac9"))
+        apply_mapping_change(device, oob_change(device, server_key, 999, oob_type="idrac9"))
         device.save(update_fields=["custom_field_data"])
         view = DeviceModuleTableView()
         cache_key, _ = _seed_snapshot(view, device, server_key, oob_librenms_id=999)
@@ -1816,13 +1816,13 @@ class TestPostInventoryRefresh:
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.view_test_helpers import make_request, message_texts, post
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
         server_key, _ = server_keys
         device = _mapped_device("module-refresh-oob-non-dict", server_key)
-        apply_mapping_change(device, attach_oob(device, server_key, 999, oob_type="idrac9"))
+        apply_mapping_change(device, oob_change(device, server_key, 999, oob_type="idrac9"))
         device.save(update_fields=["custom_field_data"])
         view = DeviceModuleTableView()
         cache_key, _ = _seed_snapshot(view, device, server_key, oob_librenms_id=999)
@@ -1953,13 +1953,13 @@ class TestPostInventoryRefresh:
 
         from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState
         from netbox_librenms_plugin.tests.view_test_helpers import make_request, message_texts, post
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
         server_key, _ = server_keys
         device = _mapped_device("module-refresh-main-string-index", server_key)
-        apply_mapping_change(device, attach_oob(device, server_key, 999, oob_type="idrac9"))
+        apply_mapping_change(device, oob_change(device, server_key, 999, oob_type="idrac9"))
         device.save(update_fields=["custom_field_data"])
         view = DeviceModuleTableView()
         cache_key, _ = _seed_snapshot(view, device, server_key, oob_librenms_id=999)
@@ -2000,13 +2000,13 @@ class TestPostInventoryRefresh:
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.view_test_helpers import make_request, message_texts, post
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
         server_key, _ = server_keys
         device = _mapped_device("module-refresh-oob-string-index", server_key)
-        apply_mapping_change(device, attach_oob(device, server_key, 999, oob_type="idrac9"))
+        apply_mapping_change(device, oob_change(device, server_key, 999, oob_type="idrac9"))
         device.save(update_fields=["custom_field_data"])
         view = DeviceModuleTableView()
         cache_key, _ = _seed_snapshot(view, device, server_key, oob_librenms_id=999)
@@ -2041,7 +2041,7 @@ class TestPostInventoryRefresh:
             make_request,
             trusted_module_inventory_payload,
         )
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
         from netbox_librenms_plugin.tests.mapping_fixtures import (
             apply_mapping_change,
             seed_stored_mapping,
@@ -2051,7 +2051,7 @@ class TestPostInventoryRefresh:
 
         server_key, _ = server_keys
         device = _mapped_device("module-cache-oob-string-id", server_key, librenms_id=1)
-        apply_mapping_change(device, attach_oob(device, server_key, 5, oob_type="idrac9"))
+        apply_mapping_change(device, oob_change(device, server_key, 5, oob_type="idrac9"))
         device.save(update_fields=["custom_field_data"])
         payload = trusted_module_inventory_payload(device, [], server_key=server_key, librenms_id=1)
         payload["oob_librenms_id"] = 5
@@ -6788,13 +6788,13 @@ class TestGetContextDataOOBCacheFingerprint:
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.view_test_helpers import bind_and_call, make_request
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
         server_key, _ = server_keys
         device = _mapped_device("module-cache-oob-relinked", server_key)
-        apply_mapping_change(device, attach_oob(device, server_key, 999, oob_type="idrac9"))
+        apply_mapping_change(device, oob_change(device, server_key, 999, oob_type="idrac9"))
         device.save(update_fields=["custom_field_data"])
         view = DeviceModuleTableView()
         cache_key, _ = _seed_snapshot(view, device, server_key, oob_librenms_id=998)
@@ -6903,13 +6903,13 @@ class TestGetContextDataOOBCacheFingerprint:
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.view_test_helpers import bind_and_call, make_request
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
         server_key, _ = server_keys
         device = _mapped_device("module-cache-oob-unchanged", server_key)
-        apply_mapping_change(device, attach_oob(device, server_key, 999, oob_type="idrac9"))
+        apply_mapping_change(device, oob_change(device, server_key, 999, oob_type="idrac9"))
         device.save(update_fields=["custom_field_data"])
         view = DeviceModuleTableView()
         cache_key, payload = _seed_snapshot(view, device, server_key, oob_librenms_id=999)

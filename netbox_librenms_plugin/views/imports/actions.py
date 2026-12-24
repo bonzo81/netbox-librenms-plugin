@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 import re
+from dataclasses import replace
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import netaddr
@@ -28,7 +29,23 @@ from netbox_librenms_plugin.identity_replacement import (
     load_identity_replacement_intent,
     sign_identity_replacement_intent,
 )
-from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, Kind, Signal, check_row, lacks_address, slots_of
+from netbox_librenms_plugin.identity_rule import (
+    ANOTHER_DEVICE_ROW,
+    REFUSALS,
+    CheckedRow,
+    Kind,
+    Reason,
+    RowFacts,
+    Signal,
+    Slots,
+    Transfer,
+    check_row,
+    lacks_address,
+    log_refusal,
+    merge_trigger_verdict,
+    recheck,
+    slots_of,
+)
 from netbox_librenms_plugin.import_plan import (
     DECLARED_LABELS,
     PRESELECTED_DECLARED,
@@ -65,6 +82,7 @@ from netbox_librenms_plugin.import_utils import (
     visible_object_label,
 )
 from netbox_librenms_plugin.import_utils.device_operations import (
+    attach_basis_holds,
     effective_import_device_type,
     identity_blocks_import,
     match_import_device_type,
@@ -110,16 +128,19 @@ from netbox_librenms_plugin.platform_versions import (
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ContainerStatus,
+    MappingRole,
     SameServerIdentityConflict,
     attach_oob,
     convert_legacy,
     link_import,
     lock_librenms_id_assignment,
+    merge_geometry,
     merge_links,
     persist_mapping,
     persist_merge,
     promote_to_host,
     read_mapping,
+    require_merge_verdicts,
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device, parse_configured_server_key
 from netbox_librenms_plugin.tables.device_status import DeviceImportTable
@@ -518,9 +539,7 @@ def _lock_librenms_id_assignment_target(view, target_model, target_pk, librenms_
     if id_conflict is not None:
         visible = visible_object_label(id_conflict, view.request.user)
         if visible is None:
-            return None, _htmx_error_response(
-                "LibreNMS ID is already assigned to another object outside your view scope."
-            )
+            return None, _htmx_error_response(REFUSALS[Reason.IDENTITY_OWNED])
         object_label, conflict_name = visible
         return None, _htmx_error_response(
             f"LibreNMS ID conflict: ID {librenms_id} is already assigned to {object_label} "
@@ -530,18 +549,40 @@ def _lock_librenms_id_assignment_target(view, target_model, target_pk, librenms_
     return locked_target, None
 
 
-def _checked_import_row(view, obj, row, device_id):
+def _checked_import_row(
+    view, obj, row, device_id, *, role=MappingRole.OWN, declared=None, expected_slots=None, slots_after=None
+):
     """
-    Check *row*, the live LibreNMS row of *device_id*, for an import action that writes to *obj*.
+    Check *row*, the live LibreNMS row of *device_id*, as the host or the controller of *obj* for an import action.
 
-    The signal comes from what *obj* stores now, not from how the import matched it.
+    The signal comes from what *obj* stores now, not from how the import matched it. The lock must find
+    *expected_slots*, by default the slots that *obj* has now.
     """
     server_key = view.librenms_api.server_key
     slots = slots_of(read_mapping(obj), server_key)
-    signal = Signal.STORED if slots.host == coerce_librenms_id(device_id) else Signal.NEW
+    held = slots.host if role is MappingRole.OWN else slots.oob
     return check_row(
-        obj, server_key, row, signal=signal, kind=Kind.IMPORT, expected_slots=slots, requested_id=device_id
+        obj,
+        server_key,
+        row,
+        signal=Signal.STORED if held == device_id else Signal.NEW,
+        kind=Kind.IMPORT,
+        role=role,
+        expected_slots=expected_slots or slots,
+        requested_id=device_id,
+        slots_after=slots_after,
+        declared=declared,
     )
+
+
+def _identity_refusal_response(verdict) -> HttpResponse:
+    """Log a verdict that refuses on the locked rows, and return its fixed text."""
+    log_refusal(verdict)
+    return _htmx_error_response(verdict.refusal)
+
+
+# The link that the action was offered for is no longer there.
+_IDENTITY_CHANGED = REFUSALS[Reason.IDENTITY_CHANGED]
 
 
 def _oob_ip_rule(request, ip_str):
@@ -768,8 +809,20 @@ def _targeted_device_checks(row, update_fields):
     return None
 
 
+def _save_device(
+    device, update_fields: list[str], *, checked: CheckedRow, request=None, mapping=None
+) -> HttpResponse | None:
+    """
+    Save *update_fields* and *mapping* of *device* from the LibreNMS row *checked*; see :func:`_save_fields`.
+
+    The identity rule decides *checked* again on the locked row, so the row that a write uses is still the
+    host, or the controller, of *device*.
+    """
+    return _save_fields(device, update_fields, checked=checked, request=request, mapping=mapping)
+
+
 @transaction.atomic
-def _save_device(device, update_fields: list[str], request=None, mapping=None) -> HttpResponse | None:
+def _save_fields(device, update_fields, *, checked: CheckedRow | None, request, mapping) -> HttpResponse | None:
     """
     Save the columns *update_fields* of a Device or VirtualMachine row, returning an HttpResponse on failure or None on success.
 
@@ -784,6 +837,8 @@ def _save_device(device, update_fields: list[str], request=None, mapping=None) -
     Args:
         device: The NetBox Device or VirtualMachine to persist.
         update_fields (list[str]): The columns to write, apart from the mapping.
+        checked (CheckedRow | None): The LibreNMS row of *device*; None only for a merge, which has a verdict
+            for each ID that it moves.
         request: The current HTTP request; when it is an HTMX request, errors are
             returned via ``_htmx_error_response()`` so modal swap/toast flows remain
             intact, otherwise plain ``HttpResponse`` status codes are used.
@@ -803,6 +858,11 @@ def _save_device(device, update_fields: list[str], request=None, mapping=None) -
         stored = lock_and_snapshot(type(device).objects.filter(pk=device.pk))
     except ObjectDoesNotExist:
         return _err("Could not save: the record may have been changed or deleted; refresh and retry.", 409)
+    if checked is not None:
+        verdict = recheck(checked, stored)
+        if not verdict.allowed:
+            log_refusal(verdict)
+            return _err(verdict.refusal, 409)
     for name in update_fields:
         field = device._meta.get_field(name)
         setattr(stored, field.attname, getattr(device, field.attname))
@@ -847,6 +907,46 @@ def _save_device(device, update_fields: list[str], request=None, mapping=None) -
     return persist_mapping(stored, mapping, write=write)
 
 
+class _MergeRefused(Exception):
+    """A merge row's save refused; the response is shown after the merge group rolled back."""
+
+    def __init__(self, response):
+        super().__init__("A merge row's save refused.")
+        self.response = response
+
+
+def _save_merge_group(merge, *, verdicts, winner, donor, winner_sync, donor_sync, oob_ip_moved, request) -> None:
+    """
+    Save the locked rows of *merge*: the mappings of the two sync devices and, when it moved, the OOB IP of the pair.
+
+    The rows belong to two chassis, so no single LibreNMS row covers them. *verdicts* must allow each ID that
+    *merge* moves. Only the mapping and ``oob_ip`` are written, because the rows can hold older
+    inconsistencies that have nothing to do with the merge.
+
+    Raises:
+        _MergeRefused: A row was not saved; the group rolled back.
+        ValueError: *verdicts* does not cover a moved ID.
+
+    """
+    require_merge_verdicts(merge, winner_sync, verdicts)
+    oob_ip_pks = {winner.pk, donor.pk} if oob_ip_moved else set()
+    # The donor releases the unique oob_ip before the winner claims it. A device that is its own sync device is saved once.
+    save_order = {device.pk: device for device in (donor, donor_sync, winner_sync)}
+    save_order.pop(winner.pk, None)
+    save_order[winner.pk] = winner
+
+    def save_group():
+        for pk, device in save_order.items():
+            fields = ["oob_ip"] if pk in oob_ip_pks else []
+            mapping = merge.change_for(device)
+            if not fields and mapping is None:
+                continue
+            if error := _save_fields(device, fields, checked=None, request=request, mapping=mapping):
+                raise _MergeRefused(error)
+
+    persist_merge(merge, write=save_group)
+
+
 def _save_mapping_only(row, mapping_fields):
     """Save only the mapping: an ID-only write must not gate on the row's other fields."""
     row.save(update_fields=[*mapping_fields, "last_updated"])
@@ -878,6 +978,37 @@ def _get_hostname_for_action(request, validation: dict, libre_device: dict) -> s
 
 class DeviceImportHelperMixin:
     """Mixin providing common validation and rendering helpers for device import views."""
+
+    def _forget_import_row(self, device_id):
+        cache.delete(get_import_device_cache_key(device_id, self.librenms_api.server_key))
+
+    def read_live_row(self, device_id):
+        """
+        Return ``(row, None)`` with the live LibreNMS row of *device_id*, or ``(None, refusal text)``.
+
+        The cached search row goes, because it can hold older facts than this read: the next dialog reads again.
+        """
+        self._forget_import_row(device_id)
+        found, row = self.librenms_api.get_device_info(device_id, use_cache=False)
+        if not found:
+            return None, "Device not found in LibreNMS." if row is None else (
+                "Failed to retrieve device info from LibreNMS."
+            )
+        return (row, None) if row_identity_matches(row, device_id) else (None, ANOTHER_DEVICE_ROW)
+
+    def get_live_validated_device(self, device_id, request):
+        """
+        Validate the live LibreNMS row for a write, so its target and its facts come from the same answer.
+
+        Returns:
+            tuple: The LibreNMS device, the validation, the parsed intent and None; or three times None and the
+                error response.
+
+        """
+        row, refusal = self.read_live_row(device_id)
+        if refusal is not None:
+            return None, None, None, _htmx_error_response(refusal)
+        return *self.get_validated_device_with_selections(device_id, request, libre_device=row), None
 
     def get_validated_device_with_selections(
         self, device_id: int, request, *, libre_device: dict | None = None
@@ -2204,9 +2335,9 @@ class DeviceConflictActionView(
         except (existing_model.DoesNotExist, ValueError):
             return _htmx_error_response("Existing device not found")
 
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
-        if not libre_device:
-            return _htmx_error_response(ANOTHER_DEVICE_ROW)
+        libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
+        if error is not None:
+            return error
 
         # Verify the POSTed existing_device_id matches the validated conflict target.
         # Require a confirmed conflict target: if validation has no existing_device, the
@@ -2216,6 +2347,20 @@ class DeviceConflictActionView(
             return _htmx_error_response("Missing validated conflict target")
         if validated_existing.pk != existing_device.pk or type(validated_existing) is not type(existing_device):
             return _htmx_error_response("Device ID mismatch: existing_device_id does not match validated device")
+
+        expected_slots = slots_of(read_mapping(existing_device), self.librenms_api.server_key)
+        if replacement_intent is not None:
+            expected_slots = replace(expected_slots, host=replacement_intent.current_host_id)
+        checked = _checked_import_row(
+            self,
+            existing_device,
+            libre_device,
+            device_id,
+            declared=selections.declared,
+            expected_slots=expected_slots,
+        )
+        if refusal := self.host_row_refusal(existing_device, checked):
+            return _htmx_error_response(refusal)
 
         # Require force flag when device type mismatches, but only for actions that use it
         force = replacement_intent.force if replacement_intent is not None else request.POST.get("force") == "on"
@@ -2227,7 +2372,7 @@ class DeviceConflictActionView(
         if validation.get("device_type_mismatch") and force:
             librenms_device_type = validation.get("device_type", {}).get("device_type")
 
-        # The reader returns only the row of the requested device.
+        # The live read returns only the row of the requested device.
         librenms_id = device_id
 
         # The confirmation names one proposed host ID; another requested device would replace the
@@ -2267,12 +2412,16 @@ class DeviceConflictActionView(
                 if current_mapping.container is ContainerStatus.INVALID:
                     return _htmx_error_response("The existing LibreNMS mapping has an invalid format.")
 
+                verdict = recheck(checked, existing_device)
+                if not verdict.allowed:
+                    log_refusal(verdict)
                 try:
                     mapping_change = link_import(
                         existing_device,
                         self.librenms_api.server_key,
                         librenms_id,
                         configured_servers=self.librenms_api.get_available_servers(),
+                        verdict=verdict,
                         confirmed_replacement_of=(
                             replacement_intent.current_host_id if replacement_intent is not None else None
                         ),
@@ -2291,7 +2440,7 @@ class DeviceConflictActionView(
                         existing_device.device_type = librenms_device_type
                         fields.append("device_type")
                     if err := _save_device(
-                        existing_device, update_fields=fields, request=request, mapping=mapping_change
+                        existing_device, fields, checked=checked, request=request, mapping=mapping_change
                     ):
                         return err
                     logger.info(f"Linked device '{existing_device.name}' to LibreNMS ID {librenms_id}")
@@ -2312,7 +2461,7 @@ class DeviceConflictActionView(
                         existing_device.device_type = librenms_device_type
                         fields.append("device_type")
                     if err := _save_device(
-                        existing_device, update_fields=fields, request=request, mapping=mapping_change
+                        existing_device, fields, checked=checked, request=request, mapping=mapping_change
                     ):
                         return err
                     logger.info(
@@ -2333,7 +2482,7 @@ class DeviceConflictActionView(
                         existing_device.device_type = librenms_device_type
                         fields.append("device_type")
                     if err := _save_device(
-                        existing_device, update_fields=fields, request=request, mapping=mapping_change
+                        existing_device, fields, checked=checked, request=request, mapping=mapping_change
                     ):
                         return err
                     logger.info(
@@ -2345,7 +2494,7 @@ class DeviceConflictActionView(
             # Sync device name from LibreNMS (e.g., IP → sysName)
             hostname = _get_hostname_for_action(request, validation, libre_device)
             existing_device.name = hostname
-            if err := _save_device(existing_device, update_fields=["name"], request=request):
+            if err := _save_device(existing_device, ["name"], checked=checked, request=request):
                 return err
             logger.info(f"Synced name on device '{existing_device.name}' from LibreNMS")
 
@@ -2353,7 +2502,7 @@ class DeviceConflictActionView(
             # Update device type from LibreNMS (requires force for mismatch)
             if librenms_device_type:
                 existing_device.device_type = librenms_device_type
-                if err := _save_device(existing_device, update_fields=["device_type"], request=request):
+                if err := _save_device(existing_device, ["device_type"], checked=checked, request=request):
                     return err
                 logger.info(f"Updated device type on '{existing_device.name}' to {librenms_device_type}")
             else:
@@ -2378,25 +2527,16 @@ class DeviceConflictActionView(
                     # Re-check for serial ownership conflict under the locks, on the LOCKED row.
                     if err := _apply_conflict_checked_serial(locked_device, incoming_serial, request.user):
                         return err
-                    if err := _save_device(locked_device, update_fields=["serial"], request=request):
+                    if err := _save_device(locked_device, ["serial"], checked=checked, request=request):
                         return err
                     logger.info(f"Synced serial on '{locked_device.name}' to {incoming_serial}")
             else:
                 return _htmx_error_response("No valid serial from LibreNMS")
 
         elif action == "sync_platform":
-            # The import row is a cache, so the row that a write uses is read live.
-            found, libre_device = self.librenms_api.get_device_info(librenms_id, use_cache=False)
-            if not found:
-                return _htmx_error_response("Failed to retrieve device info from LibreNMS.")
-            if not row_identity_matches(libre_device, librenms_id):
-                return _htmx_error_response(ANOTHER_DEVICE_ROW)
             facts = PlatformFacts.from_librenms(libre_device.get("os"), libre_device.get("version"))
             if not facts.librenms_os:
                 return _htmx_error_response("No OS info from LibreNMS")
-            checked = _checked_import_row(self, existing_device, libre_device, librenms_id)
-            if refusal := self.host_row_refusal(existing_device, checked):
-                return _htmx_error_response(refusal)
             outcome = apply_platform(
                 existing_model,
                 existing_device.pk,
@@ -2420,7 +2560,7 @@ class DeviceConflictActionView(
             hw_match = match_librenms_hardware_to_device_type(hardware)
             if hw_match and hw_match.get("matched"):
                 existing_device.device_type = hw_match["device_type"]
-                if err := _save_device(existing_device, update_fields=["device_type"], request=request):
+                if err := _save_device(existing_device, ["device_type"], checked=checked, request=request):
                     return err
                 logger.info(f"Synced device type on '{existing_device.name}' to {hw_match['device_type']}")
             else:
@@ -2470,9 +2610,12 @@ class DeviceConflictActionView(
                     return _htmx_error_response(
                         f"Legacy librenms_id changed under lock ({cf_locked_int} != {librenms_id}); cannot migrate safely."
                     )
+                verdict = recheck(checked, locked_device)
+                if not verdict.allowed:
+                    return _identity_refusal_response(verdict)
                 # The locked value passed the legacy reader's gate above, so it converts.
                 locked_device.snapshot()
-                mapping_change = convert_legacy(locked_device, server_key)
+                mapping_change = convert_legacy(locked_device, server_key, verdict=verdict)
                 # Save only the mapping. Running full_clean() on the whole object would reject
                 # the migration over unrelated pre-existing validation issues (e.g. legacy rack
                 # face/position without a rack), which is too strict for an ID-only migration.
@@ -2734,24 +2877,8 @@ class CreatePlatformFromImportView(
         if err := _rebind_or_htmx_error(self, request):
             return err
 
-        # Re-resolve the matched NetBox object via current validation. This
-        # tells us which model (Device vs VirtualMachine) to assign to and
-        # protects against a stale/spoofed hidden device_pk: we only mutate an
-        # existing object when current validation unambiguously resolves it
-        # (and the supplied device_pk, if any, agrees with that resolution).
-        try:
-            validated_device, validation, _ = self.get_validated_device_with_selections(device_id, request)
-        except Exception:
-            logger.exception(
-                "CreatePlatformFromImportView: failed to resolve assignment target for device_id=%s",
-                device_id,
-            )
-            return _htmx_error_response("Unable to confirm the target object for platform assignment.")
-        if validated_device is None:
-            return _htmx_error_response(ANOTHER_DEVICE_ROW)
-        target = self._assignment_target(request, validation)
-        target_model = None if target is None else type(target)
-        if error := self._require_create_permissions(request, target_model):
+        # The local checks come first, so a user without the platform permission causes no LibreNMS request.
+        if error := self._require_create_permissions(request, None):
             return error
         platform_name = (request.POST.get("platform_name") or "").strip()
         if not platform_name:
@@ -2760,10 +2887,10 @@ class CreatePlatformFromImportView(
         if error:
             return error
 
-        # LibreNMS facts are read live after the local checks, as in Create & Sync: the import row is a cache.
-        live_device, checked, refusal = self._live_device(device_id, target)
-        if refusal:
-            return _htmx_error_response(refusal)
+        live_device, target, checked, error = self._live_target(request, device_id)
+        if error is not None:
+            return error
+        target_model = None if target is None else type(target)
         facts = PlatformFacts.from_librenms(live_device.get("os"), live_device.get("version"))
 
         tracking = platform_version_tracking_enabled()
@@ -2806,24 +2933,38 @@ class CreatePlatformFromImportView(
         self._forget_import_row(device_id)
         return self._updated_row_response(request, device_id)
 
-    def _forget_import_row(self, device_id):
-        cache.delete(get_import_device_cache_key(device_id, self.librenms_api.server_key))
+    def _live_target(self, request, device_id):
+        """
+        Read the live row, and find and check the object that it matches.
 
-    def _live_device(self, device_id, target):
-        """Return the live LibreNMS row, the row checked for *target* (None without one), and the refusal text."""
-        found, row = self.librenms_api.get_device_info(device_id, use_cache=False)
-        if not found and row is not None:
-            return None, None, "Failed to retrieve device info from LibreNMS."
-        checked = _checked_import_row(self, target, row, device_id) if found and target is not None else None
-        if not found:
-            refusal = "Device not found in LibreNMS."
-        elif not row_identity_matches(row, device_id):
-            refusal = ANOTHER_DEVICE_ROW
-        else:
-            refusal = checked and self.host_row_refusal(target, checked)
-        if refusal:
-            self._forget_import_row(device_id)
-        return row, checked, refusal
+        Returns:
+            tuple: The live row, the matched object and its checked row (both None without a match), and the
+                error response or None.
+
+        """
+        try:
+            live_device, validation, selections, error = self.get_live_validated_device(device_id, request)
+        except Exception as exc:
+            if classify_conflict(exc):
+                raise
+            logger.exception(
+                "CreatePlatformFromImportView: failed to resolve assignment target for device_id=%s",
+                device_id,
+            )
+            return (
+                None,
+                None,
+                None,
+                _htmx_error_response("Unable to confirm the target object for platform assignment."),
+            )
+        target = None if error is not None else self._assignment_target(request, validation)
+        if target is None:
+            return live_device, None, None, error
+        if error := self._require_create_permissions(request, type(target)):
+            return live_device, target, None, error
+        checked = _checked_import_row(self, target, live_device, device_id, declared=selections.declared)
+        refusal = self.host_row_refusal(target, checked)
+        return live_device, target, checked, _htmx_error_response(refusal) if refusal else None
 
     def _assignment_target(self, request, validation):
         """Return the object that validation matched, or None."""
@@ -2904,6 +3045,11 @@ class CreatePlatformFromImportView(
         return response
 
 
+_ATTACH_BASIS_LOST = (
+    "This LibreNMS device does not match the NetBox device as its out-of-band controller. Refresh and try again."
+)
+
+
 class AddAsOOBView(
     LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, DeviceImportHelperMixin, View
 ):
@@ -2938,9 +3084,9 @@ class AddAsOOBView(
         except (Device.DoesNotExist, ValueError):
             return _htmx_error_response("Existing device not found")
 
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
-        if not libre_device:
-            return _htmx_error_response(ANOTHER_DEVICE_ROW)
+        libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
+        if error is not None:
+            return error
 
         oob_candidate = validation.get("oob_candidate") if validation else None
         if not oob_candidate:
@@ -2980,72 +3126,54 @@ class AddAsOOBView(
                 "Device has a legacy bare-integer librenms_id; use 'Convert mapping' to migrate first."
             )
 
+        checked = _checked_import_row(
+            self, sync_device, libre_device, device_id, role=MappingRole.OOB, declared=selections.declared
+        )
+        if refusal := self.host_row_refusal(sync_device, checked):
+            return _htmx_error_response(refusal)
+
         oob_type = oob_candidate.get("type") or ""
         oob_ip_str = oob_candidate.get("ip") or None
 
         with transaction.atomic():
-            try:
-                sync_device, id_conflict = lock_librenms_id_assignment(
-                    librenms_id,
-                    server_key,
-                    owner_queryset=self.restricted_queryset(Device, "change"),
-                    owner_pk=sync_device.pk,
-                )
-            except ObjectDoesNotExist:
-                return _htmx_error_response("Device no longer exists; it may have been deleted concurrently.")
-            except AmbiguousLibreNMSIdError:
-                return _htmx_error_response(
-                    f"LibreNMS device #{librenms_id} is ambiguous. Resolve the duplicate assignment before "
-                    "attaching as OOB."
-                )
-            if id_conflict is not None:
-                visible = visible_object_label(id_conflict, request.user)
-                if visible is None:
-                    return _htmx_error_response(
-                        f"LibreNMS device #{librenms_id} is already assigned to another object outside your view scope."
-                    )
-                object_label, conflict_name = visible
-                return _htmx_error_response(
-                    f"LibreNMS device #{librenms_id} is already assigned to {object_label} "
-                    f"'{conflict_name}'; refresh and retry."
-                )
+            matched_pk = existing_device.pk
+            if matched_pk != sync_device.pk:
+                # Both members, in pk order as every writer that locks several members of a chassis.
+                members = Device.objects.select_for_update(of=("self",)).filter(pk__in=[matched_pk, sync_device.pk])
+                list(members.order_by("pk").values_list("pk"))
+            sync_device, lock_error = _lock_librenms_id_assignment_target(
+                self, Device, sync_device.pk, librenms_id, server_key
+            )
+            if lock_error is not None:
+                return lock_error
 
-            # Re-verify the legacy gate on the LOCKED row (mirrors DeviceConflictActionView's
-            # post-lock gate): a legacy bare-int written between the unlocked check above and
-            # this lock is valid on EVERY server as the documented universal fallback, and
-            # letting it reach attach_oob would trigger its legacy-promotion branch —
-            # silently namespacing the id under this server only and dropping the device's
-            # LibreNMS linkage on all others.
+            # A legacy ID that another request wrote before the lock is valid on every server, so it converts first.
             locked_mapping = read_mapping(sync_device)
             if locked_mapping.legacy.is_legacy:
                 return _htmx_error_response(
                     "Device has a legacy bare-integer librenms_id; use 'Convert mapping' to migrate first."
                 )
 
-            # Reject if the locked OOB link differs from what this (possibly stale) modal
-            # is about to write — by id OR by type. oob_type is already a canonical OOB_TYPES
-            # token (so is the stored OOB type), so this is a like-for-like compare
-            # that won't false-trip on an idempotent re-attach; it does catch a concurrent
-            # re-detection that changed the controller type.
-            if locked_mapping.has_oob(server_key) and (
-                locked_mapping.oob_id(server_key) != librenms_id
-                or (locked_mapping.server(server_key).oob_type or "") != oob_type
-            ):
+            verdict = recheck(checked, sync_device)
+            if not verdict.allowed:
+                return _identity_refusal_response(verdict)
+            # The rule compares the ID; the stored type of the same controller can still differ.
+            if locked_mapping.has_oob(server_key) and (locked_mapping.server(server_key).oob_type or "") != oob_type:
                 return _htmx_error_response("OOB link was modified concurrently; refresh and retry.")
-
-            # A concurrent change could have re-linked THIS device's host id to the incoming
-            # OOB id; attaching it as OOB would then store it in both the host slot and oob.id
-            # — a self host/OOB conflict. Reject that explicitly (find_mapping below
-            # would match self and wave it through).
-            current_host_id = locked_mapping.own_id(server_key)
-            if coerce_librenms_id(current_host_id) == coerce_librenms_id(librenms_id):
-                return _htmx_error_response(
-                    f"LibreNMS device #{librenms_id} is this device's host link; it can't also be its "
-                    "OOB controller. Refresh and retry."
-                )
+            if matched_pk == sync_device.pk:
+                matched = sync_device
+            else:
+                matched = self.restricted_queryset(Device, "change").filter(pk=matched_pk).first()
+            if matched is None or not attach_basis_holds(
+                matched, libre_device, validation, server_key, selections.declared
+            ):
+                return _htmx_error_response(_ATTACH_BASIS_LOST)
+            owner = get_librenms_sync_device(matched, server_key=server_key) or matched
+            if owner.pk != sync_device.pk:
+                return _htmx_error_response(_IDENTITY_CHANGED)
 
             try:
-                mapping_change = attach_oob(sync_device, server_key, librenms_id, oob_type=oob_type)
+                mapping_change = attach_oob(sync_device, server_key, librenms_id, oob_type=oob_type, verdict=verdict)
             except ValueError as exc:
                 return _htmx_error_response(f"Invalid OOB data: {exc}")
 
@@ -3169,7 +3297,9 @@ class AddAsOOBView(
                         )
                     )
 
-            if err := _save_device(sync_device, update_fields=update_fields, request=request, mapping=mapping_change):
+            if err := _save_device(
+                sync_device, update_fields, checked=checked, request=request, mapping=mapping_change
+            ):
                 # _save_device returns an error response (it doesn't raise), so returning
                 # here would exit the atomic block normally and COMMIT the Interface/IP
                 # rows created above by _resolve_oob_interface()/_attach_oob_ip(). Mark the
@@ -3590,9 +3720,9 @@ class PromoteToHostView(
             except (Platform.DoesNotExist, ValueError, TypeError):
                 return _htmx_error_response("Invalid override_platform_id")
 
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
-        if not libre_device:
-            return _htmx_error_response(ANOTHER_DEVICE_ROW)
+        libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
+        if error is not None:
+            return error
 
         promote = validation.get("promote_to_host") if validation else None
         if not promote:
@@ -3602,8 +3732,6 @@ class PromoteToHostView(
             return _htmx_error_response("Missing validated conflict target for promotion")
         if validated_existing.pk != existing_device.pk:
             return _htmx_error_response("Device ID mismatch: existing_device_id does not match validation result")
-
-        from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 
         new_host_id = device_id
 
@@ -3627,6 +3755,24 @@ class PromoteToHostView(
                 "Device has a legacy bare-integer librenms_id; use 'Convert mapping' to migrate first."
             )
 
+        # The old host becomes the controller, so its own live row decides that role.
+        old_host_row, refusal = self.read_live_row(existing_libre_id)
+        if refusal is not None:
+            return _htmx_error_response(refusal)
+        transition = {
+            "expected_slots": Slots(host=existing_libre_id, oob=None),
+            "slots_after": Slots(host=new_host_id, oob=existing_libre_id),
+        }
+        checked = _checked_import_row(
+            self, existing_device, libre_device, new_host_id, declared=selections.declared, **transition
+        )
+        checked_oob = _checked_import_row(
+            self, existing_device, old_host_row, existing_libre_id, role=MappingRole.OOB, **transition
+        )
+        for row in (checked, checked_oob):
+            if refusal := self.host_row_refusal(existing_device, row):
+                return _htmx_error_response(refusal)
+
         with transaction.atomic():
             existing_device, lock_error = _lock_librenms_id_assignment_target(
                 self,
@@ -3643,17 +3789,18 @@ class PromoteToHostView(
                     "Device has a legacy bare-integer librenms_id; use 'Convert mapping' to migrate first."
                 )
 
-            current_host_id = locked_mapping.own_id(server_key)
-            if coerce_librenms_id(current_host_id) != coerce_librenms_id(existing_libre_id):
-                return _htmx_error_response("LibreNMS host link changed concurrently; refresh and retry.")
-            if locked_mapping.has_oob(server_key):
-                return _htmx_error_response(
-                    "OOB link already set; this device may have been promoted by a concurrent request."
-                )
+            verdicts = [recheck(row, existing_device) for row in (checked, checked_oob)]
+            if refused := next((verdict for verdict in verdicts if not verdict.allowed), None):
+                return _identity_refusal_response(refused)
             try:
                 # The incoming LibreNMS device becomes the host; the previous one moves to the OOB slot.
                 mapping_change = promote_to_host(
-                    existing_device, server_key, new_host_id, expected_host=existing_libre_id, oob_type=oob_type
+                    existing_device,
+                    server_key,
+                    new_host_id,
+                    expected_host=existing_libre_id,
+                    oob_type=oob_type,
+                    verdicts=verdicts,
                 )
             except ValueError as exc:
                 return _htmx_error_response(f"Invalid promotion data: {exc}")
@@ -3683,7 +3830,7 @@ class PromoteToHostView(
             # whenever those columns are written, so an incompatible override is rejected there —
             # no inline duplicate (which would only drift in wording from the shared check).
             if err := _save_device(
-                existing_device, update_fields=update_fields, request=request, mapping=mapping_change
+                existing_device, update_fields, checked=checked, request=request, mapping=mapping_change
             ):
                 return err
 
@@ -3718,14 +3865,6 @@ class PromoteToHostView(
         # button.
         response["HX-Trigger"] = json.dumps({"validationRefresh": {"deviceId": device_id}})
         return response
-
-
-class _MergeRefused(Exception):
-    """A merge row's save refused; the response is shown after the merge group rolled back."""
-
-    def __init__(self, response):
-        super().__init__("A merge row's save refused.")
-        self.response = response
 
 
 class MergeNetBoxDevicesView(
@@ -3764,9 +3903,9 @@ class MergeNetBoxDevicesView(
         except (TypeError, ValueError):
             return _htmx_error_response("Invalid winner_pk")
 
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
-        if not libre_device:
-            return _htmx_error_response(ANOTHER_DEVICE_ROW)
+        libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
+        if error is not None:
+            return error
 
         candidate_pks = merge_candidate_pks(validation)
         # Derive the donor from the selected winner. The merge is always between this fixed pair
@@ -3791,6 +3930,9 @@ class MergeNetBoxDevicesView(
             return _htmx_error_response("Winner or donor device not found")
 
         server_key = self.librenms_api.server_key
+        checked_pair, checked_moves, error = self._check_moves(winner, donor, changeable)
+        if error is not None:
+            return error
 
         def _database_failure_response():
             logger.exception(
@@ -3880,6 +4022,11 @@ class MergeNetBoxDevicesView(
                     "Winner and donor resolve to the same LibreNMS sync device "
                     "(they are members of the same virtual chassis); there is nothing to merge."
                 )
+            trigger = merge_trigger_verdict(
+                RowFacts.from_row(libre_device), (winner, donor), server_key, declared=selections.declared
+            )
+            if not trigger.allowed:
+                return _htmx_error_response(trigger.refusal)
 
             # merge_links() and set_device_ip_fk() raise ValueError on corrupt link shapes or an
             # ownership violation. The locked OOB-IP reads can also raise DatabaseError (for
@@ -3887,9 +4034,15 @@ class MergeNetBoxDevicesView(
             # save block is below), so every failure must return a safe toast and roll back
             # rather than bubbling up as a 500.
             try:
+                moves = merge_geometry(winner_sync, donor_sync, server_key).moves
+                if (winner_sync.pk, donor_sync.pk) != checked_pair or set(moves) != set(checked_moves):
+                    return _htmx_error_response(_IDENTITY_CHANGED)
+                verdicts = [recheck(checked, winner_sync) for checked in checked_moves.values()]
+                if refused := next((verdict for verdict in verdicts if not verdict.allowed), None):
+                    return _identity_refusal_response(refused)
                 # The donor's link clears and its migration marker lands on the donor sync device:
                 # the marker must live where the link it supersedes lives.
-                merge = merge_links(winner_sync, donor_sync, server_key)
+                merge = merge_links(winner_sync, donor_sync, server_key, verdicts=verdicts)
                 summary = merge.summary
 
                 # Transfer OOB IP relationship if winner has none and donor has one — but
@@ -3942,56 +4095,25 @@ class MergeNetBoxDevicesView(
                     raise
                 return _database_failure_response()
 
-            # Persist only the fields we actually touched, per row, never with ``full_clean()``: the
-            # rows can hold pre-existing inconsistencies (e.g. ``face`` set without ``rack``) that
-            # are unrelated to this merge. The link merge and the migration marker land on the sync
-            # devices; the oob_ip transfer lands on the selected winner/donor. When a selected
-            # device IS its own sync device (the non-VC common case) these collapse onto one row,
-            # saved once with both changes.
-            fields_by_pk = {}
-
-            def _touch(dev, field):
-                fields_by_pk.setdefault(dev.pk, set()).add(field)
-
-            if oob_ip_transferred:
-                _touch(winner, "oob_ip")
-                _touch(donor, "oob_ip")
-
-            # The donor side must release the OneToOne ``oob_ip`` (set to None) before the winner
-            # side claims it, or two devices momentarily point at the same IP and violate the unique
-            # constraint on ``Device.oob_ip``. The sync devices carry no unique field, so their
-            # order is free; save the donor group first and the selected winner last. A sync device
-            # can't cross-coincide with the other side's selected row (guaranteed by the
-            # winner_sync != donor_sync guard above), so grouping is unambiguous.
-            donor_extra = [donor_sync] if donor_sync.pk != donor.pk else []
-            winner_extra = [winner_sync] if winner_sync.pk != winner.pk else []
-            save_order = [donor, *donor_extra, *winner_extra, winner]
-
-            def save_group():
-                saved = set()
-                for dev in save_order:
-                    if dev.pk in saved:
-                        continue
-                    saved.add(dev.pk)
-                    fields = fields_by_pk.get(dev.pk, set())
-                    mapping_change = merge.change_for(dev)
-                    if not fields and mapping_change is None:
-                        continue
-                    if error := _save_device(
-                        dev, update_fields=sorted(fields), request=request, mapping=mapping_change
-                    ):
-                        raise _MergeRefused(error)
-
             try:
-                persist_merge(merge, write=save_group)
-            except _MergeRefused as refused:
+                _save_merge_group(
+                    merge,
+                    verdicts=verdicts,
+                    winner=winner,
+                    donor=donor,
+                    winner_sync=winner_sync,
+                    donor_sync=donor_sync,
+                    oob_ip_moved=oob_ip_transferred,
+                    request=request,
+                )
+            except _MergeRefused as merge_refused:
                 logger.error(
                     "MergeNetBoxDevicesView: failed to persist merge winner=%s donor=%s",
                     winner.pk,
                     donor.pk,
                 )
                 transaction.set_rollback(True)
-                return refused.response
+                return merge_refused.response
 
         logger.info(
             "Merged NetBox device '%s' (pk=%d) into '%s' (pk=%d) on server %s. Summary: %s; oob_ip_transferred=%s",
@@ -4020,6 +4142,48 @@ class MergeNetBoxDevicesView(
         response = self.render_device_row(request, libre_device, validation, selections)
         response["HX-Trigger"] = "closeModal"
         return response
+
+    def _check_moves(self, winner, donor, changeable) -> tuple[tuple, dict, HttpResponse | None]:
+        """
+        Read the live row of each LibreNMS ID that the merge moves, and check it in its new role for the winner.
+
+        LibreNMS is read before the locks. A pair that has no merge gives no moves: the locked checks name the reason.
+
+        Returns:
+            tuple: The pks of the winner's and the donor's sync device, the checked row of each move, and the
+                error response or None.
+
+        """
+        from dcim.models import Device
+
+        server_key = self.librenms_api.server_key
+        winner_sync = get_librenms_sync_device(winner, server_key=server_key) or winner
+        donor_sync = get_librenms_sync_device(donor, server_key=server_key) or donor
+        pair = (winner_sync.pk, donor_sync.pk)
+        if set(changeable.filter(pk__in=pair).values_list("pk", flat=True)) != set(pair):
+            return pair, {}, _htmx_error_response("Winner or donor device not found")
+        try:
+            geometry = merge_geometry(winner_sync, donor_sync, server_key)
+        except ValueError:
+            return pair, {}, None
+        checked = {}
+        for move in geometry.moves:
+            row, refusal = self.read_live_row(move.device_id)
+            if refusal is not None:
+                return pair, {}, _htmx_error_response(refusal)
+            checked[move] = check_row(
+                winner_sync,
+                server_key,
+                row,
+                signal=Signal.STORED,
+                kind=Kind.IMPORT,
+                role=move.to_role,
+                expected_slots=slots_of(read_mapping(winner_sync), server_key),
+                requested_id=move.device_id,
+                slots_after=Slots(host=geometry.host_after, oob=geometry.oob_after),
+                transfer=Transfer(Device, donor_sync.pk, move.device_id, move.from_role),
+            )
+        return pair, checked, None
 
 
 class SaveUserPrefView(LibreNMSPermissionMixin, View):

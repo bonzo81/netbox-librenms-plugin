@@ -3,6 +3,7 @@
 import json
 from contextlib import contextmanager
 from functools import partial
+from itertools import chain
 from types import SimpleNamespace as Namespace
 
 import pytest
@@ -10,7 +11,7 @@ from django.db import connection, connections
 from django.test import RequestFactory
 from django.urls import reverse as url_for
 
-from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, Reason
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     bounded_executor,
@@ -24,6 +25,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.lock_conflict_helpers import lock_row, lock_timeout, second_connection
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    checked_host,
     seed_mapping,
     seed_stored_mapping,
     seed_stored_mapping_row,
@@ -95,6 +97,41 @@ def test_make_request_getlist_matches_querydict_for_scalar_values():
     assert request.GET.getlist("server_key") == ["secondary"]
 
 
+# A documentation address that no NetBox object holds.
+ROW_ADDRESS = "192.0.2.200"
+
+
+def _serve_linked_rows(server, server_key, *objects):
+    """Let the stub answer each LibreNMS ID that *objects* or their chassis hold on *server_key*, as no controller."""
+    chassis = [obj.virtual_chassis.members.all() for obj in objects if obj.virtual_chassis_id is not None]
+    for obj in chain(objects, *chassis):
+        mapping = read_mapping(obj)
+        for device_id in {mapping.own_id(server_key), mapping.oob_id(server_key)} - {None}:
+            server.register_device_row(device_id, device_id, ip=ROW_ADDRESS)
+
+
+def _post_after_step(view, request, device_id, mutation, *, step="host_row_refusal"):
+    """
+    Post *request*, and commit *mutation* once after the view's method *step*, as a concurrent request does.
+
+    The default step is the check of the LibreNMS row, so only the locked code can see the mutation.
+    """
+    run_step = getattr(view, step)
+    done = []
+
+    def run_then_mutate(*args, **kwargs):
+        result = run_step(*args, **kwargs)
+        if not done:
+            done.append(step)
+            mutation()
+        return result
+
+    setattr(view, step, run_then_mutate)
+    response = post_view(view, request, device_id=device_id)
+    assert done == [step]
+    return response
+
+
 def _make_api():
     """Create the minimal API-shaped value needed by pure helper tests."""
     return Namespace(
@@ -149,7 +186,7 @@ class TestSaveDevice:
         # production except clause catches the ACTUAL exception class, not an assumed one.
         device.name = "x" * 100
 
-        response = _save_device(device, update_fields=["name"])
+        response = _save_device(device, ["name"], checked=checked_host(device))
 
         assert response.status_code == 400
         assert b"field value is invalid" in response.content
@@ -184,7 +221,7 @@ class TestSaveDevice:
 
         # Swap to the 4U type in memory and persist via the update_fields fast path.
         device.device_type = four_u
-        response = _save_device(device, update_fields=["device_type"])
+        response = _save_device(device, ["device_type"], checked=checked_host(device))
 
         # Blocked: an error response is returned (not a silent success/None)...
         assert response is not None
@@ -218,7 +255,7 @@ class TestSaveDevice:
 
         # A 2U type at U10 fits (U10-11 free); the write must succeed (None) and persist.
         device.device_type = two_u
-        response = _save_device(device, update_fields=["device_type"])
+        response = _save_device(device, ["device_type"], checked=checked_host(device))
 
         assert response is None
         assert Device.objects.get(pk=device.pk).device_type_id == two_u.pk
@@ -248,7 +285,7 @@ class TestSaveDevice:
         )
 
         device.device_type = zero_u
-        response = _save_device(device, update_fields=["device_type"])
+        response = _save_device(device, ["device_type"], checked=checked_host(device))
 
         assert response is not None
         assert b"0U" in response.content
@@ -286,7 +323,7 @@ class TestSaveDevice:
         )
 
         device.device_type = child
-        response = _save_device(device, update_fields=["device_type"])
+        response = _save_device(device, ["device_type"], checked=checked_host(device))
 
         assert response is not None
         assert b"hild device type" in response.content
@@ -1952,7 +1989,7 @@ class TestDeviceConflictActionView:
             hardware="Test chassis",
             os="ios",
             serial=serial,
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(device_id, [], {})
 
@@ -2864,22 +2901,9 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             hardware="Test chassis",
             os="ios",
             serial=serial,
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(device_id, [], {})
-
-    @staticmethod
-    def _post_after_validation(view, request, device_id, mutation):
-        """Run a real validation, then inject one deterministic concurrent database write."""
-        validate = view.get_validated_device_with_selections
-
-        def validate_then_mutate(*args, **kwargs):
-            result = validate(*args, **kwargs)
-            mutation()
-            return result
-
-        view.get_validated_device_with_selections = validate_then_mutate
-        return post_view(view, request, device_id=device_id)
 
     def test_rejects_a_mapping_that_is_already_json(self):
         """Reject a mapping that already uses the multi-server dictionary format."""
@@ -2965,7 +2989,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             HTTP_HX_REQUEST="true",
         )
 
-        response = self._post_after_validation(
+        response = _post_after_step(
             view,
             request,
             42,
@@ -2992,7 +3016,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             hardware="Test VM",
             os="linux",
             serial="",
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(42, [], {})
         request = make_view_request(
@@ -3053,7 +3077,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             hardware="Test VM",
             os="linux",
             serial="",
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(42, [], {})
         request = make_view_request(
@@ -3096,7 +3120,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             hardware="Test VM",
             os="linux",
             serial="",
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(42, [], {})
         request = make_view_request(
@@ -3114,7 +3138,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         )
 
         with CaptureQueriesContext(connection) as queries:
-            response = self._post_after_validation(
+            response = _post_after_step(
                 view,
                 request,
                 42,
@@ -3148,7 +3172,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             HTTP_HX_REQUEST="true",
         )
 
-        response = self._post_after_validation(
+        response = _post_after_step(
             view,
             request,
             42,
@@ -3178,7 +3202,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             HTTP_HX_REQUEST="true",
         )
 
-        response = self._post_after_validation(
+        response = _post_after_step(
             view,
             request,
             42,
@@ -3208,7 +3232,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             HTTP_HX_REQUEST="true",
         )
 
-        response = self._post_after_validation(
+        response = _post_after_step(
             view,
             request,
             42,
@@ -3243,7 +3267,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             HTTP_HX_REQUEST="true",
         )
 
-        response = self._post_after_validation(
+        response = _post_after_step(
             view,
             request,
             42,
@@ -3295,7 +3319,7 @@ class TestDeviceConflictActionBranches:
             hardware=hardware,
             os=os,
             serial=serial,
-            ip="192.0.2.200",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(device_id, [], {})
 
@@ -3315,22 +3339,19 @@ class TestDeviceConflictActionBranches:
         )
 
     @staticmethod
-    def _post_after_validation(view, request, device_id, mutation, *, before_revalidation=False):
-        """Inject one state change after validation or immediately before the post-action re-validation."""
+    def _post_before_revalidation(view, request, device_id, mutation):
+        """Inject one state change immediately before the post-action re-validation."""
         validate = view.get_validated_device_with_selections
         validation_calls = 0
 
-        def validate_around_mutation(*args, **kwargs):
+        def mutate_before_the_second_call(*args, **kwargs):
             nonlocal validation_calls
             validation_calls += 1
-            if before_revalidation and validation_calls == 2:
+            if validation_calls == 2:
                 mutation()
-            result = validate(*args, **kwargs)
-            if not before_revalidation and validation_calls == 1:
-                mutation()
-            return result
+            return validate(*args, **kwargs)
 
-        view.get_validated_device_with_selections = validate_around_mutation
+        view.get_validated_device_with_selections = mutate_before_the_second_call
         return post_view(view, request, device_id=device_id)
 
     @staticmethod
@@ -3844,7 +3865,7 @@ class TestDeviceConflictActionBranches:
             "branches-sync-serial-deleted-user",
         )
 
-        response = self._post_after_validation(
+        response = _post_after_step(
             view,
             request,
             42,
@@ -3900,7 +3921,7 @@ class TestDeviceConflictActionBranches:
             os=os_platform.name,
             version="9.9",
             serial="",
-            ip="192.0.2.200",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(42, [], {})
         perms = [("change", Device)] + ([("add", Platform)] if may_add_platforms else [])
@@ -4066,7 +4087,7 @@ class TestDeviceConflictActionBranches:
 
         # This guard checks the second LibreNMS payload, not whether the NetBox target survived.
         # Remove the external row immediately before the second real validation, after sync_name saved.
-        response = self._post_after_validation(
+        response = self._post_before_revalidation(
             view,
             request,
             42,
@@ -4075,7 +4096,6 @@ class TestDeviceConflictActionBranches:
                 {"status": "error", "message": "Device not found"},
                 status=404,
             ),
-            before_revalidation=True,
         )
 
         self._assert_htmx_error(response, "Device not found after action")
@@ -5071,39 +5091,36 @@ class TestAddAsOOBViewGenericSentinel:
 
     def test_generic_oob_sentinel_accepted_by_attach_oob(self):
         """attach_oob must not raise ValueError for oob_type='oob'."""
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
 
         obj = make_device("generic-oob-storage", librenms_cf={"default": {"id": 10}})
 
         # Previously this raised ValueError("does not match any known OOB type")
         # → AddAsOOBView returned HTTP 400 "Invalid OOB data: ..."
-        entry = attach_oob(obj, "default", 55, oob_type="oob").after.server("default")
+        entry = oob_change(obj, "default", 55, oob_type="oob").after.server("default")
         assert entry.oob_recorded
         assert entry.oob_type == "oob"
 
-    def test_legacy_bare_int_librenms_id_promoted_on_oob_attach(self):
-        """A device whose librenms_id is still the legacy bare int must NOT silently no-op: attach_oob promotes it to the per-server dict and attaches the OOB block."""
-        from netbox_librenms_plugin.server_mappings import ContainerStatus, attach_oob
+    def test_a_legacy_id_is_refused_on_oob_attach(self):
+        """A bare ID is valid on every server, so the attach does not scope it to one: the user converts it first."""
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
 
-        obj = make_device("legacy-oob-storage", librenms_cf=42)  # legacy single-server format (bare int)
+        obj = make_device("legacy-oob-storage", librenms_cf=42)
 
-        after = attach_oob(obj, "default", 55, oob_type="idrac").after
-
-        assert after.container is ContainerStatus.SCOPED
-        entry = after.server("default")
-        # The legacy host id is promoted under the server key.
-        assert (entry.own_id, entry.oob_id, entry.oob_type) == (42, 55, "idrac")
+        with pytest.raises(ValueError, match="convert the legacy"):
+            oob_change(obj, "default", 55, oob_type="idrac")
+        assert stored_mapping_for_test(obj) == 42
 
     def test_generic_sentinel_from_detection_layer_flows_to_storage(self):
         """The generic 'oob' sentinel that _detect_serial_match_role produces (see TestDetectSerialMatchRole) is accepted by attach_oob and stored."""
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
 
         # The 'oob' sentinel is REAL production output (verified against _detect_serial_match_role
         # in test_coverage_device_operations.py); here we only assert storage accepts it — no
         # inline reimplementation of the production fallback chain to drift against.
         obj = make_device("detected-oob-storage", librenms_cf={"default": {"id": 99}})
 
-        entry = attach_oob(obj, "default", 42, oob_type="oob").after.server("default")  # must not raise
+        entry = oob_change(obj, "default", 42, oob_type="oob").after.server("default")  # must not raise
         assert (entry.oob_id, entry.oob_type) == (42, "oob")
 
 
@@ -5113,14 +5130,14 @@ class TestAttachOOBGenericSentinel:
 
     def test_promote_generic_oob_sentinel_accepted_by_attach_oob(self):
         """The generic 'oob' sentinel from the promote path's existing_oob_type fallback must not raise in attach_oob."""
-        from netbox_librenms_plugin.server_mappings import attach_oob
+        from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
 
         obj = make_device("promoted-oob-storage", librenms_cf={"default": {"id": 10}})
 
         # 'oob' is the promote path's real `existing_oob_from_name or "oob"` fallback (production
         # output); this asserts only that storage accepts it. Previously the setter raised
         # ValueError("oob_type 'oob' does not match any known OOB type") here.
-        assert attach_oob(obj, "default", 7, oob_type="oob").after.server("default").oob_type == "oob"
+        assert oob_change(obj, "default", 7, oob_type="oob").after.server("default").oob_type == "oob"
 
 
 @pytest.mark.django_db
@@ -5154,7 +5171,7 @@ class TestAddAsOOBViewPost:
         view._librenms_api = LibreNMSAPI(server_key=self.server_key)
         return view
 
-    def _register_oob_device(self, device_id, hostname, *, serial, ip="", generic=False):
+    def _register_oob_device(self, device_id, hostname, *, serial, ip=ROW_ADDRESS, generic=False):
         self.librenms_server.device_info_response(
             device_id=device_id,
             hostname=hostname,
@@ -5170,19 +5187,6 @@ class TestAddAsOOBViewPost:
         from dcim.models import Device
 
         return make_view_user(username, [("change", Device), *extra_perms])
-
-    @staticmethod
-    def _post_after_validation(view, request, device_id, mutation):
-        """Run a real validation, then inject one deterministic concurrent database write."""
-        validate = view.get_validated_device_with_selections
-
-        def validate_then_mutate(*args, **kwargs):
-            result = validate(*args, **kwargs)
-            mutation()
-            return result
-
-        view.get_validated_device_with_selections = validate_then_mutate
-        return post_view(view, request, device_id=device_id)
 
     def test_missing_existing_device_id_returns_htmx_error(self):
         """POST without existing_device_id returns HTMX error."""
@@ -5284,7 +5288,7 @@ class TestAddAsOOBViewPost:
             hardware="Test chassis",
             os="ios",
             serial="",
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(99, [], {})
         request = make_view_request(
@@ -5357,7 +5361,7 @@ class TestAddAsOOBViewPost:
         response = post_view(view, request, device_id=1)
 
         assert response.status_code == 200
-        assert ANOTHER_DEVICE_ROW in response.content.decode()
+        assert "Device not found in LibreNMS." in response.content.decode()
         assert response["HX-Reswap"] == "none"
 
     def test_happy_path_oob_sentinel_links_and_refreshes(self):
@@ -5470,7 +5474,7 @@ class TestAddAsOOBViewPost:
             # re-fetch. The unlocked in-memory instance still carries the dict form.
             seed_stored_mapping_row(existing_device, 42)
 
-        response = self._post_after_validation(view, request, 17, write_legacy_mapping)
+        response = _post_after_step(view, request, 17, write_legacy_mapping)
 
         assert response.status_code == 200
         assert b"legacy" in response.content.lower()
@@ -5635,7 +5639,7 @@ class TestAddAsOOBViewPost:
         def claim_incoming_id():
             seed_stored_mapping_row(conflicting_device, {self.server_key: {"id": 17}})
 
-        response = self._post_after_validation(view, request, 17, claim_incoming_id)
+        response = _post_after_step(view, request, 17, claim_incoming_id)
 
         # HTMX error toast (200 + HX-Reswap:none) naming the conflicting device.
         assert response.status_code == 200
@@ -5675,13 +5679,46 @@ class TestAddAsOOBViewPost:
         def claim_incoming_id():
             seed_stored_mapping_row(conflicting_vm, {self.server_key: {"id": 17}})
 
-        response = self._post_after_validation(view, request, 17, claim_incoming_id)
+        response = _post_after_step(view, request, 17, claim_incoming_id)
 
         assert response.status_code == 200
         assert response["HX-Reswap"] == "none"
         assert b"already assigned to VM" in response.content
         entry = stored_mapping_for_test(Device.objects.get(pk=existing_device.pk))[self.server_key]
         assert entry == {"id": 10}
+
+    @pytest.mark.parametrize("lost", ["serial", "second holder", "address"])
+    def test_aborts_when_the_match_of_the_controller_is_lost_before_the_lock(self, lost):
+        """The attach decides under the lock that the row still identifies the Device as its controller."""
+        from dcim.models import Device
+        from ipam.models import IPAddress
+
+        view = self._make_view()
+        by_serial = lost != "address"
+        target = make_device("oob-match-lost", serial="OOB-MATCH-LOST" if by_serial else "")
+        if not by_serial:
+            target.oob_ip = make_ip(f"{ROW_ADDRESS}/32", assigned_object=make_interface(target, "mgmt0"))
+            target.save()
+        self._register_oob_device(17, "oob-match-lost-bmc", serial=target.serial)
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(target.pk)},
+            user=self._device_writer("oob-match-lost-user"),
+            HTTP_HX_REQUEST="true",
+        )
+
+        def lose_the_match():
+            if lost == "serial":
+                Device.objects.filter(pk=target.pk).update(serial="REPLACED")
+            elif lost == "second holder":
+                make_device("oob-match-lost-second", serial=target.serial)
+            else:
+                IPAddress.objects.filter(pk=target.oob_ip_id).update(address="192.0.2.201/32")
+
+        response = _post_after_step(view, request, 17, lose_the_match)
+
+        assert "does not match the NetBox device as its out-of-band controller" in response.content.decode()
+        assert not stored_mapping_for_test(Device.objects.get(pk=target.pk))
 
     def test_aborts_when_incoming_id_is_own_host_id(self):
         """A concurrent re-link could make this device's host id equal the incoming OOB id; attaching it as OOB would store the same id in both slots (self host/OOB conflict)."""
@@ -5704,26 +5741,23 @@ class TestAddAsOOBViewPost:
         def relink_host_to_incoming_id():
             seed_stored_mapping_row(existing_device, {self.server_key: {"id": 17}})
 
-        response = self._post_after_validation(view, request, 17, relink_host_to_incoming_id)
+        response = _post_after_step(view, request, 17, relink_host_to_incoming_id)
 
         assert response.status_code == 200
         assert response["HX-Reswap"] == "none"
-        assert b"this device&#x27;s host link" in response.content
+        assert REFUSALS[Reason.IDENTITY_CHANGED] in response.content.decode()
         # No oob sub-block was written, and the host id is untouched.
         entry = stored_mapping_for_test(Device.objects.get(pk=existing_device.pk))[self.server_key]
         assert entry == {"id": 17}
 
     def test_aborts_when_locked_oob_type_changed_concurrently(self):
-        """Same OOB id already linked, but a concurrent re-detection stored a different type."""
+        """Another request attached the same controller with a different type to the link holder of the chassis."""
         from dcim.models import Device
 
         view = self._make_view()
-        existing_device = make_device(
-            "host-a",
-            serial="OOB-TYPE-RACE-SERIAL",
-            librenms_cf={self.server_key: {"id": 10}},
-        )
-        self._register_oob_device(17, "controller-node", serial=existing_device.serial, generic=True)
+        _vc, holder, existing_device = _two_member_vc("oob-type-race", m1_cf={self.server_key: {"id": 10}})
+        Device.objects.filter(pk=existing_device.pk).update(serial="OOB-TYPE-RACE-SERIAL")
+        self._register_oob_device(17, "controller-node", serial="OOB-TYPE-RACE-SERIAL", generic=True)
         request = make_view_request(
             "post",
             {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)},
@@ -5732,15 +5766,15 @@ class TestAddAsOOBViewPost:
         )
 
         def change_oob_type():
-            seed_stored_mapping_row(existing_device, {self.server_key: {"id": 10, "oob": {"id": 17, "type": "ilo"}}})
+            seed_stored_mapping_row(holder, {self.server_key: {"id": 10, "oob": {"id": 17, "type": "ilo"}}})
 
-        response = self._post_after_validation(view, request, 17, change_oob_type)
+        response = _post_after_step(view, request, 17, change_oob_type, step="get_live_validated_device")
 
         assert response.status_code == 200
         assert response["HX-Reswap"] == "none"
         assert b"modified concurrently" in response.content
         # The stored type is preserved (not overwritten with the stale modal's "oob").
-        oob = stored_mapping_for_test(Device.objects.get(pk=existing_device.pk))[self.server_key]["oob"]
+        oob = stored_mapping_for_test(Device.objects.get(pk=holder.pk))[self.server_key]["oob"]
         assert oob == {"id": 17, "type": "ilo"}
 
 
@@ -5776,34 +5810,25 @@ class TestPromoteToHostViewPost:
         return view
 
     def _register_host_device(self, device_id, hostname, *, serial):
+        from dcim.models import Device
+
         self.librenms_server.device_info_response(
             device_id=device_id,
             hostname=hostname,
             hardware="Test chassis",
             os="ios",
             serial=serial,
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(device_id, [], {})
+        # The promotion also reads the row of the present host.
+        _serve_linked_rows(self.librenms_server, self.server_key, *Device.objects.filter(serial=serial))
 
     @staticmethod
     def _device_writer(username, extra_perms=()):
         from dcim.models import Device
 
         return make_view_user(username, [("change", Device), *extra_perms])
-
-    @staticmethod
-    def _post_after_validation(view, request, device_id, mutation):
-        """Run a real validation, then inject one deterministic concurrent database write."""
-        validate = view.get_validated_device_with_selections
-
-        def validate_then_mutate(*args, **kwargs):
-            result = validate(*args, **kwargs)
-            mutation()
-            return result
-
-        view.get_validated_device_with_selections = validate_then_mutate
-        return post_view(view, request, device_id=device_id)
 
     def test_missing_existing_device_id_returns_htmx_error(self):
         """POST without existing_device_id returns an HTMX error before any ORM lookup."""
@@ -5948,7 +5973,7 @@ class TestPromoteToHostViewPost:
         def claim_incoming_id():
             seed_stored_mapping_row(conflicting_device, {self.server_key: {"id": 17}})
 
-        response = self._post_after_validation(view, request, 17, claim_incoming_id)
+        response = _post_after_step(view, request, 17, claim_incoming_id)
 
         assert response.status_code == 200
         assert b"already assigned to device" in response.content
@@ -5980,7 +6005,7 @@ class TestPromoteToHostViewPost:
         def claim_incoming_id():
             seed_stored_mapping_row(conflicting_vm, {self.server_key: {"id": 17}})
 
-        response = self._post_after_validation(view, request, 17, claim_incoming_id)
+        response = _post_after_step(view, request, 17, claim_incoming_id)
 
         assert response.status_code == 200
         assert response["HX-Reswap"] == "none"
@@ -6084,7 +6109,7 @@ class TestPromoteToHostViewPost:
         def claim_incoming_id():
             seed_stored_mapping_row(conflicting_device, {self.server_key: {"id": 17}})
 
-        response = self._post_after_validation(view, request, 17, claim_incoming_id)
+        response = _post_after_step(view, request, 17, claim_incoming_id)
 
         assert response.status_code == 200
         assert response["HX-Reswap"] == "none"
@@ -6113,9 +6138,9 @@ def test_a_lock_conflict_in_a_device_save_escapes_the_save_helper():
 
     with pytest.raises(OperationalError) as caught, transaction.atomic():
         with failing_statement(update, "40P01"):
-            _save_device(device, update_fields=["name"])
+            _save_device(device, ["name"], checked=checked_host(device))
     with transaction.atomic(), failing_statement(update, "57014"):
-        response = _save_device(device, update_fields=["name"])
+        response = _save_device(device, ["name"], checked=checked_host(device))
         transaction.set_rollback(True)
 
     assert classify_conflict(caught.value)
@@ -6158,9 +6183,10 @@ class _MergeViewHarness:
             hardware=winner.device_type.model,
             os="ios",
             serial=donor.serial,
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(device_id, [], {})
+        _serve_linked_rows(self.librenms_server, self.server_key, winner, donor)
         request = make_view_request(
             "post",
             {"server_key": self.server_key, "winner_pk": str(winner.pk)},
@@ -6434,6 +6460,27 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
 
 @pytest.mark.django_db
 class TestMergeNetBoxDevicesViewFailClosed(_MergeViewHarness):
+    def test_a_donor_link_that_changed_before_the_lock_is_refused(self, monkeypatch):
+        """The live row of the new ID was not read, so nothing says that it can be the controller of the winner."""
+        from netbox_librenms_plugin.views.imports.actions import MergeNetBoxDevicesView
+
+        winner = make_device("merge-moved-winner", librenms_cf={self.server_key: {"id": 20}})
+        donor = make_device("merge-moved-donor", librenms_cf={self.server_key: {"id": 30}})
+        check_moves = MergeNetBoxDevicesView._check_moves
+
+        def relink_after_the_check(view, *args):
+            result = check_moves(view, *args)
+            seed_stored_mapping_row(donor, {self.server_key: {"id": 31}})
+            return result
+
+        monkeypatch.setattr(MergeNetBoxDevicesView, "_check_moves", relink_after_the_check)
+        response = self._post_merge(winner, donor)
+
+        assert REFUSALS[Reason.IDENTITY_CHANGED] in response.content.decode()
+        for device, entry in ((winner, {"id": 20}), (donor, {"id": 31})):
+            device.refresh_from_db()
+            assert stored_mapping_for_test(device) == {self.server_key: entry}
+
     """Merge preparation failures must return a toast and leave the donor unmigrated."""
 
     @transactional_db_with_all_apps()
@@ -7370,7 +7417,7 @@ class TestSaveDeviceValidatesPlatformDeviceTypeConsistency:
         dt_other = DeviceType.objects.create(model="DT-other", slug="dt-other", manufacturer=mfr_b)
 
         device.device_type = dt_other
-        resp = _save_device(device, update_fields=["device_type"])
+        resp = _save_device(device, ["device_type"], checked=checked_host(device))
 
         # Rejected with an error response, NOT silently persisted with a success toast.
         assert resp is not None
@@ -7391,7 +7438,7 @@ class TestSaveDeviceValidatesPlatformDeviceTypeConsistency:
         dt_same = DeviceType.objects.create(model="DT-same", slug="dt-same", manufacturer=mfr_a)
 
         device.device_type = dt_same
-        resp = _save_device(device, update_fields=["device_type"])
+        resp = _save_device(device, ["device_type"], checked=checked_host(device))
 
         assert resp is None
         device.refresh_from_db()
@@ -7883,7 +7930,7 @@ class TestSerialActionsNormalizeAndLock:
             hardware=target.device_type.model,
             os="ios",
             serial=serial,
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(10, [], {})
         request = make_view_request(
@@ -8057,7 +8104,7 @@ class TestConflictActionsObjectScope:
             hardware=target.device_type.model,
             os="ios",
             serial=target.serial,
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(4242, [], {})
         request = make_view_request(
@@ -8098,16 +8145,15 @@ class TestConflictActionsObjectScope:
 
         body = response.content.decode()
         if visible:
-            assert conflict.name in body
-            assert f"(ID: {conflict.pk})" in body
+            assert f"LibreNMS ID 4242 is already assigned to VM &#x27;{conflict.name}&#x27;" in body
         else:
             assert conflict.name not in body
             assert str(conflict.pk) not in body
-            assert "already assigned to another object outside your view scope" in body
+            assert REFUSALS[Reason.IDENTITY_OWNED] in body
         target.refresh_from_db()
         assert not stored_mapping_for_test(target)
 
-    def _post_add_as_oob(self, user, target, ip="", extra_post=None):
+    def _post_add_as_oob(self, user, target, ip=ROW_ADDRESS, extra_post=None):
         """Drive OOB attachment through real HTTP validation and object permissions."""
         from netbox_librenms_plugin.views.imports.actions import AddAsOOBView
 
@@ -8164,13 +8210,11 @@ class TestConflictActionsObjectScope:
 
         body = response.content.decode()
         if visible:
-            assert (
-                escape(f"LibreNMS device #4343 is already assigned to VM '{conflict.name}'; refresh and retry.") in body
-            )
+            assert escape(f"LibreNMS ID 4343 is already assigned to VM '{conflict.name}'") in body
         else:
             assert conflict.name not in body
             assert str(conflict.pk) not in body
-            assert "already assigned to another object outside your view scope" in body
+            assert REFUSALS[Reason.IDENTITY_OWNED] in body
         target.refresh_from_db()
         assert not stored_mapping_for_test(target)
 
@@ -8347,9 +8391,10 @@ class TestPromoteAndMergeObjectScope:
             hardware=target.device_type.model,
             os="ios",
             serial=target.serial,
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(55, [], {})
+        _serve_linked_rows(self.librenms_server, "default", target)
         post_data = {"existing_device_id": str(target.pk), "server_key": "default", **overrides}
         request = make_view_request(
             "post",
@@ -8372,9 +8417,10 @@ class TestPromoteAndMergeObjectScope:
             hardware=winner.device_type.model,
             os="ios",
             serial=donor.serial,
-            ip="",
+            ip=ROW_ADDRESS,
         )
         self.librenms_server.vc_inventory_callable(99, [], {})
+        _serve_linked_rows(self.librenms_server, "default", winner, donor)
         request = make_view_request(
             "post",
             {"winner_pk": str(winner.pk), "server_key": "default"},

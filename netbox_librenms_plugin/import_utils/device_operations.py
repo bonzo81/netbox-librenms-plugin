@@ -11,7 +11,18 @@ from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
-from ..identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, CheckedRow, Declared, Kind, Signal, Verdict, check_row
+from ..identity_rule import (
+    ANOTHER_DEVICE_ROW,
+    REFUSALS,
+    CheckedRow,
+    Declared,
+    Kind,
+    RowFacts,
+    Signal,
+    Verdict,
+    check_row,
+    host_verdict,
+)
 from ..import_validation_helpers import (
     apply_merge_candidates,
     apply_oob_detection_result,
@@ -574,6 +585,33 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
         "serial_role_choice_available": oob_possible and host_possible,
         "warnings": block_warnings,
     }
+
+
+def attach_basis_holds(matched, libre_device: dict, validation: dict, server_key: str, declared) -> bool:
+    """
+    Return whether the LibreNMS row is still the OOB controller of the Device *matched* that *validation* found.
+
+    The serial or the address of the row must still identify *matched* alone. Then the identity rule must see
+    a controller in the row, or the serial match must still give the row the controller's role.
+    """
+    serial = normalize_serial(libre_device.get("serial"))
+    by_serial = validation.get("existing_match_type") == "serial"
+    if by_serial:
+        found = [device.pk for device in devices_with_serial(serial)] == [matched.pk]
+    else:
+        owner, ambiguous, _rows = resolve_device_by_host_ip(libre_device.get("ip"))
+        found = not ambiguous and isinstance(owner, Device) and owner.pk == matched.pk
+    if not found:
+        return False
+    facts = RowFacts.from_row(libre_device)
+    if host_verdict(matched, server_key, facts, signal=Signal.NEW, declared=declared).controller_evidence:
+        return True
+    if not by_serial:
+        return False
+    link = _describe_existing_librenms_link(matched, server_key)
+    name = validation["resolved_name"]
+    role = _detect_serial_match_role(matched, link, name, serial, libre_device, server_key)
+    return role["oob_candidate"] is not None
 
 
 def validate_device_for_import(  # noqa: C901
