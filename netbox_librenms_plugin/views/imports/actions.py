@@ -28,8 +28,10 @@ from netbox_librenms_plugin.identity_replacement import (
     load_identity_replacement_intent,
     sign_identity_replacement_intent,
 )
-from netbox_librenms_plugin.identity_rule import Kind, Signal, check_row, slots_of
+from netbox_librenms_plugin.identity_rule import Kind, Signal, check_row, lacks_address, slots_of
 from netbox_librenms_plugin.import_plan import (
+    DECLARED_LABELS,
+    PRESELECTED_DECLARED,
     ClusterPlacement,
     DeviceTarget,
     HostPlacement,
@@ -944,6 +946,7 @@ class DeviceImportHelperMixin:
         data = request.POST if request.method == "POST" else request.GET
         intent = parse_import_row_intent(data, device_id)
         requested_vm = intent.is_vm
+        declared = intent.declared or PRESELECTED_DECLARED
 
         # VC detection runs for every non-VM import: role/rack changes and detail views need
         # VC context (served from cache when already fetched), so it's gated purely on not-a-VM.
@@ -960,6 +963,7 @@ class DeviceImportHelperMixin:
             use_sysname=use_sysname,
             strip_domain=strip_domain,
             server_key=self.librenms_api.server_key,
+            declared=declared,
         )
         # Recompute is_vm from validate_device_for_import's own detection
         # (it may have bound an existing Device by librenms_id/hostname/IP and flipped
@@ -978,6 +982,7 @@ class DeviceImportHelperMixin:
                 use_sysname=use_sysname,
                 strip_domain=strip_domain,
                 server_key=self.librenms_api.server_key,
+                declared=declared,
             )
 
         # Apply user selections without deriving the target model from placement values.
@@ -1241,6 +1246,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 use_sysname=use_sysname,
                 strip_domain=strip_domain,
                 server_key=self.librenms_api.server_key,
+                declared=plan.declared,
                 # Keep confirm modal aligned with import-time behavior: always
                 # detect VC membership so stack members are visible before import.
                 include_vc_detection=True,
@@ -1347,6 +1353,8 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     "is_vm": is_vm,
                     "object_type": "virtualmachine" if is_vm else "device",
                     "placement_method": placement_method,
+                    "declared": plan.declared,
+                    "needs_declared": lacks_address(libre_device) and not validation.get("existing_device"),
                 }
             )
 
@@ -1397,6 +1405,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
             "vc_detection_enabled": vc_detection_enabled,
+            "declared_choices": DECLARED_LABELS.items(),
         }
 
         collisions = scope_bulk_collisions(detect_bulk_collisions(devices), request.user)
@@ -1998,6 +2007,11 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
             "import_row_hx_include": import_row_hx_include(device_id),
+            "declared_label": (
+                DECLARED_LABELS[selections.declared or PRESELECTED_DECLARED]
+                if lacks_address(libre_device) and not validation.get("existing_device")
+                else ""
+            ),
             # Without it the import assigns the OS platform and reports the missing version platform.
             "can_add_platform": request.user.has_perm("dcim.add_platform"),
             "platform_add_constrained": add_platform_grant_is_constrained(request.user),

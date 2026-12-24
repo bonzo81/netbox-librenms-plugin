@@ -60,6 +60,13 @@ class Kind(StrEnum):
     IMPORT = "import"
 
 
+class Declared(StrEnum):
+    """What a user says a new LibreNMS row without an address is."""
+
+    HOST = "host"
+    CONTROLLER = "controller"
+
+
 @dataclass(frozen=True)
 class Slots:
     """The host ID and the OOB controller ID that an object holds on one server."""
@@ -130,6 +137,14 @@ class RowFacts:
             addresses=self.addresses | other.addresses,
             names=tuple(dict.fromkeys((*self.names, *other.names))),
         )
+
+
+def lacks_address(row: dict) -> bool:
+    """Return whether *row* is a LibreNMS device without an address, so an import needs a :class:`Declared`."""
+    try:
+        return not RowFacts.from_row(row).addresses
+    except ValueError:
+        return False
 
 
 class Reason(StrEnum):
@@ -208,6 +223,7 @@ class Verdict:
     mapping_seen: MappingState
     reasons: frozenset[Reason]
     controller_evidence: bool
+    declared: Declared | None
 
     @property
     def allowed(self) -> bool:
@@ -348,12 +364,12 @@ def _foreign_name_types(obj, names: Iterable[str]) -> set[str]:
     return types - {None}
 
 
-def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal) -> Verdict:
+def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal, declared: Declared | None = None) -> Verdict:
     """
     Decide whether the LibreNMS device of *facts* may be the host of *obj* on *server*.
 
     Every rule is evaluated, so the verdict holds each reason. ``controller_evidence`` tells whether the row
-    looks like a controller, whatever the chassis and the owners say.
+    looks like a controller, whatever the chassis and the owners say. *declared* answers only a missing address.
     """
     _require_device_or_vm(obj)
     server = require_server_key(server)
@@ -373,7 +389,8 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal) -> Verdic
         evidence.add(Reason.OWN_CONTROLLER_ID)
 
     # A confirmed link needs no address: a missing one contradicts nothing.
-    if not facts.addresses and signal is Signal.NEW:
+    unknown_address = not facts.addresses and signal is Signal.NEW
+    if unknown_address and declared is None:
         reasons.add(Reason.ADDRESS_UNKNOWN)
     if holders := _oob_ip_holders(facts.addresses):
         scope = address_scope(obj, server)
@@ -385,6 +402,7 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal) -> Verdic
 
     name_types = _foreign_name_types(obj, facts.names) if signal is Signal.NEW else set()
     typed = normalize_oob_type(facts.os, facts.hardware) is not None
+    typed = typed or (unknown_address and declared is Declared.CONTROLLER)
     # A switch can have "oob" in its management name, so the generic word there is evidence but no refusal.
     refused_type = typed or bool(name_types - {GENERIC_OOB_TYPE})
     looks_like_controller = (typed or bool(name_types)) and not modelled_as_controller(obj)
@@ -403,6 +421,7 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal) -> Verdic
         mapping_seen=mapping,
         reasons=frozenset(reasons | evidence),
         controller_evidence=bool(evidence) or looks_like_controller,
+        declared=declared,
     )
 
 
@@ -437,8 +456,10 @@ def _not_found(obj, server, signal, *, verdict=None, message=None) -> CheckedRow
     )
 
 
-def _checked(obj, server, row, facts, *, signal, kind, expected_slots=None, expected_binding=None) -> CheckedRow:
-    verdict = host_verdict(obj, server, facts, signal=signal)
+def _checked(
+    obj, server, row, facts, *, signal, kind, expected_slots=None, expected_binding=None, declared=None
+) -> CheckedRow:
+    verdict = host_verdict(obj, server, facts, signal=signal, declared=declared)
     return CheckedRow(
         source_model=verdict.model,
         source_pk=verdict.pk,
@@ -456,7 +477,15 @@ def _checked(obj, server, row, facts, *, signal, kind, expected_slots=None, expe
 
 
 def check_row(
-    obj, server: str, row: dict, *, signal: Signal, kind: Kind, expected_slots: Slots | None = None, requested_id=None
+    obj,
+    server: str,
+    row: dict,
+    *,
+    signal: Signal,
+    kind: Kind,
+    expected_slots: Slots | None = None,
+    requested_id=None,
+    declared: Declared | None = None,
 ) -> CheckedRow:
     """
     Check a row that the caller already read from LibreNMS, without a request.
@@ -477,6 +506,7 @@ def check_row(
         kind=kind,
         expected_slots=expected_slots,
         expected_binding=facts.device_id if kind is Kind.RESOLVE and signal is not Signal.NEW else None,
+        declared=declared,
     )
 
 
@@ -511,7 +541,8 @@ def recheck(checked: CheckedRow, locked_source, *, destinations: Iterable = ()) 
         unchanged = slots_of(read_mapping(locked_source), checked.server) == checked.expected_slots
     else:
         unchanged = _bound_id(locked_source, checked.server) == checked.expected_binding
-    verdict = host_verdict(locked_source, checked.server, checked.facts, signal=checked.signal)
+    declared = checked.verdict.declared if checked.verdict is not None else None
+    verdict = host_verdict(locked_source, checked.server, checked.facts, signal=checked.signal, declared=declared)
     if unchanged and all(_in_scope_of(locked_source, row, checked.server) for row in destinations):
         return verdict
     return replace(verdict, reasons=verdict.reasons | {Reason.IDENTITY_CHANGED})

@@ -88,6 +88,7 @@ def create_vm_from_librenms(
     role=None,
     actor=None,
     text_viewer=None,
+    declared=None,
 ):
     """
     Create a NetBox VirtualMachine from LibreNMS device data.
@@ -102,6 +103,7 @@ def create_vm_from_librenms(
         role: Optional NetBox device role. The validated role is used when this is None.
         actor: The synchronization actor; a missing version platform is created when they may add platforms.
         text_viewer: The user who reads the warning text, or None for saved text.
+        declared: What the user says a row without an address is.
 
     Returns:
         tuple: The created VirtualMachine, and the warnings of its platform (a list of str).
@@ -182,7 +184,7 @@ def create_vm_from_librenms(
             comments=f"Imported from LibreNMS (device_id={librenms_device_id}) by netbox-librenms-plugin on {import_time}",
         )
         # The mapping goes on before the one save: a second save would log an update without a before-state.
-        verdict = new_object_verdict(vm, server_key, librenms_device_id, libre_device)
+        verdict = new_object_verdict(vm, server_key, librenms_device_id, libre_device, declared)
         persist_mapping(vm, assign_own(vm, server_key, librenms_device_id, verdict=verdict), write=_validate_and_insert)
 
     logger.info(f"Created VM {vm.name} (ID: {vm.pk}) from LibreNMS device {libre_device['device_id']}")
@@ -280,6 +282,7 @@ def bulk_import_vms(
                 log.error(f"Device {vm_id} not found in LibreNMS")
                 continue
 
+            declared = vm_imports[vm_id].get("declared")
             # Validate as VM
             validation = validate_device_for_import(
                 libre_device,
@@ -288,6 +291,7 @@ def bulk_import_vms(
                 use_sysname=use_sysname_opt,
                 strip_domain=strip_domain_opt,
                 server_key=api.server_key,
+                declared=declared,
             )
 
             # Check if VM already exists
@@ -341,6 +345,7 @@ def bulk_import_vms(
                 server_key=api.server_key,
                 actor=user,
                 text_viewer=text_viewer,
+                declared=declared,
             )
             for warn_msg in platform_warnings:
                 result["warnings"].append(warn_msg)

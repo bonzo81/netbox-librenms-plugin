@@ -711,6 +711,7 @@ def test_import_row_hx_include_covers_the_complete_state():
         "[name=rack_7316]",
         "[name=cluster_7316]",
         "[name=host_device_7316]",
+        "[name=declared_7316]",
         "#use-sysname-toggle",
         "#strip-domain-toggle",
     ]

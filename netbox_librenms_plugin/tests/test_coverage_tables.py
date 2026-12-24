@@ -28,6 +28,7 @@ def _import_record(device_id=4101, **validation):
     return {
         "device_id": device_id,
         "hostname": f"edge-{device_id}.example.test",
+        "ip": "192.0.2.41",
         "sysName": f"edge-{device_id}",
         "location": "Test Lab",
         "hardware": "Test Router",

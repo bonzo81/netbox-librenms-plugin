@@ -5,13 +5,20 @@ import django_tables2 as tables
 from dcim.models import Device
 from dcim.tables import DeviceTable
 from django.urls import reverse
-from django.utils.html import escape, format_html
+from django.utils.html import escape, format_html, format_html_join
 from django.utils.safestring import mark_safe
 from django_tables2 import Column
 from netbox.tables.columns import ToggleColumn
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.import_plan import ImportObjectType, VMPlacementMethod, import_row_hx_include
+from netbox_librenms_plugin.identity_rule import lacks_address
+from netbox_librenms_plugin.import_plan import (
+    DECLARED_LABELS,
+    PRESELECTED_DECLARED,
+    ImportObjectType,
+    VMPlacementMethod,
+    import_row_hx_include,
+)
 from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures, visible_pks
 from netbox_librenms_plugin.import_utils.naming import import_name_variants
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
@@ -470,10 +477,38 @@ class DeviceImportTable(tables.Table):
                 primary_label,
             )
         return format_html(
-            '{}<div class="d-flex gap-1 align-items-center">{}{}</div>',
+            '{}<div class="d-flex gap-1 align-items-center">{}{}</div>{}',
             primary_heading,
             primary_control,
             options_html,
+            self.render_declared(None, record),
+        )
+
+    def render_declared(self, value, record):
+        """Render the choice between a host and a controller for a row without an address and without a match."""
+        if not lacks_address(record):
+            return ""
+        device_id = record.get("device_id")
+        validation = record.get("_validation", {})
+        selected = getattr(validation.get("_import_intent"), "declared", None) or PRESELECTED_DECLARED
+        options = format_html_join(
+            "",
+            '<option value="{}"{}>{}</option>',
+            (
+                (declared.value, " selected" if declared is selected else "", label)
+                for declared, label in DECLARED_LABELS.items()
+            ),
+        )
+        return format_html(
+            '<label class="import-source-label text-secondary mt-1" for="declared_{id}" '
+            'title="LibreNMS reports no IP address for this device">No IP address, import as</label>'
+            '<select class="form-select form-select-sm import-setup-select" id="declared_{id}" name="declared_{id}" '
+            'hx-post="{url}" hx-trigger="change" hx-swap="none" {vals}hx-include="{include}">{options}</select>',
+            id=device_id,
+            url=self._row_update_url(device_id, validation),
+            vals=mark_safe(self._server_key_hx_vals()),
+            include=import_row_hx_include(device_id),
+            options=options,
         )
 
     def _row_update_url(self, device_id, validation):
@@ -1082,6 +1117,9 @@ class DeviceImportTable(tables.Table):
         )
         object_type = ImportObjectType.VIRTUAL_MACHINE if is_vm else ImportObjectType.DEVICE
         params.append(f"object_type_{device_id}={object_type.value}")
+
+        if intent is not None and intent.declared is not None:
+            params.append(f"declared_{device_id}={intent.declared.value}")
 
         role = validation.get("device_role", {}).get("role")
         role_id = intent.role_id if intent is not None else getattr(role, "pk", None)
