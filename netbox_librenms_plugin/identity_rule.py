@@ -378,6 +378,7 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal, declared:
     """
     _require_device_or_vm(obj)
     server = require_server_key(server)
+    declared = None if declared is None else Declared(declared)
     mapping = read_mapping(obj)
     slots_after = replace(slots_of(mapping, server), host=facts.device_id)
     links = chassis_links(obj, server)
@@ -558,8 +559,8 @@ def _lookup_values(obj) -> list[str]:
     primary_ip = getattr(obj, "primary_ip", None)
     address = getattr(getattr(primary_ip, "address", None), "ip", None)
     names = [getattr(primary_ip, "dns_name", None), getattr(obj, "name", None)]
-    # LibreNMS reads a value of only digits as a device ID.
-    names = [name for name in names if name and not (name.isascii() and name.isdigit())]
+    # LibreNMS reads a value of only digits as a device ID, and a URL path drops a segment of only dots.
+    names = [name for name in names if name and name.strip(".") and not (name.isascii() and name.isdigit())]
     return list(dict.fromkeys(([str(address)] if address else []) + names))
 
 

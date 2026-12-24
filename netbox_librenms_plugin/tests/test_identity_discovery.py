@@ -5,7 +5,7 @@ Each test goes through a real view, the database and the LibreNMS stub.
 """
 
 import pytest
-from dcim.models import Device, Interface
+from dcim.models import ConsoleServerPort, Device, Interface
 from django.contrib.messages import get_messages
 from django.core.cache import cache
 from django.urls import reverse
@@ -76,6 +76,15 @@ class TestDiscoveryLookups:
         _answer(stub, str(FOUND_ID), ip=ADDRESS, hostname="other.example.net")
 
         _status_list(client, device, make_superuser("discovery-digits-user"))
+
+        assert _stored(device) is None
+
+    def test_a_name_of_only_dots_finds_no_device(self, client, stub):
+        """A URL path drops a "." segment, so the request would ask for the list of all devices."""
+        device = make_device(".")
+        _answer(stub, "", ip=ADDRESS, hostname="other.example.net")
+
+        _status_list(client, device, make_superuser("discovery-dots-user"))
 
         assert _stored(device) is None
 
@@ -370,6 +379,17 @@ class TestAUserWhoMayNotLinkTheObject:
 
         texts = [str(message) for message in get_messages(response.wsgi_request)]
         assert Interface.objects.get(device=device).description == "from LibreNMS", texts
+
+    def test_a_controller_entry_without_an_id_is_no_link(self, client, stub, login):
+        """The hidden console server port makes the cable refresh skip a source without an error."""
+        device = make_device("unlinked-metadata", librenms_cf={SERVER: {"oob": {"type": "bmc"}}})
+        ConsoleServerPort.objects.create(device=device, name="console 1")
+        _answer(stub, device.name, ip=ADDRESS)
+
+        texts = _refresh(client, device, "cable")
+
+        assert cache.get(sync_snapshot_key(device, "links", SERVER)) is None
+        assert [text for text in texts if NOT_LINKED_MESSAGE in text]
 
     def test_a_device_with_only_a_controller_link_keeps_the_cables_of_the_controller(self, client, stub, login):
         device = make_device("unlinked-controller", librenms_cf={SERVER: {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}})

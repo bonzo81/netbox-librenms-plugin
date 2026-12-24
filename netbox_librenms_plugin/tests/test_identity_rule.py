@@ -243,6 +243,16 @@ class TestAddressRules:
     def test_a_new_row_without_an_address_is_unknown(self):
         assert _verdict(make_device("rule-no-address"), Signal.NEW, ip=None).reasons == {Reason.ADDRESS_UNKNOWN}
 
+    def test_the_text_of_a_declaration_counts_as_the_declaration(self):
+        facts = RowFacts.from_row(_row(ip=None))
+        device = make_device("address-declared-text")
+
+        assert host_verdict(device, SERVER, facts, signal=Signal.NEW, declared="host").allowed
+        controller = host_verdict(device, SERVER, facts, signal=Signal.NEW, declared="controller")
+        assert controller.reasons == {Reason.CONTROLLER_TYPE}
+        with pytest.raises(ValueError):
+            host_verdict(device, SERVER, facts, signal=Signal.NEW, declared="switch")
+
     @pytest.mark.parametrize("signal", [Signal.STORED, Signal.CACHED])
     def test_a_link_is_not_refused_for_a_missing_address(self, signal):
         """A missing address contradicts nothing; a controller type does."""
