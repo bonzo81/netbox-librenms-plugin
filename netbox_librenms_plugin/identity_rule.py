@@ -17,7 +17,12 @@ from types import MappingProxyType
 
 from netbox_librenms_plugin.constants import OOB_TYPES, PERM_CHANGE_PLUGIN, normalize_oob_type
 from netbox_librenms_plugin.ip_addressing import parse_host_address
-from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSLookupError, stored_librenms_id
+from netbox_librenms_plugin.librenms_api import (
+    LIBRENMS_ID_OWNED_MESSAGE,
+    LibreNMSIDConflictError,
+    LibreNMSLookupError,
+    stored_librenms_id,
+)
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_mappings import (
     CHASSIS_LINK_HELD_ELSEWHERE,
@@ -584,7 +589,11 @@ def discover_host(api, obj, *, store: bool) -> CheckedRow:
             continue
         checked = _checked(obj, server, row, facts, signal=Signal.NEW, kind=Kind.RESOLVE)
         if checked.verdict.allowed and store:
-            verdict = api._store_librenms_id(obj, checked)
+            try:
+                verdict = api._store_librenms_id(obj, checked)
+            except LibreNMSIDConflictError as exc:
+                # Another session deleted the object, or two objects claim the ID.
+                return _not_found(obj, server, Signal.NEW, message=str(exc))
             checked = replace(
                 checked,
                 verdict=verdict,

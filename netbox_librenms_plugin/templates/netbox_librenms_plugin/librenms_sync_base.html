@@ -962,6 +962,15 @@ that may well be correct.
 
 </div>
 {% endif %}
+{% elif librenms_lookup_error %}
+<div class="alert alert-danger d-flex align-items-center">
+    <i class="mdi mdi-alert-circle me-2"></i>
+    <div>
+        <strong>LibreNMS lookup failed:</strong>
+        {{ librenms_lookup_error.message }}
+        The discovered LibreNMS link was not stored.
+    </div>
+</div>
 {% elif not identity_refusal and not found_but_not_linked %}
 <div class="alert alert-warning">
     <div>
