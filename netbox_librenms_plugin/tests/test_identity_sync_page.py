@@ -426,6 +426,23 @@ class TestTheIdentityBanner:
         assert _banner(page) is None
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == stored
 
+    @pytest.mark.parametrize("known_by", ["name", "stored ID"])
+    def test_the_location_object_of_librenms_shows_as_its_name(self, client, stub, known_by):
+        """A discovered row and a row of a stored ID show the same location."""
+        if known_by == "name":
+            device = make_device("banner-location-name")
+            identifier = device.name
+        else:
+            device = _linked("banner-location-id")
+            identifier = HOST_ID
+        location = {"id": 5, "location": device.site.name, "lat": 1.5}
+        stub.register_device_row(identifier, HOST_ID, ip=ADDRESS, hostname=device.name, location=location)
+
+        page = _page(client, make_superuser(f"banner-location-user-{device.pk}"), device)
+
+        assert f"<div>{device.site.name}</div>" in page
+        assert reverse("plugins:netbox_librenms_plugin:update_device_location", args=[device.pk]) not in page
+
 
 @pytest.mark.django_db
 class TestAHiddenSyncMemberStaysHidden:

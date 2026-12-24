@@ -85,6 +85,12 @@ def stored_librenms_id(obj, server_key):
     return cache.get(librenms_id_cache_key(obj, server_key))
 
 
+def with_location_name(row):
+    """Return the device *row* with the name of its location; LibreNMS 26.5.0 and later give an object."""
+    location = row.get("location")
+    return {**row, "location": location.get("location")} if isinstance(location, dict) else row
+
+
 def normalized_pair_key(first_port, second_port):
     """Return one order-independent key for a port pair, or None when it names a single port."""
     from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
@@ -654,7 +660,7 @@ class LibreNMSAPI:
             row = response.json()["devices"][0]
         except (requests.exceptions.RequestException, ValueError, IndexError, KeyError, TypeError):
             return None
-        return row if isinstance(row, dict) else None
+        return with_location_name(row) if isinstance(row, dict) else None
 
     def get_device_info(self, device_id, use_cache=True):
         """
@@ -711,14 +717,7 @@ class LibreNMSAPI:
             device_data = response.json()["devices"][0]
             if not isinstance(device_data, dict):
                 return False, None
-            # LibreNMS 26.5.0 returns the full location relationship object
-            # (keys: id, location, lat, lng, timestamp, fixed_coordinates)
-            # instead of a flat location name string. Normalise to the name so
-            # downstream consumers receive a consistent value.
-            location = device_data.get("location")
-            if isinstance(location, dict):
-                device_data["location"] = location.get("location")
-            result = (True, device_data)
+            result = (True, with_location_name(device_data))
             cache.set(cache_key, result, timeout=DEVICE_INFO_CACHE_TIMEOUT)
             return result
         except (ValueError, IndexError, KeyError, TypeError):
@@ -2053,15 +2052,7 @@ class LibreNMSAPI:
                     return False, msg or "Unexpected response format: missing 'devices' list"
                 if not all(isinstance(item, dict) for item in devices):
                     return False, "Unexpected response format: invalid item shape in 'devices'"
-                # LibreNMS 26.5.0 returns the full location relationship object
-                # (keys: id, location, lat, lng, timestamp, fixed_coordinates)
-                # instead of a flat location name string. Normalise each device's
-                # location to the name so downstream consumers receive a consistent value.
-                for device in devices:
-                    location = device.get("location")
-                    if isinstance(location, dict):
-                        device["location"] = location.get("location")
-                return True, devices
+                return True, [with_location_name(device) for device in devices]
 
             # LibreNMS API v0 always returns JSON objects, so result is always
             # a dict here; the isinstance guard is purely defensive.
