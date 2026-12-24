@@ -635,8 +635,8 @@ class LibreNMSAPIMixin:
         return checked_host_row(self.librenms_api, obj, live=True, discovery=discovery)
 
     def host_row_refusal(self, obj, checked):
-        """Return why *checked*, the LibreNMS row of *obj*, is no host row that a write can use, or None."""
-        if checked.host_id is not None:
+        """Return why a write cannot use *checked*, the host or controller row of *obj*, or None."""
+        if checked.allowed:
             return None
         if checked.verdict is not None:
             # A refused discovery is logged where it is refused.

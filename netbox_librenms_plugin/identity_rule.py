@@ -1,5 +1,5 @@
 """
-Decide whether a LibreNMS row can be the host of a NetBox Device or VM.
+Decide whether a LibreNMS row can be the host, or the out-of-band controller, of a NetBox Device or VM.
 
 A LibreNMS row that answers for an object can describe something else: its out-of-band controller, the
 controller of another Device, or a device that another object already holds. This module is the only place
@@ -27,6 +27,7 @@ from netbox_librenms_plugin.librenms_api import (
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_mappings import (
     CHASSIS_LINK_HELD_ELSEWHERE,
+    MappingRole,
     MappingState,
     chassis_holder_refusal,
     chassis_links,
@@ -44,7 +45,7 @@ VENDOR_OOB_TYPES = tuple(token for token in OOB_TYPES if token != GENERIC_OOB_TY
 
 
 class Signal(StrEnum):
-    """How the object and the LibreNMS ID came together."""
+    """How the object and the LibreNMS ID came together; STORED also for a link that a merge moves."""
 
     STORED = "stored"
     CACHED = "cached"
@@ -84,6 +85,16 @@ class Slots:
 def slots_of(mapping: MappingState, server: str) -> Slots:
     """Return the slots of *mapping* on *server*."""
     return Slots(host=mapping.own_id(server), oob=mapping.oob_id(server))
+
+
+@dataclass(frozen=True)
+class Transfer:
+    """A LibreNMS ID that a merge moves out of its donor in the same change, with its role there."""
+
+    releasing_model: type
+    releasing_pk: int
+    device_id: int
+    role: MappingRole
 
 
 def _address_text(value) -> str | None:
@@ -154,12 +165,14 @@ def lacks_address(row: dict) -> bool:
 
 
 class Reason(StrEnum):
-    """Why a row is not the host of an object."""
+    """Why a row is not the host, or not the OOB controller, of an object."""
 
     CHASSIS_SPLIT = "chassis_split"
     LINK_HELD_ELSEWHERE = "link_held_elsewhere"
     IDENTITY_OWNED = "identity_owned"
     OWN_CONTROLLER_ID = "own_controller_id"
+    OWN_HOST_ID = "own_host_id"
+    OOB_SLOT_TAKEN = "oob_slot_taken"
     ADDRESS_UNKNOWN = "address_unknown"
     OWN_CONTROLLER_ADDRESS = "own_controller_address"
     FOREIGN_CONTROLLER_ADDRESS = "foreign_controller_address"
@@ -174,6 +187,8 @@ PRECEDENCE = (
     Reason.LINK_HELD_ELSEWHERE,
     Reason.IDENTITY_OWNED,
     Reason.OWN_CONTROLLER_ID,
+    Reason.OWN_HOST_ID,
+    Reason.OOB_SLOT_TAKEN,
     Reason.FOREIGN_CONTROLLER_ADDRESS,
     Reason.OWN_CONTROLLER_ADDRESS,
     Reason.CONTROLLER_TYPE,
@@ -191,6 +206,12 @@ REFUSALS: Mapping[Reason, str] = MappingProxyType(
         Reason.IDENTITY_OWNED: LIBRENMS_ID_OWNED_MESSAGE,
         Reason.OWN_CONTROLLER_ID: (
             "This LibreNMS device is the out-of-band controller of this object, so it is not the object itself."
+        ),
+        Reason.OWN_HOST_ID: (
+            "This LibreNMS device is the host link of this object, so it is not also its out-of-band controller."
+        ),
+        Reason.OOB_SLOT_TAKEN: (
+            "This object already has another out-of-band controller link. Remove that link before you add a new one."
         ),
         Reason.ADDRESS_UNKNOWN: (
             "LibreNMS reports no IP address for this device, so the plugin cannot tell it from an out-of-band "
@@ -216,24 +237,14 @@ ANOTHER_DEVICE_ROW = "LibreNMS did not answer with the requested device."
 
 
 @dataclass(frozen=True)
-class Verdict:
-    """Whether one LibreNMS device may be the host of one object, decided for one state of its mapping."""
+class Decision:
+    """The reasons that the rule found, and the one text that a user sees."""
 
-    model: type
-    pk: int | None
-    instance_id: int | None
-    server: str
-    device_id: int
-    signal: Signal
-    slots_after: Slots
-    mapping_seen: MappingState
     reasons: frozenset[Reason]
-    controller_evidence: bool
-    declared: Declared | None
 
     @property
     def allowed(self) -> bool:
-        """Return whether no reason speaks against the binding."""
+        """Return whether the rule found no reason to refuse."""
         return not self.reasons
 
     @property
@@ -246,12 +257,33 @@ class Verdict:
         """Return the fixed text of :attr:`reason`, or "" for an allowed binding."""
         return REFUSALS[self.reason] if self.reasons else ""
 
-    def covers(self, obj, server: str, device_id, slots_after: Slots) -> bool:
+
+@dataclass(frozen=True)
+class Verdict(Decision):
+    """Whether one LibreNMS device may have one role for one object, decided for one state of its mapping."""
+
+    model: type
+    pk: int | None
+    instance_id: int | None
+    server: str
+    device_id: int
+    role: MappingRole
+    signal: Signal
+    slots_after: Slots
+    transfer: Transfer | None
+    mapping_seen: MappingState
+    # Of a host verdict: the row looks like a controller, whatever the chassis and the owners say.
+    controller_evidence: bool
+    declared: Declared | None
+
+    def covers(
+        self, obj, server: str, device_id, role: MappingRole, slots_after: Slots, transfer: Transfer | None = None
+    ) -> bool:
         """Return whether this verdict was decided for exactly this binding, on the mapping that *obj* holds now."""
         return (
             (self.model, self.pk, self.instance_id) == _target_of(obj)
-            and (self.server, self.device_id) == (server, coerce_librenms_id(device_id))
-            and self.slots_after == slots_after
+            and (self.server, self.device_id, self.role) == (server, coerce_librenms_id(device_id), role)
+            and (self.slots_after, self.transfer) == (slots_after, transfer)
             and self.mapping_seen == read_mapping(obj)
         )
 
@@ -267,11 +299,14 @@ class CheckedRow:
     source_model: type
     source_pk: int | None
     server: str
+    role: MappingRole
     signal: Signal
     kind: Kind
     # IMPORT: the slots that the offer saw. RESOLVE: the ID that the next lock must find, None for none.
     expected_slots: Slots | None
     expected_binding: int | None
+    # The slots that the write leaves, when they are not the slots of the source with this ID in its role.
+    slots_after: Slots | None
     device_id: int | None
     row: dict | None
     facts: RowFacts | None
@@ -281,7 +316,12 @@ class CheckedRow:
     @property
     def host_id(self) -> int | None:
         """Return the ID that the rule accepts as the host of the source, or None."""
-        return self.device_id if self.verdict is not None and self.verdict.allowed else None
+        return self.device_id if self.role is MappingRole.OWN and self.allowed else None
+
+    @property
+    def allowed(self) -> bool:
+        """Return whether the rule accepts the row in :attr:`role`."""
+        return self.verdict is not None and self.verdict.allowed
 
 
 def _is_saved(obj) -> bool:
@@ -328,9 +368,14 @@ def address_scope(obj, server: str) -> frozenset[int]:
     """
     from dcim.models import Device
 
-    if type(obj) is not Device or not _is_saved(obj):
-        return frozenset()
-    scope, found = set(), {obj.pk}
+    return _scope_of(obj.pk, server) if type(obj) is Device and _is_saved(obj) else frozenset()
+
+
+def _scope_of(pk: int, server: str) -> frozenset[int]:
+    """Return the :func:`address_scope` of the Device *pk*."""
+    from dcim.models import Device
+
+    scope, found = set(), {pk}
     while found:
         chassis = Device.objects.filter(pk__in=found, virtual_chassis__isnull=False).values("virtual_chassis")
         found |= set(Device.objects.filter(virtual_chassis__in=chassis).values_list("pk", flat=True))
@@ -370,18 +415,49 @@ def _foreign_name_types(obj, names: Iterable[str]) -> set[str]:
     return types - {None}
 
 
-def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal, declared: Declared | None = None) -> Verdict:
+def _scope_of_transfer(transfer: Transfer | None, server: str) -> frozenset[int]:
+    """Return the :func:`address_scope` of the donor of *transfer*, or nothing without one."""
+    return _scope_of(transfer.releasing_pk, server) if transfer is not None else frozenset()
+
+
+def _owned_elsewhere(obj, server: str, device_id: int, transfer: Transfer | None) -> bool:
+    """Return whether an object other than *obj*, and than the donor that releases the ID, holds *device_id*."""
+    exclude = [(type(obj), obj.pk)] if _is_saved(obj) else []
+    if transfer is not None:
+        exclude.append((transfer.releasing_model, transfer.releasing_pk))
+    return bool(identity_owners(server, device_id, exclude=exclude))
+
+
+def _transfer_of(transfer: Transfer | None, device_id: int) -> Transfer | None:
+    if transfer is not None and transfer.device_id != device_id:
+        raise ValueError("The merge moves another LibreNMS ID than the one of this row.")
+    return transfer
+
+
+def host_verdict(
+    obj,
+    server: str,
+    facts: RowFacts,
+    *,
+    signal: Signal,
+    slots_after: Slots | None = None,
+    transfer: Transfer | None = None,
+    declared: Declared | None = None,
+) -> Verdict:
     """
     Decide whether the LibreNMS device of *facts* may be the host of *obj* on *server*.
 
     Every rule is evaluated, so the verdict holds each reason. ``controller_evidence`` tells whether the row
-    looks like a controller, whatever the chassis and the owners say. *declared* answers only a missing address.
+    looks like a controller, whatever the chassis and the owners say. *slots_after* defaults to the slots of
+    *obj* with this ID as the host. *transfer* names the merge donor that releases the ID in the same change.
+    *declared* answers only a missing address.
     """
     _require_device_or_vm(obj)
     server = require_server_key(server)
+    transfer = _transfer_of(transfer, facts.device_id)
     declared = None if declared is None else Declared(declared)
     mapping = read_mapping(obj)
-    slots_after = replace(slots_of(mapping, server), host=facts.device_id)
+    slots_after = slots_after or replace(slots_of(mapping, server), host=facts.device_id)
     links = chassis_links(obj, server)
     owner = get_librenms_sync_device(obj, server) or obj
 
@@ -390,7 +466,7 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal, declared:
         reasons.add(Reason.CHASSIS_SPLIT)
     if chassis_holder_refusal(links, obj.pk) and mapping.own_id(server) != facts.device_id:
         reasons.add(Reason.LINK_HELD_ELSEWHERE)
-    if identity_owners(server, facts.device_id, exclude=[(type(obj), obj.pk)] if _is_saved(obj) else ()):
+    if _owned_elsewhere(obj, server, facts.device_id, transfer):
         reasons.add(Reason.IDENTITY_OWNED)
     if facts.device_id in (slots_after.oob, read_mapping(owner).oob_id(server)):
         evidence.add(Reason.OWN_CONTROLLER_ID)
@@ -400,11 +476,12 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal, declared:
     if unknown_address and declared is None:
         reasons.add(Reason.ADDRESS_UNKNOWN)
     if holders := _oob_ip_holders(facts.addresses):
-        scope = address_scope(obj, server)
-        if any(pk not in scope for pk, _also_primary in holders):
+        scope, donor_scope = address_scope(obj, server), _scope_of_transfer(transfer, server)
+        if any(pk not in scope | donor_scope for pk, _also_primary in holders):
             reasons.add(Reason.FOREIGN_CONTROLLER_ADDRESS)
         # An OOB IP that is also the primary IP of the same Device is a management port, not a controller.
-        if signal is Signal.NEW and any(pk in scope and not also_primary for pk, also_primary in holders):
+        own_ports = {pk for pk, also_primary in holders if not also_primary} & (scope - donor_scope)
+        if own_ports and (signal is Signal.NEW or transfer is not None):
             evidence.add(Reason.OWN_CONTROLLER_ADDRESS)
 
     name_types = _foreign_name_types(obj, facts.names) if signal is Signal.NEW else set()
@@ -423,8 +500,10 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal, declared:
         instance_id=instance_id,
         server=server,
         device_id=facts.device_id,
+        role=MappingRole.OWN,
         signal=signal,
         slots_after=slots_after,
+        transfer=transfer,
         mapping_seen=mapping,
         reasons=frozenset(reasons | evidence),
         controller_evidence=bool(evidence) or looks_like_controller,
@@ -432,12 +511,95 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal, declared:
     )
 
 
+def oob_verdict(
+    owner,
+    server: str,
+    facts: RowFacts,
+    *,
+    signal: Signal,
+    slots_after: Slots | None = None,
+    transfer: Transfer | None = None,
+    declared: Declared | None = None,
+) -> Verdict:
+    """
+    Decide whether the LibreNMS device of *facts* may be the OOB controller of *owner* on *server*.
+
+    *owner* is the member that holds the links of its chassis. The arguments are those of :func:`host_verdict`.
+    The verdict does not say that the row is a controller: an attach needs its own evidence for that.
+    """
+    _require_device_or_vm(owner)
+    server = require_server_key(server)
+    transfer = _transfer_of(transfer, facts.device_id)
+    declared = None if declared is None else Declared(declared)
+    mapping = read_mapping(owner)
+    slots_after = slots_after or replace(slots_of(mapping, server), oob=facts.device_id)
+    links = chassis_links(owner, server)
+
+    reasons = set()
+    if len(links.holders) > 1:
+        reasons.add(Reason.CHASSIS_SPLIT)
+    if chassis_holder_refusal(links, owner.pk) and mapping.oob_id(server) != facts.device_id:
+        reasons.add(Reason.LINK_HELD_ELSEWHERE)
+    if mapping.has_oob(server) and mapping.oob_id(server) != facts.device_id:
+        reasons.add(Reason.OOB_SLOT_TAKEN)
+    if facts.device_id == slots_after.host:
+        reasons.add(Reason.OWN_HOST_ID)
+    if _owned_elsewhere(owner, server, facts.device_id, transfer):
+        reasons.add(Reason.IDENTITY_OWNED)
+    if not facts.addresses and signal is Signal.NEW and declared is not Declared.CONTROLLER:
+        reasons.add(Reason.ADDRESS_UNKNOWN)
+    if holders := _oob_ip_holders(facts.addresses):
+        scope = address_scope(owner, server) | _scope_of_transfer(transfer, server)
+        if any(pk not in scope for pk, _also_primary in holders):
+            reasons.add(Reason.FOREIGN_CONTROLLER_ADDRESS)
+
+    model, pk, instance_id = _target_of(owner)
+    return Verdict(
+        model=model,
+        pk=pk,
+        instance_id=instance_id,
+        server=server,
+        device_id=facts.device_id,
+        role=MappingRole.OOB,
+        signal=signal,
+        slots_after=slots_after,
+        transfer=transfer,
+        mapping_seen=mapping,
+        reasons=frozenset(reasons),
+        controller_evidence=False,
+        declared=declared,
+    )
+
+
+_VERDICTS = MappingProxyType({MappingRole.OWN: host_verdict, MappingRole.OOB: oob_verdict})
+
+
+def merge_trigger_verdict(
+    facts: RowFacts, candidates: Iterable, server: str, *, declared: Declared | None = None
+) -> Decision:
+    """
+    Decide whether the row of *facts* may suggest the merge of the Devices *candidates*.
+
+    The merge does not bind this row, so no builder accepts the result. The controller of another Device proves
+    nothing about the pair, and neither does a row without an address, unless the user *declared* what it is.
+    """
+    reasons = set()
+    if not facts.addresses and declared is None:
+        reasons.add(Reason.ADDRESS_UNKNOWN)
+    if holders := _oob_ip_holders(facts.addresses):
+        scope = frozenset().union(*(address_scope(candidate, server) for candidate in candidates))
+        if any(pk not in scope for pk, _also_primary in holders):
+            reasons.add(Reason.FOREIGN_CONTROLLER_ADDRESS)
+    return Decision(reasons=frozenset(reasons))
+
+
 def log_refusal(verdict: Verdict) -> None:
     """Record a refused binding for the administrator; the user sees only the fixed text."""
     logger.info(
-        "LibreNMS device %s on server %r is not the host of %s pk=%s (%s): %s",
+        "LibreNMS device %s on server %r is not the %s of %s pk=%s (%s): %s",
         verdict.device_id,
         verdict.server,
+        "host" if verdict.role is MappingRole.OWN else "OOB controller",
         verdict.model.__name__,
         verdict.pk,
         verdict.signal,
@@ -445,16 +607,18 @@ def log_refusal(verdict: Verdict) -> None:
     )
 
 
-def _not_found(obj, server, signal, *, verdict=None, message=None) -> CheckedRow:
+def _not_found(obj, server, signal, *, role=MappingRole.OWN, verdict=None, message=None) -> CheckedRow:
     model, pk, _instance_id = _target_of(obj)
     return CheckedRow(
         source_model=model,
         source_pk=pk,
         server=server,
+        role=role,
         signal=signal,
         kind=Kind.RESOLVE,
         expected_slots=None,
         expected_binding=None,
+        slots_after=None,
         device_id=None,
         row=None,
         facts=None,
@@ -464,17 +628,33 @@ def _not_found(obj, server, signal, *, verdict=None, message=None) -> CheckedRow
 
 
 def _checked(
-    obj, server, row, facts, *, signal, kind, expected_slots=None, expected_binding=None, declared=None
+    obj,
+    server,
+    row,
+    facts,
+    *,
+    signal,
+    kind,
+    role=MappingRole.OWN,
+    expected_slots=None,
+    expected_binding=None,
+    slots_after=None,
+    transfer=None,
+    declared=None,
 ) -> CheckedRow:
-    verdict = host_verdict(obj, server, facts, signal=signal, declared=declared)
+    verdict = _VERDICTS[role](
+        obj, server, facts, signal=signal, slots_after=slots_after, transfer=transfer, declared=declared
+    )
     return CheckedRow(
         source_model=verdict.model,
         source_pk=verdict.pk,
         server=verdict.server,
+        role=role,
         signal=signal,
         kind=kind,
         expected_slots=expected_slots,
         expected_binding=expected_binding,
+        slots_after=slots_after,
         device_id=facts.device_id,
         row=row,
         facts=facts,
@@ -490,12 +670,17 @@ def check_row(
     *,
     signal: Signal,
     kind: Kind,
+    role: MappingRole = MappingRole.OWN,
     expected_slots: Slots | None = None,
     requested_id=None,
+    slots_after: Slots | None = None,
+    transfer: Transfer | None = None,
     declared: Declared | None = None,
 ) -> CheckedRow:
     """
     Check a row that the caller already read from LibreNMS, without a request.
+
+    *role* selects :func:`host_verdict` or :func:`oob_verdict`, which take the last three arguments.
 
     A row for another device ID than *requested_id* gives a ``CheckedRow`` without an ID and with a message.
     A RESOLVE of a stored or cached ID expects to find that ID again under the lock.
@@ -503,7 +688,7 @@ def check_row(
     try:
         facts = RowFacts.from_row(row, requested_id=requested_id)
     except ValueError:
-        return _not_found(obj, server, signal, message=ANOTHER_DEVICE_ROW)
+        return _not_found(obj, server, signal, role=role, message=ANOTHER_DEVICE_ROW)
     return _checked(
         obj,
         server,
@@ -511,8 +696,11 @@ def check_row(
         facts,
         signal=signal,
         kind=kind,
+        role=role,
         expected_slots=expected_slots,
         expected_binding=facts.device_id if kind is Kind.RESOLVE and signal is not Signal.NEW else None,
+        slots_after=slots_after,
+        transfer=transfer,
         declared=declared,
     )
 
@@ -556,10 +744,17 @@ def recheck(
         unchanged = slots_of(read_mapping(locked_source), checked.server) == checked.expected_slots
     else:
         unchanged = _bound_id(locked_source, checked.server) == checked.expected_binding
-    declared = checked.verdict.declared if checked.verdict is not None else None
 
     def decide(obj) -> Verdict:
-        return host_verdict(obj, checked.server, checked.facts, signal=checked.signal, declared=declared)
+        return _VERDICTS[checked.role](
+            obj,
+            checked.server,
+            checked.facts,
+            signal=checked.signal,
+            slots_after=checked.slots_after,
+            transfer=checked.verdict.transfer,
+            declared=checked.verdict.declared,
+        )
 
     verdict = decide(locked_source)
     if modelled := {field: value for field, value in (values or {}).items() if field in MODEL_FIELDS}:
