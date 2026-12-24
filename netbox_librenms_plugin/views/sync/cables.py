@@ -35,7 +35,7 @@ from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     LibreNMSPortBindingConflict,
     MappingRole,
-    assign_own,
+    assign_port,
     claim_librenms_port_binding,
     find_port_owner,
     identity_q,
@@ -1845,5 +1845,5 @@ class CableRemoteCreateView(SyncCablesView):
             raise _RemoteCreateAborted(f"You may not add interfaces to {remote_device.name}.")
         # The row resolves by LibreNMS port id from now on, never by name luck.
         interface.snapshot()
-        change = assign_own(interface, context["server_key"], port_key)
+        change = assign_port(interface, context["server_key"], port_key)
         return persist_mapping(interface, change, write=_save_mapping_fields)

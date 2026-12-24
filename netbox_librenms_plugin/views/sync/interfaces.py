@@ -49,7 +49,7 @@ from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     LibreNMSPortBindingConflict,
-    assign_own,
+    assign_port,
     claim_librenms_port_binding,
     find_port_owner,
     name_match_may_be_port,
@@ -2192,7 +2192,7 @@ class RebindInterfacePortView(SyncInterfacesView):
             port_is_bound = True
         if port_is_bound:
             raise _RebindRefusedError(f"LibreNMS port {port_id} is already bound to a NetBox interface.")
-        change = assign_own(interface, server_key, port_id)
+        change = assign_port(interface, server_key, port_id)
         if change.after.own_id(server_key) != port_id:
             raise _RebindRefusedError(
                 f"NetBox interface '{owner.name}' stores its LibreNMS ID in the legacy format. Convert it first."

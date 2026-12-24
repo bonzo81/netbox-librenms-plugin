@@ -4729,7 +4729,7 @@ class TestSyncInterfacesViewSyncInterfaceVM:
 
 
 class TestSyncInterfacesViewUpdateInterfaceAttributes:
-    def test_port_id_is_bound_through_assign_own(self, client, settings):
+    def test_a_matched_interface_is_bound_to_the_port_id(self, client, settings):
         """An unbound interface that the row matches by name is bound to the row's port ID."""
         from dcim.models import Interface
 

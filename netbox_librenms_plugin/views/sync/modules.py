@@ -41,7 +41,7 @@ from netbox_librenms_plugin.module_grants import (
 )
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
-    assign_own,
+    assign_port,
     claim_librenms_port_binding,
     find_port_owner,
     persist_mapping,
@@ -921,7 +921,7 @@ def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces)
         row.save(update_fields=[*update_fields, *mapping_fields, "last_updated"])
 
     if bind_port:
-        persist_mapping(candidate, assign_own(candidate, server_key, port_id), write=save)
+        persist_mapping(candidate, assign_port(candidate, server_key, port_id), write=save)
     else:
         save(candidate)
     return {"status": "bound", "interface": candidate.name, "port_id": port_id, "changed": True}

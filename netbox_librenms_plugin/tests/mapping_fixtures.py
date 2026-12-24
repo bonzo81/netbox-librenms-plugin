@@ -7,7 +7,14 @@ that reaches the private storage adapter of ``server_mappings``.
 
 import copy
 
-from netbox_librenms_plugin.server_mappings import ChangeOutcome, assign_own, attach_oob, set_preference
+from netbox_librenms_plugin.server_mappings import (
+    ChangeOutcome,
+    IdentitySpace,
+    assign_own,
+    assign_port,
+    attach_oob,
+    set_preference,
+)
 
 # The reviewed test seam to the raw storage adapter.
 # nosemgrep: no-stored-mapping-access-private  # noqa: ERA001
@@ -16,6 +23,7 @@ from netbox_librenms_plugin.server_mappings import (
     _STORAGE_FIELDS,
     _put_on,
     _put_stored_value,
+    _space_of,
     _stored_value,
 )
 
@@ -52,7 +60,8 @@ def seed_mapping(obj, server="default", *, own=None, oob=None, oob_type="oob", p
     if own is None and oob is None and not preferred:
         raise ValueError("seed_mapping() needs own, oob or preferred.")
     if own is not None:
-        _seed(obj, assign_own(obj, server, own))
+        assign = assign_port if _space_of(type(obj)) is IdentitySpace.PORT else assign_own
+        _seed(obj, assign(obj, server, own))
     if oob is not None:
         _seed(obj, attach_oob(obj, server, oob, oob_type=oob_type))
     if preferred:

@@ -6,7 +6,7 @@ use the device identity space. Interface and VMInterface use the port identity s
 comes from the model, so no caller names it. Callers read mappings through :func:`read_mapping`,
 :func:`read_mappings` and the lookups below, and never read the stored value themselves.
 
-A writer changes a mapping in two steps. A builder (:func:`assign_own`, :func:`link_import` and
+A writer changes a mapping in two steps. A builder (:func:`assign_own`, :func:`assign_port` and
 the others below) returns a :class:`MappingChange` for the writer's fresh row, and runs no query.
 Then :func:`persist_mapping` claims the identities again, checks their owners and the row's
 mapping, puts the change on the row, and calls the writer's own save once.
@@ -918,18 +918,44 @@ def _with_own_id(stored, server_key, identity, obj):
     return value, (ChangeOutcome.UNCHANGED if _same_stored(value, stored) else ChangeOutcome.APPLIED)
 
 
-def assign_own(obj, server: str, identity) -> MappingChange:
-    """
-    Build the change that maps *obj* to its own *identity* on *server*.
-
-    The general setter. An OOB entry on the server stays. A legacy value is not migrated
-    (``SKIPPED_LEGACY``), and an identity that is not a positive ID is not stored
-    (``SKIPPED_INVALID_ID``). A corrupt stored value is replaced.
-    """
+def _assign_id(obj, server: str, identity) -> MappingChange:
     server = require_server_key(server)
     stored, outcome = _with_own_id(_stored_value(obj), server, identity, obj)
     # A skip still claims a valid ID: the owner check runs whether or not the mapping changes.
     return _change(obj, stored, outcome, claims=_claim_for(obj, server, identity))
+
+
+def assign_port(obj, server: str, port_id) -> MappingChange:
+    """
+    Build the change that maps the interface *obj* to the LibreNMS port *port_id* on *server*.
+
+    A legacy value is not migrated (``SKIPPED_LEGACY``), and a value that is not a positive ID is not stored
+    (``SKIPPED_INVALID_ID``). A corrupt stored value is replaced.
+
+    Raises:
+        ValueError: *obj* holds a device identity.
+
+    """
+    if _space_of(type(obj)) is not IdentitySpace.PORT:
+        raise ValueError(f"assign_port() binds a port to an interface, not to a {type(obj).__name__}.")
+    return _assign_id(obj, server, port_id)
+
+
+def assign_own(obj, server: str, identity) -> MappingChange:
+    """
+    Build the change that maps the Device or VM *obj* to its own *identity* on *server*.
+
+    The general setter. An OOB entry on the server stays. A legacy value is not migrated
+    (``SKIPPED_LEGACY``), and an identity that is not a positive ID is not stored
+    (``SKIPPED_INVALID_ID``). A corrupt stored value is replaced.
+
+    Raises:
+        ValueError: *obj* holds a port identity.
+
+    """
+    if _space_of(type(obj)) is not IdentitySpace.DEVICE:
+        raise ValueError(f"assign_own() binds a device identity, not a port of a {type(obj).__name__}.")
+    return _assign_id(obj, server, identity)
 
 
 def link_import(
