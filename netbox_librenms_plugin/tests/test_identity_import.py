@@ -530,6 +530,34 @@ class TestRowWithoutAnAddress:
         assert _choice(text) == declared
         assert (CONTROLLER_TEXT in text) == (declared == "controller")
 
+    @pytest.mark.parametrize("answered_id", [ROW_ID + 1, None], ids=["another device", "no answer"])
+    def test_a_refreshed_card_without_a_row_says_so_and_is_not_imported(
+        self, client, librenms_server, seed, answered_id
+    ):
+        """The cached row expires while the confirmation is open."""
+        from lxml import html as lxml_html
+
+        def card_and_fields(text):
+            root = lxml_html.fromstring(f"<body>{text}</body>")
+            [card] = root.xpath(f"//*[@id='bulk-entry-{ROW_ID}']")
+            fields = [name for name in root.xpath("//input/@name") if name == "select" or name.endswith(f"_{ROW_ID}")]
+            return card.text_content(), fields
+
+        card, fields = card_and_fields(_confirm(client, seed["role"], **_declare("host")))
+        assert ANOTHER_DEVICE_ROW not in card
+        assert {"select", f"role_{ROW_ID}"} <= set(fields)
+
+        cache.clear()
+        path = f"/api/v0/devices/{ROW_ID}"
+        if answered_id:
+            librenms_server.register_device_row(ROW_ID, answered_id, hostname="other.example.net")
+        else:
+            librenms_server.register(path, {"status": "error"}, status=500, method="GET")
+        card, fields = card_and_fields(_confirm(client, seed["role"], **_declare("controller")))
+
+        assert ANOTHER_DEVICE_ROW in card
+        assert fields == []
+
     def test_a_write_without_the_field_is_refused(self, client, user, seed):
         """The server does not fill in the preselected value for a write."""
         plan = {"source_device_id": ROW_ID, "object_type": "device", "role_id": seed["role"].pk, "rack_id": None}
