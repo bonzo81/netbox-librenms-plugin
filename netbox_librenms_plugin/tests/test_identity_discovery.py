@@ -92,6 +92,22 @@ class TestDiscoveryLookups:
 
         assert _stored(device) is None
 
+    def test_a_switch_with_the_generic_word_in_its_management_name_is_found(self, client, stub):
+        device = make_device("sw1.example.com")
+        _answer(stub, device.name, ip=ADDRESS, hostname="sw1-oob.example.com", sysName=device.name)
+
+        assert _status_list(client, device, make_superuser("discovery-switch-user")) == []
+
+        assert _stored(device) == FOUND_ID
+
+    def test_a_vendor_word_in_a_management_name_still_refuses(self, client, stub):
+        device = make_device("srv1.example.com")
+        _answer(stub, device.name, ip=ADDRESS, hostname="srv1-idrac.example.com", sysName=device.name)
+
+        assert _status_list(client, device, make_superuser("discovery-vendor-user"))
+
+        assert _stored(device) is None
+
 
 @pytest.mark.django_db
 class TestDiscoveryRefusesARowThatIsNotTheObject:
