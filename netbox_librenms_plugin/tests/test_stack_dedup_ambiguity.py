@@ -78,6 +78,7 @@ def _row(device_id, hostname):
         "serial": "",
         "hardware": "C9300-48P",
         "os": "ios",
+        "ip": "198.18.0.15",
     }
 
 

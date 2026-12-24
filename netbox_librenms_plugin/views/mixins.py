@@ -13,6 +13,8 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from utilities.permissions import get_permission_for_model
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
+from netbox_librenms_plugin.identity_rule import can_store
+from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.interface_sync import ApplicationResult, write_interface_row
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI, LibreNMSIDConflictError, LibreNMSLookupError
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
@@ -584,32 +586,26 @@ class LibreNMSAPIMixin:
             self._librenms_api = LibreNMSAPI()
         return self._librenms_api
 
-    def resolve_librenms_id(self, obj):
-        """Return a normalized LibreNMS ID or a user-facing assignment error."""
+    def resolve_librenms_id(self, obj, *, store=None):
+        """
+        Return ``(LibreNMS ID, None)``, or ``(None, lookup error)`` for a discovery that the identity rule refuses.
+
+        *store* is whether a discovered ID is stored; by default, whether this user may store it on *obj*.
+        """
+        if store is None:
+            store = can_store(self.request.user, obj)
         try:
-            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj)), None
+            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj, store=store)), None
         except LibreNMSIDConflictError as exc:
-            return None, LibreNMSLookupError(
-                str(exc),
-                conflict=getattr(exc, "conflict", None),
-                named_message=getattr(exc, "named_message", None),
-            )
+            return None, LibreNMSLookupError(str(exc), conflict=exc.conflict, named_message=exc.named_message)
 
     def scoped_lookup_message(self, error):
-        """Return a lookup message, naming a conflicting object only when this user may view it."""
+        """Return a lookup message; it names the owner of a LibreNMS ID only to a user who may see that object."""
         message = getattr(error, "message", None) or str(error)
         conflict = getattr(error, "conflict", None)
-        named = getattr(error, "named_message", None)
-        scope = getattr(self, "restricted_queryset", None)
-        if conflict is None or not named or scope is None:
+        if conflict is None or not visible_pks(type(conflict), [conflict.pk], self.request.user):
             return message
-        # Fail closed: without a readable row the generic message stands, so a view that cannot
-        # scope never discloses the owner.
-        try:
-            visible = scope(type(conflict), "view").filter(pk=conflict.pk).exists()
-        except (AttributeError, TypeError, ValueError):
-            return message
-        return named if visible else message
+        return error.named_message
 
     def _render_server_key(self):
         """

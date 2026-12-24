@@ -1,7 +1,7 @@
 import logging
 import math
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
 import requests
@@ -23,6 +23,7 @@ from netbox_librenms_plugin.server_mappings import (
     assign_own,
     can_store_device_mapping,
     copy_persisted_mapping,
+    identity_owners,
     lock_librenms_id_assignment,
     persist_mapping,
     read_mapping,
@@ -138,17 +139,12 @@ def _validate_api_url(url):
         raise ValueError("LibreNMS API URLs must not include a query or fragment.")
 
 
-def librenms_id_owned_message(librenms_id):
-    """Return the conflict text that names neither the owner nor its model."""
-    return f"LibreNMS ID {librenms_id} is already assigned to another NetBox object."
-
-
 # It names neither the owner nor the LibreNMS ID: the owner search is unrestricted.
 LIBRENMS_ID_OWNED_MESSAGE = "This LibreNMS device is already assigned to another NetBox object."
 
 
 class LibreNMSIDConflictError(ValueError):
-    """A LibreNMS device ID is already assigned to another NetBox object."""
+    """The LibreNMS device that a lookup found cannot be the looked-up NetBox object."""
 
     def __init__(self, message, *, conflict=None, named_message=None):
         super().__init__(message)
@@ -172,6 +168,22 @@ class LibreNMSLookupError:
     status_code: int | None = None
     conflict: object | None = None
     named_message: str | None = None
+
+
+def _refused_discovery(obj, found):
+    """Return the error of a refused discovery; it carries the owner of an owned ID for a permission-checked caller."""
+    from netbox_librenms_plugin.identity_rule import Reason
+
+    verdict = found.verdict
+    if verdict.reason is not Reason.IDENTITY_OWNED:
+        return LibreNMSIDConflictError(found.message)
+    owners = identity_owners(verdict.server, verdict.device_id, exclude=[(type(obj), obj.pk)])
+    if len(owners) != 1:
+        return LibreNMSIDConflictError(found.message)
+    [owner] = owners
+    label = "VM" if owner._meta.model_name == "virtualmachine" else "device"
+    named = f"LibreNMS ID {verdict.device_id} is already assigned to {label} '{owner.name}'"
+    return LibreNMSIDConflictError(found.message, conflict=owner, named_message=named)
 
 
 def configured_cache_timeout(server_key):
@@ -517,62 +529,31 @@ class LibreNMSAPI:
         """Return the LibreNMS ID cached for *obj* on the server, or None."""
         return cache.get(librenms_id_cache_key(obj, server_key or self.server_key))
 
-    def get_librenms_id(self, obj):
+    def get_librenms_id(self, obj, *, store):
         """
-        Resolve a LibreNMS device ID for a NetBox object.
+        Resolve the LibreNMS device ID of a Device or VM: the stored one, the cached one, or a discovered one.
 
         Args:
-            obj: NetBox object with a librenms_id custom field or discovery identity.
+            obj: Device or VirtualMachine.
+            store (bool): Whether a discovered ID is stored on *obj*, or cached for an object that stores
+                no mapping. Pass True only when the user may write it (``identity_rule.can_store``).
 
         Returns:
-            int: LibreNMS device ID if found, None otherwise
+            int | None: LibreNMS device ID, or None when LibreNMS has no row for the object.
 
-        Notes:
-            Lookup order:
-            1. Custom field 'librenms_id' on object
-            2. Cached librenms_id value
-            3. API lookup using:
-                a. primary_ip
-                b. primary IP's DNS name
-                c. hostname if FQDN
-
-            If found via API, stores ID in custom field if available,
-            otherwise caches the value.
+        Raises:
+            LibreNMSIDConflictError: LibreNMS has a row for the object, but the identity rule refuses it.
 
         """
+        from netbox_librenms_plugin.identity_rule import discover_host
+
         librenms_id = self.get_stored_librenms_id(obj)
         if librenms_id is not None:
             return librenms_id
-
-        # Determine dynamically from API when the object exposes device identity fields.
-        primary_ip = getattr(obj, "primary_ip", None)
-        primary_ip_address = getattr(primary_ip, "address", None)
-        ip_address = getattr(primary_ip_address, "ip", None) if primary_ip else None
-        dns_name = getattr(primary_ip, "dns_name", None) if primary_ip else None
-        hostname = getattr(obj, "name", None)
-
-        # Try IP address
-        if ip_address:
-            librenms_id = self._normalize_librenms_id(self.get_device_id_by_ip(ip_address))
-            if librenms_id is not None:
-                self._store_librenms_id(obj, librenms_id)
-                return librenms_id
-
-        # Try primary IP's DNS name
-        if dns_name:
-            librenms_id = self._normalize_librenms_id(self.get_device_id_by_hostname(dns_name))
-            if librenms_id is not None:
-                self._store_librenms_id(obj, librenms_id)
-                return librenms_id
-
-        # Try hostname if FQDN
-        if hostname:
-            librenms_id = self._normalize_librenms_id(self.get_device_id_by_hostname(hostname))
-            if librenms_id is not None:
-                self._store_librenms_id(obj, librenms_id)
-                return librenms_id
-
-        return None
+        found = discover_host(self, obj, store=store)
+        if found.message is not None:
+            raise _refused_discovery(obj, found)
+        return found.device_id
 
     @staticmethod
     def _normalize_librenms_id(value):
@@ -611,112 +592,68 @@ class LibreNMSAPI:
             obj, server_key if server_key is not None else getattr(self, "server_key", "default")
         )
 
-    def _store_librenms_id(self, obj, librenms_id):
+    def _store_librenms_id(self, obj, checked):
         """
-        Persist a saved device/VM mapping, or cache the ID for another object.
+        Store the ID of a discovered row on a saved Device or VM, or cache it for another object.
 
         Args:
-            obj: NetBox object associated with the LibreNMS ID
-            librenms_id: LibreNMS device ID
+            obj: Device or VirtualMachine that the row was discovered for.
+            checked (CheckedRow): The allowed discovery.
 
         Returns:
-            None
+            Verdict: The verdict on the locked row. Nothing is stored when it refuses.
+
+        Raises:
+            LibreNMSIDConflictError: The object was deleted, or two objects claim the ID.
 
         """
-        if can_store_device_mapping(obj):
-            with transaction.atomic():
-                try:
-                    locked_obj, conflict = lock_librenms_id_assignment(
-                        librenms_id,
-                        self.server_key,
-                        owner_queryset=type(obj).objects.all(),
-                        owner_pk=obj.pk,
-                    )
-                except AmbiguousLibreNMSIdError as exc:
-                    # resolve_librenms_id turns only LibreNMSIDConflictError into a user-facing
-                    # message, so an ambiguous claim would otherwise reach the view as a 500.
-                    # The ambiguity text names the unrestricted owners by pk, so it stays in the
-                    # log and the rendered message says only that the claim is ambiguous.
-                    logger.warning("Ambiguous LibreNMS ID claim: %s", exc)
-                    raise LibreNMSIDConflictError(
-                        f"LibreNMS ID {librenms_id} is claimed by more than one NetBox object."
-                    ) from None
-                except ObjectDoesNotExist:
-                    # A concurrent delete removes the row this claim locks, and the bare
-                    # DoesNotExist would reach the view as a 500 for the same reason.
-                    raise LibreNMSIDConflictError(
-                        f"The object claiming LibreNMS ID {librenms_id} no longer exists."
-                    ) from None
-                if conflict is not None:
-                    object_label = "VM" if conflict._meta.model_name == "virtualmachine" else "device"
-                    raise LibreNMSIDConflictError(
-                        librenms_id_owned_message(librenms_id),
-                        conflict=conflict,
-                        named_message=(
-                            f"LibreNMS ID {librenms_id} is already assigned to {object_label} '{conflict.name}'"
-                        ),
-                    )
+        from netbox_librenms_plugin.identity_rule import recheck
+
+        if not can_store_device_mapping(obj):
+            cache.set(self._get_cache_key(obj), checked.device_id, timeout=self.cache_timeout)
+            return checked.verdict
+        with transaction.atomic():
+            try:
+                locked_obj, _owner = lock_librenms_id_assignment(
+                    checked.device_id, self.server_key, owner_queryset=type(obj).objects.all(), owner_pk=obj.pk
+                )
+            except AmbiguousLibreNMSIdError as exc:
+                # The ambiguity text names the unrestricted owners by pk, so it stays in the log.
+                logger.warning("Ambiguous LibreNMS ID claim: %s", exc)
+                raise LibreNMSIDConflictError(LIBRENMS_ID_OWNED_MESSAGE) from None
+            except ObjectDoesNotExist:
+                # A concurrent delete removes the row that this claim locks.
+                raise LibreNMSIDConflictError("The object that was looked up in LibreNMS no longer exists.") from None
+            if read_mapping(locked_obj).own_id(self.server_key) == checked.device_id:
+                # A parallel request stored the same discovery first.
+                checked = replace(checked, expected_binding=checked.device_id)
+            verdict = recheck(checked, locked_obj)
+            if verdict.allowed:
                 locked_obj.snapshot()
                 persist_mapping(
                     locked_obj,
-                    assign_own(locked_obj, self.server_key, librenms_id),
+                    assign_own(locked_obj, self.server_key, checked.device_id, verdict=verdict),
                     write=lambda row, fields: row.save(update_fields=[*fields, "last_updated"]),
                 )
-            # locked_obj is a second row read of the same object, so copying its whole field data
-            # would discard every custom-field edit the caller has not saved yet.
+        # locked_obj is a second read of the same row; its other custom fields must not replace unsaved edits.
+        if verdict.allowed:
             copy_persisted_mapping(locked_obj, obj)
-        else:
-            # Use cache as fallback
-            cache_key = self._get_cache_key(obj)
-            cache.set(cache_key, librenms_id, timeout=self.cache_timeout)
+        return verdict
 
-    def get_device_id_by_ip(self, ip_address):
-        """
-        Retrieve the device ID using the device's IP address.
-
-        Args:
-            ip_address: Device IP address
-
-        Retruns:
-            int: LibreNMS device ID if found, None otherwise
-
-        """
+    def _device_row(self, identifier):
+        """Return the LibreNMS device row that answers to an IP address or a hostname, or None."""
         try:
             response = _session.get(
-                f"{self.librenms_url}/api/v0/devices/{ip_address}",
+                f"{self.librenms_url}/api/v0/devices/{identifier}",
                 headers=self.headers,
                 timeout=DEFAULT_API_TIMEOUT,
                 verify=self.verify_ssl,
             )
             response.raise_for_status()
-            device_data = response.json()["devices"][0]
-            return device_data["device_id"]
+            row = response.json()["devices"][0]
         except (requests.exceptions.RequestException, ValueError, IndexError, KeyError, TypeError):
             return None
-
-    def get_device_id_by_hostname(self, hostname):
-        """
-        Retrieve the device ID using the device's hostname.
-
-        Args:
-            hostname: Device hostname
-
-        Returns:
-            int: LibreNMS device ID if found, None otherwise
-
-        """
-        try:
-            response = _session.get(
-                f"{self.librenms_url}/api/v0/devices/{hostname}",
-                headers=self.headers,
-                timeout=DEFAULT_API_TIMEOUT,
-                verify=self.verify_ssl,
-            )
-            response.raise_for_status()
-            device_data = response.json()["devices"][0]
-            return device_data["device_id"]
-        except (requests.exceptions.RequestException, ValueError, IndexError, KeyError, TypeError):
-            return None
+        return row if isinstance(row, dict) else None
 
     def get_device_info(self, device_id, use_cache=True):
         """

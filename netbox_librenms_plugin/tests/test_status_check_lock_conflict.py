@@ -9,6 +9,7 @@ claims is also an unknown status.
 import pytest
 from django.urls import reverse
 
+from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     make_cluster,
@@ -21,7 +22,6 @@ from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, stored_m
 from netbox_librenms_plugin.tests.lock_conflict_helpers import lock_row, lock_timeout, second_connection
 from netbox_librenms_plugin.tests.view_test_helpers import messages_on
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
-from netbox_librenms_plugin.views.status_check import DISCOVERY_CONFLICT_MESSAGE
 
 UNKNOWN = '<i class="mdi mdi-help-circle"></i> Unknown'
 NOT_FOUND = '<i class="mdi mdi-close-circle"></i> Not Found'
@@ -40,9 +40,7 @@ def test_a_lock_conflict_in_the_discovery_write_leaves_the_status_unknown(client
     else:
         obj = make_vm("status-busy-vm.example.net", make_cluster("status-busy-cluster"))
         model, url, filters = VirtualMachine, "vm_status_list", {"cluster": obj.cluster_id}
-    librenms_server.register(
-        f"/api/v0/devices/{obj.name}", {"status": "ok", "devices": [{"device_id": 4401, "hostname": obj.name}]}
-    )
+    librenms_server.register_device_row(obj.name, 4401, hostname=obj.name)
     client.force_login(make_superuser(f"status-busy-{kind}-user"))
 
     with second_connection() as other:
@@ -84,7 +82,7 @@ def test_an_id_claimed_by_another_object_leaves_the_status_unknown(client, setti
 
     statuses = {row.pk: row.librenms_status for row in response.context["table"].data.data}
     assert response.status_code == 200
-    assert messages_on(response.wsgi_request) == [("error", DISCOVERY_CONFLICT_MESSAGE)]
+    assert messages_on(response.wsgi_request) == [("error", LIBRENMS_ID_OWNED_MESSAGE)]
     assert statuses[obj.pk] is None
     obj.refresh_from_db()
     assert stored_mapping_for_test(obj) in (None, {})

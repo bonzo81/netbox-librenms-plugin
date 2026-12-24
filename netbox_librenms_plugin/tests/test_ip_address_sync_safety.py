@@ -291,10 +291,7 @@ def _serve_librenms_ip_response(server, address, prefix_length, *, device_name="
 
 def _serve_librenms_ip_rows(server, rows, *, device_name, management_ip="198.18.0.254"):
     """Serve a complete LibreNMS device IP snapshot over loopback HTTP."""
-    server.register(
-        f"/api/v0/devices/{device_name}",
-        {"status": "ok", "devices": [{"device_id": 42, "hostname": device_name}]},
-    )
+    server.register_device_row(device_name, 42, ip=management_ip, hostname=device_name)
     server.register(
         "/api/v0/devices/42/ip",
         {
@@ -395,6 +392,7 @@ class TestManagementIpLiveLookup:
         # A real instance: __init__ binds _librenms_api, and the lazy property builds the
         # configured client from it.
         view = SyncIPAddressesView()
+        view.request = make_request("post", user=make_superuser("mgmt-ip-live-lookup-user"))
 
         librenms_server.register(
             "/api/v0/devices/9903",

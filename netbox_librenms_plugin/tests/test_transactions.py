@@ -11,7 +11,11 @@ from django.db.transaction import TransactionManagementError
 from utilities.exceptions import AbortRequest
 
 from netbox_librenms_plugin.tests.conftest import make_superuser, transactional_db_with_all_apps
-from netbox_librenms_plugin.tests.mapping_fixtures import mapping_from_change_record, seed_stored_mapping_row
+from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapping_from_change_record,
+    own_id_change,
+    seed_stored_mapping_row,
+)
 from netbox_librenms_plugin.tests.lock_conflict_helpers import (
     failing_statement,
     hold_port_claim,
@@ -374,14 +378,14 @@ def _device_updates(device):
 def test_a_mapping_change_saves_with_the_other_fields_in_one_validated_save():
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import assign_own, read_mapping
+    from netbox_librenms_plugin.server_mappings import read_mapping
     from netbox_librenms_plugin.tests.conftest import make_device
 
     device = make_device("existing-row-mapping")
 
     def apply(row):
         row.description = "linked"
-        return assign_own(row, "default", 7401)
+        return own_id_change(row, "default", 7401)
 
     with _netbox_request_context():
         update_existing_row(Device.objects.filter(pk=device.pk), apply)
@@ -397,14 +401,14 @@ def test_a_mapping_change_saves_with_the_other_fields_in_one_validated_save():
 def test_a_mapping_change_on_an_invalid_row_saves_nothing():
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import assign_own, read_mapping
+    from netbox_librenms_plugin.server_mappings import read_mapping
     from netbox_librenms_plugin.tests.conftest import make_device
 
     device = make_device("existing-row-mapping-invalid")
 
     def apply(row):
         row.status = "not-a-status"
-        return assign_own(row, "default", 7402)
+        return own_id_change(row, "default", 7402)
 
     with _netbox_request_context(), pytest.raises(ValidationError):
         update_existing_row(Device.objects.filter(pk=device.pk), apply)
@@ -673,7 +677,7 @@ def test_a_busy_device_identity_claim_that_work_swallowed_is_still_retried():
     """A held device identity claim records itself, so a broad handler cannot commit the attempt."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import assign_own, persist_mapping
+    from netbox_librenms_plugin.server_mappings import persist_mapping
     from netbox_librenms_plugin.tests.claim_race_helpers import device_claim_key
     from netbox_librenms_plugin.tests.conftest import make_device
 
@@ -694,7 +698,7 @@ def test_a_busy_device_identity_claim_that_work_swallowed_is_still_retried():
                 other.rollback()
             row = Device.objects.select_for_update().get(pk=device.pk)
             try:
-                persist_mapping(row, assign_own(row, "default", 9402), write=write)
+                persist_mapping(row, own_id_change(row, "default", 9402), write=write)
             except Exception:
                 return "swallowed"
             return "claimed"
@@ -709,7 +713,7 @@ def test_a_stale_mapping_that_work_swallowed_is_still_retried():
     """A mapping that changed after the read records its conflict, so a broad handler cannot commit the attempt."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import assign_own, persist_mapping, read_mapping
+    from netbox_librenms_plugin.server_mappings import persist_mapping, read_mapping
     from netbox_librenms_plugin.tests.conftest import make_device
 
     device = make_device(f"runner-stale-{uuid4().hex[:8]}")
@@ -721,7 +725,7 @@ def test_a_stale_mapping_that_work_swallowed_is_still_retried():
 
     def work():
         calls.append(len(calls) + 1)
-        change = assign_own(Device.objects.get(pk=device.pk), "default", 9403)
+        change = own_id_change(Device.objects.get(pk=device.pk), "default", 9403)
         if len(calls) == 1:
             seed_stored_mapping_row(device, {"default": 9404})
         row = Device.objects.select_for_update().get(pk=device.pk)

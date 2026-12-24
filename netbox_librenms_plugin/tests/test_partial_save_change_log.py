@@ -28,7 +28,11 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_virtual_chassis,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import mapping_from_change_record, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapping_from_change_record,
+    own_id_change,
+    stored_mapping_for_test,
+)
 from netbox_librenms_plugin.tests.view_test_helpers import (
     make_request,
     render_module_tab,
@@ -348,7 +352,6 @@ def test_a_refused_targeted_check_saves_neither_the_columns_nor_the_mapping():
     """The partial save keeps its targeted checks: a refusal writes no mapping and records no change."""
     from dcim.models import Device, DeviceType, Manufacturer, Platform
 
-    from netbox_librenms_plugin.server_mappings import assign_own
     from netbox_librenms_plugin.views.imports.actions import _save_device
 
     stale = make_device("partial-save-mapping-refused")
@@ -364,7 +367,7 @@ def test_a_refused_targeted_check_saves_neither_the_columns_nor_the_mapping():
     stale.platform = platform
 
     with _change_logging("partial-save-mapping-refused-user"):
-        response = _save_device(stale, ["platform"], mapping=assign_own(stale, SERVER_KEY, 7303))
+        response = _save_device(stale, ["platform"], mapping=own_id_change(stale, SERVER_KEY, 7303))
 
     assert response is not None
     assert _changes(stale, "update") == []

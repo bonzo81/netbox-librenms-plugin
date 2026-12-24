@@ -941,21 +941,39 @@ def assign_port(obj, server: str, port_id) -> MappingChange:
     return _assign_id(obj, server, port_id)
 
 
-def assign_own(obj, server: str, identity) -> MappingChange:
+NO_VERDICT = "The LibreNMS device was not checked for this object, so it is not linked."
+
+
+def _require_verdict(verdict, obj, server: str, identity, after: MappingState) -> None:
+    """Refuse a device binding without an allowed verdict for exactly this object, ID and mapping."""
+    from netbox_librenms_plugin.identity_rule import Verdict, slots_of
+
+    if not isinstance(verdict, Verdict) or not verdict.covers(obj, server, identity, slots_of(after, server)):
+        raise ValueError(NO_VERDICT)
+    if not verdict.allowed:
+        raise ValueError(verdict.refusal)
+
+
+def assign_own(obj, server: str, identity, *, verdict) -> MappingChange:
     """
     Build the change that maps the Device or VM *obj* to its own *identity* on *server*.
 
     The general setter. An OOB entry on the server stays. A legacy value is not migrated
     (``SKIPPED_LEGACY``), and an identity that is not a positive ID is not stored
-    (``SKIPPED_INVALID_ID``). A corrupt stored value is replaced.
+    (``SKIPPED_INVALID_ID``). A corrupt stored value is replaced. *verdict* is the
+    :func:`~netbox_librenms_plugin.identity_rule.host_verdict` of this binding.
 
     Raises:
-        ValueError: *obj* holds a port identity.
+        ValueError: *obj* holds a port identity, or *verdict* does not allow this binding.
 
     """
     if _space_of(type(obj)) is not IdentitySpace.DEVICE:
         raise ValueError(f"assign_own() binds a device identity, not a port of a {type(obj).__name__}.")
-    return _assign_id(obj, server, identity)
+    change = _assign_id(obj, server, identity)
+    # A skipped change binds nothing, so it needs no verdict.
+    if change.outcome in (ChangeOutcome.APPLIED, ChangeOutcome.UNCHANGED):
+        _require_verdict(verdict, obj, server, identity, change.after)
+    return change
 
 
 def link_import(

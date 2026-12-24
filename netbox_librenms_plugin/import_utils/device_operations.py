@@ -11,13 +11,14 @@ from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
+from ..identity_rule import CheckedRow, Kind, Signal, check_row
 from ..import_validation_helpers import (
     apply_merge_candidates,
     apply_oob_detection_result,
     clear_match_derived_action_fields,
 )
 from ..ip_addressing import parse_host_address
-from ..librenms_api import LibreNMSAPI, librenms_id_owned_message
+from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
 from ..librenms_ids import coerce_librenms_id
 from ..models import RuleConfigurationError
 from ..platform_versions import (
@@ -1703,6 +1704,16 @@ def validate_device_for_import(  # noqa: C901
         return result
 
 
+def new_object_check(obj, server_key: str, device_id, libre_device: dict) -> CheckedRow:
+    """
+    Check that the LibreNMS row *libre_device* may become the new, unsaved Device or VM *obj*.
+
+    The import preview and the import itself both call it, so an offered import is one that the write accepts.
+    *obj* has the platform and the device type that the import gives it.
+    """
+    return check_row(obj, server_key, libre_device, signal=Signal.NEW, kind=Kind.IMPORT, requested_id=device_id)
+
+
 def _validate_and_insert(row, _mapping_fields=frozenset()):
     """Validate the whole new row and insert it once, with its mapping already on it."""
     row.full_clean()
@@ -1930,7 +1941,7 @@ def import_single_device(  # noqa: C901
                     "device": None,
                     "message": "",
                     # Unrestricted claim search and no user here, so the owner stays unnamed.
-                    "error": librenms_id_owned_message(device_id),
+                    "error": LIBRENMS_ID_OWNED_MESSAGE,
                     "synced": {},
                 }
 
@@ -2009,7 +2020,10 @@ def import_single_device(  # noqa: C901
 
             # Create the device with its mapping: the claim and the owner check come before the insert.
             device = Device(**device_data)
-            persist_mapping(device, assign_own(device, api.server_key, device_id), write=_validate_and_insert)
+            verdict = new_object_check(device, api.server_key, device_id, libre_device).verdict
+            persist_mapping(
+                device, assign_own(device, api.server_key, device_id, verdict=verdict), write=_validate_and_insert
+            )
 
         # Sync additional data based on options
         sync_options = sync_options or {}

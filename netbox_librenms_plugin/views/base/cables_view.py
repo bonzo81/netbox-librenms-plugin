@@ -1264,6 +1264,9 @@ class BaseCableTableView(
         links_data.extend(self._collect_cable_links(oob_links, oob_map, oob_alt_map, OOB_INVENTORY_SOURCE))
         return True
 
+    # The refusal of the host discovery in the last fetch, for post() to show.
+    _host_refusal = None
+
     def get_links_data(self, obj, server_key=None, sync_device=None):
         """Fetch links data from LibreNMS for the device and add local port names."""
         # Scope DB lookups (sync device / OOB) and the ports cache to the POST-resolved
@@ -1295,9 +1298,9 @@ class BaseCableTableView(
         # passed to get_device_links()/get_ports() as device id 1 (int(True)) — fetching a
         # stranger's links. Mirrors the GET/interfaces-POST contract.
         self.librenms_id, lookup_error = self.resolve_librenms_id(lookup_device)
-        self._librenms_id_unresolved = lookup_error is not None
-        if lookup_error is not None:
-            self._links_fetch_error = lookup_error.message
+        # A refused discovery is a device without a host ID: its OOB rows stay, and post() shows the refusal.
+        self._host_refusal = self.scoped_lookup_message(lookup_error) if lookup_error is not None else None
+        self._links_fetch_error = self._host_refusal
         if self.librenms_id is None:
             # OOB-only / unmapped device: skip the host LLDP call. get_device_links(None) would
             # GET /devices/None/links and always 404 for no benefit. Synthesize the same not-ok
@@ -1402,13 +1405,13 @@ class BaseCableTableView(
         # that as a successful empty refresh would overwrite the cache with [] and drop the
         # very rows we couldn't re-fetch. So fall back to None (failure) in that case.
         host_mapping_absent_but_oob_scoped = (
-            self.librenms_id is None and lookup_error is None and oob_linked and not self._oob_links_fetch_failed
+            self.librenms_id is None and oob_linked and not self._oob_links_fetch_failed
         )
         if (
             not links_data
             and self._links_fetch_error
             and not host_mapping_absent_but_oob_scoped
-            and not self._serial_source_skipped
+            and (self._host_refusal or not self._serial_source_skipped)
         ):
             return None
         return links_data
@@ -2926,14 +2929,6 @@ class BaseCableTableView(
             snapshot = self._read_cached_cable_snapshot(cache_key)
         if snapshot is None:
             return None
-        if snapshot.get("refresh_incomplete"):
-            return {
-                "table": None,
-                "object": obj,
-                "cache_expiry": None,
-                "server_key": server_key,
-                "refresh_incomplete": True,
-            }
 
         raw_links = self._store_raw_cable_links(snapshot, cache_key, fetch_fresh)
         if raw_links is None:
@@ -2972,9 +2967,8 @@ class BaseCableTableView(
         """
         Fetch a live snapshot of the device's cable rows.
 
-        Returns None when the fetch truly failed, ``{"refresh_incomplete": True}`` when the
-        device's LibreNMS identity could not be resolved, else the snapshot with the list of
-        sources that came back incomplete.
+        Returns None when the fetch truly failed, else the snapshot with the list of sources that
+        came back incomplete.
         """
         cached_before_refresh = cache.get(cache_key)
         links_data = self.get_links_data(obj, server_key=server_key, sync_device=cache_device)
@@ -2986,9 +2980,6 @@ class BaseCableTableView(
         if links_data is None:
             cache.delete(cache_key)
             return None
-        if getattr(self, "_librenms_id_unresolved", False):
-            cache.delete(cache_key)
-            return {"refresh_incomplete": True}
 
         incomplete_sources = []
         if getattr(self, "_links_fetch_error", None) and getattr(self, "librenms_id", None) is not None:
@@ -3170,18 +3161,6 @@ class BaseCableTableView(
                 {"cable_sync": {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}},
             )
 
-        if context.get("refresh_incomplete"):
-            messages.warning(
-                request,
-                "Cable refresh was incomplete. No cable rows were loaded. Refresh Cables to try again.",
-            )
-            SyncCacheConsistency(obj).mark_refresh_failure(
-                SyncTab.CABLES,
-                server_key,
-                actor_id=request_actor_id(request),
-            )
-            return self.render_sync_partial(request, obj, server_key, {"cable_sync": context})
-
         # Decide the outcome before announcing it. cache.set() does not confirm that the
         # snapshot exists, and an eviction can remove it before this check.
         coordinator = SyncCacheConsistency(obj)
@@ -3202,9 +3181,9 @@ class BaseCableTableView(
         # as "successful"), so warn when the host fetch failed but we had a host id to query —
         # otherwise host-side cables are silently omitted under a success banner. Skip for an
         # OOB-only device (librenms_id is None), where a host fetch failure is expected.
-        if getattr(self, "_links_fetch_error", None) and (
-            getattr(self, "librenms_id", None) is not None or getattr(self, "_librenms_id_unresolved", False)
-        ):
+        if self._host_refusal:
+            messages.error(request, self._host_refusal)
+        if getattr(self, "_links_fetch_error", None) and getattr(self, "librenms_id", None) is not None:
             logger.warning(
                 "Host links fetch failed for device %s: %s",
                 self.librenms_id,
