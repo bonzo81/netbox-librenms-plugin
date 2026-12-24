@@ -60,6 +60,12 @@ def _device_payload(device_id, hostname=None, **overrides):
     return payload
 
 
+def _serve(server, rows):
+    """Answer the ID of each row in *rows* with that row."""
+    for device_id, row in rows.items():
+        server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+
+
 def _job(user, tag):
     from core.models import Job
 
@@ -461,7 +467,7 @@ class TestImportDevicesJob:
             ),
             6402: _device_payload(6402, hostname="background-imported-vm"),
         }
-        librenms_server.register("/api/v0/devices/6401", {"status": "ok", "devices": [rows[6401]]})
+        _serve(librenms_server, rows)
 
         ImportDevicesJob(job).run(
             request=queued_request(job.user),
@@ -481,7 +487,6 @@ class TestImportDevicesJob:
             ],
             server_key=SERVER_KEY,
             sync_options={"sync_interfaces": False, "sync_cables": False},
-            libre_devices_cache=rows,
         )
 
         job.refresh_from_db()
@@ -517,7 +522,7 @@ class TestImportDevicesJob:
                 location=infrastructure.site.name,
             )
         }
-        librenms_server.register("/api/v0/devices/6404", {"status": "ok", "devices": [rows[6404]]})
+        _serve(librenms_server, rows)
         ImportDevicesJob(job).run(
             request=queued_request(job.user),
             import_plans=[
@@ -530,7 +535,6 @@ class TestImportDevicesJob:
                 for device_id in (6403, 6404)
             ],
             server_key=SERVER_KEY,
-            libre_devices_cache=rows,
         )
 
         job.refresh_from_db()
@@ -560,7 +564,7 @@ class TestImportDevicesJob:
                 location=infrastructure.site.name,
             )
         }
-        librenms_server.register("/api/v0/devices/6421", {"status": "ok", "devices": [rows[6421]]})
+        _serve(librenms_server, rows)
         # A 500 is a failed read, unlike the 404 that means "this device holds no inventory".
         librenms_server.register("/api/v0/inventory/6421", {"status": "error"}, status=500)
 
@@ -581,7 +585,6 @@ class TestImportDevicesJob:
                 }
             ],
             server_key=SERVER_KEY,
-            libre_devices_cache=rows,
         )
 
         job.refresh_from_db()
@@ -603,6 +606,7 @@ class TestImportDevicesJob:
             6405: _device_payload(6405, hostname=target.name, sysName=target.name),
             6406: _device_payload(6406, hostname=target.name, sysName=target.name),
         }
+        _serve(librenms_server, rows)
         device_count = Device.objects.count()
         vm_count = VirtualMachine.objects.count()
 
@@ -623,7 +627,6 @@ class TestImportDevicesJob:
                 },
             ],
             server_key=SERVER_KEY,
-            libre_devices_cache=rows,
         )
 
         job.refresh_from_db()
@@ -658,7 +661,6 @@ class TestImportDevicesJob:
                     }
                 ],
                 server_key=SERVER_KEY,
-                libre_devices_cache={6407: _device_payload(6407)},
             )
 
         job.refresh_from_db()
@@ -672,6 +674,7 @@ class TestImportDevicesJob:
         cluster = make_cluster("background-vm-only-cluster")
         user = _import_user("vm-only", devices=False)
         job = _job(user, "vm-only-import")
+        _serve(librenms_server, {6408: _device_payload(6408, hostname="background-vm-only")})
 
         ImportDevicesJob(job).run(
             request=queued_request(job.user),
@@ -684,7 +687,6 @@ class TestImportDevicesJob:
                 }
             ],
             server_key=SERVER_KEY,
-            libre_devices_cache={6408: _device_payload(6408, hostname="background-vm-only")},
         )
 
         job.refresh_from_db()

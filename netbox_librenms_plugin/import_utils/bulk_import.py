@@ -40,7 +40,9 @@ from .device_operations import (
     _describe_existing_librenms_link,
     effective_import_device_type,
     import_single_device,
+    remove_new_object_refusal,
     resolve_device_by_host_ip,
+    set_new_object_refusal,
     validate_device_for_import,
 )
 from .filters import _safe_disabled, get_librenms_devices_for_import
@@ -145,7 +147,8 @@ def detect_collisions_for_device_ids(
         device_ids: LibreNMS device ids about to be imported.
         api: A LibreNMS API client. ``get_device_info`` is called directly only for ids
             missing from the cache. Virtual chassis detection also uses the client.
-        libre_devices_cache: Optional ``{device_id: libre_device}`` pre-fetched data.
+        libre_devices_cache: Optional ``{device_id: row}`` of the rows that this import already read
+            live. The scan reads a missing row live and adds it, so each row is read once.
         sync_options: Optional sync options (``use_sysname`` / ``strip_domain``).
         job: Optional background-job context. When set, cancellation is polled the same
             way the import loops poll it (first id, then every 5th); a cancelled job stops
@@ -397,8 +400,8 @@ def bulk_import_devices_shared(  # noqa: C901
         sync_options: Sync options to apply to all devices
         manual_mappings_per_device: Dict mapping device_id to manual_mappings dict
             Example: {1179: {'device_role_id': 5}, 1180: {'device_role_id': 3}}
-        libre_devices_cache: Optional dict mapping device_id to pre-fetched device data
-            to avoid redundant API calls. Example: {123: {...device_data...}}
+        libre_devices_cache: Optional dict of the rows that this import already read live, keyed by
+            device ID. It never holds a row of the search cache.
         job: Optional JobRunner instance for progress logging and cancellation checks
         user: User performing the import (for permission checks). If job is provided,
             user is extracted from job.job.user if not explicitly passed.
@@ -727,8 +730,8 @@ def bulk_import_devices(
         sync_options: Sync options to apply to all devices
         manual_mappings_per_device: Dict mapping device_id to manual_mappings dict
             Example: {1179: {'device_role_id': 5}, 1180: {'device_role_id': 3}}
-        libre_devices_cache: Optional dict mapping device_id to pre-fetched device data
-            to avoid redundant API calls. Example: {123: {...device_data...}}
+        libre_devices_cache: Optional dict of the rows that this import already read live, keyed by
+            device ID. It never holds a row of the search cache.
         user: User performing the import (for permission checks)
 
     Returns:
@@ -1268,6 +1271,7 @@ def _refresh_existing_device(  # noqa: C901
             # stays inconsistent with the resolved match.
             remove_validation_issue(validation, "site")
             remove_validation_issue(validation, "device type")
+            remove_new_object_refusal(validation)
             if not actual_is_vm and hasattr(new_device, "role") and new_device.role:
                 apply_role_to_validation(validation, new_device.role, is_vm=False)
             elif not actual_is_vm:
@@ -1293,6 +1297,7 @@ def _refresh_existing_device(  # noqa: C901
             # just cleared above, its create-time role/placement blocker was lost; re-add it so the
             # row can't flip to importable while still missing a required selection.
             _reassert_new_import_blockers(validation)
+            set_new_object_refusal(validation, libre_device, server_key)
             recalculate_validation_status(validation, is_vm=import_as_vm)
     except AmbiguousLibreNMSIdError as exc:
         # An ambiguous librenms_id (matching multiple records) must block import rather

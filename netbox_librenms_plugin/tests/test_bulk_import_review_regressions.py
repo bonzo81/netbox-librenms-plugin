@@ -247,7 +247,6 @@ def test_background_collision_gate_uses_job_user_scope(monkeypatch):
             }
         ],
         server_key="default",
-        libre_devices_cache=rows,
     )
 
     job_row.refresh_from_db()

@@ -1184,6 +1184,11 @@
       <i class="mdi mdi-close-circle me-2"></i>
       <div>
         <strong>Cannot Import</strong> — Validation issues prevent import.
+        <ul class="mb-0 ps-3">
+          {% for issue in validation.issues %}
+            <li><small>{{ issue }}</small></li>
+          {% endfor %}
+        </ul>
       </div>
     </div>
   {% endif %}

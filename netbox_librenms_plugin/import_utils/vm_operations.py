@@ -23,12 +23,12 @@ from ..server_mappings import (
     lock_librenms_id_assignment,
     persist_mapping,
 )
-from ..utils import exception_text_for
+from ..utils import exception_text_for, row_identity_matches
 from .bulk_import import _is_job_cancelled
 from .device_operations import (
     _determine_device_name,
     _validate_and_insert,
-    fetch_device_with_cache,
+    get_librenms_device_by_id,
     import_platform_warnings,
     new_object_check,
     validate_device_for_import,
@@ -212,7 +212,7 @@ def bulk_import_vms(
             and optional Device Role.
         api: LibreNMSAPI instance for device fetching.
         sync_options: Optional dict with use_sysname and strip_domain settings.
-        libre_devices_cache: Optional pre-fetched device data cache.
+        libre_devices_cache: Optional dict of the rows that this import already read live.
         job: Optional JobRunner instance for background job logging and cancellation.
         user: User performing the import (for permission checks). If job is provided,
             user is extracted from job.job.user if not explicitly passed.
@@ -266,10 +266,11 @@ def bulk_import_vms(
         log.info(f"Processing VM {idx} of {len(vm_ids)}")
 
         try:
-            # Fetch device data (uses cache helper)
-            libre_device = fetch_device_with_cache(vm_id, api, api.server_key, libre_devices_cache)
+            libre_device = (libre_devices_cache or {}).get(vm_id)
+            if not row_identity_matches(libre_device, vm_id):
+                libre_device = get_librenms_device_by_id(api, vm_id, use_cache=False)
 
-            if not libre_device:
+            if not row_identity_matches(libre_device, vm_id):
                 result["failed"].append(
                     {
                         "device_id": vm_id,

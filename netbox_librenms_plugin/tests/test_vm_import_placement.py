@@ -518,7 +518,7 @@ def test_a_lock_conflict_in_a_vm_create_fails_only_that_row_with_the_try_again_t
 
 
 @pytest.mark.django_db
-def test_background_job_deserializes_the_same_site_placement_plan(settings):
+def test_background_job_deserializes_the_same_site_placement_plan(settings, librenms_server):
     """The queued path must consume the explicit plan without cluster-based classification."""
     from core.models import Job
     from dcim.models import Site
@@ -539,7 +539,7 @@ def test_background_job_deserializes_the_same_site_placement_plan(settings):
         settings,
         {
             "vm-job": {
-                "librenms_url": "http://127.0.0.1:9",
+                "librenms_url": librenms_server.url,
                 "api_token": "test-token",
                 "verify_ssl": False,
             }
@@ -560,6 +560,8 @@ def test_background_job_deserializes_the_same_site_placement_plan(settings):
         "disabled": 0,
     }
 
+    librenms_server.register(f"/api/v0/devices/{source_device_id}", {"status": "ok", "devices": [libre_device]})
+
     ImportDevicesJob(job).run(
         request=queued_request(job.user),
         import_plans=[
@@ -572,7 +574,6 @@ def test_background_job_deserializes_the_same_site_placement_plan(settings):
         ],
         server_key="vm-job",
         sync_options={"sync_interfaces": False, "sync_cables": False},
-        libre_devices_cache={source_device_id: libre_device},
     )
 
     imported = VirtualMachine.objects.get(name="vm-job-placement.example.test")
@@ -583,7 +584,7 @@ def test_background_job_deserializes_the_same_site_placement_plan(settings):
 
 
 @pytest.mark.django_db
-def test_background_job_applies_host_placement(settings):
+def test_background_job_applies_host_placement(settings, librenms_server):
     """The queued path must re-resolve and apply a permission-scoped host Device."""
     from core.models import Job
     from dcim.models import Device
@@ -609,7 +610,7 @@ def test_background_job_applies_host_placement(settings):
         settings,
         {
             "vm-job-host": {
-                "librenms_url": "http://127.0.0.1:9",
+                "librenms_url": librenms_server.url,
                 "api_token": "test-token",
                 "verify_ssl": False,
             }
@@ -630,6 +631,8 @@ def test_background_job_applies_host_placement(settings):
         "disabled": 0,
     }
 
+    librenms_server.register(f"/api/v0/devices/{source_device_id}", {"status": "ok", "devices": [libre_device]})
+
     ImportDevicesJob(job).run(
         request=queued_request(job.user),
         import_plans=[
@@ -641,7 +644,6 @@ def test_background_job_applies_host_placement(settings):
             }
         ],
         server_key="vm-job-host",
-        libre_devices_cache={source_device_id: libre_device},
     )
 
     imported = VirtualMachine.objects.get(name="vm-job-host-placement.example.test")
