@@ -47,12 +47,6 @@ HTTP_NOT_FOUND = 404
 logger = logging.getLogger(__name__)
 
 
-def _strip_snmp_credentials(device_data):
-    """Remove SNMP secrets that are not needed by plugin consumers."""
-    for field in SNMP_CREDENTIAL_FIELDS:
-        device_data.pop(field, None)
-
-
 def librenms_id_cache_key(obj, server_key):
     """
     Return the cache key that holds the discovered LibreNMS ID of *obj* on *server_key*.
@@ -90,6 +84,15 @@ def stored_librenms_id(obj, server_key):
     if librenms_id is not None:
         return librenms_id
     return cache.get(librenms_id_cache_key(obj, server_key))
+
+
+def normalized_device_row(row):
+    """Return the device *row* without its SNMP secrets and with the name of its location."""
+    row = {key: value for key, value in row.items() if key not in SNMP_CREDENTIAL_FIELDS}
+    # LibreNMS 26.5.0 and later give the location as an object.
+    if isinstance(row.get("location"), dict):
+        row["location"] = row["location"].get("location")
+    return row
 
 
 def normalized_pair_key(first_port, second_port):
@@ -661,7 +664,7 @@ class LibreNMSAPI:
             row = response.json()["devices"][0]
         except (requests.exceptions.RequestException, ValueError, IndexError, KeyError, TypeError):
             return None
-        return row if isinstance(row, dict) else None
+        return normalized_device_row(row) if isinstance(row, dict) else None
 
     def get_device_info(self, device_id, use_cache=True):
         """
@@ -718,15 +721,7 @@ class LibreNMSAPI:
             device_data = response.json()["devices"][0]
             if not isinstance(device_data, dict):
                 return False, None
-            _strip_snmp_credentials(device_data)
-            # LibreNMS 26.5.0 returns the full location relationship object
-            # (keys: id, location, lat, lng, timestamp, fixed_coordinates)
-            # instead of a flat location name string. Normalise to the name so
-            # downstream consumers receive a consistent value.
-            location = device_data.get("location")
-            if isinstance(location, dict):
-                device_data["location"] = location.get("location")
-            result = (True, device_data)
+            result = (True, normalized_device_row(device_data))
             cache.set(cache_key, result, timeout=DEVICE_INFO_CACHE_TIMEOUT)
             return result
         except (ValueError, IndexError, KeyError, TypeError):
@@ -2061,17 +2056,7 @@ class LibreNMSAPI:
                     return False, msg or "Unexpected response format: missing 'devices' list"
                 if not all(isinstance(item, dict) for item in devices):
                     return False, "Unexpected response format: invalid item shape in 'devices'"
-                for device in devices:
-                    _strip_snmp_credentials(device)
-                # LibreNMS 26.5.0 returns the full location relationship object
-                # (keys: id, location, lat, lng, timestamp, fixed_coordinates)
-                # instead of a flat location name string. Normalise each device's
-                # location to the name so downstream consumers receive a consistent value.
-                for device in devices:
-                    location = device.get("location")
-                    if isinstance(location, dict):
-                        device["location"] = location.get("location")
-                return True, devices
+                return True, [normalized_device_row(device) for device in devices]
 
             # LibreNMS API v0 always returns JSON objects, so result is always
             # a dict here; the isinstance guard is purely defensive.
