@@ -363,9 +363,10 @@ def host_verdict(obj, server: str, facts: RowFacts, *, signal: Signal) -> Verdic
     if facts.device_id in (slots_after.oob, read_mapping(owner).oob_id(server)):
         evidence.add(Reason.OWN_CONTROLLER_ID)
 
-    if not facts.addresses:
+    # A confirmed link needs no address: a missing one contradicts nothing.
+    if not facts.addresses and signal is Signal.NEW:
         reasons.add(Reason.ADDRESS_UNKNOWN)
-    elif holders := _oob_ip_holders(facts.addresses):
+    if holders := _oob_ip_holders(facts.addresses):
         scope = address_scope(obj, server)
         if any(pk not in scope for pk, _also_primary in holders):
             reasons.add(Reason.FOREIGN_CONTROLLER_ADDRESS)
