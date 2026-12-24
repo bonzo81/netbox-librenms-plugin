@@ -62,6 +62,20 @@ Use when **two different NetBox devices** turn out to represent one physical box
 
 The validation modal lists both candidates (hostname-matched and serial-matched) with their current linkage, and you pick which one to **keep** (the *winner*) and which to absorb (the *donor*). Merging consolidates the donor's LibreNMS link state under the active server key into the winner, clears the donor's active link, and writes a `_migrated_to` marker on the donor pointing at the winner. Interfaces, cables, and primary/OOB IPs are **not** moved automatically — you re-home those incrementally (see below).
 
+### When an action is refused
+
+Each of these actions, and each **Link** action, reads the LibreNMS device again when you submit it. The action writes nothing and shows the reason when one of these is true:
+
+- The LibreNMS device no longer matches the NetBox device by its name, serial number or IP address.
+- The LibreNMS device answers at the out-of-band IP address of a different NetBox device. The address of a member of the same Virtual Chassis, or of a device that was merged into this one, is not a different device.
+- The LibreNMS device would become the host, but it looks like a controller.
+- Another NetBox object already has the LibreNMS ID.
+- Another member of the same Virtual Chassis already has a link to that server. **Add as OOB** stores the controller on the member that has the link.
+- LibreNMS reports no IP address for a device that has no link yet.
+- The NetBox device has a legacy LibreNMS ID. Convert it first, as described in [Custom Field Setup](../configuration/custom_field.md).
+
+**Promote to host** and **Merge** also read each LibreNMS device whose link they move, and apply the same rules to it.
+
 ## Migrating a donor device after a merge
 
 A donor device (one with a `_migrated_to` marker) shows a banner on its LibreNMS sync page with **Move to winner** actions, so you can move resources over at your own pace:
