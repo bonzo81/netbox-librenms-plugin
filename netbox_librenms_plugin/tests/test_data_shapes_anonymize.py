@@ -2081,6 +2081,8 @@ def test_sub_unit_stays_paired_when_its_name_is_not_kept(recording_server, field
         ("ether1.10-20", "ether1.10-20.30"),
         ("ether1", "ether1.001122334455"),
         ("", "4471"),
+        ("tenantlink", "tenantlink.001122334455"),
+        ("tenantlink.10-20", "tenantlink.10-20.30"),
     ],
 )
 def test_number_that_is_no_sub_unit_is_hashed_whole_next_to_its_base(base, name):
@@ -2109,6 +2111,29 @@ def test_remote_port_of_a_recorded_device_takes_the_name_of_that_port(recording_
 
     assert matched_port(rec) == 1
     assert matched_port(anonymized) == _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]["port_id"]
+
+
+@pytest.mark.parametrize("base", ["5", "wlan-1-1", "ether1-customer"])
+def test_remote_sub_unit_is_still_masked_by_its_port(recording_server, base):
+    """A neighbour that reports a port and its sub-unit on one link still gives one cable row."""
+    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+
+    rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
+    rec["responses"]["GET /api/v0/devices/1/links"] = {
+        "status": "ok",
+        "links": [
+            {"id": i, "local_port_id": 1, "remote_device_id": 9, "remote_port_id": None, "remote_port": name}
+            for i, name in enumerate((base, f"{base}.100"), 1)
+        ],
+    }
+
+    def remote_ports(recording):
+        _server, api = recording_server(recording)
+        _links_ok, links = api.get_device_links(recording["device_id"])
+        return [row["remote_port"] for row in BaseCableTableView._collect_cable_links(links["links"], {}, {}, "main")]
+
+    assert remote_ports(rec) == [base]
+    assert len(remote_ports(anonymize_recording(rec))) == 1
 
 
 def test_one_annotated_name_in_two_responses_keeps_its_token():

@@ -24,7 +24,6 @@ from typing import NamedTuple
 
 from netbox_librenms_plugin.constants import (
     GENERIC_CONTAINER_MODELS,
-    INTERFACE_NAME_FIELDS,
     JUNOS_FPC_DESCR_PREFIX,
     JUNOS_FPC_LOCATOR_RE,
     JUNOS_FPC_MEMBER_DESCR_RE,
@@ -498,6 +497,12 @@ _COLON_RUN_RE = re.compile(r"[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}")
 _INTERFACE_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
 
 
+def _split_sub_unit(name):
+    """Return the base and the number of a name with one ".N" sub-unit part, or None."""
+    match = _SUB_UNIT_RE.fullmatch(name)
+    return match.groups() if match and not _TWO_DOTTED_PARTS_RE.search(name) else None
+
+
 def _anon_interface_name(value, rules):
     """Anonymize an ifName/ifDescr, and hash it whole when the result still holds address text."""
     name = _anon_interface_name_parts(value, rules)
@@ -545,12 +550,12 @@ def _anon_interface_name_parts(value, rules):
     # stops seeing the aggregate at all — the shape the recording exists to reproduce.
     if _LAG_NAME_SHAPE_RE.match(value) and name_matches_lag_pattern(value, rules.lag_patterns):
         return value
-    base, separator, suffix = value.rpartition(".")
-    if separator and suffix.isdigit() and base:
+    if sub_unit := _split_sub_unit(value):
+        base, unit = sub_unit
         kept_base = _anon_interface_name(base, rules)
         # XOS has no ".N" sub-unit, so an XOS base does not keep one.
         if not _XOS_PORT_TOKEN_RE.fullmatch(kept_base):
-            return f"{kept_base}.{suffix}"
+            return f"{kept_base}.{unit}"
     return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
 
 
@@ -981,14 +986,14 @@ def _compile_serial_default_labels(recording):
 
 def _map_interface_names(names, rules):
     """
-    Map each raw name of one name field to its anonymized name.
+    Map each raw name of one interface-name key to its anonymized name.
 
     Two raw names never share a shortened name, because name lookups drop a name that two ports
     hold. A port and its sub-units keep their names only when the recording can keep all of them.
     Otherwise the port is hashed whole, and each sub-unit takes that pseudonym and its own ".N".
 
     Args:
-        names (set[str]): The different raw names that the recording holds in the field.
+        names (set[str]): The different raw names that the recording holds for the key.
         rules (_Rules): The recording-derived rules.
 
     Returns:
@@ -1000,9 +1005,9 @@ def _map_interface_names(names, rules):
     hashed = {name for name, kept in mapped.items() if kept != name and uses[kept] > 1}
     sub_units = {}
     for name in names:
-        sub_unit = _SUB_UNIT_RE.fullmatch(name)
-        if sub_unit and sub_unit[1] in names and not _TWO_DOTTED_PARTS_RE.search(name):
-            base, unit = sub_units[name] = sub_unit.groups()
+        sub_unit = _split_sub_unit(name)
+        if sub_unit and sub_unit[0] in names:
+            base, unit = sub_units[name] = sub_unit
             if mapped[name] != f"{mapped[base]}.{unit}":
                 hashed.add(base)
     mapped.update({name: f"{ANON_INTERFACE_NAME_PREFIX}{_hash(name, rules.salt)}" for name in hashed})
@@ -1070,11 +1075,11 @@ def anonymize_recording(recording, *, salt="", serial_key=None):
         serial_default_labels=_compile_serial_default_labels(recording),
         doc_ips={},
     )
-    raw_names = {field: set() for field in INTERFACE_NAME_FIELDS}
+    raw_names = {key: set() for key in INTERFACE_NAME_KEYS}
     _collect_strings(recording.get("responses"), raw_names)
-    interface_names = {field: _map_interface_names(names, rules) for field, names in raw_names.items()}
+    interface_names = {key: _map_interface_names(names, rules) for key, names in raw_names.items()}
     # A device can be its own neighbour, so a remote port name takes the name of the recorded port.
-    interface_names["remote_port"] = interface_names["ifDescr"] | interface_names["ifName"]
+    interface_names["remote_port"] |= interface_names["ifDescr"] | interface_names["ifName"]
     rules = rules._replace(interface_names=interface_names)
     out["responses"] = {
         database_ids.route(key): _walk(body, rules) for key, body in recording.get("responses", {}).items()
