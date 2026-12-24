@@ -191,7 +191,7 @@ REFUSALS: Mapping[Reason, str] = MappingProxyType(
     }
 )
 
-ANOTHER_DEVICE_ROW = "LibreNMS answered with another device than the one this object is linked to."
+ANOTHER_DEVICE_ROW = "LibreNMS did not answer with the requested device."
 
 
 @dataclass(frozen=True)

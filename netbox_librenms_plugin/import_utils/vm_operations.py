@@ -30,7 +30,7 @@ from .device_operations import (
     _validate_and_insert,
     get_librenms_device_by_id,
     import_platform_warnings,
-    new_object_check,
+    new_object_verdict,
     validate_device_for_import,
 )
 from .permissions import require_permissions
@@ -182,7 +182,7 @@ def create_vm_from_librenms(
             comments=f"Imported from LibreNMS (device_id={librenms_device_id}) by netbox-librenms-plugin on {import_time}",
         )
         # The mapping goes on before the one save: a second save would log an update without a before-state.
-        verdict = new_object_check(vm, server_key, librenms_device_id, libre_device).verdict
+        verdict = new_object_verdict(vm, server_key, librenms_device_id, libre_device)
         persist_mapping(vm, assign_own(vm, server_key, librenms_device_id, verdict=verdict), write=_validate_and_insert)
 
     logger.info(f"Created VM {vm.name} (ID: {vm.pk}) from LibreNMS device {libre_device['device_id']}")
