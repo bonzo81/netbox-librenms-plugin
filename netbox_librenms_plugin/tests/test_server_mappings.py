@@ -22,6 +22,7 @@ from netbox_librenms_plugin.server_mappings import (
     MappingRole,
     PreferenceStatus,
     assign_own,
+    assign_port,
     attach_oob,
     chassis_holder_refusal,
     chassis_links,
@@ -2010,3 +2011,21 @@ class TestRetiredDonors:
 
         assert retired_donor_pks([winner.pk], "default") == {donor.pk}
         assert retired_donor_pks([winner.pk], "secondary") == frozenset()
+
+
+@pytest.mark.django_db
+class TestIdentitySpacesHaveOneBuilderEach:
+    """A device identity and a port identity are two number ranges, so no builder writes both."""
+
+    def test_a_port_never_binds_to_a_device(self):
+        with pytest.raises(ValueError, match="Device"):
+            assign_port(_dev(), "default", 42)
+
+    def test_a_device_identity_never_binds_to_an_interface(self):
+        with pytest.raises(ValueError, match="Interface"):
+            assign_own(make_interface(_dev(), "Ethernet1"), "default", 42)
+
+    def test_a_port_binds_to_an_interface(self):
+        change = assign_port(make_interface(_dev(), "Ethernet1"), "default", 42)
+
+        assert change.after.own_id("default") == 42
