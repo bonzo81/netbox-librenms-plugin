@@ -1,4 +1,4 @@
-"""Browser checks for the host-or-controller choice of the validation dialog."""
+"""Browser checks for the host-or-controller choice of the validation dialog, and for the banner of an object page."""
 
 import json
 from pathlib import Path
@@ -110,3 +110,24 @@ def test_a_request_of_the_dialog_carries_the_choice_of_the_dialog(dialog):
         dialog.get_by_role("button", name="Link to LibreNMS").click()
 
     assert (posted[0]["declared_7"], posted[0]["action"]) == (["host"], ["link"])
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_the_object_page_loads_its_banner(page, status):
+    banner = {"reason": "foreign_controller_address", "is_controller": False, "text": "Refused.", "server_name": "LNMS"}
+    fragment = _render("htmx/identity_banners.html", banners=[{**banner, "sync_url": f"{ORIGIN}/sync"}])
+    page.route(
+        f"{ORIGIN}/identity_banner",
+        lambda route: route.fulfill(status=status, content_type="text/html", body=fragment if status == 200 else "No"),
+    )
+    placeholder = _render("inc/_identity_banner_placeholder.html", object_type="device", object=SimpleNamespace(pk=5))
+    page.set_content(f"<main>{placeholder}<h1>Device</h1></main>")
+
+    with page.expect_response(f"{ORIGIN}/identity_banner"):
+        page.add_script_tag(path=HTMX_PATH)
+
+    if status == 200:
+        expect(page.get_by_role("alert")).to_contain_text("Refused.")
+        expect(page.get_by_role("link")).to_have_attribute("href", f"{ORIGIN}/sync")
+    else:
+        expect(page.locator("main")).to_have_text("Device")

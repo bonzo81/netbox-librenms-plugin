@@ -41,18 +41,9 @@
 
 {% block content %}
 
-{% if identity_refusal %}
-<div class="alert alert-danger d-flex align-items-start" role="alert" data-identity-refusal="{{ identity_refusal_reason }}">
-    <i class="mdi mdi-link-variant-off me-2 fs-3"></i>
-    <div>
-        <strong>The LibreNMS device is not this object.</strong>
-        {{ identity_refusal }}
-        <div class="text-muted small mt-1">
-            The plugin writes no name, serial, type, platform or location from this LibreNMS device.
-        </div>
-    </div>
-</div>
-{% endif %}
+{% for banner in identity_banners %}
+{% include "netbox_librenms_plugin/inc/_identity_banner.html" %}
+{% endfor %}
 
 {% if found_but_not_linked %}
 <div class="alert alert-info d-flex align-items-start" role="alert" data-librenms-not-linked>
@@ -814,7 +805,7 @@ that may well be correct.
 </div>
 {% endif %}
 
-{% if controller_rows_only and not found_in_librenms and not librenms_lookup_error and not identity_refusal and not found_but_not_linked %}
+{% if controller_rows_only and not found_in_librenms and not librenms_lookup_error and not host_row_refused and not found_but_not_linked %}
 {% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
 {% endif %}
 
@@ -983,7 +974,7 @@ that may well be correct.
         The discovered LibreNMS link was not stored.
     </div>
 </div>
-{% elif not identity_refusal and not found_but_not_linked %}
+{% elif not host_row_refused and not found_but_not_linked %}
 {% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
 {% endif %}
 <!-- End Tab Content -->

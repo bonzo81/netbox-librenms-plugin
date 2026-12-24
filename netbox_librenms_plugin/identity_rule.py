@@ -838,11 +838,24 @@ def checked_host_row(api, obj, *, live: bool, discovery: Discovery) -> CheckedRo
         if discovery is Discovery.NONE:
             return _not_found(obj, server, Signal.NEW)
         return discover_host(api, obj, store=discovery is Discovery.STORE)
+    return _bound_row(api, obj, device_id, signal=signal, role=MappingRole.OWN, live=live)
+
+
+def checked_oob_row(api, owner, *, live: bool) -> CheckedRow:
+    """Return the LibreNMS row of the controller that *owner* stores on the server of *api*, with its verdict."""
+    device_id = read_mapping(owner).oob_id(api.server_key)
+    if device_id is None:
+        return _not_found(owner, api.server_key, Signal.NEW, role=MappingRole.OOB)
+    return _bound_row(api, owner, device_id, signal=Signal.STORED, role=MappingRole.OOB, live=live)
+
+
+def _bound_row(api, obj, device_id, *, signal, role, live) -> CheckedRow:
+    """Read the row of *device_id*, which *obj* holds in *role*, and check it."""
     found, row = api.get_device_info(device_id, use_cache=not live)
     if not found:
         message = row.message if isinstance(row, LibreNMSLookupError) else None
-        return _not_found(obj, server, signal, message=message)
-    return check_row(obj, server, row, signal=signal, kind=Kind.RESOLVE, requested_id=device_id)
+        return _not_found(obj, api.server_key, signal, role=role, message=message)
+    return check_row(obj, api.server_key, row, signal=signal, kind=Kind.RESOLVE, role=role, requested_id=device_id)
 
 
 def storable_pks(user, model, pks: Iterable[int]) -> set[int]:

@@ -1,0 +1,27 @@
+{% comment %}
+The banner for a stored LibreNMS link that the identity rule refuses.
+
+Context: banner (reason, is_controller, text; optional server_name and sync_url).
+{% endcomment %}
+<div class="alert alert-danger d-flex align-items-start" role="alert" data-identity-refusal="{{ banner.reason }}"
+     data-identity-role="{% if banner.is_controller %}controller{% else %}host{% endif %}">
+    <i class="mdi mdi-link-variant-off me-2 fs-3" aria-hidden="true"></i>
+    <div>
+        {% if banner.is_controller %}
+        <strong>The linked LibreNMS controller is not the out-of-band controller of this object.</strong>
+        {% else %}
+        <strong>The LibreNMS device is not this object.</strong>
+        {% endif %}
+        {{ banner.text }}
+        <div class="text-muted small mt-1">
+            {% if banner.is_controller %}
+            Correct the controller link in the LibreNMS custom field of the object.
+            {% else %}
+            The plugin writes no name, serial, type, platform or location from this LibreNMS device.
+            {% endif %}
+            {% if banner.sync_url %}
+            LibreNMS server: {{ banner.server_name }}. <a href="{{ banner.sync_url }}">Open the LibreNMS Sync page</a>
+            {% endif %}
+        </div>
+    </div>
+</div>
