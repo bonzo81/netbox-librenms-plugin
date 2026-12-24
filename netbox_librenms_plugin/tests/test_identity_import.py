@@ -756,6 +756,16 @@ class TestAPlatformActionReadsTheLiveRow:
         assert refusal in text
         assert Device.objects.get(pk=target.pk).platform is None
 
+    @pytest.mark.parametrize("os", ["accepted-os", ""])
+    def test_the_platform_sync_names_the_row_of_another_device(self, client, target, os):
+        """The text is the same when the other device has no OS."""
+        self.server.register_device_row(ROW_ID, ROW_ID + 1, **{**self.live, "os": os})
+
+        text = _act(client, "device_conflict_action", target, action="sync_platform")
+
+        assert ANOTHER_DEVICE_ROW in text
+        assert Device.objects.get(pk=target.pk).platform is None
+
     @pytest.mark.parametrize("os", ["accepted-os", "drac"])
     def test_the_create_platform_action_refuses_it(self, client, target, refusal, os):
         text = _act(

@@ -2392,6 +2392,8 @@ class DeviceConflictActionView(
             found, libre_device = self.librenms_api.get_device_info(librenms_id, use_cache=False)
             if not found:
                 return _htmx_error_response("Failed to retrieve device info from LibreNMS.")
+            if not row_identity_matches(libre_device, librenms_id):
+                return _htmx_error_response(ANOTHER_DEVICE_ROW)
             facts = PlatformFacts.from_librenms(libre_device.get("os"), libre_device.get("version"))
             if not facts.librenms_os:
                 return _htmx_error_response("No OS info from LibreNMS")
