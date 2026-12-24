@@ -10,6 +10,7 @@ from django.db import connection, connections
 from django.test import RequestFactory
 from django.urls import reverse as url_for
 
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     bounded_executor,
@@ -453,16 +454,14 @@ class TestBulkImportConfirmView:
 
         result = post_view(view, request)
 
-        # No valid devices and nothing expired → generic alert, rendered 200 in the modal.
+        # No valid devices → generic alert, rendered 200 in the modal.
         assert result.status_code == 200
         assert b"No valid devices selected" in result.content
 
-    def test_all_cache_expired_renders_expiry_alert(self, settings, librenms_server):
+    def test_devices_that_librenms_does_not_have_are_all_named(self, settings, librenms_server):
         server_key = "confirm-expired"
         view = self._make_view(settings, librenms_server, server_key)
         user = make_view_user("confirm-expired-user", [])
-        # The LibreNMS API reports the device is gone → real fetch_device_with_cache returns
-        # None for every valid id → all-expired alert.
         request = make_view_request(
             "post",
             {"server_key": server_key, "select": ["1", "2"]},
@@ -473,7 +472,8 @@ class TestBulkImportConfirmView:
         result = post_view(view, request)
 
         assert result.status_code == 200
-        assert b"expired" in result.content.lower()
+        for device_id in (1, 2):
+            assert f"Device ID {device_id}: {ANOTHER_DEVICE_ROW}" in result.content.decode()
 
     def test_valid_devices_renders_confirm_template(self, settings, librenms_server):
         server_key = "confirm-valid"
@@ -753,7 +753,6 @@ class TestBulkImportConfirmViewIntegration:
         response, context = self._post_capturing_context(view, request)
 
         assert response.status_code == 200
-        assert context["selected_count"] == 1
         assert context["device_count"] == 1
         assert response.content.count(b'<div class="border rounded-3 p-2 mb-2">') == 1
         assert response.content.count(b'name="select" value="11"') == 1
@@ -761,11 +760,11 @@ class TestBulkImportConfirmViewIntegration:
         assert b"Import 2 devices" not in response.content
         assert view_message_texts(request, "error") == []
 
-    def test_unknown_device_renders_only_all_expired_alert(self, settings, librenms_server):
-        """One unknown LibreNMS ID renders the all-expired alert instead of another empty-result alert."""
-        server_key = "confirm-integration-all-expired"
+    def test_unknown_device_renders_its_error(self, settings, librenms_server):
+        """One unknown LibreNMS ID renders the empty-result alert with the reason."""
+        server_key = "confirm-integration-unknown"
         view = self._make_view(settings, librenms_server, server_key)
-        user = make_view_user("confirm-integration-all-expired-user", [])
+        user = make_view_user("confirm-integration-unknown-user", [])
         request = make_view_request(
             "post",
             {
@@ -781,9 +780,8 @@ class TestBulkImportConfirmViewIntegration:
         response = post_view(view, request)
 
         assert response.status_code == 200
-        assert b"<strong>Filter results have expired.</strong>" in response.content
-        assert b"<strong>Some device data has expired.</strong>" not in response.content
-        assert b"No valid devices selected." not in response.content
+        assert b"No valid devices selected." in response.content
+        assert f"Device ID 999: {ANOTHER_DEVICE_ROW}" in response.content.decode()
         assert view_message_texts(request, "error") == []
 
     def test_stack_members_use_resolved_device_name(self, settings, librenms_server):
@@ -1160,8 +1158,8 @@ class TestBulkImportConfirmViewIntegration:
         assert f'name="rack_41" value="{rack.pk}"'.encode() in response.content
         assert view_message_texts(request, "error") == []
 
-    def test_partial_expiry_renders_survivor_and_warning(self, settings, librenms_server):
-        """A valid row survives confirmation when another selected LibreNMS row has expired."""
+    def test_one_unknown_device_renders_the_other_one_and_its_error(self, settings, librenms_server):
+        """A valid row survives confirmation when LibreNMS does not have another selected row."""
         server_key = "confirm-integration-partial-expiry"
         librenms_server.device_info_response(
             device_id=51,
@@ -1191,7 +1189,7 @@ class TestBulkImportConfirmViewIntegration:
         assert response.status_code == 200
         assert b"Confirm Import" in response.content
         assert b"confirm-integration-partial-survivor" in response.content
-        assert b"1 of 2 selected devices had expired cache data" in response.content
+        assert f"Device ID 52: {ANOTHER_DEVICE_ROW}" in response.content.decode()
         assert response.content.count(b'<div class="border rounded-3 p-2 mb-2">') == 1
         assert b'name="select" value="51"' in response.content
         assert b'name="select" value="52"' not in response.content
@@ -1575,7 +1573,7 @@ class TestDeviceValidationDetailsView:
         _view, response = self._get("default")
 
         assert response.status_code == 200
-        assert b"not found in LibreNMS" in response.content
+        assert ANOTHER_DEVICE_ROW in response.content.decode()
         assert [request["path"] for request in self.primary_server.requests] == ["/api/v0/devices/1"]
 
     def test_get_with_existing_device_renders_sync_info(self):
@@ -1904,7 +1902,7 @@ class TestImportPlanUpdateView:
 
         assert result.status_code == 200
         assert result.headers.get("HX-Reswap") == "none"
-        assert b"Device not found" in result.content
+        assert ANOTHER_DEVICE_ROW in result.content.decode()
         assert view.librenms_api.server_key == server_key
         assert [(item["method"], item["path"]) for item in librenms_server.requests] == [("GET", "/api/v0/devices/42")]
 
@@ -2184,7 +2182,7 @@ class TestDeviceVCDetailsView:
         result = get_view(view, request, device_id=1)
 
         assert result.status_code == 200
-        assert b"not found in LibreNMS" in result.content
+        assert ANOTHER_DEVICE_ROW in result.content.decode()
         assert [(item["method"], item["path"]) for item in librenms_server.requests] == [("GET", "/api/v0/devices/1")]
 
     def test_stack_response_renders_real_vc_details(self, settings, librenms_server):
@@ -3474,8 +3472,6 @@ class TestDeviceConflictActionBranches:
                 ],
             },
         )
-        # fetch_device_with_cache accepts a live dictionary without re-checking its own device_id.
-        # Validation can therefore bind the real row by hostname before the action rejects the bad ID.
         self.librenms_server.vc_inventory_callable(invalid_payload_id, [], {})
         request = self._request(
             "link",
@@ -3485,7 +3481,7 @@ class TestDeviceConflictActionBranches:
 
         response = post_view(view, request, device_id=42)
 
-        self._assert_htmx_error(response, "Invalid or missing LibreNMS device_id in payload")
+        self._assert_htmx_error(response, ANOTHER_DEVICE_ROW)
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.name == "branches-invalid-payload-id-target"
         assert stored_mapping_for_test(reloaded) is None
@@ -5354,7 +5350,7 @@ class TestAddAsOOBViewPost:
         response = post_view(view, request, device_id=1)
 
         assert response.status_code == 200
-        assert b"not found" in response.content.lower()
+        assert ANOTHER_DEVICE_ROW in response.content.decode()
         assert response["HX-Reswap"] == "none"
 
     def test_happy_path_oob_sentinel_links_and_refreshes(self):

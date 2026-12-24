@@ -11,6 +11,7 @@ from netbox_librenms_plugin.identity_replacement import (
     load_identity_replacement_intent,
     sign_identity_replacement_intent,
 )
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser, make_vm
 from netbox_librenms_plugin.tests.import_server_helpers import librenms_device
 from netbox_librenms_plugin.tests.mapping_fixtures import (
@@ -363,8 +364,11 @@ def test_an_expired_confirmation_is_refused(client, secondary_server, monkeypatc
 
 
 @pytest.mark.django_db
-def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, secondary_server):
-    """LibreNMS reporting a different host ID blocks the confirmed replacement."""
+@pytest.mark.parametrize(
+    ("confirmed_id", "text"), [(53801, ANOTHER_DEVICE_ROW), (53802, "proposed LibreNMS host ID changed")]
+)
+def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, secondary_server, confirmed_id, text):
+    """LibreNMS now answers with another device, or the confirmation is posted for another device."""
     from django.core.cache import cache
 
     from netbox_librenms_plugin.import_utils import get_import_device_cache_key
@@ -379,13 +383,13 @@ def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, sec
     cache.delete(get_import_device_cache_key(53801, "secondary"))
     response = _post_confirmation(
         client,
-        53801,
+        confirmed_id,
         token,
-        server=_serve_secondary(secondary_server, 53801, device.name, reported_device_id=53802),
+        server=_serve_secondary(secondary_server, confirmed_id, device.name, reported_device_id=53802),
     )
 
     assert response.status_code == 200
-    assert b"proposed LibreNMS host ID changed" in response.content
+    assert text in response.content.decode()
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 53701}
 

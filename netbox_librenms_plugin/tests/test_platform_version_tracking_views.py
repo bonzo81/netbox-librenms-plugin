@@ -8,6 +8,7 @@ from django.contrib.sessions.middleware import SessionMiddleware
 from django.test import RequestFactory
 from django.urls import reverse
 
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW
 from netbox_librenms_plugin.models import LibreNMSSettings
 from netbox_librenms_plugin.platform_versions import HIDDEN_PLATFORM, version_platform_slug
 from netbox_librenms_plugin.tests.conftest import (
@@ -1269,7 +1270,7 @@ def test_a_device_gone_from_librenms_creates_no_platform(client, librenms_server
     errors = _import_error(_import_post(client, device, 7421, data))
 
     device.refresh_from_db()
-    assert "Device not found in LibreNMS." in errors
+    assert ANOTHER_DEVICE_ROW in errors
     assert device.platform is None
     assert Platform.objects.count() == count
     assert not PlatformMapping.objects.exists()
