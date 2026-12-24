@@ -418,7 +418,9 @@ class TestBulkImportIntegration:
         assert result["success"] == []
         assert result["failed"] == [{"device_id": 404, "error": "Failed to retrieve device 404 from LibreNMS"}]
 
-    def test_mis_keyed_cache_is_refetched_before_import(self, live_librenms):
+    @pytest.mark.parametrize("cached_id", [92, None])
+    def test_mis_keyed_cache_is_refetched_before_import(self, live_librenms, cached_id):
+        """A pre-fetched row of another device, or a row without a device ID, is read live again."""
         from dcim.models import Device
 
         from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
@@ -431,7 +433,10 @@ class TestBulkImportIntegration:
             location=prerequisites["location"],
         )
         _register_device(live_librenms, live_row)
-        shared_cache = {91: _libre_device(92, "wrong-cached-device")}
+        cached_row = _libre_device(cached_id or 91, "wrong-cached-device")
+        if cached_id is None:
+            del cached_row["device_id"]
+        shared_cache = {91: cached_row}
 
         result = bulk_import_devices(
             [91],

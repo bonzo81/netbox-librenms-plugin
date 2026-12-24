@@ -34,20 +34,6 @@ class IdentityReplacementIntent:
     proposed_host_id: int
 
 
-# The signed payload's schema: every accepted field name and the exact type it must carry.
-# ``test_the_signed_schema_matches_the_intent_dataclass`` keeps it in step with the dataclass.
-INTENT_FIELD_TYPES = {
-    "user_pk": int,
-    "object_type": str,
-    "object_pk": int,
-    "server_key": str,
-    "action": str,
-    "force": bool,
-    "current_host_id": int,
-    "proposed_host_id": int,
-}
-
-
 def sign_identity_replacement_intent(intent: IdentityReplacementIntent) -> str:
     """Return the signed token for one confirmation offer."""
     return signing.dumps(asdict(intent), salt=INTENT_SALT)
@@ -76,16 +62,4 @@ def load_identity_replacement_intent(token) -> IdentityReplacementIntent:
         ) from exc
     except signing.BadSignature as exc:
         raise InvalidIdentityReplacementIntent("The replacement confirmation is not valid.") from exc
-    # A token signed by an older version of this plugin can carry a different shape.
-    if not isinstance(payload, dict) or set(payload) != set(INTENT_FIELD_TYPES):
-        raise InvalidIdentityReplacementIntent("The replacement confirmation is not valid.")
-    intent = IdentityReplacementIntent(**payload)
-    if not _has_expected_types(intent):
-        raise InvalidIdentityReplacementIntent("The replacement confirmation is not valid.")
-    return intent
-
-
-def _has_expected_types(intent: IdentityReplacementIntent) -> bool:
-    """Return whether every signed field still carries the type this module writes."""
-    # Exact types, not isinstance: bool is a subclass of int, so True must not pass as a pk.
-    return all(type(getattr(intent, name)) is expected_type for name, expected_type in INTENT_FIELD_TYPES.items())
+    return IdentityReplacementIntent(**payload)

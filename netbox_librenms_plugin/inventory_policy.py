@@ -11,9 +11,6 @@ import json
 from dataclasses import dataclass
 from functools import cached_property
 
-# Change this when the fingerprint reads other inputs or the collector reads them differently.
-INVENTORY_POLICY_VERSION = 1
-
 _SERIAL_SCOPE = "serial"
 
 
@@ -146,7 +143,6 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
     serial_rules = tuple(NormalizationRule.objects.filter(scope=_SERIAL_SCOPE).order_by("pk"))
     _validate_rules(inventory_rules, serial_rules)
     canonical = {
-        "version": INVENTORY_POLICY_VERSION,
         "page": {"id": page.pk, "virtual_chassis_id": page.virtual_chassis_id, "master_id": master_id},
         "devices": [_device_identity(member) for member in members],
         "inventory_rules": [_concrete_values(rule) for rule in inventory_rules],

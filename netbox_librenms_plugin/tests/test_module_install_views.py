@@ -106,15 +106,6 @@ def _post_selected(device, rows, indices, librenms_id, live_librenms):
     return request
 
 
-def _seed_pre_version_snapshot(view, device, rows, librenms_id):
-    """Cache *rows* exactly as the writer stored them before the payload carried a schema version."""
-    from django.core.cache import cache
-
-    key = view.get_cache_key(device, "inventory", server_key="default")
-    cache.set(key, {"inventory": rows, "librenms_id": librenms_id, "oob_librenms_id": None}, timeout=300)
-    return key
-
-
 # A labelled serial-less cage and a placeholder-model container both only hold the optic.
 SKIPPED_HOLDER_SHAPES = pytest.mark.parametrize(
     ("holder_class", "holder_model"), [("port", "Linecard-Port"), ("container", "")], ids=["label", "placeholder"]
@@ -365,31 +356,6 @@ class TestInstallBranchView:
 
         assert {row["name"] for row in rendered.values()} == _branch_names(rendered, 10) == {"Card", "Optic"}
 
-    def test_a_snapshot_cached_before_the_schema_version_is_a_missing_snapshot(self, live_librenms):
-        """Rows from an older writer lack markers the readers rely on, so the branch install must not use them."""
-        from dcim.models import Module
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
-
-        device = make_device_with_module_bays("branch-pre-version", ["Slot 1"])
-        seed_mapping(device, "default", own=72)
-        module_type = make_module_type("BRANCH-PRE-VERSION-CARD")
-        rows = _with_installable_child([_item(10, module_type.model, "Slot 1")], 10, "branch-pre-version")
-        view = InstallBranchView()
-        view._librenms_api = live_librenms.api
-        # The page renders from the current payload; an older writer then replaces it.
-        seed_inventory(view, device, rows, librenms_id=72)
-        request = make_request("post", _branch_post(device, 10), user=make_superuser(), path="/modules/")
-        key = _seed_pre_version_snapshot(view, device, rows, 72)
-
-        response = view_post(view, request, pk=device.pk)
-
-        assert response.status_code == 302
-        assert message_texts(request, "error") == ["No cached inventory data. Please refresh modules first."]
-        assert not Module.objects.filter(device=device).exists()
-        assert cache.get(key) is None
-
     @SKIPPED_HOLDER_SHAPES
     def test_a_row_below_a_skipped_holder_has_no_branch(self, live_librenms, holder_class, holder_model):
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView
@@ -440,30 +406,6 @@ class TestInstallSelectedView:
 
         assert not Module.objects.filter(device=device).exists()
         assert message_texts(request, "error") == [SELECTED_ROWS_REFUSED_MESSAGE.format(rows="Holder Slot")]
-
-    def test_a_snapshot_cached_before_the_schema_version_is_a_missing_snapshot(self, live_librenms):
-        from dcim.models import Module
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.views.sync.modules import InstallSelectedView
-
-        device = make_device_with_module_bays("selected-pre-version", ["Slot 1"])
-        seed_mapping(device, "default", own=73)
-        module_type = make_module_type("SELECTED-PRE-VERSION-CARD")
-        rows = [_item(10, module_type.model, "Slot 1")]
-        view = InstallSelectedView()
-        view._librenms_api = live_librenms.api
-        # The page renders from the current payload; an older writer then replaces it.
-        seed_inventory(view, device, rows, librenms_id=73)
-        _action, fields = rendered_module_form(render_module_tab(device), "install-selected")
-        request = make_request("post", {**fields, "select": ["10"]}, user=make_superuser(), path="/modules/")
-        key = _seed_pre_version_snapshot(view, device, rows, 73)
-
-        view_post(view, request, pk=device.pk)
-
-        assert message_texts(request, "error") == ["No cached inventory data. Please refresh modules first."]
-        assert not Module.objects.filter(device=device).exists()
-        assert cache.get(key) is None
 
     @SKIPPED_HOLDER_SHAPES
     def test_a_selected_row_below_a_skipped_holder_installs_nothing(self, live_librenms, holder_class, holder_model):

@@ -18,8 +18,6 @@ from django.core import signing
 from netbox_librenms_plugin.utils import coerce_positive_int
 
 _SALT = "netbox_librenms_plugin.module_write_grant"
-# Change this when the payload changes: a token of another version refuses as stale.
-GRANT_VERSION = 1
 
 RENDER_ATTRIBUTED = "attributed"
 RENDER_PINNED = "pinned"
@@ -61,7 +59,6 @@ _ACTIONS = frozenset(
 )
 _PAYLOAD_KEYS = frozenset(
     {
-        "version",
         "page_device_id",
         "device_id",
         "server_key",
@@ -214,7 +211,6 @@ def sign_module_grant(
     if action not in _ACTIONS or render_mode not in RENDER_MODES:
         raise ValueError(f"unknown module action {action!r} or render mode {render_mode!r}")
     payload = {
-        "version": GRANT_VERSION,
         "page_device_id": coerce_positive_int(page_device_id),
         "device_id": coerce_positive_int(device_id),
         "server_key": server_key,
@@ -252,12 +248,8 @@ def _payload_shape_error(payload):
     """Return what is wrong with a payload's shape, or None."""
     if not isinstance(payload, dict) or set(payload) != _PAYLOAD_KEYS:
         return "keys"
-    if (
-        payload["version"] != GRANT_VERSION
-        or not isinstance(payload["action"], str)
-        or payload["action"] not in _ACTIONS
-    ):
-        return "version or action"
+    if not isinstance(payload["action"], str) or payload["action"] not in _ACTIONS:
+        return "action"
     if not isinstance(payload["render_mode"], str) or payload["render_mode"] not in RENDER_MODES:
         return "render mode"
     for key in ("page_device_id", "device_id"):
@@ -291,7 +283,7 @@ def read_module_grant(token, *, action, page_device_id, server_key) -> ModuleGra
     Authenticate one posted grant for *action* on the Modules page of *page_device_id*.
 
     Raises:
-        GrantRefused: STALE when the token is missing, malformed, of another version or another action.
+        GrantRefused: STALE when the token is missing, malformed or of another action.
 
     """
     if not isinstance(token, str) or not token:

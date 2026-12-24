@@ -21,7 +21,6 @@ from ..librenms_api import LibreNMSAPI
 from ..librenms_ids import coerce_librenms_id
 from ..transactions import classify_conflict
 from ..utils import (
-    cached_row_matches,
     exception_text_for,
     normalize_serial,
     normalize_stack_serial,
@@ -468,13 +467,9 @@ def bulk_import_devices_shared(  # noqa: C901
             break
 
         try:
-            # Use cached device data if available to avoid redundant API calls — but only when the
-            # cached row's OWN device_id doesn't contradict the requested id (cached_row_matches).
-            # detect_collisions_for_device_ids verifies this too, but its callers skip the pre-check
-            # for single-row imports, so re-check at the point of use; a contradiction falls through
-            # to a live fetch below.
+            # Use a pre-fetched row only when it names the requested device; any other row is read live below.
             cached_row = libre_devices_cache.get(device_id) if libre_devices_cache else None
-            if cached_row_matches(cached_row, device_id):
+            if row_identity_matches(cached_row, device_id):
                 libre_device = cached_row
                 success = True
             else:

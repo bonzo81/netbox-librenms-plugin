@@ -1927,7 +1927,6 @@ class TestPostInventoryRefresh:
         """No OOB link means get_librenms_oob returns None. This is not a failure. Show a clean success toast and cache the snapshot."""
         from django.core.cache import cache
 
-        from netbox_librenms_plugin.sync_cache import MODULE_INVENTORY_CACHE_VERSION
         from netbox_librenms_plugin.tests.view_test_helpers import make_request, message_texts, post
         from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
@@ -1943,7 +1942,6 @@ class TestPostInventoryRefresh:
         assert message_texts(request, "success") == ["Inventory data refreshed successfully."]
         assert message_texts(request, "warning") == []
         assert cache.get(view.get_cache_key(device, "inventory", server_key=server_key)) == {
-            "version": MODULE_INVENTORY_CACHE_VERSION,
             "inventory": [],
             "librenms_id": 777,
             "oob_librenms_id": None,
@@ -4156,43 +4154,6 @@ class TestHolderEntitiesAreNotRows:
         assert rows[cage["entPhysicalIndex"]]["model"] == transceiver["model"]
         # The line card's branch list is what Install Branch runs.
         assert cage["entPhysicalIndex"] in {index for index, _target in rows[shape.line_card]["branch_rows"]}
-
-    def test_a_snapshot_cached_before_the_schema_version_is_refetched(self, librenms_server, server_key):
-        """An older writer cached the API-confirmed cage without its marker; the tab must not serve it."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.tests.view_test_helpers import bind_and_call, make_request
-        from netbox_librenms_plugin.views.base.modules_view import _TRANSCEIVER_API_MATCH
-        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
-
-        shape = self._shape()
-        recording = deepcopy(shape.recording)
-        inventory, transceivers, _ports = self._responses(recording)
-        transceiver = transceivers[0]
-        optic = next(e for e in inventory if e["entPhysicalIndex"] == transceiver["entity_physical_index"])
-        cage = next(e for e in inventory if e["entPhysicalIndex"] == optic["entPhysicalContainedIn"])
-        inventory.remove(optic)
-        cage["entPhysicalModelName"] = ""
-        transceiver["entity_physical_index"] = cage["entPhysicalIndex"]
-        transceiver["serial"] = None
-        librenms_server.load_recording(recording)
-        device = self._mapped_device("nxos-holders-pre-version", shape, server_key)
-        _refresh_module_rows(device, server_key)
-        view = DeviceModuleTableView()
-        key = view.get_cache_key(device, "inventory", server_key=server_key)
-        fresh = cache.get(key)
-        old_rows = [{k: v for k, v in row.items() if k != _TRANSCEIVER_API_MATCH} for row in fresh["inventory"]]
-        cache.set(
-            key,
-            {"inventory": old_rows, "librenms_id": fresh["librenms_id"], "oob_librenms_id": fresh["oob_librenms_id"]},
-        )
-
-        stale = bind_and_call(view, make_request("get", {"server_key": server_key}), "get_context_data", obj=device)
-
-        assert stale["table"] is None
-        assert cache.get(key) is None
-        rows = {row["ent_physical_index"]: row for row in _refresh_module_rows(device, server_key)}
-        assert rows[cage["entPhysicalIndex"]]["model"] == transceiver["model"]
 
     @pytest.mark.parametrize("cage_model", ["label", "placeholder"])
     def test_a_skipped_chassis_level_cage_hides_its_optic(self, librenms_server, server_key, cage_model):
@@ -7591,6 +7552,58 @@ def test_junos_vc_rows_on_the_page_belong_to_the_member_they_name(client, settin
     assert owners[4] == member.pk
     # The FPC 1 container carries the member serial, so it is transparent and its PIC is a row.
     assert owners[1210] == member.pk
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("grant_on_member", ["view", "change", None], ids=["view", "change", "hidden"])
+def test_the_missing_inventory_class_alert_names_a_member_only_to_its_viewer(
+    client, settings, librenms_server, grant_on_member
+):
+    """The alert names and counts each refused member; it names one only for a viewer with a view or change grant."""
+    from dcim.models import Device
+    from django.core.cache import cache
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.conftest import bind_librenms_server
+    from netbox_librenms_plugin.tests.view_test_helpers import (
+        grant,
+        make_user_with_perms,
+        trusted_module_inventory_payload,
+    )
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    bind_librenms_server(settings, librenms_server, server_key="default")
+    InventoryIgnoreRule.objects.filter(action=InventoryIgnoreRule.ACTION_INCLUDE).update(enabled=False)
+    master, member = make_junos_vc_members(f"class-scope-{grant_on_member}")
+    inventory = junos_vc_inventory()
+    librenms_server.inventory_response(9358, inventory)
+    payload = trusted_module_inventory_payload(master, inventory, librenms_id=9358)
+    cache.set(DeviceModuleTableView().get_cache_key(master, "inventory", server_key="default"), payload, 300)
+    cache.set("librenms_device_info_default_9358", (True, {"device_id": 9358, "hostname": "class-scope"}), 300)
+    user = make_user_with_perms(f"class-scope-{grant_on_member}", [("view", Device)], constraints={"pk": master.pk})
+    if grant_on_member:
+        user = grant(user, grant_on_member, Device, constraints={"pk": member.pk})
+    client.force_login(user)
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[master.pk]),
+        {"tab": "modules", "server_key": "default"},
+    )
+
+    module_sync = response.context["module_sync"]
+    shown = grant_on_member is not None
+    assert response.status_code == 200
+    alert = re.search(
+        r'<div[^>]*id="module-no-inventory-class">(.*?)</div>\s*</div>', response.content.decode(), flags=re.S
+    ).group(1)
+    assert master.name in alert
+    assert (member.name in alert) is shown
+    assert member.get_absolute_url() not in alert
+    assert module_sync["devices_without_inventory_class"] == ([master, member] if shown else [master])
+    assert module_sync["hidden_devices_without_inventory_class"] == (0 if shown else 1)
+    # The alert counts a hidden member, so the viewer learns that one more member has no admitted class.
+    assert ('data-hidden-member-count="1"' in alert) is (not shown)
 
 
 @pytest.mark.django_db
