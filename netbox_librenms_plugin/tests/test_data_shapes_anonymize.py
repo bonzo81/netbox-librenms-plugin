@@ -1638,7 +1638,8 @@ def test_no_kept_name_carries_two_sub_units_or_dotted_numbers():
     tails = ("", ".100", ".20.30", ".168.1.10", ".1.2.3.4")
     anonymized = _anonymized_if_names([f"{base}{tail}" for base in token_only_bases + named_bases for tail in tails])
     kept = {base for base in token_only_bases + named_bases if anonymized[base] == base}
-    assert {"1", "1:1", "Mgmt", "ge-0/0/0", "1/1", "ether1"} <= kept  # the grid must reach every kept base shape
+    # "1000" is not an XOS port number, and "xyz" has no known prefix.
+    assert kept == {base for base in token_only_bases if "1000" not in base} | set(named_bases) - {"xyz"}
     whole = re.compile(r"iface-[0-9a-f]{6}")
     leaked = {
         name: value
@@ -1693,6 +1694,69 @@ def test_name_with_mac_or_ipv6_text_is_hashed_whole(value):
 def test_name_with_one_sub_unit_part_or_none_is_kept(name):
     """A port name with at most one ".N" sub-unit part survives unchanged."""
     assert _anonymized_if_names([name])[name] == name
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Two dotted parts with another separator between them.
+        "ether1.10-20.30",
+        "ether1.10/20.30",
+        "eth1.10:20.30",
+        "ether1.10/24",
+        # A dash or a colon before a dotted number.
+        "ether1-192.168",
+        "ether1:192.168",
+        "eth1-192.168 to core-rtr01",
+        # Address text that continues after the last digit of the token.
+        "lte00-11-22-33-44-aa",
+        "lte00-11-aa-bb-cc-dd",
+        "lte0011.22aa.bbcc",
+        "lte001122aabbcc",
+        "sfp-2001:db8::1",
+        "sfp-2001:db8::1 to core-rtr01",
+        "ge-2001:db8::1",
+        # Address text that has digits only.
+        "lte001122334455",
+        "lte00-11-22-33-44",
+        "sfp-2001:4860",
+        # A customer name in a slot path.
+        "1/acme5",
+    ],
+)
+def test_token_outside_the_port_name_forms_is_hashed_whole(value):
+    """A token that is not a listed port-name form can hold address text, so no part of it survives."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "irb.100",
+        "swp1s1.10",
+        "ip6tnl0",
+        "eno17395np0",
+        "eth1-03",
+        "eth0:1",
+        "eth0.100:1",
+        "lag-1:10.100",
+        "ge100-0/0/38",
+        "esa-2/1/",
+        "gr-0/0/0.1234",
+        "xe-1/1/3:2.2213",
+        "Serial0/0/0:1.100",
+        "TenGigE0/0/0/7",
+        "Ethernet1/19",
+        "1/1/c31/3",
+        "2/x1/1/c10/1",
+        "2/g1",
+        "A/1",
+        "Loopback2147483647",
+    ],
+)
+def test_each_port_name_form_is_kept(name):
+    """A name in a listed port-name form survives unchanged, also before a free-text tail."""
+    assert _anonymized_if_names([name, f"{name} to core-rtr01"]) == {name: name, f"{name} to core-rtr01": name}
 
 
 def test_hashed_base_keeps_its_one_sub_unit_part():

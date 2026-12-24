@@ -337,6 +337,26 @@ _PORT_TOKEN_RE = re.compile(
 )
 _XOS_PORT_TOKEN_RE = re.compile(_XOS_PORT_RE)
 
+# The complete list of token forms that a recording keeps; _PORT_TOKEN_RE only finds where a token ends.
+# The 10-digit limit fits an ifIndex and excludes a MAC without separators.
+_NUM = r"\d{1,10}"
+_PREFIXED = rf"(?:{_IF_PREFIXES})-?{_NUM}"
+_KEPT_PORT_FORM_RE = re.compile(
+    rf"(?:{_DIGITLESS_IF_NAMES})(?:\.{_NUM})?"
+    rf"|{_XOS_PORT_RE}"
+    # Port and lane: sfp28-1, qsfp28-1-1.
+    rf"|{_PREFIXED}-\d{{1,2}}(?:-[1-8])?"
+    # A name without a slot path, with one sub-unit, one channel, or an alias of a sub-unit.
+    rf"|(?:swp\d+s\d+|{_LINUX_TUNNEL_IF_RE}|{_LINUX_PREDICTABLE_IF_RE}|{_PREFIXED})"
+    rf"(?:\.{_NUM})?(?::\d{{1,3}})?[/.:]?"
+    # Nokia LAG SAP: lag-1:10.100.
+    rf"|lag-?{_NUM}:{_NUM}(?:\.{_NUM})?"
+    # A slot path, with one channel and one sub-unit: xe-0/0/0:1.100, ge100-0/0/38, 1/1/c31/3, A/1.
+    rf"|(?:[A-Za-z]?{_NUM}|[A-Za-z]|{_PREFIXED}(?:-{_NUM})?)(?:/[A-Za-z]?{_NUM})+(?::{_NUM})?(?:\.{_NUM})?[/.:]?"
+)
+# Hex text directly after the token continues an address that the token cut: "lte00-11-22" + "aa".
+_HEX_CONTINUATION_RE = re.compile(r"[0-9A-Fa-f]+(?![0-9A-Za-z])")
+
 
 def _anon_oui(value, salt):
     """Return a deterministic 24-bit stand-in for an IEEE OUI, keeping the original's type."""
@@ -464,8 +484,8 @@ _LAG_NAME_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./:-]{0,30}\d$")
 _DOTTED_NUMBER_RE = re.compile(r"(?:\d+:)?\d+(?:\.\d+)+")
 # A name keeps at most one ".N" sub-unit part: two or more trailing parts can hold IPv4 octets.
 _TWO_SUB_UNITS_RE = re.compile(r"\.\d+\.\d+\Z")
-# Final check: no kept name may hold three or more dotted numbers, or MAC or IPv6 text, anywhere.
-_DOTTED_RUN_RE = re.compile(r"(?<!\d)\d+(?:\.\d+){2,}")
+# Final check: no kept name may hold two or more ".N" parts, or MAC or IPv6 text, anywhere.
+_TWO_DOTTED_PARTS_RE = re.compile(r"\.\d.*\.\d")
 # No start boundary: a prefix such as "lte" ends in a hex letter, so a boundary would hide "lte2001:...".
 _COLON_RUN_RE = re.compile(r"[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}")
 _INTERFACE_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
@@ -474,7 +494,7 @@ _INTERFACE_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
 def _anon_interface_name(value, rules):
     """Anonymize an ifName/ifDescr, and hash it whole when the result still holds address text."""
     name = _anon_interface_name_parts(value, rules)
-    if _DOTTED_RUN_RE.search(name) or _COLON_RUN_RE.search(name) or _INTERFACE_MAC_RE.search(name):
+    if _TWO_DOTTED_PARTS_RE.search(name) or _COLON_RUN_RE.search(name) or _INTERFACE_MAC_RE.search(name):
         return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
     return name
 
@@ -507,6 +527,8 @@ def _anon_interface_name_parts(value, rules):
     if match:
         # The slot-path run can end on the '-' of a free-text tail ("ether1-customer").
         token = match.group(0).rstrip("-")
+        if not _KEPT_PORT_FORM_RE.fullmatch(token) or _HEX_CONTINUATION_RE.match(value, match.end()):
+            return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
         # Whole value is a port name → keep it; otherwise it had a free-text tail → keep only
         # the token (e.g. "lag2, IP interface, ** core-rtr ae42 **" → "lag2").
         return token
