@@ -351,3 +351,18 @@ def test_the_vlan_tab_refuses_a_confirmed_rename_after_the_disclosed_site_of_the
     local.refresh_from_db()
     assert (local.name, local.site) == ("old", None)
     assert [level for level, _text in messages_on(confirmed.wsgi_request)] == ["error", "warning"]
+
+
+@pytest.mark.django_db
+def test_the_vlan_tab_targets_fall_back_to_the_global_vlan_when_the_site_vlan_goes_away():
+    """The targets choose between the site VLANs and the global ones each time they are read, not once."""
+    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
+
+    device = make_device("groupless-targets-reresolve")
+    global_vlan = VLAN.objects.create(vid=1, name="global")
+    local = VLAN.objects.create(vid=1, name="local", site=device.site)
+
+    targets = SyncVLANsView._target_vlans(1, None, device)
+    local.delete()
+
+    assert list(targets) == [global_vlan]
