@@ -166,10 +166,7 @@ class TestUpdateDeviceNameView:
 
     def test_live_response_without_a_name_is_informational(self, logged_in_client, librenms_server):
         device = _linked_device("name-without-live-value", 6502)
-        librenms_server.register(
-            "/api/v0/devices/6502",
-            {"status": "ok", "devices": [{"device_id": 6502, "hostname": "", "sysName": ""}]},
-        )
+        librenms_server.register_device_row(6502, 6502, hostname="", sysName="")
 
         response = _post(logged_in_client, "update_device_name", device)
 
@@ -252,13 +249,7 @@ class TestUpdateDeviceSerialView:
     @pytest.mark.parametrize("serial", [None, "", "-", "  ", "unknown", " N/A "])
     def test_missing_live_serial_preserves_the_stored_value(self, logged_in_client, librenms_server, serial):
         device = _linked_device(f"serial-missing-{serial!s}", 6512, serial="KEPT-SERIAL")
-        librenms_server.register(
-            "/api/v0/devices/6512",
-            {
-                "status": "ok",
-                "devices": [{"device_id": 6512, "hostname": device.name, "serial": serial}],
-            },
-        )
+        librenms_server.register_device_row(6512, 6512, hostname=device.name, serial=serial)
 
         response = _post(logged_in_client, "update_device_serial", device)
 
@@ -379,10 +370,7 @@ class TestUpdateDeviceTypeView:
 
     def test_missing_hardware_is_informational(self, logged_in_client, librenms_server):
         device = _linked_device("device-type-missing-hardware", 6524)
-        librenms_server.register(
-            "/api/v0/devices/6524",
-            {"status": "ok", "devices": [{"device_id": 6524, "hostname": device.name, "hardware": ""}]},
-        )
+        librenms_server.register_device_row(6524, 6524, hostname=device.name, hardware="")
 
         response = _post(logged_in_client, "update_device_type", device)
 
@@ -452,10 +440,7 @@ class TestUpdateDevicePlatformView:
 
     def test_missing_os_is_informational(self, logged_in_client, librenms_server):
         device = _linked_device("platform-missing-os", 6535)
-        librenms_server.register(
-            "/api/v0/devices/6535",
-            {"status": "ok", "devices": [{"device_id": 6535, "hostname": device.name, "os": ""}]},
-        )
+        librenms_server.register_device_row(6535, 6535, hostname=device.name, os="")
 
         response = _post(logged_in_client, "update_device_platform", device)
 
@@ -666,7 +651,7 @@ class TestCreateAndAssignPlatformView:
 @pytest.mark.django_db
 class TestAssignVCSerialView:
     def test_real_members_receive_normalized_serials(self, logged_in_client, librenms_server):
-        first = make_device("vc-serial-first")
+        first = _reporting_device("vc-serial-first", librenms_server, 6541, "ios")
         second = make_device("vc-serial-second")
         make_virtual_chassis("vc-serial-success", first, second)
 
@@ -695,7 +680,7 @@ class TestAssignVCSerialView:
         """Another session holds the second member's row, so the whole POST gives the try-again answer."""
         from dcim.models import Device
 
-        first = make_device("vc-serial-lock-first")
+        first = _reporting_device("vc-serial-lock-first", librenms_server, 6542, "ios")
         second = make_device("vc-serial-lock-second")
         make_virtual_chassis("vc-serial-lock", first, second)
 
@@ -745,7 +730,7 @@ class TestAssignVCSerialView:
         assert len(_messages(response, "error")) == 1
 
     def test_wrong_chassis_and_missing_member_are_both_reported(self, logged_in_client, librenms_server):
-        root = make_device("vc-serial-root")
+        root = _reporting_device("vc-serial-root", librenms_server, 6543, "ios")
         sibling = make_device("vc-serial-sibling")
         outsider = make_device("vc-serial-outsider")
         make_virtual_chassis("vc-serial-main", root, sibling)
@@ -774,7 +759,8 @@ class TestAssignVCSerialView:
 
     def test_the_redirect_keeps_the_active_server_and_tab(self, logged_in_client, librenms_server):
         """A multi-server user must land back on the server and tab the modal was opened from."""
-        first = make_device("vc-serial-context-first")
+        first = make_device("vc-serial-context-first", librenms_cf={SECONDARY_KEY: 6544})
+        librenms_server.device_info_response(device_id=6544, hostname=first.name)
         second = make_device("vc-serial-context-second")
         make_virtual_chassis("vc-serial-context", first, second)
 
@@ -1247,7 +1233,7 @@ class TestConvertLegacyLibreNMSIdView:
 
         device.refresh_from_db()
         assert stored_mapping_for_test(device) == 6565
-        assert any("Could not retrieve device info" in text for text in _messages(response, "error"))
+        assert any("Failed to retrieve device info" in text for text in _messages(response, "error"))
 
     def test_stale_server_key_fails_closed(self, logged_in_client, librenms_server):
         device = make_device("legacy-stale-server", serial="LEGACY-STALE", librenms_cf=6566)
@@ -1281,7 +1267,7 @@ class TestConvertLegacyLibreNMSIdView:
 
         device.refresh_from_db()
         assert stored_mapping_for_test(device) == 6567
-        assert any("ambiguous" in text for text in _messages(response, "error"))
+        assert "LibreNMS ID 6567 is already assigned to device 'legacy-conflict-owner'" in _messages(response, "error")
 
     @pytest.mark.parametrize(("converting", "owning"), [("device", "vm"), ("vm", "device")])
     def test_an_owner_of_the_other_model_blocks_conversion(self, logged_in_client, librenms_server, converting, owning):
@@ -1315,10 +1301,8 @@ class TestConvertLegacyLibreNMSIdView:
 
         obj.refresh_from_db()
         assert stored_mapping_for_test(obj) == librenms_id
-        assert _messages(response, "error") == [
-            f"LibreNMS ID {librenms_id} is already assigned to another NetBox object. "
-            f"Cannot convert the legacy ID for server '{SERVER_KEY}'."
-        ]
+        owner_label = f"{'VM' if owning == 'vm' else 'device'} 'legacy-cross-owner-{owning}'"
+        assert _messages(response, "error") == [f"LibreNMS ID {librenms_id} is already assigned to {owner_label}"]
         assert not _messages(response, "success")
         assert changes.count() == logged_before
 
@@ -1412,6 +1396,7 @@ class TestCommonFieldUpdateFailures:
         new_platform = Platform.objects.create(name="deleted-lookup-os", slug="deleted-lookup-os")
         live = {
             "device_id": 6573,
+            "ip": "192.0.2.200",
             "hostname": "renamed-during-lookup",
             "sysName": "renamed-during-lookup",
             "serial": "LOOKUP-SERIAL",

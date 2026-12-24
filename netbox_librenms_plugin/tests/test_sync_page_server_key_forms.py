@@ -388,6 +388,7 @@ class TestUpdateDeviceLocationRebindsServer:
 
         servers.default.register("/api/v0/devices/41", record_write, method="PATCH")
         servers.secondary.register("/api/v0/devices/42", record_write, method="PATCH")
+        _register_device_info(servers.secondary)
         client.force_login(make_user_with_perms("loc-rebind-writer", [("view", Device)]))
 
         response = client.post(

@@ -2,6 +2,7 @@
 
 import pytest
 
+from netbox_librenms_plugin.identity_rule import Kind, Signal, Slots, check_row
 from netbox_librenms_plugin.platform_versions import (
     NewOSPlatform,
     OutcomeStatus,
@@ -42,6 +43,15 @@ def _on(device, platform):
 
 def _facts(os="junos", version="21.2R3-S4.8"):
     return PlatformFacts.from_librenms(os, version)
+
+
+def _apply(model, pk, facts, **options):
+    """Apply *facts* as the live row of an unlinked subject, which the identity rule accepts."""
+    server, row = "default", {"device_id": 7301, "ip": "192.0.2.200"}
+    checked = check_row(
+        model.objects.get(pk=pk), server, row, signal=Signal.NEW, kind=Kind.IMPORT, expected_slots=Slots(None, None)
+    )
+    return apply_platform(model, pk, facts, checked=checked, **options)
 
 
 def _assess(device, facts, *, tracking=True, actor=None):
@@ -264,7 +274,7 @@ class TestApplication:
         PlatformMapping.objects.create(librenms_os="junos", netbox_platform=os_platform)
         device = _on(make_device("apply-create"), os_platform)
 
-        outcome = apply_platform(type(device), device.pk, _facts(), tracking=True, actor=make_superuser("apply-su"))
+        outcome = _apply(type(device), device.pk, _facts(), tracking=True, actor=make_superuser("apply-su"))
 
         device.refresh_from_db()
         created = device.platform
@@ -279,7 +289,7 @@ class TestApplication:
         os_platform = _platform("junos")
         device = _on(make_device("apply-current"), _platform("junos 21.2R3-S4.8", parent=os_platform))
 
-        outcome = apply_platform(type(device), device.pk, _facts(), tracking=True, actor=make_superuser("cur-su"))
+        outcome = _apply(type(device), device.pk, _facts(), tracking=True, actor=make_superuser("cur-su"))
 
         assert outcome.status is OutcomeStatus.UNCHANGED
 
@@ -290,7 +300,7 @@ class TestApplication:
         device = _on(make_device("apply-denied"), os_platform)
         actor = make_user_with_perms("apply-no-add", [("change", Device)])
 
-        outcome = apply_platform(Device, device.pk, _facts(), tracking=True, actor=actor)
+        outcome = _apply(Device, device.pk, _facts(), tracking=True, actor=actor)
 
         device.refresh_from_db()
         assert outcome.status is OutcomeStatus.BLOCKED
@@ -306,7 +316,7 @@ class TestApplication:
         actor = make_user_with_perms("apply-constrained", [("change", Device)])
         actor = grant(actor, "add", Platform, constraints={"name": "some other platform"})
 
-        outcome = apply_platform(Device, device.pk, _facts(), tracking=True, actor=actor)
+        outcome = _apply(Device, device.pk, _facts(), tracking=True, actor=actor)
 
         device.refresh_from_db()
         assert outcome.status is OutcomeStatus.BLOCKED
@@ -321,7 +331,7 @@ class TestApplication:
         device = make_device("apply-no-change")
         actor = make_user_with_perms("apply-no-change", [("add", Platform)])
 
-        outcome = apply_platform(Device, device.pk, _facts(), tracking=True, actor=actor)
+        outcome = _apply(Device, device.pk, _facts(), tracking=True, actor=actor)
 
         assert outcome.status is OutcomeStatus.BLOCKED
         assert outcome.reason is PlatformReason.SUBJECT_UNAVAILABLE
@@ -331,7 +341,7 @@ class TestApplication:
 
         device = make_device("apply-named")
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(),
@@ -356,7 +366,7 @@ class TestApplication:
             "Juniper Junos", manufacturer=Manufacturer.objects.create(name="Other Vendor", slug="other-vendor")
         )
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(),
@@ -376,7 +386,7 @@ class TestApplication:
         _platform("Juniper Junos 21.2R3-S4.8")
         device = make_device("apply-named-blocked")
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(),
@@ -419,7 +429,7 @@ class TestConcurrentCreate:
             return execute(sql, params, many, context)
 
         with connection.execute_wrapper(insert_after_the_winner):
-            outcome = apply_platform(Device, device.pk, _facts(), tracking=True, actor=actor)
+            outcome = _apply(Device, device.pk, _facts(), tracking=True, actor=actor)
 
         device.refresh_from_db()
         assert outcome.status is OutcomeStatus.APPLIED
@@ -536,8 +546,8 @@ class TestCollisionSafeSlugs:
         actor = make_superuser("slug-su")
         first, second = make_device("slug-first"), make_device("slug-second")
 
-        apply_platform(Device, first.pk, _facts(os="Linux", version="6.1.0"), tracking=True, actor=actor)
-        apply_platform(Device, second.pk, _facts(os="Linux", version="6.1.0+"), tracking=True, actor=actor)
+        _apply(Device, first.pk, _facts(os="Linux", version="6.1.0"), tracking=True, actor=actor)
+        _apply(Device, second.pk, _facts(os="Linux", version="6.1.0+"), tracking=True, actor=actor)
 
         first.refresh_from_db()
         second.refresh_from_db()
@@ -551,7 +561,7 @@ class TestCollisionSafeSlugs:
         _platform("Cisco IOS XR", slug="cisco-ios-xr")
         device = make_device("slug-named")
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(os="iosxr", version=""),
@@ -572,7 +582,7 @@ class TestStaleNamedCreate:
         device = make_device("stale-version")
         count = Platform.objects.count()
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(version="22.1R1"),
@@ -594,7 +604,7 @@ class TestStaleNamedCreate:
         device = make_device(f"stale-os-{reported_os}")
         count = Platform.objects.count()
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(),
@@ -614,7 +624,7 @@ class TestStaleNamedCreate:
 
         device = make_device("stale-os-case")
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(os="JunOS", version=""),
@@ -636,7 +646,7 @@ class TestStaleNamedCreate:
         PlatformMapping.objects.create(librenms_os="junos", netbox_platform=_platform("Mapped Junos"))
         count = Platform.objects.count()
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(),
@@ -667,7 +677,7 @@ class TestANamedPlatformThatExistsNeedsViewScope:
         existing = _platform("Juniper Junos")
         device = make_device("named-hidden-existing")
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(os="named-os", version=""),
@@ -689,7 +699,7 @@ class TestANamedPlatformThatExistsNeedsViewScope:
         device = make_device("named-visible-existing")
         actor = grant(_add_only_actor("named-visible-existing-actor"), "view", Platform)
 
-        outcome = apply_platform(
+        outcome = _apply(
             Device,
             device.pk,
             _facts(os="named-os", version=""),

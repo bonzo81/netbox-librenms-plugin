@@ -28,6 +28,7 @@ from netbox_librenms_plugin.identity_replacement import (
     load_identity_replacement_intent,
     sign_identity_replacement_intent,
 )
+from netbox_librenms_plugin.identity_rule import Kind, Signal, check_row, slots_of
 from netbox_librenms_plugin.import_plan import (
     ClusterPlacement,
     DeviceTarget,
@@ -524,6 +525,20 @@ def _lock_librenms_id_assignment_target(view, target_model, target_pk, librenms_
         )
 
     return locked_target, None
+
+
+def _checked_import_row(view, obj, row, device_id):
+    """
+    Check *row*, the live LibreNMS row of *device_id*, for an import action that writes to *obj*.
+
+    The signal comes from what *obj* stores now, not from how the import matched it.
+    """
+    server_key = view.librenms_api.server_key
+    slots = slots_of(read_mapping(obj), server_key)
+    signal = Signal.STORED if slots.host == coerce_librenms_id(device_id) else Signal.NEW
+    return check_row(
+        obj, server_key, row, signal=signal, kind=Kind.IMPORT, expected_slots=slots, requested_id=device_id
+    )
 
 
 def _oob_ip_rule(request, ip_str):
@@ -2397,13 +2412,21 @@ class DeviceConflictActionView(
                 return _htmx_error_response("No valid serial from LibreNMS")
 
         elif action == "sync_platform":
+            # The import row is a cache, so the row that a write uses is read live.
+            found, libre_device = self.librenms_api.get_device_info(librenms_id, use_cache=False)
+            if not found:
+                return _htmx_error_response("Failed to retrieve device info from LibreNMS.")
             facts = PlatformFacts.from_librenms(libre_device.get("os"), libre_device.get("version"))
             if not facts.librenms_os:
                 return _htmx_error_response("No OS info from LibreNMS")
+            checked = _checked_import_row(self, existing_device, libre_device, librenms_id)
+            if refusal := self.host_row_refusal(existing_device, checked):
+                return _htmx_error_response(refusal)
             outcome = apply_platform(
                 existing_model,
                 existing_device.pk,
                 facts,
+                checked=checked,
                 tracking=platform_version_tracking_enabled(),
                 actor=request.user,
             )
@@ -2751,7 +2774,8 @@ class CreatePlatformFromImportView(
             return _htmx_error_response("Unable to confirm the target object for platform assignment.")
         if validated_device is None:
             return _htmx_error_response("Device not found in LibreNMS.")
-        target_model, target_pk = self._assignment_target(request, validation)
+        target = self._assignment_target(request, validation)
+        target_model = None if target is None else type(target)
         if error := self._require_create_permissions(request, target_model):
             return error
         platform_name = (request.POST.get("platform_name") or "").strip()
@@ -2762,16 +2786,9 @@ class CreatePlatformFromImportView(
             return error
 
         # LibreNMS facts are read live after the local checks, as in Create & Sync: the import row is a cache.
-        cache_key = get_import_device_cache_key(device_id, self.librenms_api.server_key)
-        found, live_device = self.librenms_api.get_device_info(device_id, use_cache=False)
-        if not found:
-            if live_device is None:
-                cache.delete(cache_key)
-            return _htmx_error_response(
-                "Device not found in LibreNMS."
-                if live_device is None
-                else "Failed to retrieve device info from LibreNMS."
-            )
+        live_device, checked, refusal = self._live_device(device_id, target)
+        if refusal:
+            return _htmx_error_response(refusal)
         facts = PlatformFacts.from_librenms(live_device.get("os"), live_device.get("version"))
 
         tracking = platform_version_tracking_enabled()
@@ -2785,12 +2802,18 @@ class CreatePlatformFromImportView(
             outcome = create_os_platform(named, facts, tracking=tracking, actor=request.user)
         else:
             outcome = apply_platform(
-                target_model, target_pk, facts, tracking=tracking, actor=request.user, new_os_platform=named
+                target_model,
+                target.pk,
+                facts,
+                checked=checked,
+                tracking=tracking,
+                actor=request.user,
+                new_os_platform=named,
             )
         reports = platform_reports(outcome, target_model, request.user, named=True)
         if refusal := next((report.text for report in reports if report.level == messages.ERROR), None):
             # A refusal can come from facts that changed since the row was cached, so the next open reads them again.
-            cache.delete(cache_key)
+            self._forget_import_row(device_id)
             return _htmx_error_response(refusal)
         logger.info(
             "CreatePlatformFromImportView: platform '%s' for LibreNMS device_id=%s: %s",
@@ -2805,11 +2828,25 @@ class CreatePlatformFromImportView(
                 request, *map_os_platform(facts.librenms_os, outcome.assessment.os_platform, request.user)
             )
 
-        cache.delete(cache_key)
+        self._forget_import_row(device_id)
         return self._updated_row_response(request, device_id)
 
+    def _forget_import_row(self, device_id):
+        cache.delete(get_import_device_cache_key(device_id, self.librenms_api.server_key))
+
+    def _live_device(self, device_id, target):
+        """Return the live LibreNMS row, the row checked for *target* (None without one), and the refusal text."""
+        found, row = self.librenms_api.get_device_info(device_id, use_cache=False)
+        if not found and row is not None:
+            return None, None, "Failed to retrieve device info from LibreNMS."
+        checked = _checked_import_row(self, target, row, device_id) if found and target is not None else None
+        refusal = "Device not found in LibreNMS." if not found else checked and self.host_row_refusal(target, checked)
+        if refusal:
+            self._forget_import_row(device_id)
+        return row, checked, refusal
+
     def _assignment_target(self, request, validation):
-        """Return ``(model, pk)`` of the object that validation matched, or ``(None, None)``."""
+        """Return the object that validation matched, or None."""
         device_pk = None
         try:
             device_pk = int((request.POST.get("device_pk") or "").strip())
@@ -2817,9 +2854,9 @@ class CreatePlatformFromImportView(
             pass
         existing_obj = validation.get("existing_device") if validation else None
         if existing_obj is not None and (device_pk is None or device_pk == existing_obj.pk):
-            return type(existing_obj), existing_obj.pk
+            return existing_obj
         # Validation found no object, or the hidden device_pk disagrees: never guess which record to change.
-        return None, None
+        return None
 
     def _require_create_permissions(self, request, target_model):
         """Return the error of a missing permission; the gate mirrors the sync page's Create & Sync."""

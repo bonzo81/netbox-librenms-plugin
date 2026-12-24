@@ -194,8 +194,10 @@ class TestADeviceFieldSyncShowsNetBoxsMessageOnlyToASuperuser:
 
     def test_the_virtual_chassis_serial_assignment(self, client, settings, librenms_server, superuser):
         tag = f"vetext-vcserial-{int(superuser)}"
-        first, second, hidden = make_device(f"{tag}-1"), make_device(f"{tag}-2"), make_device(f"{tag}-hidden")
+        first = make_device(f"{tag}-1", librenms_cf={SERVER_KEY: 7109})
+        second, hidden = make_device(f"{tag}-2"), make_device(f"{tag}-hidden")
         make_virtual_chassis(tag, first, second)
+        librenms_server.device_info_response(device_id=7109, hostname=first.name)
         settings.CUSTOM_VALIDATORS = {"dcim.device": [_Refuses(f"Conflicts with {hidden.name}.", hidden.name)]}
         client.force_login(_viewer(tag, superuser, first, second))
 

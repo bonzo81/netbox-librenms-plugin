@@ -861,7 +861,7 @@ def _import_linked(name, server, device_id, *, os="junos", version=VERSION):
     """A device that the import page matches to LibreNMS device *device_id*."""
     device = make_device(name, librenms_cf={SERVER_KEY: device_id})
     server.device_info_response(
-        device_id=device_id, hostname=name, hardware=device.device_type.model, os=os, version=version, ip=""
+        device_id=device_id, hostname=name, hardware=device.device_type.model, os=os, version=version
     )
     server.vc_inventory_callable(device_id, [], {})
     return device
