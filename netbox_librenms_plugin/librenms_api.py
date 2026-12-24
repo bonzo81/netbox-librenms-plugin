@@ -28,6 +28,7 @@ from netbox_librenms_plugin.server_mappings import (
     persist_mapping,
     read_mapping,
 )
+from netbox_librenms_plugin.utils import row_identity_matches
 
 # HTTP request timeout constants (in seconds)
 DEFAULT_API_TIMEOUT = 10
@@ -669,7 +670,7 @@ class LibreNMSAPI:
         Successful lookups are cached briefly (``DEVICE_INFO_CACHE_TIMEOUT``) per
         server/device so the device-info header doesn't re-hit LibreNMS on every
         sync-tab render. Failures are never cached, so a transient error doesn't
-        persist for the cache window.
+        persist for the cache window. The row of another device is returned, but not cached.
 
         Args:
             device_id: LibreNMS device ID
@@ -718,7 +719,9 @@ class LibreNMSAPI:
             if not isinstance(device_data, dict):
                 return False, None
             result = (True, with_location_name(device_data))
-            cache.set(cache_key, result, timeout=DEVICE_INFO_CACHE_TIMEOUT)
+            # The readers of this entry take it as the row of device_id.
+            if row_identity_matches(device_data, device_id):
+                cache.set(cache_key, result, timeout=DEVICE_INFO_CACHE_TIMEOUT)
             return result
         except (ValueError, IndexError, KeyError, TypeError):
             # A 2xx whose body carries no usable device is treated as absent, as before.

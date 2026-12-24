@@ -802,6 +802,24 @@ class TestLibreNMSAPIDeviceOperations:
         assert first == second == (True, {"device_id": 7777, "hostname": "cached-device"})
         assert [request["path"] for request in librenms_server.requests] == [path]
 
+    @pytest.mark.parametrize("answered", [{"device_id": 7781}, {}], ids=["another device", "no device ID"])
+    def test_get_device_info_does_not_cache_the_row_of_another_device(
+        self, local_librenms_api, librenms_server, answered
+    ):
+        """The caller gets the row, and the next caller reads LibreNMS again."""
+        path = "/api/v0/devices/7780"
+        other = {**answered, "hostname": "other-device"}
+        librenms_server.register(path, {"status": "ok", "devices": [other]}, method="GET")
+
+        assert local_librenms_api.get_device_info(device_id=7780) == (True, other)
+
+        requested = {"device_id": "7780", "hostname": "requested-device"}
+        librenms_server.register(path, {"status": "ok", "devices": [requested]}, method="GET")
+
+        assert local_librenms_api.get_device_info(device_id=7780) == (True, requested)
+        assert local_librenms_api.get_device_info(device_id=7780) == (True, requested)
+        assert [request["path"] for request in librenms_server.requests] == [path, path]
+
     def test_get_device_info_does_not_cache_failure(self, local_librenms_api, librenms_server):
         """Failures are never cached, so a transient error doesn't persist for the cache window."""
         from netbox_librenms_plugin.librenms_api import LibreNMSLookupError
