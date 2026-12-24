@@ -647,7 +647,7 @@ class TestDeviceImportTable:
         cluster = make_cluster("Validation URL cluster")
         table = self._table(server_key="secondary server")
 
-        url = table._build_validation_details_url(
+        url = table.validation_details_url(
             9,
             {
                 "import_as_vm": True,
@@ -676,7 +676,7 @@ class TestDeviceImportTable:
 
         source = make_device("validation-url-device")
         rack = Rack.objects.create(name="Validation URL rack", site=source.site, status="active")
-        url = self._table()._build_validation_details_url(
+        url = self._table().validation_details_url(
             10,
             {
                 "device_role": {"found": True, "role": source.role},
@@ -693,7 +693,7 @@ class TestDeviceImportTable:
     def test_validation_url_preserves_vm_host_intent(self):
         """Preserve VM host placement in validation URLs."""
         host = make_device("Validation URL host")
-        url = self._table()._build_validation_details_url(
+        url = self._table().validation_details_url(
             11,
             {
                 "import_as_vm": True,

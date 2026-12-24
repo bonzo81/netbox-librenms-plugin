@@ -357,8 +357,8 @@ def test_a_broken_location_parse_pattern_that_escapes_a_view_shows_the_banner(cl
     settings, field, _evaluate = _location_parse_pattern()
     monkeypatch.setattr(
         DeviceValidationDetailsView,
-        "_render_for_bound_server",
-        lambda self, request, device_id: parse_location_for_import("Site A"),
+        "read_live_row",
+        lambda self, device_id: parse_location_for_import("Site A"),
     )
     client.force_login(make_user_with_perms("location-rule-banner", []))
 

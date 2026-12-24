@@ -752,7 +752,7 @@ class TestAnswerForAnotherDevice:
         cache.set(self.CACHE_KEY, {"device_id": self.OTHER_ID, "hostname": "other.example.net"}, 300)
         librenms_server.register_device_row(ROW_ID, ROW_ID, ip=ADDRESS, hostname=NAME, sysName=NAME)
 
-        assert NAME in _dialog(client)
+        assert NAME in unescape(_update_row(client).content.decode())
         assert cache.get(self.CACHE_KEY)["device_id"] == ROW_ID
 
     @pytest.mark.parametrize(

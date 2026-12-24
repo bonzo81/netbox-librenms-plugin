@@ -705,13 +705,13 @@ def test_import_row_hx_include_covers_the_complete_state():
     from netbox_librenms_plugin.import_plan import import_row_hx_include
 
     assert import_row_hx_include(7316).split(", ") == [
-        "[name=object_type_7316]",
-        "[name=vm_placement_7316]",
-        "[name=role_7316]",
-        "[name=rack_7316]",
-        "[name=cluster_7316]",
-        "[name=host_device_7316]",
-        "[name=declared_7316]",
+        "#device-row-7316 [name=object_type_7316]",
+        "#device-row-7316 [name=vm_placement_7316]",
+        "#device-row-7316 [name=role_7316]",
+        "#device-row-7316 [name=rack_7316]",
+        "#device-row-7316 [name=cluster_7316]",
+        "#device-row-7316 [name=host_device_7316]",
+        "#device-row-7316 [name=declared_7316]",
         "#use-sysname-toggle",
         "#strip-domain-toggle",
     ]

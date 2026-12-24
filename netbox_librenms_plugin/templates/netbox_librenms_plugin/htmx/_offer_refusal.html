@@ -1,0 +1,5 @@
+{% comment %}The text of a withheld *offer* in place of its form. Expects: offer.{% endcomment %}
+<div class="alert alert-secondary py-2 mb-3 small" role="note" data-offer-refusal{% if offer.reason %} data-identity-refusal="{{ offer.reason }}"{% endif %}>
+  <i class="mdi mdi-cancel me-2" aria-hidden="true"></i>
+  <div>{{ offer.text }}</div>
+</div>

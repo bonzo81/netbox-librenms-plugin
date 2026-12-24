@@ -1,0 +1,558 @@
+"""
+The validation dialog and the import actions read one decision: what the dialog offers is what a request writes.
+
+Each test opens the real dialog and posts to the real views, with the database and the LibreNMS stub.
+"""
+
+from itertools import product
+
+import pytest
+from dcim.models import Device, DeviceType, Manufacturer, Platform
+from django.core.cache import cache
+from django.db import connection
+from django.urls import reverse
+from virtualization.models import VirtualMachine, VMInterface
+
+from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
+from netbox_librenms_plugin.identity_rule import Reason
+from netbox_librenms_plugin.tests.conftest import (
+    bind_librenms_server,
+    ip_on,
+    make_device,
+    make_ip,
+    make_superuser,
+    make_virtual_chassis,
+    make_vm,
+)
+from netbox_librenms_plugin.tests.import_action_cases import (
+    ADDRESS,
+    DONOR_ID,
+    HIDDEN,
+    HOST_ID,
+    LINK,
+    MERGE,
+    OOB,
+    PROMOTE,
+    ROW_ID,
+    SERIAL,
+    SERVER,
+    AttachCase,
+    LinkCase,
+    MergeCase,
+    PromoteCase,
+    hold_oob_ip,
+    open_dialog,
+    post,
+    read_dialog,
+    serve,
+)
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+ACTIONS = (
+    "link",
+    "update",
+    "update_serial",
+    "update_type",
+    "sync_name",
+    "sync_serial",
+    "sync_platform",
+    "migrate_librenms_id",
+)
+DECLARED = f"declared_{ROW_ID}"
+
+
+@pytest.fixture
+def server(settings, librenms_server):
+    """Bind the plugin to the LibreNMS stub."""
+    bind_librenms_server(settings, librenms_server, server_key=SERVER)
+    return librenms_server
+
+
+@pytest.fixture
+def user(client):
+    """Log a superuser in."""
+    superuser = make_superuser("import-offer-user")
+    client.force_login(superuser)
+    return superuser
+
+
+def _device_type(model, manufacturer="Test Mfg"):
+    maker, _created = Manufacturer.objects.get_or_create(
+        name=manufacturer, defaults={"slug": manufacturer.lower().replace(" ", "-")}
+    )
+    return DeviceType.objects.get_or_create(
+        manufacturer=maker, model=model, defaults={"slug": model.lower().replace(" ", "-")}
+    )[0]
+
+
+def _limited_platform(device):
+    """Give *device* a platform that only device types of its manufacturer can have."""
+    maker = device.device_type.manufacturer
+    device.platform = Platform.objects.create(name="Limited", slug="limited", manufacturer=maker)
+    device.save()
+
+
+# Each state: the NetBox objects, and the live row. It returns the parameters of the dialog, which the requests repeat.
+def _state_of(case_class):
+    def build(server):
+        serve(server, **case_class(server).row)
+
+    build.__name__ = case_class.__name__
+    return build
+
+
+def linked_with_drift(server):
+    device = seed_mapping(make_device("drift", serial="OLD-SERIAL"), SERVER, own=ROW_ID)
+    _device_type("Row type")
+    Platform.objects.create(name="ios", slug="ios")
+    serve(server, hostname="renamed.example.net", serial=SERIAL, hardware="Row type")
+    return device
+
+
+def linked_with_a_serial_of_another_device(server):
+    seed_mapping(make_device("drift"), SERVER, own=ROW_ID)
+    make_device("serial-owner", serial=SERIAL)
+    serve(server, hostname="drift", serial=SERIAL)
+
+
+def linked_with_a_type_that_the_platform_refuses(server):
+    device = seed_mapping(make_device("drift"), SERVER, own=ROW_ID)
+    _device_type("Other type", "Other maker")
+    _limited_platform(device)
+    serve(server, hostname="drift", hardware="Other type")
+
+
+def linked_with_values_that_are_too_long(server):
+    seed_mapping(make_device("drift"), SERVER, own=ROW_ID)
+    serve(server, hostname="n" * 65, serial="S" * 51)
+
+
+def linked_with_an_invalid_rack_face(server):
+    """The platform write validates the whole Device; the other writes do not."""
+    device = linked_with_drift(server)
+    Device.objects.filter(pk=device.pk).update(face="front")
+
+
+def linked_to_a_foreign_controller(server):
+    device = linked_with_drift(server)
+    hold_oob_ip()
+    return device
+
+
+def linked_as_the_controller(server):
+    seed_mapping(make_device("owner", serial=SERIAL), SERVER, own=HOST_ID, oob=ROW_ID)
+    Platform.objects.create(name="ios", slug="ios")
+    serve(server, hostname="owner-bmc.example.net", serial="BMC-SERIAL")
+
+
+def chassis_member_with_another_name(server):
+    member = seed_mapping(make_device("old-name"), SERVER, own=ROW_ID)
+    make_virtual_chassis("offer-vc", member, make_device("second-member"))
+    serve(server, hostname="stack.example.net")
+
+
+def name_match_with_another_type(server):
+    LinkCase(server)
+    _device_type("Row type")
+    serve(server, hostname="link.example.net", hardware="Row type")
+
+
+def name_match_with_another_type_and_another_host(server):
+    name_match_with_another_type(server)
+    seed_mapping(Device.objects.get(name="link.example.net"), SERVER, own=HOST_ID)
+
+
+def name_match_with_a_type_that_the_platform_refuses(server):
+    _limited_platform(LinkCase(server).target)
+    _device_type("Other type", "Other maker")
+    serve(server, hostname="link.example.net", hardware="Other type")
+
+
+def name_match_with_another_serial(server):
+    make_device("serial.example.net", serial="OLD-SERIAL")
+    serve(server, hostname="serial.example.net", serial=SERIAL)
+
+
+def name_match_with_a_legacy_id(server):
+    make_device("legacy.example.net", librenms_cf=HOST_ID)
+    serve(server, hostname="legacy.example.net")
+
+
+def name_match_of_the_controller(server):
+    make_device("same-name.example.net")
+    serve(server, hostname="same-name.example.net", os="idrac")
+
+
+def name_match_of_the_controller_with_a_taken_slot(server):
+    seed_mapping(make_device("same-name.example.net"), SERVER, own=HOST_ID, oob=DONOR_ID)
+    serve(server, hostname="same-name.example.net", os="idrac")
+
+
+def serial_match_with_another_name(server):
+    make_device("old-name", serial=SERIAL)
+    serve(server, hostname="new-name.example.net", serial=SERIAL)
+
+
+def serial_match_with_the_same_name_in_a_chassis(server):
+    holder = seed_mapping(make_device("chassis-holder"), SERVER, own=HOST_ID)
+    make_virtual_chassis("offer-vc", holder, make_device("chassis-member", serial=SERIAL))
+    serve(server, hostname="chassis-bmc.example.net", serial=SERIAL, os="idrac")
+
+
+def address_match(server):
+    device = make_device("by-address")
+    device.primary_ip4 = ip_on(device, f"{ADDRESS}/32", "eth0")
+    device.save()
+    serve(server, hostname="new-name.example.net")
+    return device
+
+
+def address_match_at_the_oob_ip(server):
+    device = make_device("by-address")
+    device.oob_ip = ip_on(device, f"{ADDRESS}/32", "mgmt0")
+    device.save()
+    serve(server, hostname="new-name.example.net")
+    return device
+
+
+def address_match_at_an_oob_ip_that_is_also_primary(server):
+    device = address_match_at_the_oob_ip(server)
+    device.primary_ip4 = device.oob_ip
+    device.save()
+
+
+def legacy_id_with_the_serial(server):
+    make_device("legacy.example.net", serial=SERIAL, librenms_cf=ROW_ID)
+    serve(server, hostname="legacy.example.net", serial=SERIAL)
+
+
+def legacy_id_without_the_serial(server):
+    make_device("legacy.example.net", librenms_cf=ROW_ID)
+    serve(server, hostname="legacy.example.net")
+
+
+def vm_by_name(server):
+    make_vm("vm.example.net")
+    serve(server, hostname="vm.example.net")
+
+
+def vm_by_address(server):
+    interface = VMInterface.objects.create(virtual_machine=make_vm("by-address"), name="eth0")
+    make_ip(f"{ADDRESS}/32", assigned_object=interface)
+    serve(server, hostname="new-name.example.net")
+
+
+def vm_with_another_host(server):
+    seed_mapping(make_vm("vm.example.net"), SERVER, own=HOST_ID)
+    serve(server, hostname="vm.example.net")
+
+
+def linked_vm_with_drift(server):
+    seed_mapping(make_vm("drift"), SERVER, own=ROW_ID)
+    Platform.objects.create(name="ios", slug="ios")
+    serve(server, hostname="renamed.example.net", serial=SERIAL)
+
+
+def promotion_with_every_value(server):
+    """The type of the row belongs to another maker, and the platforms of both makers are limited to them."""
+    case = PromoteCase(server)
+    _limited_platform(case.target)
+    other = _device_type("Other type", "Other maker")
+    Platform.objects.create(name="ios", slug="ios", manufacturer=other.manufacturer)
+    serve(server, **case.row, hardware="Other type")
+
+
+def promotion_of_a_foreign_controller(server):
+    serve(server, **PromoteCase(server).row)
+    hold_oob_ip()
+
+
+def merge_of_a_foreign_controller(server):
+    serve(server, **MergeCase(server).row)
+    hold_oob_ip()
+
+
+def merge_with_an_empty_controller_slot(server):
+    case = MergeCase(server)
+    seed_stored_mapping(case.target, {SERVER: {"id": HOST_ID, "oob": {}}}, save=True)
+    serve(server, HOST_ID, hostname="winner.example.net", ip="198.51.100.74")
+    serve(server, **case.row)
+
+
+def merge_with_full_slots(server):
+    case = MergeCase(server)
+    seed_mapping(case.target, SERVER, own=HOST_ID, oob=DONOR_ID + 1)
+    serve(server, HOST_ID, hostname="winner.example.net", ip="198.51.100.74")
+    serve(server, **case.row)
+
+
+def merge_inside_one_chassis(server):
+    case = MergeCase(server)
+    seed_stored_mapping(case.donor, {}, save=True)
+    make_virtual_chassis("offer-vc", case.target, case.donor)
+    serve(server, **case.row)
+
+
+STATES = [
+    *map(_state_of, (LinkCase, AttachCase, PromoteCase, MergeCase)),
+    linked_with_drift,
+    linked_with_a_serial_of_another_device,
+    linked_with_a_type_that_the_platform_refuses,
+    linked_with_values_that_are_too_long,
+    linked_with_an_invalid_rack_face,
+    linked_to_a_foreign_controller,
+    linked_as_the_controller,
+    chassis_member_with_another_name,
+    name_match_with_another_type,
+    name_match_with_another_type_and_another_host,
+    name_match_with_a_type_that_the_platform_refuses,
+    name_match_with_another_serial,
+    name_match_with_a_legacy_id,
+    name_match_of_the_controller,
+    name_match_of_the_controller_with_a_taken_slot,
+    serial_match_with_another_name,
+    serial_match_with_the_same_name_in_a_chassis,
+    address_match,
+    address_match_at_the_oob_ip,
+    address_match_at_an_oob_ip_that_is_also_primary,
+    legacy_id_with_the_serial,
+    legacy_id_without_the_serial,
+    vm_by_name,
+    vm_by_address,
+    vm_with_another_host,
+    linked_vm_with_drift,
+    promotion_with_every_value,
+    promotion_of_a_foreign_controller,
+    merge_of_a_foreign_controller,
+    merge_with_an_empty_controller_slot,
+    merge_with_full_slots,
+    merge_inside_one_chassis,
+]
+
+
+def _snapshot():
+    """Return what an import action can change on each Device and VM."""
+    columns = ("pk", "name", "serial", "platform_id", "custom_field_data")
+    return (
+        list(Device.objects.order_by("pk").values_list(*columns, "device_type_id", "oob_ip_id")),
+        list(VirtualMachine.objects.order_by("pk").values_list(*columns)),
+    )
+
+
+def _written(client, view, data):
+    """Return what one request writes and its text, and undo it: a view can refuse to run in an atomic block."""
+    before = _snapshot()
+    savepoint = connection.savepoint()
+    text = post(client, view, **data)
+    changed = _snapshot() != before
+    confirmed = None
+    if INTENT_FIELD in text:
+        assert not changed
+        (form,) = read_dialog(text).forms
+        post(client, view, **form.fields)
+        confirmed = _snapshot() != before
+    connection.savepoint_rollback(savepoint)
+    cache.clear()
+    return changed, confirmed, text
+
+
+def _requests(dialog, answer):
+    """Yield the view, the data and the form of each operation that an import action knows, offered or not."""
+    for obj in [*Device.objects.order_by("pk"), *VirtualMachine.objects.order_by("pk")]:
+        target = {"existing_device_id": str(obj.pk), "existing_device_type": obj._meta.model_name}
+        for action in ACTIONS:
+            data = {**target, "action": action}
+            yield LINK, data | answer, dialog.form(LINK, **data)
+        if isinstance(obj, Device):
+            data = {"existing_device_id": str(obj.pk)}
+            form = dialog.form(OOB, **data)
+            yield OOB, data | answer | {"oob_interface_id": "__new__", "oob_new_interface_name": "bmc"}, form
+            yield from _promotions(dialog, data, answer)
+            yield from _merges(dialog, obj, answer)
+
+
+def _promotions(dialog, data, answer):
+    form = dialog.form(PROMOTE, **data)
+    if form is None:
+        yield PROMOTE, data | answer, None
+        return
+    overrides = ("override_name", "override_device_type_id", "override_platform_id")
+    offered = [form.options[f"_promote_{name}_choice"] for name in ("name", "dt", "pl")]
+    others = (
+        "not-offered",
+        str(_device_type("Not offered").pk),
+        str(Platform.objects.get_or_create(name="No", slug="no")[0].pk),
+    )
+    for picked in product(
+        *[
+            ["", *dict.fromkeys(value for value in [*values, other] if value != "keep")]
+            for values, other in zip(offered, others, strict=True)
+        ]
+    ):
+        key = "".join("1" if value else "0" for value in picked)
+        shown = all(not value or value in values for value, values in zip(picked, offered, strict=True))
+        possible = shown and key not in dialog.promote_refusals
+        yield PROMOTE, {**data, **answer, **dict(zip(overrides, picked, strict=True))}, form if possible else None
+
+
+def _merges(dialog, winner, answer):
+    form = dialog.form(MERGE)
+    offered = form is not None and form.enabled and str(winner.pk) in form.options.get("winner_pk", [])
+    yield MERGE, {"winner_pk": str(winner.pk)} | answer, form if offered else None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("answer", ["address", "host", "controller"])
+@pytest.mark.parametrize("build", STATES)
+def test_the_dialog_offers_exactly_what_a_request_writes(client, server, build, answer):
+    build(server)
+    answers = {}
+    if answer != "address":
+        _drop_the_address(server)
+        answers = {DECLARED: answer}
+    dialog = open_dialog(client, **answers)
+    cache.clear()
+    assert {form.fields["server_key"] for form in dialog.forms} <= {SERVER}
+
+    for view, data, form in _requests(dialog, answers):
+        label = f"{view} {data}"
+        forced = form is not None and (form.fields.get("force") == "on" or "force" in form.options)
+        changed, confirmed, text = _written(client, view, data)
+        if forced:
+            assert (changed, confirmed) == (False, None), label
+            changed, confirmed, text = _written(client, view, {**data, "force": "on"})
+        assert (form is not None) == (changed or confirmed is not None), f"{label}: {text}"
+        assert confirmed is not False, label
+        if form is None:
+            assert _written(client, view, {**data, "force": "on"})[:2] == (False, None), label
+
+
+def _drop_the_address(server):
+    """Serve the row of the state again without an address."""
+    (row,) = server.routes[f"GET /api/v0/devices/{ROW_ID}"][1]["devices"]
+    row["ip"] = ""
+
+
+def _import_row(client, **data):
+    """Change a control of the import row, and return the new row."""
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_import_plan_update", args=[ROW_ID]),
+        {"server_key": SERVER, **data},
+        headers={"HX-Request": "true"},
+    )
+    assert response.status_code == 200
+    return read_dialog(f"<table>{response.content.decode()}</table>", url_attribute="hx-post")
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+class TestMatchedRowWithoutAnAddress:
+    """The user says what the row is, in the import row and in the dialog."""
+
+    @pytest.fixture(params=[_state_of(LinkCase), vm_by_name], ids=["device", "vm"])
+    def matched(self, request, server):
+        request.param(server)
+        _drop_the_address(server)
+
+    @pytest.mark.usefixtures("matched")
+    def test_host_is_preselected(self, client):
+        dialog = open_dialog(client)
+
+        assert (_import_row(client).declared, dialog.declared) == ("host", "host")
+        assert dialog.form(LINK, action="link").fields[DECLARED] == "host"
+        assert dialog.reasons == set()
+
+    @pytest.mark.usefixtures("matched")
+    def test_the_controller_choice_withholds_the_link(self, client):
+        dialog = open_dialog(client, **{DECLARED: "controller"})
+
+        assert (_import_row(client, **{DECLARED: "controller"}).declared, dialog.declared) == ("controller",) * 2
+        assert dialog.form(LINK, action="link") is None
+        assert dialog.reasons == {Reason.CONTROLLER_TYPE}
+
+    def test_the_control_of_the_dialog_asks_for_the_offers_of_the_new_choice(self, client, server):
+        LinkCase(server)
+        serve(server, hostname="link.example.net", ip="")
+        url = open_dialog(client).declared_url
+
+        response = client.get(f"{url}&{DECLARED}=controller", headers={"HX-Request": "true"})
+        dialog = read_dialog(response.content.decode())
+
+        assert dialog.declared == "controller"
+        assert dialog.form(OOB).fields[DECLARED] == "controller"
+
+    @pytest.mark.parametrize("build", [linked_with_drift, linked_as_the_controller])
+    def test_a_linked_row_has_no_choice(self, client, server, build):
+        build(server)
+        _drop_the_address(server)
+
+        assert (_import_row(client).declared, open_dialog(client).declared) == (None, None)
+
+    def test_a_row_with_an_address_has_no_choice(self, client, server):
+        name_match_with_another_type(server)
+
+        assert (_import_row(client).declared, open_dialog(client).declared) == (None, None)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_dialog_reads_the_row_live(client, server):
+    """The search row can be older than the dialog; the import row stays on it."""
+    linked_with_drift(server)
+    _import_row(client)
+    serve(server, hostname="drift")
+    before = len(server.requests)
+
+    assert "renamed.example.net" in _import_row(client).html
+    assert len(server.requests) == before
+    dialog = open_dialog(client)
+
+    assert "renamed.example.net" not in dialog.html
+    assert dialog.form(LINK, action="sync_name") is None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_linked_row_that_is_not_the_object_says_why_in_a_text(client, server):
+    linked_to_a_foreign_controller(server)
+
+    assert (
+        'role="note" data-offer-refusal data-identity-refusal="foreign_controller_address"' in open_dialog(client).html
+    )
+
+
+@pytest.mark.django_db
+class TestLimitedViewer:
+    def test_an_object_that_the_viewer_cannot_change_gets_no_action(self, client, server):
+        case = LinkCase(server)
+        serve(server, **case.row)
+        viewer = make_user_with_perms("import-offer-viewer", [("view", Device), ("view", VirtualMachine)])
+        viewer = grant(viewer, "change", Device, constraints={"name": "another-device"})
+        client.force_login(viewer)
+        dialog = open_dialog(client)
+        cache.clear()
+
+        assert dialog.form(LINK, action="link") is None
+        assert _written(client, LINK, case.data)[:2] == (False, None)
+
+    @pytest.mark.parametrize("build", [_state_of(LinkCase), linked_with_drift, _state_of(PromoteCase)])
+    def test_the_dialog_names_no_hidden_holder_of_the_address(self, client, server, build):
+        build(server)
+        holder = seed_mapping(hold_oob_ip(), SERVER, own=99871)
+        viewer = make_user_with_perms("import-offer-viewer", [])
+        for action in ("view", "change"):
+            viewer = grant(
+                viewer,
+                action,
+                Device,
+                constraints=[{"name__contains": "."}, {"name": "drift"}, {"name__startswith": "promote"}],
+            )
+        client.force_login(viewer)
+        dialog = open_dialog(client)
+
+        assert Reason.FOREIGN_CONTROLLER_ADDRESS in dialog.reasons
+        assert HIDDEN not in dialog.html
+        assert "99871" not in dialog.html
+        assert holder.get_absolute_url() not in dialog.html

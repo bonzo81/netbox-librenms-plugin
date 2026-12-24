@@ -2238,45 +2238,6 @@ class TestRefreshExistingDeviceCrossModelIdWins:
 
 
 @pytest.mark.django_db
-class TestGetHostnameForAction:
-    """Resolve action names from cached state or a real request."""
-
-    def test_returns_resolved_name_when_set(self):
-        from django.test import RequestFactory
-
-        from netbox_librenms_plugin.views.imports.actions import _get_hostname_for_action
-
-        request = RequestFactory().post("/device-import/")
-        result = _get_hostname_for_action(
-            request,
-            {"resolved_name": "cached-name"},
-            {"hostname": "raw-hostname", "sysName": "raw-sysname"},
-        )
-
-        assert result == "cached-name"
-
-    def test_falls_back_to_request_naming_preferences(self):
-        from django.contrib.auth.models import AnonymousUser
-        from django.test import RequestFactory
-
-        from netbox_librenms_plugin.views.imports.actions import _get_hostname_for_action
-
-        request = RequestFactory().post(
-            "/device-import/",
-            {"use-sysname-toggle": "off", "strip-domain-toggle": "off"},
-        )
-        request.user = AnonymousUser()
-
-        result = _get_hostname_for_action(
-            request,
-            {},
-            {"hostname": "host.example.test", "sysName": "host"},
-        )
-
-        assert result == "host.example.test"
-
-
-@pytest.mark.django_db
 class TestResolveNamingPreferencesKeys:
     """Resolve naming toggles through real Django requests and preferences."""
 

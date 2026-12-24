@@ -1,0 +1,38 @@
+{% comment %}
+The form that uses the LibreNMS device as the host of the matched object, or the reason why it is withheld.
+Expects: host_action, host_offer.
+{% endcomment %}
+{% if host_offer.withheld %}
+{% include "netbox_librenms_plugin/htmx/_offer_refusal.html" with offer=host_offer %}
+{% elif host_offer %}
+<div class="mb-3">
+  <form style="display:inline"
+        hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
+        hx-swap="none"
+        hx-include="#use-sysname-toggle, #strip-domain-toggle">
+    {% csrf_token %}
+    {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+    <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
+    <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name }}">
+    <input type="hidden" name="action" value="{{ host_action }}">
+    {% if host_offer.force_required %}
+      <div class="form-check mb-2">
+        <input class="form-check-input" type="checkbox" name="force" id="force-host-action-{{ libre_device.device_id }}"
+               onchange="this.closest('form').querySelector('[type=submit]').disabled = !this.checked">
+        <label class="form-check-label text-danger" for="force-host-action-{{ libre_device.device_id }}">
+          <i class="mdi mdi-alert-circle"></i> Device type mismatch, check to force
+        </label>
+      </div>
+    {% endif %}
+    <button type="submit" class="btn btn-sm {% if host_action == 'link' %}btn-primary{% else %}btn-warning{% endif %}"{% if host_offer.force_required %} disabled{% endif %}>
+      {% if host_action == "link" %}
+        <i class="mdi mdi-link-plus"></i> Link to LibreNMS
+      {% elif host_action == "update_serial" %}
+        <i class="mdi mdi-swap-horizontal"></i> Update Serial &amp; Link
+      {% else %}
+        <i class="mdi mdi-pencil"></i> Update &amp; Link
+      {% endif %}
+    </button>
+  </form>
+</div>
+{% endif %}
