@@ -4,6 +4,8 @@ Many servers expose a dedicated **out-of-band management controller** — iDRAC,
 
 This plugin bridges the two models. During import it detects when an incoming LibreNMS device is really the OOB side of a host you already have, and offers the right action to reconcile them instead of creating a duplicate device.
 
+A controller that has no host in NetBox can be [imported as its own device](validation_and_configuration.md#import-a-controller-as-its-own-device).
+
 ## How the link is stored
 
 OOB linkage is recorded in the `librenms_id` [custom field](../configuration/custom_field.md) alongside the host's own LibreNMS ID. The per-server value is promoted from a bare integer to a small object:
