@@ -557,17 +557,16 @@ def _checked_import_row(
     """
     Check *row*, the live LibreNMS row of *device_id*, as the host or the controller of *obj* for an import action.
 
-    The signal comes from what *obj* stores now, not from how the import matched it. The lock must find
-    *expected_slots*, by default the slots that *obj* has now.
+    The signal comes from what *obj* stores now, not from how the import matched it: an ID that *obj* holds in
+    any slot is a stored link. The lock must find *expected_slots*, by default the slots that *obj* has now.
     """
     server_key = view.librenms_api.server_key
     slots = slots_of(read_mapping(obj), server_key)
-    held = slots.host if role is MappingRole.OWN else slots.oob
     return check_row(
         obj,
         server_key,
         row,
-        signal=Signal.STORED if held == device_id else Signal.NEW,
+        signal=Signal.STORED if device_id in (slots.host, slots.oob) else Signal.NEW,
         kind=Kind.IMPORT,
         role=role,
         expected_slots=expected_slots or slots,

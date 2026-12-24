@@ -277,6 +277,28 @@ class TestEachAction:
 
         assert _stored(case.target) == case.linked
 
+    @pytest.mark.parametrize("build", [_Promote, _Merge])
+    def test_a_stored_link_that_an_action_moves_needs_no_address(self, client, server, build):
+        case = build(server)
+        _serve(server, **case.row)
+        for device_id, row in case.moved.items():
+            _serve(server, device_id, **{**row, "ip": ""})
+
+        _post(client, case.view, **case.data)
+
+        assert _stored(case.target) == case.linked
+
+    def test_the_promoted_host_needs_an_address_or_the_answer(self, client, server):
+        case = _Promote(server)
+        _serve(server, HOST_ID, **{**case.moved[HOST_ID], "ip": ""})
+        _serve(server, **{**case.row, "ip": ""})
+
+        _refused(client, case, Reason.ADDRESS_UNKNOWN)
+        _refused(client, case, Reason.CONTROLLER_TYPE, **{f"declared_{ROW_ID}": "controller"})
+        _post(client, case.view, **case.data, **{f"declared_{ROW_ID}": "host"})
+
+        assert _stored(case.target) == case.linked
+
     @pytest.mark.parametrize(
         ("build", "declared", "reason"),
         [(_Link, "controller", Reason.CONTROLLER_TYPE), (_AddAsOOB, "host", Reason.ADDRESS_UNKNOWN)],
