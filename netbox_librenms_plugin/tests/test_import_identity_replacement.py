@@ -11,7 +11,7 @@ from netbox_librenms_plugin.identity_replacement import (
     load_identity_replacement_intent,
     sign_identity_replacement_intent,
 )
-from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, Reason
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser, make_vm
 from netbox_librenms_plugin.tests.import_server_helpers import librenms_device
 from netbox_librenms_plugin.tests.mapping_fixtures import (
@@ -460,6 +460,27 @@ def test_a_database_failure_leaves_the_confirmed_replacement_unwritten(client, s
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 54101}
     assert device.serial == "SN-ORIGINAL"
+
+
+@pytest.mark.django_db
+def test_the_confirmation_keeps_the_answer_for_a_row_without_an_address(client, secondary_server):
+    """The confirming form posts the declaration again, because the live row still has no address."""
+    device = make_device("replace-declared-device", librenms_cf={"secondary": 54101})
+    client.force_login(make_superuser("identity-replacement-declared"))
+    server = _serve_secondary(secondary_server, 54201, device.name, ip="")
+
+    offer = _post_action(client, 54201, device, "link", server=server, declared_54201="host")
+    form = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', offer.content.decode()))
+    assert form["declared_54201"] == "host"
+    without_answer = _post_confirmation(client, 54201, form[INTENT_FIELD], server=server)
+    device.refresh_from_db()
+    assert REFUSALS[Reason.ADDRESS_UNKNOWN] in without_answer.content.decode()
+    assert stored_mapping_for_test(device) == {"secondary": 54101}
+
+    client.post(_action_url(54201), form, headers={"HX-Request": "true"})
+
+    device.refresh_from_db()
+    assert stored_mapping_for_test(device) == {"secondary": 54201}
 
 
 @pytest.mark.django_db
