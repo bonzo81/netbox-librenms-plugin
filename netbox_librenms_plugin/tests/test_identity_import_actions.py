@@ -9,10 +9,12 @@ from html import unescape
 import pytest
 from dcim.models import Device, Platform
 from django.core.cache import cache
+from django.db import connection, transaction
 from django.urls import reverse
 
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+from netbox_librenms_plugin.server_mappings import ChassisLinksChanged, persist_mapping
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     ip_on,
@@ -20,13 +22,18 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_virtual_chassis,
     make_vm,
+    run_in_threads,
+    transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    own_id_change,
     seed_mapping,
     seed_stored_mapping,
     stored_mapping_for_test,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
+from netbox_librenms_plugin.utils import advisory_lock_key
 
 SERVER = "default"
 ROW_ID, HOST_ID, DONOR_ID = 6701, 6702, 6703
@@ -368,3 +375,80 @@ class TestAChassisHasOneLinkHolder:
         assert REFUSALS[Reason.LINK_HELD_ELSEWHERE] in text
         assert holder.name not in text
         assert (_stored(member), Device.objects.get(pk=member.pk).serial) == (None, "")
+
+
+def _link(device, device_id, *, server=SERVER):
+    """Link *device* in the current transaction through the builder and the persistence of every writer."""
+    row = Device.objects.get(pk=device.pk)
+    persist_mapping(row, own_id_change(row, server, device_id), write=_write)
+
+
+def _write(row, fields):
+    row.save(update_fields=[*fields])
+
+
+def _in_another_session(work):
+    """Run *work* in a thread with its own database session, and return its result."""
+    (result,) = run_in_threads(work, barriers=(), timeout=60)
+    return result
+
+
+@transactional_db_with_all_apps()
+class TestTwoFirstLinksInOneChassis:
+    """Two sessions link two members of one chassis to two LibreNMS devices, so no ID claim separates them."""
+
+    @pytest.fixture
+    def members(self):
+        members = [make_device(f"two-links-{number}.example.net") for number in (1, 2)]
+        make_virtual_chassis("two-links-vc", *members)
+        return members
+
+    def test_the_second_link_asks_for_a_retry_and_then_refuses(self, client, server, user, members):
+        first, second = members
+        _serve(server, hostname=second.name)
+        data = {"action": "link", "existing_device_id": str(second.pk)}
+
+        with transaction.atomic():
+            _link(first, HOST_ID)
+            during = _in_another_session(lambda: _post(client, LINK, **data))
+
+        assert TRY_AGAIN_MESSAGE in during
+        assert _stored(second) is None
+        assert REFUSALS[Reason.LINK_HELD_ELSEWHERE] in _post(client, LINK, **data)
+        assert _stored(second) is None
+        assert _stored(first) == {SERVER: HOST_ID}
+
+    def test_a_verdict_from_before_the_other_link_is_no_permission(self, members):
+        first, second = members
+
+        with pytest.raises(ChassisLinksChanged), transaction.atomic():
+            change = own_id_change(second, SERVER, ROW_ID)
+            _in_another_session(lambda: _commit_link(first, HOST_ID))
+            persist_mapping(second, change, write=_write)
+
+        assert _stored(second) is None
+
+    def test_a_link_on_another_server_does_not_wait(self, members):
+        first, second = members
+
+        with transaction.atomic():
+            _link(first, HOST_ID, server="other")
+            _in_another_session(lambda: _commit_link(second, ROW_ID))
+
+        assert _stored(second) == {SERVER: ROW_ID}
+
+    def test_a_change_of_the_id_of_the_holder_does_not_wait(self, members):
+        first, _second = members
+        _commit_link(first, HOST_ID)
+
+        with transaction.atomic(), connection.cursor() as cursor:
+            identity = f"netbox-librenms-plugin:chassis-links:{SERVER}:{first.virtual_chassis_id}"
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [advisory_lock_key(identity)])
+            _in_another_session(lambda: _commit_link(first, ROW_ID))
+
+        assert _stored(first) == {SERVER: ROW_ID}
+
+
+def _commit_link(device, device_id):
+    with transaction.atomic():
+        _link(device, device_id)

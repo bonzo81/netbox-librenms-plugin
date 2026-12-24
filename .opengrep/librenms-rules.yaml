@@ -1408,7 +1408,7 @@ rules:
       - pattern-not: raise recorded_conflict(...)
       - metavariable-regex:
           metavariable: $CONFLICT
-          regex: ^([\w.]+\.)?(TransactionConflict|ConcurrentRowChange|IdentityBusy|MappingChanged|LibreNMSPortBindingBusy)$
+          regex: ^([\w.]+\.)?(TransactionConflict|ConcurrentRowChange|IdentityBusy|MappingChanged|ChassisLinksChanged|LibreNMSPortBindingBusy)$
   - id: no-lock-on-exists
     languages: [python]
     severity: ERROR

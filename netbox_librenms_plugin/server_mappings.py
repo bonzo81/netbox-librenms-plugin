@@ -747,6 +747,7 @@ class StaleIdentityReplacement(ValueError):
 
 IDENTITY_BUSY_MESSAGE = "Another operation is assigning this LibreNMS identity. Refresh and try again."
 _DEVICE_CLAIM_IDENTITY = "netbox-librenms-plugin:librenms-id:{server}:{identity}"
+_CHASSIS_LINKS_CLAIM = "netbox-librenms-plugin:chassis-links:{server}:{chassis}"
 _STORAGE_FIELDS = frozenset({_STORAGE_FIELD})
 
 
@@ -774,6 +775,10 @@ class IdentityOwned(ValueError):
 
 class MappingChanged(TransactionConflict):
     """The row's mapping is not the mapping that the change was built on."""
+
+
+class ChassisLinksChanged(TransactionConflict):
+    """Another member of the chassis got a LibreNMS link after the identity rule allowed this one."""
 
 
 class LibreNMSPortBindingConflict(ValueError):
@@ -1510,19 +1515,51 @@ def require_merge_verdicts(change: MergeChange, winner, verdicts: Iterable) -> N
 # Claims and persistence.
 
 
-def _claim_device_identity(server_key, librenms_id) -> None:
-    """Claim one device identity until commit, or raise IdentityBusy at once and record it for the runner."""
+def _claim_until_commit(identity: str) -> None:
+    """Take the advisory lock *identity* until commit, or raise IdentityBusy at once and record it for the runner."""
     from netbox_librenms_plugin.utils import advisory_lock_key
 
     connection = connections[DEFAULT_DB_ALIAS]
     if not connection.in_atomic_block:
         raise RuntimeError("A LibreNMS identity claim requires an open transaction")
-    identity = _DEVICE_CLAIM_IDENTITY.format(server=server_key, identity=librenms_id)
     with connection.cursor() as cursor:
         cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [advisory_lock_key(identity)])
         acquired = cursor.fetchone()[0]
     if not acquired:
         raise recorded_conflict(IdentityBusy())
+
+
+def _claim_device_identity(server_key, librenms_id) -> None:
+    """Claim one device identity until commit."""
+    _claim_until_commit(_DEVICE_CLAIM_IDENTITY.format(server=server_key, identity=librenms_id))
+
+
+def _new_link_servers(change: MappingChange) -> list[str]:
+    """Return the servers on which *change* gives its row a host ID or an OOB link that the row did not hold."""
+    before = change.before
+    return [
+        entry.server
+        for entry in change.after.servers
+        if (entry.own_id is not None and before.own_id(entry.server) is None)
+        or (entry.oob_recorded and not before.has_oob(entry.server))
+    ]
+
+
+def _keep_one_link_holder(row, change: MappingChange) -> None:
+    """
+    Claim the links of the chassis of *row* for its new link, and require that no other member holds one.
+
+    The caller's verdict decided the same rule. So another member can hold a link here only when a concurrent
+    transaction committed it after that verdict, and a new attempt decides again.
+    """
+    chassis = getattr(row, "virtual_chassis_id", None)
+    if chassis is None:
+        return
+    for server in _new_link_servers(change):
+        _claim_until_commit(_CHASSIS_LINKS_CLAIM.format(server=server, chassis=chassis))
+        # A separate statement: under READ COMMITTED it sees a holder committed before the claim.
+        if refusal := chassis_holder_refusal(chassis_links(row, server), row.pk):
+            raise recorded_conflict(ChassisLinksChanged(refusal))
 
 
 def claim_librenms_port_binding(port_id, server_key, *, using=None):
@@ -1674,6 +1711,7 @@ def persist_mapping(row, change: MappingChange, *, write: Callable):
         LibreNMSPortBindingConflict: Another interface holds a port, or more than one does.
         AmbiguousLibreNMSIdError: More than one Device or VM owns a device identity.
         MappingChanged: The row's mapping changed after the change was built.
+        ChassisLinksChanged: The change gives the row a new link, and another member of its chassis holds one.
 
     """
     if not isinstance(change, MappingChange):
@@ -1690,6 +1728,7 @@ def persist_mapping(row, change: MappingChange, *, write: Callable):
         raise recorded_conflict(
             MappingChanged("The LibreNMS mapping changed after it was read. Refresh and try again.")
         )
+    _keep_one_link_holder(row, change)
     return write(row, _put_on(row, change))
 
 
