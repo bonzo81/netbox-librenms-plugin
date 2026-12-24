@@ -1958,12 +1958,9 @@ rules:
                   ...
       - patterns:
           - pattern: $VIEW.resolve_librenms_id(...)
-          # The readers of the tabs, the Sync page and the status lists.
+          # The readers of the tabs and the status lists.
           - pattern-not-inside: |
               class $READER(...):
-                  ...
-          - pattern-not-inside: |
-              def _live_platform_facts(...):
                   ...
       - patterns:
           - pattern: $VIEW.resolve_librenms_id(...)
@@ -1973,7 +1970,41 @@ rules:
           - metavariable-regex:
               metavariable: $READER
               regex: "^(?!\
-                (BaseLibreNMSSyncView|BaseInterfaceTableView|BaseCableTableView|BaseIPAddressTableView\
+                (BaseInterfaceTableView|BaseCableTableView|BaseIPAddressTableView\
                 |BaseVLANTableView|BaseModuleTableView|DeviceStatusListView|VMStatusListView\
-                |SyncIPAddressesView\
-                |UpdateDeviceNameView|UpdateDeviceSerialView|UpdateDeviceTypeView|UpdateDeviceLocationView)$)"
+                |SyncIPAddressesView)$)"
+
+  - id: mapping-change-built-only-by-builders
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This code builds a MappingChange outside the builders of server_mappings.py, so no builder rule checks
+      the binding. Call the builder of the operation, for example assign_own() with a verdict. Limits: the rule
+      knows a builder by its function name, and it does not see dataclasses.replace() on a change.
+    metadata:
+      category: correctness
+      references:
+        - "netbox_librenms_plugin/server_mappings.py"
+    paths:
+      exclude:
+        - "**/netbox_librenms_plugin/tests/**"
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: MappingChange(...)
+              - pattern: $MODULE.MappingChange(...)
+          - pattern-not-inside: |
+              def _change(...):
+                  ...
+      - patterns:
+          # Another rule already keeps the private names of the module inside it.
+          - pattern: _change(...)
+          - pattern-not-inside:
+              patterns:
+                - pattern: |
+                    def $BUILDER(...):
+                        ...
+                - metavariable-regex:
+                    metavariable: $BUILDER
+                    regex: "^(_assign_id|link_import|attach_oob|clear_oob|convert_legacy|release_server\
+                      |set_preference|promote_to_host|mark_migrated|merge_links)$"

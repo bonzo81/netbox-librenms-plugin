@@ -1,0 +1,108 @@
+"""
+Guard which code writes NetBox or LibreNMS fields in the views that read an identity row.
+
+Each call of a field sink in these modules comes from a registered writer. A new writer fails here until
+someone decides how it checks its LibreNMS row. The guard reads only the named modules and sinks.
+"""
+
+import ast
+import inspect
+from pathlib import Path
+
+import pytest
+
+from netbox_librenms_plugin.platform_versions import apply_platform
+from netbox_librenms_plugin.views.sync.device_fields import _write_device_field
+from netbox_librenms_plugin.views.sync.devices import _push_location
+
+VIEWS = Path(__file__).parents[1] / "views"
+SINKS = {
+    "_push_location",
+    "_save_device",
+    "_write_device_field",
+    "apply_platform",
+    "update_device_field",
+    "update_existing_row",
+}
+
+# A sink that requires a CheckedRow, or a locked callback that calls recheck().
+CHECKED = "checked row"
+# An import action writes from the row that its validation matched to the object.
+VALIDATED = "validated import row"
+# No LibreNMS fact of the host row reaches the write.
+NO_ROW = "no host row"
+
+WRITERS = {
+    ("sync/device_fields.py", "AssignVCSerialView._assign_member_serial", "update_existing_row"): CHECKED,
+    ("sync/device_fields.py", "ConvertLegacyLibreNMSIdView.post", "update_existing_row"): CHECKED,
+    ("sync/device_fields.py", "CreateAndAssignPlatformView.post", "apply_platform"): CHECKED,
+    ("sync/device_fields.py", "UpdateDeviceNameView.post", "_write_device_field"): CHECKED,
+    ("sync/device_fields.py", "UpdateDevicePlatformView.post", "apply_platform"): CHECKED,
+    ("sync/device_fields.py", "UpdateDeviceSerialView.post", "_write_device_field"): CHECKED,
+    ("sync/device_fields.py", "UpdateDeviceTypeView.post", "_write_device_field"): CHECKED,
+    ("sync/device_fields.py", "_write_device_field", "update_existing_row"): CHECKED,
+    ("sync/devices.py", "UpdateDeviceLocationView.post", "_push_location"): CHECKED,
+    ("sync/devices.py", "_push_location", "update_device_field"): CHECKED,
+    ("imports/actions.py", "CreatePlatformFromImportView.post", "apply_platform"): CHECKED,
+    ("imports/actions.py", "DeviceConflictActionView.post", "apply_platform"): CHECKED,
+    ("imports/actions.py", "AddAsOOBView._attach_oob_ip", "update_existing_row"): VALIDATED,
+    ("imports/actions.py", "AddAsOOBView.post", "_save_device"): VALIDATED,
+    ("imports/actions.py", "DeviceConflictActionView.post", "_save_device"): VALIDATED,
+    ("imports/actions.py", "PromoteToHostView.post", "_save_device"): VALIDATED,
+    ("imports/actions.py", "MergeNetBoxDevicesView.post.save_group", "_save_device"): NO_ROW,
+    ("imports/actions.py", "_write_mapping_rows", "update_existing_row"): NO_ROW,
+}
+
+
+def sink_calls(source):
+    """Return ``(writer, sink)`` of each sink call; the writer is the qualified name of its function."""
+    calls = set()
+
+    def visit(node, scope):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, (*scope, child.name))
+                continue
+            if isinstance(child, ast.Call):
+                name = getattr(child.func, "id", None) or getattr(child.func, "attr", None)
+                if name in SINKS:
+                    calls.add((".".join(scope), name))
+            visit(child, scope)
+
+    visit(ast.parse(source), ())
+    return calls
+
+
+def test_every_field_sink_call_comes_from_a_registered_writer():
+    """A new call needs an entry, and an entry without its call must go."""
+    modules = sorted({module for module, _writer, _sink in WRITERS})
+    found = {(module, *call) for module in modules for call in sink_calls((VIEWS / module).read_text(encoding="utf-8"))}
+
+    assert found == set(WRITERS)
+
+
+@pytest.mark.parametrize(
+    ("source", "call"),
+    [
+        (
+            "class NewSyncView:\n    def post(self):\n        update_existing_row(rows, lambda row: None)\n",
+            ("NewSyncView.post", "update_existing_row"),
+        ),
+        ("def push(api):\n    api.update_device_field(1, {})\n", ("push", "update_device_field")),
+        ("def outer():\n    def inner():\n        return _save_device(row, [])\n", ("outer.inner", "_save_device")),
+    ],
+)
+def test_the_guard_sees_a_planted_writer(source, call):
+    assert sink_calls(source) == {call}
+
+
+@pytest.mark.parametrize("sink", [_write_device_field, apply_platform, _push_location])
+def test_a_field_sink_cannot_be_called_without_a_checked_row(sink):
+    parameters = inspect.signature(sink).parameters.values()
+    positional = [
+        object() for item in parameters if item.kind is item.POSITIONAL_OR_KEYWORD and item.default is item.empty
+    ]
+    named = {item.name: None for item in parameters if item.kind is item.KEYWORD_ONLY and item.name != "checked"}
+
+    with pytest.raises(TypeError, match="checked"):
+        sink(*positional, **named)

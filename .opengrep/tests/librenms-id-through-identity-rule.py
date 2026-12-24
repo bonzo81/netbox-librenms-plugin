@@ -35,7 +35,7 @@ class BaseInterfaceTableView(View):
         return self.resolve_librenms_id(device)
 
 
-class UpdateDeviceSomethingView(View):
+class UpdateDeviceNameView(View):
     def post(self, request, device):
         # ruleid: librenms-id-through-identity-rule
         librenms_id, _error = self.resolve_librenms_id(device)
