@@ -66,6 +66,7 @@ from netbox_librenms_plugin.import_utils import (
 )
 from netbox_librenms_plugin.import_utils.device_operations import (
     effective_import_device_type,
+    has_new_object_refusal,
     match_import_device_type,
 )
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
@@ -1191,7 +1192,8 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         if err := _rebind_or_htmx_error(self, request):
             return err
 
-        device_ids = request.POST.getlist("select")
+        # An update names its own card, because a refused card has no selection.
+        device_ids = [*request.POST.getlist("select"), *request.POST.getlist("updated_card")]
         if not device_ids:
             # This is HTMX modal content (hx-target=#htmx-modal-content). htmx does not
             # swap 4xx responses by default, so a 400 here would leave the alert unrendered
@@ -1350,12 +1352,13 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     "placement_method": placement_method,
                     "declared": plan.declared,
                     "needs_declared": lacks_address(libre_device) and not validation.get("existing_device"),
+                    "executable": not has_new_object_refusal(validation),
                 }
             )
 
         context = {
             "devices": devices,
-            "device_count": len(devices),
+            "device_count": sum(1 for entry in devices if entry["executable"]),
             "errors": errors,
             "refused": refused,
             "use_sysname": use_sysname,

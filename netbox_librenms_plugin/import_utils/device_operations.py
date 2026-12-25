@@ -1765,6 +1765,11 @@ def remove_new_object_refusal(validation: dict) -> None:
             issues.remove(text)
 
 
+def has_new_object_refusal(validation: dict) -> bool:
+    """Return whether *validation* has the refusal that :func:`set_new_object_refusal` added."""
+    return any(text in _NEW_OBJECT_REFUSALS for text in validation.get("issues") or ())
+
+
 def _validate_and_insert(row, _mapping_fields=frozenset()):
     """Validate the whole new row and insert it once, with its mapping already on it."""
     row.full_clean()
