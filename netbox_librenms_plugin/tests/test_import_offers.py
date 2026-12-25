@@ -756,6 +756,17 @@ def test_the_controller_form_lists_only_interfaces_that_the_request_accepts(clie
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+def test_a_failed_read_of_the_dialog_keeps_the_search_row(client, server):
+    linked_with_drift(server)
+    _import_row(client)
+    server.register(f"/api/v0/devices/{ROW_ID}", {"status": "error"}, status=500, method="GET")
+
+    assert open_dialog(client).forms == []
+    assert "renamed.example.net" in _import_row(client).html
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_a_modelled_controller_takes_the_controller_row_as_its_own_link(client, server):
     target = _modelled_as_a_controller(LinkCase(server).target, by_platform=True)
     serve(server, hostname=target.name, os="idrac", ip="")

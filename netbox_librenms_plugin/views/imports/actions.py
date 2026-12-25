@@ -830,6 +830,9 @@ class DeviceImportHelperMixin:
         The cached search row goes, because it can hold older facts than this read: the next dialog reads again.
         """
         self._forget_import_row(device_id)
+        return self._request_live_row(device_id)
+
+    def _request_live_row(self, device_id):
         found, row = self.librenms_api.get_device_info(device_id, use_cache=False)
         if not found:
             return None, "Device not found in LibreNMS." if row is None else (
@@ -1931,6 +1934,13 @@ def _platform_display(platform_plan, viewer):
 
 class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, DeviceImportHelperMixin, View):
     """HTMX view to show detailed validation information."""
+
+    def read_live_row(self, device_id):
+        """Return the live row, as the writes read it, but keep the cached search row when LibreNMS does not answer."""
+        row, refusal = self._request_live_row(device_id)
+        if refusal is None:
+            self._forget_import_row(device_id)
+        return row, refusal
 
     def get(self, request, device_id):
         """Render detailed validation information for a LibreNMS device."""
