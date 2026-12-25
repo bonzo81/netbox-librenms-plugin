@@ -112,7 +112,10 @@ def test_a_numbering_refusal_carries_only_a_fixed_text():
 
     with pytest.raises(ValueError):
         VCNumberingError("member 2 holds serial ABC123")
-    assert numbering_refusal_text(VCNumberingError(VC_NUMBERING_MISMATCH)) is VC_NUMBERING_MISMATCH
+    # An equal text of its own: the answer is the constant, not the text that the exception carries.
+    carried = VC_NUMBERING_MISMATCH.encode().decode()
+    assert carried is not VC_NUMBERING_MISMATCH
+    assert numbering_refusal_text(VCNumberingError(carried)) is VC_NUMBERING_MISMATCH
 
 
 def test_the_all_inventory_fallback_reads_containment_by_the_number_rule(live_librenms):
