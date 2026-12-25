@@ -5628,6 +5628,31 @@ class TestDeviceConflictActionBranches:
         target.refresh_from_db()
         assert target.device_type_id == new_type.pk
 
+    def test_a_type_update_of_a_chassis_master_writes_no_serial(self):
+        """The chassis refuses a serial write from this page, but this update writes only the type."""
+        from dcim.models import DeviceType
+
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+        view = self._make_view()
+        target = make_device("branches-retype-master", serial="MASTER-SN-1", librenms_cf={self.server_key: 42})
+        make_virtual_chassis("branches-retype-master-chassis", target, make_device("branches-retype-member"))
+        new_type = DeviceType.objects.create(
+            manufacturer=target.device_type.manufacturer,
+            model="Retype master",
+            slug="retype-master",
+            part_number="RETYPE-MASTER-HW",
+        )
+        self._register_device(42, target.name, serial="MASTER-SN-1", hardware=new_type.part_number)
+
+        response = post_view(
+            view, self._request("update_type", target, f"{target.name}-user", force="on"), device_id=42
+        )
+
+        self._assert_success(response)
+        target.refresh_from_db()
+        assert (target.device_type_id, target.serial) == (new_type.pk, "MASTER-SN-1")
+
     def test_a_name_link_ignores_a_serial_that_has_no_identity_for_the_device(self):
         """The rule of the Device's own manufacturer keeps only "AB"; the type does not change."""
         from dcim.models import Device, DeviceType, Manufacturer

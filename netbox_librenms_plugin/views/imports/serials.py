@@ -171,7 +171,7 @@ def _serial_decision(
     if not display(incoming):
         return (NO_VALID_SERIAL if use is SerialUse.REQUIRE else None), None
     # Only the VC Serials dialog assigns the serial of a chassis member.
-    if use is not SerialUse.COMPARE and (refusal := direct_serial_sync_refusal(device)):
+    if use in (SerialUse.STORE, SerialUse.REQUIRE) and (refusal := direct_serial_sync_refusal(device)):
         return refusal, None
     context = locked_context(device, rules=rules) if locked else rules.for_device(device)
     if use is SerialUse.KEEP_MATCH:
