@@ -745,6 +745,8 @@ def recheck(
         raise ValueError("The locked row is not the object that the LibreNMS row was read for.")
     if checked.kind is Kind.IMPORT:
         unchanged = slots_of(read_mapping(locked_source), checked.server) == checked.expected_slots
+    elif checked.role is MappingRole.OOB:
+        unchanged = read_mapping(locked_source).oob_id(checked.server) == checked.expected_binding
     else:
         unchanged = _bound_id(locked_source, checked.server) == checked.expected_binding
 

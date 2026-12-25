@@ -485,6 +485,17 @@ class TestControllerRole:
 
         assert Reason.IDENTITY_CHANGED in recheck(checked, Device.objects.get(pk=device.pk)).reasons
 
+    def test_a_recheck_of_a_stored_controller_compares_the_controller_link(self):
+        """The host link of the object is another ID, so it says nothing about the controller."""
+        device = _link(make_device("oob-recheck-stored"), {"id": HOST_ID, "oob": {"id": OOB_ID}})
+        checked = check_row(device, SERVER, _row(OOB_ID), signal=Signal.STORED, kind=Kind.RESOLVE, role=MappingRole.OOB)
+
+        assert recheck(checked, Device.objects.get(pk=device.pk)).allowed
+
+        _link(device, {"id": HOST_ID, "oob": {"id": 41}})
+
+        assert Reason.IDENTITY_CHANGED in recheck(checked, Device.objects.get(pk=device.pk)).reasons
+
 
 @pytest.mark.django_db
 class TestMergeTransfer:
