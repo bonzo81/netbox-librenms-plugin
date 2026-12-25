@@ -52,7 +52,7 @@ from netbox_librenms_plugin.tests.import_action_cases import (
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 from netbox_librenms_plugin.views.imports.actions import SHOWN_VALUE_CHANGED
-from netbox_librenms_plugin.views.imports.offers import PAIR_CHANGED
+from netbox_librenms_plugin.views.imports.offers import DEVICE_GONE, NOT_CHANGEABLE, PAIR_CHANGED
 
 ACTIONS = (
     "link",
@@ -763,6 +763,32 @@ def test_a_failed_read_of_the_dialog_keeps_the_search_row(client, server):
 
     assert open_dialog(client).forms == []
     assert "renamed.example.net" in _import_row(client).html
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("gone", ["target", "donor"])
+@pytest.mark.parametrize("read", range(1, 5))
+def test_a_merge_candidate_that_disappears_gives_a_refusal(client, server, gone, read):
+    """The device goes after each of the queries that read the pair."""
+    case = MergeCase(server)
+    serve(server, **case.row)
+    pair, reads = {case.target.pk, case.donor.pk}, []
+
+    def delete(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if '"dcim_device"."id" IN (' in sql and pair <= set(params or ()):
+            reads.append(sql)
+            if len(reads) == read:
+                Device.objects.filter(pk=getattr(case, gone).pk).delete()
+        return result
+
+    with connection.execute_wrapper(delete):
+        text = post(client, MERGE, **case.data)
+
+    assert len(reads) >= read
+    assert not Device.objects.filter(pk=getattr(case, gone).pk).exists()
+    assert DEVICE_GONE in text or NOT_CHANGEABLE in text
 
 
 @pytest.mark.django_db
