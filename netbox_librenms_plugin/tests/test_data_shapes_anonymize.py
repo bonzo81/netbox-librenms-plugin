@@ -2290,6 +2290,22 @@ def test_a_port_name_is_kept_when_a_sub_unit_spells_it_in_another_case():
     assert _anonymized_if_names(names) == {name: name for name in names}
 
 
+def test_the_other_case_of_a_name_does_not_cut_it():
+    """The longest token of the spellings is kept, because the predictable Linux names are lower case."""
+    port = {"port_id": 1, "ifName": "eno1np0.100", "ifDescr": "eno1NP0.100", "ifType": "l2vlan"}
+    out = _response(anonymize_recording(_ports(port)), "GET /api/v0/devices/1/ports")["ports"][0]
+    assert (out["ifName"], out["ifDescr"]) == ("eno1np0.100", "eno1NP0.100")
+
+
+def test_sub_units_that_differ_only_in_case_keep_their_number():
+    """Two ports with such names are already different, so no name needs a hash of the whole value."""
+    names = _anonymized_if_names(["Custom.100", "custom.100", "eth1-red", "Eth1-red"])
+    first, second = names["Custom.100"], names["custom.100"]
+    assert first != second and first.casefold() == second.casefold()
+    assert re.fullmatch(r"(?i:iface)-[0-9a-f]{6}\.100", first)
+    assert (names["eth1-red"], names["Eth1-red"]) == ("eth1", "Eth1")
+
+
 def test_names_that_differ_only_in_case_stay_the_same_when_anonymized_again():
     """A recording is anonymized again when it is submitted, so each pseudonym form must stay."""
     ports = [{"port_id": i, "ifName": name, "ifType": "other"} for i, name in enumerate(("Custom", "custom"), 1)]

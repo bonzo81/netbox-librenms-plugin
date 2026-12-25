@@ -1052,7 +1052,7 @@ def _anon_spellings(names, rules):
     # The port-name prefixes are case-sensitive: when one spelling keeps its token, each spelling keeps it.
     lengths = [len(token) for name, token in zip(names, kept, strict=True) if name.startswith(token)]
     if lengths:
-        return {name: name[: min(lengths)] for name in names}
+        return {name: name[: max(lengths)] for name in names}
     return {name: _respell(kept[0], index) for index, name in enumerate(names)}
 
 
@@ -1102,7 +1102,9 @@ def _map_interface_names(ports_by_name, rules):
     for kept, names in names_by_kept.items():
         related = names | sub_units_by_base[kept]
         holders = set().union(*(ports[name.casefold()] or {name.casefold()} for name in related))
-        if len(related) > 1 and len(holders) > 1:
+        # Two spellings of one name are related in the raw names too, so only one exact name for both is new.
+        added = len({name.casefold() for name in related}) > 1 or len({mapped[name] for name in related}) < len(related)
+        if added and len(holders) > 1:
             hashed |= {name.casefold() for name in related if mapped[name] != name}
     for name, (base, unit) in sub_units.items():
         if mapped[name] != f"{mapped[base]}.{unit}":
