@@ -4892,7 +4892,6 @@ class TestDeviceConflictActionBranches:
         from dcim.models import Device, DeviceType, Manufacturer
 
         from netbox_librenms_plugin.models import NormalizationRule
-        from netbox_librenms_plugin.serial_identity import RETYPE_HELD
 
         view = self._make_view()
         tag = f"branches-retype-{action}".replace("_", "-")
@@ -4915,13 +4914,52 @@ class TestDeviceConflictActionBranches:
         response = post_view(view, request, device_id=42)
 
         assert response.headers.get("HX-Reswap") == "none"
-        if action == "link":
-            # The serial check runs first under the new type and names the holder that this user can see.
-            self._assert_htmx_error(response, f"Serial conflict: 'XABC' is already assigned to device '{holder.name}'")
-        else:
-            self._assert_htmx_error(response, RETYPE_HELD)
-            assert holder.name.encode() not in response.content
+        # The serial check runs first under the new type and names the holder that this user can see.
+        self._assert_htmx_error(response, f"Serial conflict: 'XABC' is already assigned to device '{holder.name}'")
         assert Device.objects.get(pk=target.pk).device_type_id == old_type_id
+
+    @pytest.mark.parametrize("action", ["link", "update_type"])
+    def test_a_forced_type_change_compares_the_serial_of_the_row_under_the_new_type(self, action):
+        """
+        Under one manufacturer's rule "XABC" keeps only "AB", which has no identity.
+
+        A name match gets that rule removed and then meets the holder of "XABC"; a serial match gets it added
+        and then loses the serial that found it.
+        """
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.views.imports.serials import SERIAL_MATCH_LOST
+
+        view = self._make_view()
+        tag = f"branches-retype-row-{action}".replace("_", "-")
+        by_name = action == "link"
+        target = make_device(tag, serial="BEFORE123" if by_name else "XABC")
+        new_type = DeviceType.objects.create(
+            manufacturer=Manufacturer.objects.create(name=tag, slug=f"{tag}-maker"),
+            model=tag,
+            slug=f"{tag}-type",
+            part_number=f"{tag}-hw".upper(),
+        )
+        ruled = target.device_type.manufacturer if by_name else new_type.manufacturer
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^X(AB)C$", replacement=r"\1", manufacturer=ruled
+        )
+        expected = SERIAL_MATCH_LOST
+        if by_name:
+            holder = make_device(f"{tag}-holder", serial="XABC")
+            Device.objects.filter(pk=holder.pk).update(device_type=new_type)
+            expected = f"Serial conflict: 'XABC' is already assigned to device '{holder.name}'"
+        old_type_id = target.device_type_id
+        self._register_device(
+            42, target.name if by_name else f"{tag}-source", serial="XABC", hardware=new_type.part_number
+        )
+
+        response = post_view(view, self._request(action, target, f"{tag}-user", force="on"), device_id=42)
+
+        self._assert_htmx_error(response, expected)
+        target.refresh_from_db()
+        assert (target.device_type_id, stored_mapping_for_test(target)) == (old_type_id, None)
 
     @pytest.mark.parametrize("shape", ["chassis-members", "device-modules"])
     def test_a_forced_type_change_refuses_two_serials_that_the_new_rules_key_to_one(self, shape):
