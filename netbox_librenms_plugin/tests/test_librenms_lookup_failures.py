@@ -230,7 +230,7 @@ def test_the_vlan_sync_refuses_the_vlans_of_an_id_that_a_vm_claims_later(client,
 
 
 @pytest.mark.django_db
-def test_the_cable_sync_refuses_the_links_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
+def test_the_cable_writers_refuse_the_links_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
     from netbox_librenms_plugin.views.sync.cables import SyncCablesView
 
     (local, (server_port,), _), conflict = _device_whose_cached_id_a_vm_claims(
@@ -258,6 +258,13 @@ def test_the_cable_sync_refuses_the_links_of_an_id_that_a_vm_claims_later(client
     server_port.refresh_from_db()
     assert server_port.cable_id is None
     assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+
+    created = client.post(
+        reverse("plugins:netbox_librenms_plugin:cable_remote_create", args=[local.pk]),
+        {"server_key": "default", "row_id": row_id, "expected_local_id": server_port.pk},
+    )
+
+    assert (created.status_code, created.content.decode()) == (409, conflict)
 
 
 @pytest.mark.django_db
