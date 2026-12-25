@@ -1029,9 +1029,10 @@ def _map_interface_names(ports_by_name, rules):
     """
     Map each raw port name of one device to its anonymized name.
 
-    Names of different ports never share a shortened name, because name lookups drop a name that
-    two ports hold. A port and its sub-units keep their names only when the recording can keep all
-    of them. Otherwise the port is hashed whole, and each sub-unit takes that pseudonym and its own ".N".
+    Lookups by name relate two ports that hold one name, and a port "X" to its sub-unit "X.N". The
+    map must not add such a relation, so a shortened name that would have one is hashed whole. A port
+    and its sub-units keep their names only when the recording can keep all of them. Otherwise the
+    port is hashed whole, and each sub-unit takes that pseudonym and its own ".N".
 
     Args:
         ports_by_name (dict[str, set]): The ports that hold each raw name. A name that only a link
@@ -1043,14 +1044,18 @@ def _map_interface_names(ports_by_name, rules):
 
     """
     mapped = {name: _anon_interface_name(name, rules) for name in ports_by_name}
-    names_by_kept = defaultdict(set)
+    # Fold case, because the cables tab finds a port by name without regard to case.
+    names_by_kept, sub_units_by_base = defaultdict(set), defaultdict(set)
     for name, kept in mapped.items():
-        names_by_kept[kept].add(name)
+        names_by_kept[kept.casefold()].add(name)
+        if sub_unit := _split_sub_unit(kept):
+            sub_units_by_base[sub_unit[0].casefold()].add(name)
     hashed = set()
     for kept, names in names_by_kept.items():
-        ports = set().union(*(ports_by_name[name] or {name} for name in names))
-        if len(names) > 1 and len(ports) > 1:
-            hashed |= names - {kept}
+        related = names | sub_units_by_base[kept]
+        ports = set().union(*(ports_by_name[name] or {name} for name in related))
+        if len(related) > 1 and len(ports) > 1:
+            hashed |= {name for name in related if mapped[name] != name}
     sub_units = {}
     for name in ports_by_name:
         sub_unit = _split_sub_unit(name)

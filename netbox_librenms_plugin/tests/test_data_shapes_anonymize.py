@@ -2216,6 +2216,54 @@ def test_two_ports_with_the_same_two_names_keep_the_names_apart(recording_server
     assert resolve(rec) == resolve(anonymize_recording(rec)) == {2: 0}
 
 
+def test_anonymization_keeps_each_name_relation_of_two_ports(recording_server):
+    """For each pair of names, the sub-interface edges and the ports a name finds stay the same."""
+    names = [
+        *("ether1", "ether1-red", "ether1_blue", "ether1.100", "ether1.100 to core", "ether1-red.100"),
+        *("eth1", "Eth1-red", "Eth1.100", "5", "5.100", "wlan-1-1", "wlan-1-1.100", "custom", "custom.100"),
+    ]
+    ports = [
+        {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "ethernetCsmacd"}
+        for i, (if_name, if_descr) in enumerate(((a, b) for a in names for b in names), 1)
+    ]
+    _server, api = recording_server(_ports())
+
+    def relations(rows):
+        index = {row["port_id"]: i for i, row in enumerate(rows)}
+        fields, found = ("ifName", "ifDescr"), {}
+        for field in fields:
+            resolved = api.resolve_port_relationships(rows, [], lag_patterns={}, interface_name_field=field)
+            found[field] = {index[child]: index[parent] for child, parent in resolved["sub_interfaces"].items()}
+        found["same name"] = [rows[0][a].casefold() == rows[1][b].casefold() for a in fields for b in fields]
+        return found
+
+    changed = []
+    for name in names:
+        for port in ports:
+            rows = [port, {"port_id": 1000, "ifName": name, "ifDescr": name, "ifType": "ethernetCsmacd"}]
+            out = _response(anonymize_recording(_ports(*rows)), "GET /api/v0/devices/1/ports")["ports"]
+            if relations(rows) != relations(out):
+                changed.append((port["ifName"], port["ifDescr"], name))
+    assert changed == []
+
+
+@pytest.mark.parametrize("remote_device_id", [1, 9, 0])
+def test_a_shortened_remote_port_does_not_mask_a_sub_unit(recording_server, remote_device_id):
+    """Two links stay two cable rows when the raw names are not a port and its sub-unit."""
+    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+
+    rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
+    link = {"local_port_id": 1, "remote_device_id": remote_device_id, "remote_hostname": "neighbour"}
+    names = ("ether1-red", "ether1.100")
+    links = [{**link, "id": i, "remote_port_id": None, "remote_port": name} for i, name in enumerate(names, 1)]
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": links}
+
+    for recording in (rec, anonymize_recording(rec)):
+        _server, api = recording_server(recording)
+        _links_ok, found = api.get_device_links(recording["device_id"])
+        assert len(BaseCableTableView._collect_cable_links(found["links"], {}, {}, "main")) == 2
+
+
 def test_a_neighbour_keeps_its_own_name_map():
     """Two neighbours can advertise names with one token, because their ports are not the same port."""
     rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
