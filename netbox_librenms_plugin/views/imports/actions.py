@@ -846,7 +846,8 @@ class DeviceImportHelperMixin:
         if refusal is not None:
             return None, None, None, _htmx_error_response(refusal)
         row, validation, selections = self.get_validated_device_with_selections(device_id, request, libre_device=row)
-        if not shown_is_current(request.POST if request.method == "POST" else request.GET, row, validation):
+        data = request.POST if request.method == "POST" else request.GET
+        if not shown_is_current(data, row, validation, self.librenms_api.server_key):
             return None, None, None, _htmx_error_response(SHOWN_CHANGED)
         return row, validation, selections, None
 
@@ -1955,7 +1956,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         )
 
         use_sysname, strip_domain = resolve_naming_preferences(request)
-        shown = shown_digest(libre_device, validation)
+        shown = shown_digest(libre_device, validation, self.librenms_api.server_key)
 
         context = {
             "libre_device": libre_device,
