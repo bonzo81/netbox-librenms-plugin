@@ -65,7 +65,7 @@ The validation modal lists both candidates (hostname-matched and serial-matched)
 
 ### When an action is refused
 
-The validation details read the LibreNMS device when you open them, and show only the actions that can write. An action that LibreNMS or NetBox data does not allow shows its reason in place of its button. In a promotion, the modal shows the reason for a combination of values that cannot be saved together. In a merge, a device that you cannot keep is disabled and shows its reason.
+The validation details read the LibreNMS device when you open them. The search table keeps its cached data. The validation details show only the actions that can write. An action that LibreNMS or NetBox data does not allow shows its reason in place of its button. In a promotion, the modal shows the reason for a combination of values that cannot be saved together. In a merge, a device that you cannot keep is disabled and shows its reason.
 
 Each action, and each **Link** action, reads the LibreNMS device again when you submit it. The action writes nothing and shows the reason when one of these is true:
 

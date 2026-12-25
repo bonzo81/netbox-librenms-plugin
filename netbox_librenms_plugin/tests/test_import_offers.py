@@ -578,6 +578,21 @@ def test_the_dialog_reads_the_row_live(client, server):
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+def test_only_a_write_drops_the_cached_search_row(client, server):
+    linked_with_drift(server)
+    _import_row(client)
+    serve(server, hostname="drift", hardware="Row type")
+
+    dialog = open_dialog(client)
+    _window(client, dialog)
+    assert "renamed.example.net" in _import_row(client).html
+
+    post(client, LINK, **dialog.form(LINK, action="update_type").fields)
+    assert "renamed.example.net" not in _import_row(client).html
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_a_linked_row_that_is_not_the_object_says_why_in_a_text(client, server):
     linked_to_a_foreign_controller(server)
 
