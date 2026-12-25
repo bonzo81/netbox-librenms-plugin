@@ -1505,6 +1505,20 @@ class TestTheInterfaceOfTheOobIp:
         assert form.fields["oob_interface_id"] == ("__new__" if may_add else "")
         assert ("oob_new_interface_name" in form.fields) is may_add
 
+    def test_the_browser_keeps_a_form_without_an_interface(self, client, server):
+        """A required select refuses an empty value only when the empty option is the first one."""
+        case = AttachCase(server)
+        serve(server, **case.row)
+        Interface.objects.create(device=case.target, name="usable-port", type="other")
+        client.force_login(_attach_user(("add", IPAddress), ("view", Interface)))
+
+        root = lxml_html.fromstring(open_dialog(client).html)
+
+        [select] = root.xpath("//select[@name='oob_interface_id']")
+        assert "required" in select.attrib
+        assert [option.get("value") == "" for option in select.xpath("option")] == [True, False]
+        assert "selected" in select.xpath("option")[0].attrib
+
 
 def _an_ignored_address(case):
     IPAddressMapping.objects.create(prefix="198.51.100.0/24", action="ignore")
