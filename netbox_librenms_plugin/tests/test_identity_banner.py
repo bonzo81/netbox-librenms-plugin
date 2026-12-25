@@ -124,6 +124,26 @@ class TestTheObjectPage:
         (link,) = [tag["href"] for tag in open_tags(fragment, "a")]
         assert _banners(_get(client, link)) == _banners(fragment) == {(HOST, Reason.FOREIGN_CONTROLLER_ADDRESS)}
 
+    def test_a_banner_links_only_to_a_sync_page_that_accepts_its_server(self, client, stub, settings):
+        """The Sync page of a chassis takes its servers from the member with the host link."""
+        servers = settings.PLUGINS_CONFIG["netbox_librenms_plugin"]["servers"]
+        servers[SECONDARY] = {**servers[SERVER], "display_name": "Second LibreNMS"}
+        host = seed_mapping(make_device("banner-host-member"), SERVER, own=HOST_ID)
+        other = seed_stored_mapping(
+            make_device("banner-oob-member"), {SECONDARY: {"oob": {"id": OOB_ID, "type": "idrac"}}}, save=True
+        )
+        make_virtual_chassis("banner-chassis", host, other)
+        hold_oob_ip(HOST_IP)
+        hold_oob_ip(OOB_IP, name="oob-holder")
+        _viewer(client)
+        fragment = _get(client, _fragment_url(host))
+
+        assert {role for role, _reason in _banners(fragment)} == {HOST, CONTROLLER}
+        assert "Second LibreNMS" in fragment
+        (link,) = [tag["href"] for tag in open_tags(fragment, "a")]
+        assert f"server_key={SERVER}" in link
+        assert (HOST, Reason.FOREIGN_CONTROLLER_ADDRESS) in _banners(_get(client, link))
+
     def test_an_object_without_a_stored_link_loads_nothing(self, client, stub):
         device = make_device("banner-host.example.net")
         _viewer(client)

@@ -122,9 +122,9 @@ def refused(client, case, reason, **data):
     return text
 
 
-def hold_oob_ip(address=ADDRESS):
+def hold_oob_ip(address=ADDRESS, name=HIDDEN):
     """Give the address of a row to the OOB port of a Device that no action names."""
-    holder = make_device(HIDDEN)
+    holder = make_device(name)
     holder.oob_ip = ip_on(holder, f"{address}/32", "mgmt0")
     holder.save()
     return holder

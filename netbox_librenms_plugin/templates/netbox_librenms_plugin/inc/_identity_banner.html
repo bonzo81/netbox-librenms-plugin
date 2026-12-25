@@ -21,8 +21,9 @@ Context: banner (reason, role: host, controller or chassis, text; optional serve
             {% else %}
             The plugin writes no name, serial, type, platform or location from {% if banner.role == "chassis" %}these LibreNMS devices{% else %}this LibreNMS device{% endif %}.
             {% endif %}
+            {% if banner.server_name %}LibreNMS server: {{ banner.server_name }}.{% endif %}
             {% if banner.sync_url %}
-            LibreNMS server: {{ banner.server_name }}. <a href="{{ banner.sync_url }}">Open the LibreNMS Sync page</a>
+            <a href="{{ banner.sync_url }}">Open the LibreNMS Sync page</a>
             {% endif %}
         </div>
     </div>
