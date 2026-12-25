@@ -480,6 +480,21 @@ def test_a_name_sync_answers_a_busy_identity_claim(client, librenms_server, sett
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("matches", [False, True])
+def test_the_device_status_list_answers_with_a_server_that_has_no_api_token(client, settings, matches):
+    """A configured server without an API token does not turn the filtered Device Status page into a 500."""
+    configure_librenms_servers(settings, {"default": {"librenms_url": "https://librenms.invalid", "api_token": ""}})
+    device = make_device("status-no-token")
+    client.force_login(make_superuser())
+
+    query = device.name if matches else "no-such-device-name"
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_status_list"), {"q": query})
+
+    assert response.status_code == 200
+    assert (device.name in response.content.decode()) is matches
+
+
+@pytest.mark.django_db
 def test_device_status_reports_a_discovered_id_conflict(client, librenms_server, settings):
     """A status lookup must identify the conflicting owner instead of only showing unlinked."""
     server_key = _point_plugin_at(settings, librenms_server.url)
