@@ -264,7 +264,9 @@
                       {{ validation.existing_device.device_type }}
                       <i class="mdi mdi-alert-circle"></i>
                     </span>
-                    {% include "netbox_librenms_plugin/htmx/_field_action.html" with action="update_type" offer=offers.update_type title="Update to LibreNMS type" button_class="btn-outline-danger" %}
+                    {% with title="Update to "|add:validation.device_type.device_type.model %}
+                    {% include "netbox_librenms_plugin/htmx/_field_action.html" with action="update_type" offer=offers.update_type button_class="btn-outline-danger" %}
+                    {% endwith %}
                     {% if libre_device.hardware and libre_device.hardware != "-" %}
                       {% include "netbox_librenms_plugin/htmx/_dt_mapping_form.html" with preselect_device_type=validation.existing_device.device_type submit_label="Map LibreNMS hardware to current type" %}
                     {% endif %}
@@ -523,11 +525,19 @@
             <label class="form-check-label" for="merge-winner-{{ candidate.pk }}-{{ libre_device.device_id }}">
               {% if direction.by_name %}<span class="badge bg-primary-lt me-1">Host name match</span>{% else %}<span class="badge bg-purple text-white me-1">Serial match (OOB)</span>{% endif %}
               <strong>{{ candidate.name }}</strong>
-              <span class="text-muted">{% if direction.by_name %}— matches LibreNMS hostname{% else %}— matches chassis serial{% endif %}{% if candidate.librenms_link.host_id %}, currently linked to LibreNMS device #{{ candidate.librenms_link.host_id }}{% if candidate.librenms_link.oob_id %} (OOB #{{ candidate.librenms_link.oob_id }}{% if candidate.librenms_link.oob_type %}, {{ candidate.librenms_link.oob_type }}{% endif %}){% endif %}{% elif candidate.librenms_link.oob_id %}, currently linked to LibreNMS as OOB #{{ candidate.librenms_link.oob_id }}{% if candidate.librenms_link.oob_type %} ({{ candidate.librenms_link.oob_type }}){% endif %}{% else %}, not linked to LibreNMS{% endif %}</span>
+              <span class="text-muted">{% if direction.by_name %}— matches LibreNMS hostname{% else %}— matches chassis serial{% endif %}{% include "netbox_librenms_plugin/htmx/_existing_librenms_link_status.html" with link=direction.link %}</span>
             </label>
             {% if offer.withheld %}
             <div class="small text-danger" data-offer-refusal{% if offer.reason %} data-identity-refusal="{{ offer.reason }}"{% endif %}>
               <i class="mdi mdi-cancel" aria-hidden="true"></i> {{ offer.text }}
+            </div>
+            {% else %}
+            <div class="small text-muted" data-merge-effect="{{ candidate.pk }}">
+              {% for move in offer.plan.geometry.moves %}
+              <div><i class="mdi mdi-arrow-right" aria-hidden="true"></i> #{{ move.device_id }} of {{ offer.plan.donor_sync.name }} becomes the {% if move.to_role == "own" %}host{% else %}OOB controller{% if offer.plan.geometry.oob_entry.type %} ({{ offer.plan.geometry.oob_entry.type }}){% endif %}{% endif %} of {{ offer.plan.winner_sync.name }}</div>
+              {% empty %}
+              <div>{{ offer.plan.winner_sync.name }} keeps its links, and {{ offer.plan.donor_sync.name }} has no other link to move.</div>
+              {% endfor %}
             </div>
             {% endif %}
           </div>
@@ -616,7 +626,7 @@
         {% endif %}
         <span class="text-muted ms-1">
           — Exists as
-          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>{% include "netbox_librenms_plugin/htmx/_existing_librenms_link_status.html" %}
+          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>{% include "netbox_librenms_plugin/htmx/_existing_librenms_link_status.html" with link=existing_link %}
         </span>
       </div>
 
@@ -641,7 +651,7 @@
         {% endif %}
         <span class="text-muted ms-1">
           — Exists as
-          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>{% include "netbox_librenms_plugin/htmx/_existing_librenms_link_status.html" %}
+          <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>{% include "netbox_librenms_plugin/htmx/_existing_librenms_link_status.html" with link=existing_link %}
         </span>
       </div>
 
@@ -709,14 +719,20 @@
         {% if offers.attach_oob.withheld %}
         {% include "netbox_librenms_plugin/htmx/_offer_refusal.html" with offer=offers.attach_oob %}
         {% else %}
-        <div class="alert alert-info py-2 mb-3 small">
+        {% with owner=offers.attach_oob.plan.owner %}
+        <div class="alert alert-info py-2 mb-3 small" data-attach-effect="{{ owner.pk }}">
           <div>
             <div class="d-flex align-items-center gap-2 mb-1">
               <i class="mdi mdi-swap-horizontal"></i>
               <strong>OOB attach effect on
-                <a href="{{ existing_device_url }}" target="_blank" rel="noopener noreferrer">{{ validation.existing_device.name }}</a>
+                <a href="{{ owner.get_absolute_url }}" target="_blank" rel="noopener noreferrer">{{ owner.name }}</a>
               </strong>
             </div>
+            {% if owner.pk != validation.existing_device.pk %}
+            <div class="mb-1">
+              {{ owner.name }} holds the LibreNMS link of the virtual chassis of {{ validation.existing_device.name }}.
+            </div>
+            {% endif %}
             <table class="table table-sm table-borderless mb-1" style="width:auto;">
               <thead>
                 <tr class="text-muted">
@@ -729,9 +745,9 @@
               <tbody>
                 <tr>
                   <td class="py-0 pe-3"><span class="badge bg-info-lt"><i class="mdi mdi-server"></i> Host</span></td>
-                  <td class="py-0 pe-3 text-muted">{% if validation.existing_librenms_link.host_id %}#{{ validation.existing_librenms_link.host_id }}{% else %}--{% endif %}</td>
+                  <td class="py-0 pe-3 text-muted">{% if attach_link.host_id %}#{{ attach_link.host_id }}{% else %}--{% endif %}</td>
                   <td class="py-0 pe-3 text-muted"><i class="mdi mdi-arrow-right"></i></td>
-                  <td class="py-0 text-muted">{% if validation.existing_librenms_link.host_id %}#{{ validation.existing_librenms_link.host_id }} <span class="text-muted">(unchanged)</span>{% else %}-- <span class="text-muted">(unchanged)</span>{% endif %}</td>
+                  <td class="py-0 text-muted">{% if attach_link.host_id %}#{{ attach_link.host_id }} <span class="text-muted">(unchanged)</span>{% else %}-- <span class="text-muted">(unchanged)</span>{% endif %}</td>
                 </tr>
                 <tr>
                   <td class="py-0 pe-3"><span class="badge bg-purple-lt"><i class="mdi mdi-chip"></i> OOB</span></td>
@@ -750,6 +766,7 @@
         <div class="mb-3">
           {% include "netbox_librenms_plugin/htmx/_add_as_oob_form.html" %}
         </div>
+        {% endwith %}
         {% endif %}
       </div>
       {% endif %}

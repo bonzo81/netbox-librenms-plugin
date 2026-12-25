@@ -72,6 +72,8 @@ from netbox_librenms_plugin.server_mappings import (
     IdentityBusy,
     MappingRole,
     assign_own,
+    chassis_holder_refusal,
+    chassis_links,
     find_mapping,
     lock_librenms_id_assignment,
     persist_mapping,
@@ -165,8 +167,9 @@ def _describe_existing_librenms_link(obj, server_key):
         server_key (str): The LibreNMS server key to read linkage for.
 
     Returns:
-        dict: ``{"host_id": int|None, "oob_id": int|None, "oob_type": str|None}``
-            summarising the ``librenms_id`` custom field for *server_key*.
+        dict: ``{"host_id": int|None, "oob_id": int|None, "oob_type": str|None, "held_elsewhere": bool}``
+            summarising the ``librenms_id`` custom field for *server_key*. ``held_elsewhere`` tells that *obj*
+            has no link and another member of its virtual chassis holds one.
 
     """
     mapping = read_mapping(obj)
@@ -176,6 +179,8 @@ def _describe_existing_librenms_link(obj, server_key):
         info["oob_id"] = entry.oob_id
         if isinstance(entry.oob_type, str) and entry.oob_type:
             info["oob_type"] = entry.oob_type
+    linked = info["host_id"] is not None or info["oob_id"] is not None
+    info["held_elsewhere"] = not linked and bool(chassis_holder_refusal(chassis_links(obj, server_key), obj.pk))
     return info
 
 
@@ -195,7 +200,8 @@ def _describe_link_note(existing_link):
 
     Returns:
         str: One of "currently linked to LibreNMS device #N", "currently linked to LibreNMS
-            as an OOB controller", or "not linked to LibreNMS".
+            as an OOB controller", "linked to LibreNMS through another member of its virtual chassis",
+            or "not linked to LibreNMS".
 
     """
     link = existing_link or {}
@@ -203,6 +209,8 @@ def _describe_link_note(existing_link):
         return f"currently linked to LibreNMS device #{link['host_id']}"
     if link.get("oob_id"):
         return "currently linked to LibreNMS as an OOB controller"
+    if link.get("held_elsewhere"):
+        return "linked to LibreNMS through another member of its virtual chassis"
     return "not linked to LibreNMS"
 
 
@@ -781,7 +789,7 @@ def validate_device_for_import(  # noqa: C901
         "oob_candidate": None,  # dict {device, type, version, ip} when oob_candidate detected
         # promote_to_host is only set when the host-promotion path is available; absent otherwise.
         "existing_librenms_link": None,  # dict {host_id, oob_id, oob_type} describing existing device's current LibreNMS linkage
-        "merge_candidates": None,  # dict {host_named: {pk,name,librenms_link}, oob_named: {pk,name,librenms_link}} when two NB devices look like the same physical box
+        "merge_candidates": None,  # dict {host_named: {pk,name,model_name}, oob_named: {pk,name,model_name}} when two NB devices look like the same physical box
         "name_matches": False,  # True when existing device name matches LibreNMS sysName
         "name_sync_available": False,  # True when existing device name differs from sysName
         "suggested_name": None,  # sysName to suggest when name_sync_available is True
@@ -1327,7 +1335,6 @@ def validate_device_for_import(  # noqa: C901
                                 host_named={
                                     "pk": _hostname_match.pk,
                                     "name": _hostname_match.name,
-                                    "librenms_link": host_link,
                                     # Carry the concrete model so bulk-collision detection keys the
                                     # right bucket. Stage-2 merge is Device-only today (gated on
                                     # not import_as_vm), but reading it from the object future-proofs
@@ -1337,7 +1344,6 @@ def validate_device_for_import(  # noqa: C901
                                 oob_named={
                                     "pk": _serial_match.pk,
                                     "name": _serial_match.name,
-                                    "librenms_link": oob_link,
                                     "model_name": _serial_match._meta.model_name,
                                 },
                                 warning=(

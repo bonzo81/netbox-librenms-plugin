@@ -48,6 +48,8 @@ The **Add as OOB to *device*** action links the controller's LibreNMS ID into th
 
 The OOB IP is then created (or re-homed) assigned to the chosen interface and set as the device's `oob_ip`. If you make no interface selection, the link is still recorded and the OOB IP is left for you to set later.
 
+In a Virtual Chassis, the link and the OOB IP go to the member that has the LibreNMS link of the chassis. The panel and the button name that member. The form has no interface picker when the action sets no OOB IP: LibreNMS reports no address, an IP mapping ignores it, or the device already has an OOB IP, which stays.
+
 !!! note "Permissions"
     Setting the OOB IP can create an Interface, create an IPAddress, or re-home an existing one. The action requires the matching NetBox `add`/`change` permissions for those models; if you lack them the link is still recorded and the IP step is skipped with a warning. See [Permissions & Access](../configuration/permissions.md).
 
@@ -61,7 +63,7 @@ Use when the existing NetBox device is currently linked to the **OOB controller*
 
 Use when **two different NetBox devices** turn out to represent one physical box — typically one created from the LibreNMS hostname and another from the chassis serial, where at least one already carries a LibreNMS link.
 
-The validation modal lists both candidates (hostname-matched and serial-matched) with their current linkage, and you pick which one to **keep** (the *winner*) and which to absorb (the *donor*). Merging consolidates the donor's LibreNMS link state under the active server key into the winner, clears the donor's active link, and writes a `_migrated_to` marker on the donor pointing at the winner. Interfaces, cables, and primary/OOB IPs are **not** moved automatically — you re-home those incrementally (see below).
+The validation modal lists both candidates (hostname-matched and serial-matched) with their current linkage, and which LibreNMS ID each choice moves. A Virtual Chassis member shows the link of its chassis and the member that has it. You pick which one to **keep** (the *winner*) and which to absorb (the *donor*). Merging consolidates the donor's LibreNMS link state under the active server key into the winner, clears the donor's active link, and writes a `_migrated_to` marker on the donor pointing at the winner. Interfaces, cables, and primary/OOB IPs are **not** moved automatically — you re-home those incrementally (see below).
 
 A merge loses no LibreNMS ID of the donor. The host ID goes to the free host slot of the winner, or to its free OOB slot. The OOB ID goes to the free OOB slot. An ID that the winner already has stays there. When an ID has no free slot, the merge is refused and the reason names the link to remove first. An OOB entry without an ID is not a free slot.
 

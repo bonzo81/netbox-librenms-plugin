@@ -18,9 +18,9 @@ from virtualization.models import VirtualMachine, VMInterface
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_plan import parse_import_row_intent
-from netbox_librenms_plugin.models import DeviceTypeMapping, LibreNMSSettings, PlatformMapping
+from netbox_librenms_plugin.models import DeviceTypeMapping, IPAddressMapping, LibreNMSSettings, PlatformMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
-from netbox_librenms_plugin.tests._html_helpers import open_tags
+from netbox_librenms_plugin.tests._html_helpers import element_text, open_tags
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     ip_on,
@@ -382,6 +382,26 @@ def merge_with_a_split_donor(server):
     _merge_of_a_split_chassis(server, "donor")
 
 
+def _merge_with_a_link_on_a_sibling(server, side):
+    """The other member of the chassis of one candidate holds its link."""
+    case = MergeCase(server)
+    device = getattr(case, side)
+    holder = seed_stored_mapping(make_device("chassis-holder"), stored(device), save=True)
+    seed_stored_mapping(device, {}, save=True)
+    make_virtual_chassis("merge-chassis", holder, device)
+    serve(server, HOST_ID, hostname="winner.example.net", ip="198.51.100.74")
+    serve(server, **case.row)
+    return case
+
+
+def merge_with_the_winner_link_on_a_sibling(server):
+    _merge_with_a_link_on_a_sibling(server, "target")
+
+
+def merge_with_the_donor_link_on_a_sibling(server):
+    _merge_with_a_link_on_a_sibling(server, "donor")
+
+
 def legacy_vm_in_a_cluster(server):
     vm = make_vm("vm.example.net")
     seed_stored_mapping(vm, ROW_ID, save=True)
@@ -431,6 +451,8 @@ STATES = [
     merge_that_would_lose_a_controller,
     merge_with_a_split_winner,
     merge_with_a_split_donor,
+    merge_with_the_winner_link_on_a_sibling,
+    merge_with_the_donor_link_on_a_sibling,
     legacy_vm_in_a_cluster,
 ]
 
@@ -1224,6 +1246,126 @@ def test_the_dialog_offers_only_a_winner_that_keeps_each_link(client, server):
 
     assert (form.enabled, form.options.get("winner_pk")) == (False, None)
     assert any("#30" in text for _reason, text in dialog.refusals)
+
+
+def _link_text(dialog, candidate):
+    return element_text(dialog.html, "for", f"merge-winner-{candidate.pk}-{ROW_ID}")
+
+
+@pytest.mark.django_db
+class TestThePreviewsNameWhatTheRequestWrites:
+    """A chassis has its links on one member, which is not always the matched one."""
+
+    @pytest.mark.usefixtures("user")
+    def test_the_attach_preview_names_the_member_that_gets_the_controller(self, client, server):
+        serial_match_with_the_same_name_in_a_chassis(server)
+        holder, matched = Device.objects.get(name="chassis-holder"), Device.objects.get(name="chassis-member")
+        dialog = open_dialog(client)
+
+        preview = element_text(dialog.html, "data-attach-effect", str(holder.pk))
+        pane = element_text(dialog.html, "id", f"serial-role-oob-{ROW_ID}")
+        post(client, OOB, **dialog.form(OOB).fields)
+
+        assert (f"#{HOST_ID}" in preview, f"#{ROW_ID}" in preview) == (True, True)
+        assert pane.endswith(holder.name)
+        assert stored(holder)[SERVER]["oob"]["id"] == ROW_ID
+        assert Device.objects.get(pk=holder.pk).oob_ip.address.ip.format() == ADDRESS
+        assert not stored(matched)
+        assert Device.objects.get(pk=matched.pk).oob_ip is None
+
+    @pytest.mark.usefixtures("user")
+    @pytest.mark.parametrize("kept", ["oob_ip", "rule", "no address", None])
+    def test_the_attach_form_asks_for_an_interface_only_when_it_sets_the_oob_ip(self, client, server, kept):
+        case = AttachCase(server)
+        if kept == "oob_ip":
+            case.target.oob_ip = ip_on(case.target, "198.51.100.99/32", "mgmt0")
+            case.target.save()
+        elif kept == "rule":
+            IPAddressMapping.objects.create(prefix="198.51.100.0/24", action="ignore")
+        serve(server, **case.row, ip="" if kept == "no address" else ADDRESS)
+        before = Device.objects.get(pk=case.target.pk).oob_ip
+        form = open_dialog(client, **{DECLARED: "controller"}).form(OOB)
+
+        post(client, OOB, **form.fields)
+
+        assert ("oob_interface_id" in form.fields) == (kept is None)
+        assert (Device.objects.get(pk=case.target.pk).oob_ip == before) == (kept is not None)
+        assert stored(case.target) == case.linked
+
+    @pytest.mark.usefixtures("user")
+    @pytest.mark.parametrize("side", ["target", "donor"])
+    def test_the_merge_candidates_show_the_links_of_their_chassis(self, client, server, side):
+        case = _merge_with_a_link_on_a_sibling(server, side)
+        holders = {"target": case.target, "donor": case.donor, side: Device.objects.get(name="chassis-holder")}
+        winner, donor = holders["target"], holders["donor"]
+        dialog = open_dialog(client)
+
+        for candidate, holder, device_id in ((case.target, winner, HOST_ID), (case.donor, donor, DONOR_ID)):
+            text = _link_text(dialog, candidate)
+            assert (f"#{device_id}" in text, holder.name in text) == (True, True), text
+        effect = element_text(dialog.html, "data-merge-effect", str(case.target.pk))
+        post(client, MERGE, **dialog.form(MERGE).fields | {"winner_pk": str(case.target.pk)})
+
+        assert [part for part in (f"#{DONOR_ID}", donor.name, winner.name) if part not in effect] == []
+        assert f"#{HOST_ID}" not in effect
+        assert stored(winner)[SERVER] == {"id": HOST_ID, "oob": {"id": DONOR_ID, "type": "oob"}}
+        assert "id" not in stored(donor)[SERVER]
+
+    @pytest.mark.usefixtures("user")
+    def test_a_match_by_name_shows_the_link_of_its_chassis(self, client, server):
+        target = LinkCase(server).target
+        holder = seed_mapping(make_device("chassis-holder"), SERVER, own=HOST_ID)
+        make_virtual_chassis("offer-vc", holder, target)
+        serve(server, hostname=target.name)
+
+        html = open_dialog(client).html
+
+        assert f"#{HOST_ID}" in html
+        assert holder.name in html
+        assert "not linked to LibreNMS" not in html
+
+    @pytest.mark.parametrize("side", ["target", "donor"])
+    def test_a_link_holder_outside_the_view_scope_is_not_disclosed(self, client, server, side):
+        """The offers that would write it are withheld, and the previews keep its name and its IDs."""
+        case = _merge_with_a_link_on_a_sibling(server, side)
+        holder = Device.objects.get(name="chassis-holder")
+        viewer = make_user_with_perms("import-offer-viewer", [])
+        for action in ("view", "change"):
+            viewer = grant(viewer, action, Device, constraints={"name__startswith": "merge"})
+        client.force_login(viewer)
+
+        dialog = open_dialog(client)
+
+        assert not dialog.form(MERGE).enabled
+        assert NOT_CHANGEABLE in {text for _reason, text in dialog.refusals}
+        assert "#" not in _link_text(dialog, getattr(case, side))
+        for hidden in (holder.name, holder.get_absolute_url(), str(HOST_ID if side == "target" else DONOR_ID)):
+            assert hidden not in dialog.html
+
+    @pytest.mark.usefixtures("user")
+    @pytest.mark.parametrize(
+        ("build", "action"),
+        [
+            (serial_match_with_another_name, "update"),
+            (name_match_with_another_serial, "update_serial"),
+            (name_match_with_another_type, "link"),
+        ],
+    )
+    def test_the_host_form_lists_each_field_that_it_writes(self, client, server, build, action):
+        build(server)
+        dialog = open_dialog(client)
+        before = Device.objects.get()
+
+        post(client, LINK, **dialog.form(LINK, action=action).fields | {"force": "on"})
+
+        shown = element_text(dialog.html, "data-host-changes")
+        written = [
+            str(getattr(Device.objects.get(), field))
+            for field in ("name", "serial", "device_type")
+            if getattr(Device.objects.get(), field) != getattr(before, field)
+        ]
+        assert written
+        assert [value for value in written if value not in shown] == []
 
 
 @pytest.mark.django_db

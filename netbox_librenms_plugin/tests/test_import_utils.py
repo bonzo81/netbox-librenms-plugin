@@ -615,7 +615,12 @@ class TestDeviceValidation:
         assert result["existing_match_type"] == "librenms_id"
         assert result["can_import"] is False
         assert result["import_as_vm"] is True
-        assert result["existing_librenms_link"] == {"host_id": 42, "oob_id": None, "oob_type": None}
+        assert result["existing_librenms_link"] == {
+            "host_id": 42,
+            "oob_id": None,
+            "oob_type": None,
+            "held_elsewhere": False,
+        }
 
 
 @pytest.mark.django_db
