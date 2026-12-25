@@ -75,7 +75,7 @@ Each action, and each **Link** action, reads the LibreNMS device again when you 
 - Another NetBox object already has the LibreNMS ID.
 - Another member of the same Virtual Chassis already has a link to that server. **Add as OOB** stores the controller on the member that has the link.
 - LibreNMS reports no IP address for a device that has no link yet, and your selection of [host or controller](validation_and_configuration.md#import-a-device-without-an-ip-address) does not fit the action. A link that an action moves needs no address.
-- **Merge** finds two other NetBox devices than the validation details showed, or a mapping form showed another hardware or OS than LibreNMS reports now. Open the validation details again.
+- The data changed since you opened the validation details: the hostname, sysName, hardware, OS, version, serial number, IP address or location in LibreNMS, or the NetBox objects that match the device. This rule applies to each form of the validation details, and to the platform window. Open the validation details again.
 - The NetBox device has a legacy LibreNMS ID. Convert it first, as described in [Custom Field Setup](../configuration/custom_field.md).
 
 **Promote to host** and **Merge** also read each LibreNMS device whose link they move, and apply the same rules to it.

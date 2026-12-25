@@ -10,6 +10,7 @@ from django.urls import reverse
 from netbox_librenms_plugin.identity_rule import REFUSALS
 from netbox_librenms_plugin.tests.conftest import ip_on, make_device
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown
 
 SERVER = "default"
 ROW_ID, HOST_ID, DONOR_ID = 6701, 6702, 6703
@@ -35,10 +36,10 @@ def serve(server, device_id=ROW_ID, **row):
 
 
 def post(client, view_name, **data):
-    """Post one import action of the row and return its text."""
+    """Post one import action of the row, with the digest of a dialog that was opened now, and return its text."""
     response = client.post(
         reverse(f"plugins:netbox_librenms_plugin:{view_name}", args=[ROW_ID]),
-        {"server_key": SERVER, **data},
+        with_shown(client, ROW_ID, {"server_key": SERVER, **data}),
         headers={"HX-Request": "true"},
     )
     assert response.status_code == 200
@@ -102,7 +103,7 @@ class MergeCase:
         self.target = seed_mapping(make_device("merge.example.net"), SERVER, own=HOST_ID)
         self.donor = seed_mapping(make_device("merge-donor", serial=SERIAL), SERVER, own=DONOR_ID)
         self.row = {"hostname": self.target.name, "serial": SERIAL}
-        self.data = {"winner_pk": str(self.target.pk), "candidate_pk": [str(self.target.pk), str(self.donor.pk)]}
+        self.data = {"winner_pk": str(self.target.pk)}
         self.objects = [self.target, self.donor]
         self.linked = {SERVER: {"id": HOST_ID, "oob": {"id": DONOR_ID, "type": "oob"}}}
         self.moved = {DONOR_ID: {"hostname": self.donor.name, "ip": "198.51.100.73"}}
@@ -205,9 +206,7 @@ class _DialogParser(HTMLParser):
 
     def _read_input(self, attrs):
         name, kind = attrs.get("name"), attrs.get("type")
-        if name == "candidate_pk":
-            self._form.fields.setdefault(name, []).append(attrs["value"])
-        elif kind == "hidden":
+        if kind == "hidden":
             self._form.fields[name] = attrs.get("value", "")
         elif kind == "radio":
             self._form.options.setdefault(name, []).append(attrs.get("data-override-value", attrs.get("value")))

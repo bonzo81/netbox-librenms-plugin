@@ -35,6 +35,8 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server as run_librenms_server
 from netbox_librenms_plugin.tests.test_modules_view import configure_servers as configure_test_servers
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    with_shown,
+    shown_values,
     assert_update_logged,
     change_logging,
     get as get_view,
@@ -4417,12 +4419,12 @@ class TestAddDeviceTypeMappingIntegration:
         self.librenms_server.vc_inventory_callable(device_id, [], {})
         return cache_key
 
-    def _post(self, device_id, device_type, hardware):
+    def _post(self, device_id, device_type):
         from netbox_librenms_plugin.views.imports.actions import AddDeviceTypeMappingView
 
         request = make_view_request(
             "post",
-            {"device_type_id": str(device_type.pk), "server_key": self.server_key, "librenms_hardware": hardware},
+            {"device_type_id": str(device_type.pk), "server_key": self.server_key},
             user=make_superuser(),
             HTTP_HX_REQUEST="true",
         )
@@ -4438,7 +4440,7 @@ class TestAddDeviceTypeMappingIntegration:
         cache_key = self._seed_device(4242, "WS-C9300-66")
         cache.set(cache_key, {**cache.get(cache_key), "hardware": "OLD-HARDWARE"}, 300)
 
-        response = self._post(4242, device_type, "WS-C9300-66")
+        response = self._post(4242, device_type)
 
         assert response.status_code == 200
         assert list(DeviceTypeMapping.objects.values_list("librenms_hardware", flat=True)) == ["ws-c9300-66"]
@@ -4455,7 +4457,7 @@ class TestAddDeviceTypeMappingIntegration:
         )
         self._seed_device(device_id, "WS-C9300-66")
 
-        self._post(device_id, device_type, "WS-C9300-66")
+        self._post(device_id, device_type)
 
         assert DeviceTypeMapping.objects.filter(librenms_hardware="c9300-66").exists()
         assert not DeviceTypeMapping.objects.filter(librenms_hardware="ws-c9300-66").exists()
@@ -4476,7 +4478,7 @@ class TestAddDeviceTypeMappingIntegration:
         )
         self._seed_device(device_id, "WS-C9300-44")
 
-        self._post(device_id, dt_new, "WS-C9300-44")
+        self._post(device_id, dt_new)
 
         assert DeviceTypeMapping.objects.filter(librenms_hardware="c9300-44").count() == 1
         existing.refresh_from_db()
@@ -4636,13 +4638,15 @@ class TestCreatePlatformAssignmentIndependence:
         client.force_login(make_superuser("platform-lock-user"))
         return client.post(
             url_for("plugins:netbox_librenms_plugin:create_platform_from_import", kwargs={"device_id": 42}),
-            {
-                "server_key": self.server_key,
-                "platform_name": platform_name,
-                "librenms_os": "test-os",
-                "manufacturer": str(device.device_type.manufacturer_id),
-                "device_pk": str(device.pk),
-            },
+            with_shown(
+                client,
+                42,
+                {
+                    "server_key": self.server_key,
+                    "platform_name": platform_name,
+                    "manufacturer": str(device.device_type.manufacturer_id),
+                },
+            ),
             HTTP_HX_REQUEST="true",
         )
 
@@ -5968,7 +5972,6 @@ class _MergeViewHarness:
             {
                 "server_key": self.server_key,
                 "winner_pk": str(winner.pk),
-                "candidate_pk": [str(winner.pk), str(donor.pk)],
             },
             user=make_view_user(
                 f"merge-user-{winner.pk}-{donor.pk}",
@@ -7417,7 +7420,6 @@ class TestMappingChangeScope:
             user,
             device_id,
             device_type_id=str(new_type.pk),
-            librenms_hardware=raw_hardware,
         )
 
         # The refusal text, not just the unchanged row: a failed permission gate, a rebind
@@ -7446,7 +7448,6 @@ class TestMappingChangeScope:
             user,
             device_id,
             platform_id=str(new_platform.pk),
-            librenms_os=hidden.librenms_os,
         )
 
         assert b"Existing mapping is no longer available." in response.content
@@ -7480,7 +7481,6 @@ class TestMappingChangeScope:
             user,
             device_id,
             device_type_id=str(new_type.pk),
-            librenms_hardware=raw_hardware,
         )
 
         assert b"Existing mapping is no longer available." not in response.content
@@ -7509,7 +7509,6 @@ class TestMappingChangeScope:
             user,
             device_id,
             platform_id=str(new_platform.pk),
-            librenms_os=allowed.librenms_os,
         )
 
         assert b"Existing mapping is no longer available." not in response.content
@@ -7539,7 +7538,7 @@ class TestMappingChangeScope:
                 model=DeviceTypeMapping,
                 field="netbox_device_type",
                 key={"librenms_hardware": key},
-                data={"device_type_id": str(target.pk), "librenms_hardware": raw_hardware},
+                data={"device_type_id": str(target.pk)},
                 target_model=DeviceType,
             )
         else:
@@ -7551,13 +7550,15 @@ class TestMappingChangeScope:
                 model=PlatformMapping,
                 field="netbox_platform",
                 key={"librenms_os": f"{username}-os"},
-                data={"platform_id": str(target.pk), "librenms_os": f"{username}-os"},
+                data={"platform_id": str(target.pk)},
                 target_model=Platform,
             )
         case.other, case.target, case.device_id = other, target, device_id
         case.user = make_view_user(
             username, [("view", case.target_model), *((action, case.model) for action in actions)]
         )
+        # The dialog is open before another session writes the mapping.
+        case.data |= shown_values(case.user, device_id, {"server_key": self.server_key})
         return case
 
     def _post_with_request(self, case):
@@ -7579,7 +7580,7 @@ class TestMappingChangeScope:
         case = self._concurrent_mapping_case(kind, f"race-add-only-{kind}".replace("_", "-"), ["add"])
         create = partial(case.model.objects.create, **case.key, **{case.field: case.other})
 
-        with _another_session_commits_before(create, case.model, "SELECT", occurrence=2):
+        with _another_session_commits_before(create, case.model, "SELECT", occurrence=3):
             _request, response = self._post_with_request(case)
 
         assert b"Mapping was created concurrently. Please try again." in response.content
@@ -7593,7 +7594,7 @@ class TestMappingChangeScope:
         case = self._concurrent_mapping_case(kind, f"race-add-change-{kind}".replace("_", "-"), ["add", "change"])
         create = partial(case.model.objects.create, **case.key, **{case.field: case.other})
 
-        with _another_session_commits_before(create, case.model, "SELECT", occurrence=2):
+        with _another_session_commits_before(create, case.model, "SELECT", occurrence=3):
             request, response = self._post_with_request(case)
 
         assert view_message_texts(request, "error") == []
@@ -7612,6 +7613,7 @@ class TestMappingChangeScope:
 
         case = self._concurrent_mapping_case(kind, f"locked-mapping-{kind}".replace("_", "-"), ["add", "change"])
         row = case.model.objects.create(**case.key, **{case.field: case.other})
+        case.data |= shown_values(case.user, case.device_id, {"server_key": self.server_key})
         client.force_login(case.user)
         url = reverse(f"plugins:netbox_librenms_plugin:add_{kind}_mapping", kwargs={"device_id": case.device_id})
 
@@ -7629,7 +7631,7 @@ class TestMappingChangeScope:
 
     @transactional_db_with_all_apps()
     @pytest.mark.parametrize("kind", ["device_type", "platform"])
-    @pytest.mark.parametrize("statement, occurrence", [("SELECT", 3), ("INSERT", 1)], ids=["unique-check", "insert"])
+    @pytest.mark.parametrize("statement, occurrence", [("SELECT", 4), ("INSERT", 1)], ids=["unique-check", "insert"])
     def test_a_mapping_created_just_before_the_insert_asks_to_try_again(self, kind, statement, occurrence):
         """The row appears after the helper's own read: before the unique check, or between that check and the INSERT."""
         case = self._concurrent_mapping_case(kind, f"race-insert-{kind}-{statement}".replace("_", "-").lower(), ["add"])
@@ -7889,7 +7891,7 @@ class TestConflictActionsObjectScope:
             self.librenms_server = server
             yield
 
-    def _post_conflict(self, user, target, action="link"):
+    def _post_conflict(self, user, target, action="link", after_validation=None):
         """Drive the conflict action through real HTTP validation and object permissions."""
         from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
 
@@ -7908,16 +7910,16 @@ class TestConflictActionsObjectScope:
             user=user,
             HTTP_HX_REQUEST="true",
         )
+        if after_validation is not None:
+            return _post_after_step(
+                DeviceConflictActionView(), request, 4242, after_validation, step="validate_and_apply_selections"
+            )
         return post_view(DeviceConflictActionView(), request, device_id=4242)
 
     @pytest.mark.parametrize("visible", [False, True])
     def test_id_conflict_identity_respects_view_scope(self, visible):
         """Only callers who can view the ID owner receive its identity."""
-        from unittest.mock import patch
-
         from virtualization.models import VirtualMachine
-
-        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 
         target = make_device("conflict-scope-target")
         conflict = VirtualMachine.objects.create(
@@ -7928,15 +7930,9 @@ class TestConflictActionsObjectScope:
             user = grant_view_permission(user, "view", VirtualMachine, constraints={"pk": conflict.pk})
         assert VirtualMachine.objects.restrict(user, "view").filter(pk=conflict.pk).exists() is visible
 
-        get_inventory = LibreNMSAPI.get_device_inventory
-
-        def claim_during_inventory_fetch(api, *args, **kwargs):
-            result = get_inventory(api, *args, **kwargs)
-            seed_mapping(conflict, "default", own=4242)
-            return result
-
-        with patch.object(LibreNMSAPI, "get_device_inventory", claim_during_inventory_fetch):
-            response = self._post_conflict(user, target)
+        response = self._post_conflict(
+            user, target, after_validation=lambda: seed_mapping(conflict, "default", own=4242)
+        )
 
         body = response.content.decode()
         if visible:
@@ -7948,7 +7944,7 @@ class TestConflictActionsObjectScope:
         target.refresh_from_db()
         assert not stored_mapping_for_test(target)
 
-    def _post_add_as_oob(self, user, target, ip=ROW_ADDRESS, extra_post=None):
+    def _post_add_as_oob(self, user, target, ip=ROW_ADDRESS, extra_post=None, after_validation=None):
         """Drive OOB attachment through real HTTP validation and object permissions."""
         from netbox_librenms_plugin.views.imports.actions import AddAsOOBView
 
@@ -7971,17 +7967,17 @@ class TestConflictActionsObjectScope:
             HTTP_HX_REQUEST="true",
         )
         self.last_request = request
+        if after_validation is not None:
+            return _post_after_step(
+                AddAsOOBView(), request, 4343, after_validation, step="validate_and_apply_selections"
+            )
         return post_view(AddAsOOBView(), request, device_id=4343)
 
     @pytest.mark.parametrize("visible", [False, True])
     def test_oob_id_conflict_identity_respects_view_scope(self, visible):
         """Only callers who can view the OOB ID owner receive its identity."""
-        from unittest.mock import patch
-
         from django.utils.html import escape
         from virtualization.models import VirtualMachine
-
-        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 
         target = make_device("oob-conflict-scope-target")
         conflict = VirtualMachine.objects.create(
@@ -7993,15 +7989,9 @@ class TestConflictActionsObjectScope:
             user = grant_view_permission(user, "view", VirtualMachine, constraints={"pk": conflict.pk})
         assert VirtualMachine.objects.restrict(user, "view").filter(pk=conflict.pk).exists() is visible
 
-        get_inventory = LibreNMSAPI.get_device_inventory
-
-        def claim_during_inventory_fetch(api, *args, **kwargs):
-            result = get_inventory(api, *args, **kwargs)
-            seed_mapping(conflict, "default", own=4343)
-            return result
-
-        with patch.object(LibreNMSAPI, "get_device_inventory", claim_during_inventory_fetch):
-            response = self._post_add_as_oob(user, target)
+        response = self._post_add_as_oob(
+            user, target, after_validation=lambda: seed_mapping(conflict, "default", own=4343)
+        )
 
         body = response.content.decode()
         if visible:
@@ -8220,7 +8210,6 @@ class TestPromoteAndMergeObjectScope:
             "post",
             {
                 "winner_pk": str(winner.pk),
-                "candidate_pk": [str(winner.pk), str(donor.pk)],
                 "server_key": "default",
             },
             user=user,

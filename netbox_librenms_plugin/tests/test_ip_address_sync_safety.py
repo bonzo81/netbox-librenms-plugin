@@ -35,6 +35,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    with_shown,
     assert_update_logged,
     grant,
     make_request,
@@ -674,7 +675,11 @@ def test_add_as_oob_gives_the_created_ip_a_netaddr_address(client, live_librenms
     with _receiver_parses_the_saved_ip_address():
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[5302]),
-            {"existing_device_id": str(device.pk), "server_key": "default", "oob_interface_id": str(interface.pk)},
+            with_shown(
+                client,
+                5302,
+                {"existing_device_id": str(device.pk), "server_key": "default", "oob_interface_id": str(interface.pk)},
+            ),
             HTTP_HX_REQUEST="true",
         )
 

@@ -28,8 +28,49 @@ def bind_and_call(view, request, method, **kwargs):
 
 
 def post(view, request, **kwargs):
-    """POST into *view* with the request bound (see :func:`bind_and_call`)."""
+    """
+    POST into *view* with the request bound (see :func:`bind_and_call`).
+
+    A request to an import action gets the digest of an import dialog that was opened now, unless it has one.
+    """
+    from netbox_librenms_plugin.views.imports.actions import DeviceImportHelperMixin, DeviceImportPlanUpdateView
+    from netbox_librenms_plugin.views.imports.shown import SHOWN_FIELD
+
+    if isinstance(view, DeviceImportHelperMixin) and not isinstance(view, DeviceImportPlanUpdateView):
+        request.POST = request.POST.copy()
+        if SHOWN_FIELD not in request.POST:
+            request.POST.update(shown_values(request.user, kwargs["device_id"], request.POST.dict()))
     return bind_and_call(view, request, "post", **kwargs)
+
+
+def shown_values(user, device_id, data):
+    """Return the digest field of the import dialog that *user* opens now with the row controls in *data*."""
+    from netbox_librenms_plugin.import_plan import InvalidImportIntent
+    from netbox_librenms_plugin.views.imports.actions import DeviceValidationDetailsView
+    from netbox_librenms_plugin.views.imports.shown import SHOWN_FIELD, shown_digest
+
+    request = make_request("get", data, user=user)
+    view = DeviceValidationDetailsView()
+    view.setup(request, device_id=device_id)
+    if view.rebind_api_for_server(data.get("server_key")) is None:
+        return {}
+    row, refusal = view.read_live_row(device_id)
+    if refusal is not None:
+        return {}
+    try:
+        validation, _intent = view.validate_and_apply_selections(device_id, request, row)
+    except InvalidImportIntent:
+        return {}
+    return {SHOWN_FIELD: shown_digest(row, validation)}
+
+
+def with_shown(client, device_id, data):
+    """Return *data* with the digest of the import dialog that the user of *client* opens now, unless it has one."""
+    from django.contrib.auth import get_user
+
+    from netbox_librenms_plugin.views.imports.shown import SHOWN_FIELD
+
+    return data if SHOWN_FIELD in data else shown_values(get_user(client), device_id, data) | data
 
 
 def get(view, request, **kwargs):

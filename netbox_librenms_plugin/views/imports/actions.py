@@ -51,7 +51,7 @@ from netbox_librenms_plugin.import_plan import (
     InvalidImportIntent,
     MatchedSitePlacement,
     VMPlacementMethod,
-    import_row_hx_include,
+    import_row_controls,
     parse_import_row_intent,
     parse_import_row_plan,
     partition_import_plans,
@@ -91,7 +91,6 @@ from netbox_librenms_plugin.import_validation_helpers import (
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
-    merge_candidate_pks,
     apply_role_to_validation,
     reset_cluster,
 )
@@ -164,7 +163,6 @@ from netbox_librenms_plugin.views.imports.offers import (
     FIELD_ACTIONS,
     HOST_ACTIONS,
     NOT_CHANGEABLE,
-    PAIR_CHANGED,
     SAME_SYNC_DEVICE,
     SERIAL_WRITERS,
     VALUE_NOT_OFFERED,
@@ -180,6 +178,7 @@ from netbox_librenms_plugin.views.imports.offers import (
     serial_conflict,
     serial_differs,
 )
+from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED, SHOWN_FIELD, shown_digest, shown_is_current
 from netbox_librenms_plugin.views.mixins import (
     LibreNMSAPIMixin,
     LibreNMSPermissionMixin,
@@ -397,6 +396,7 @@ def _render_identity_replacement_confirmation(request, obj, action, force, confl
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "declared": declared,
+            SHOWN_FIELD: request.POST[SHOWN_FIELD],
         },
     )
     # OOB-only payload: leave the row the action was posted from untouched.
@@ -436,13 +436,6 @@ def _rebind_configured_import_server(view, data) -> str | None:
     if cached_api is not None and cached_api.server_key == parsed_server.server_key:
         return parsed_server.server_key
     return view.rebind_api_for_server(parsed_server.server_key)
-
-
-def _shown_value_refusal(request, field, live) -> HttpResponse | None:
-    """Return the error response when the posted *field*, the LibreNMS value that the form showed, is not *live*."""
-    if (request.POST.get(field) or "").strip().casefold() == live.casefold():
-        return None
-    return _htmx_error_response(SHOWN_VALUE_CHANGED)
 
 
 def _mapping_change_is_allowed(view, model, pk) -> bool:
@@ -577,7 +570,6 @@ def _identity_refusal_response(verdict) -> HttpResponse:
 
 # The link that the action was offered for is no longer there.
 _IDENTITY_CHANGED = REFUSALS[Reason.IDENTITY_CHANGED]
-SHOWN_VALUE_CHANGED = "LibreNMS now reports another value than the form shows. Open the details again."
 
 
 def _oob_ip_rule(request, ip_str):
@@ -843,7 +835,9 @@ class DeviceImportHelperMixin:
 
     def get_live_validated_device(self, device_id, request):
         """
-        Validate the live LibreNMS row for a write, so its target and its facts come from the same answer.
+        Validate the live LibreNMS row for a request that comes from an open dialog.
+
+        The target and the facts come from the same answer. A request whose dialog showed other data is refused.
 
         Returns:
             tuple: The LibreNMS device, the validation, the parsed intent and None; or three times None and the
@@ -853,7 +847,10 @@ class DeviceImportHelperMixin:
         row, refusal = self.read_live_row(device_id)
         if refusal is not None:
             return None, None, None, _htmx_error_response(refusal)
-        return *self.get_validated_device_with_selections(device_id, request, libre_device=row), None
+        row, validation, selections = self.get_validated_device_with_selections(device_id, request, libre_device=row)
+        if not shown_is_current(request.POST if request.method == "POST" else request.GET, row, validation):
+            return None, None, None, _htmx_error_response(SHOWN_CHANGED)
+        return row, validation, selections, None
 
     def get_validated_device_with_selections(
         self, device_id: int, request, *, libre_device: dict | None = None
@@ -1967,6 +1964,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         )
 
         use_sysname, strip_domain = resolve_naming_preferences(request)
+        shown = shown_digest(libre_device, validation)
 
         context = {
             "libre_device": libre_device,
@@ -1974,7 +1972,9 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
-            "import_row_hx_include": import_row_hx_include(device_id),
+            "import_row_controls": import_row_controls(device_id),
+            "platform_window_url": self._platform_window_url(device_id, shown, use_sysname, strip_domain),
+            SHOWN_FIELD: shown,
             "declared_label": (
                 DECLARED_LABELS[selections.declared or PRESELECTED_DECLARED]
                 if lacks_address(libre_device) and not validation.get("existing_device")
@@ -2040,6 +2040,17 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         if directions:
             context |= self._merge_context(validation, offers)
         return context
+
+    def _platform_window_url(self, device_id, shown, use_sysname, strip_domain) -> str:
+        """Return the URL of the platform window, which opens only for the data that this dialog shows."""
+        url = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[device_id])
+        query = {
+            "server_key": self.librenms_api.server_key,
+            SHOWN_FIELD: shown,
+            "use-sysname-toggle": "on" if use_sysname else "off",
+            "strip-domain-toggle": "on" if strip_domain else "off",
+        }
+        return f"{url}?{urlencode(query)}"
 
     def _declared_url(self, device_id, validation, selections) -> str:
         """Return the URL of this dialog without the answer for a missing address: the control adds its value."""
@@ -2469,11 +2480,11 @@ class AddDeviceTypeMappingView(
         from dcim.models import DeviceType
 
         # The dialog renders again from this row, so it is as live as the row that the dialog opened with.
-        libre_device, refusal = self.read_live_row(device_id)
-        if refusal is not None:
-            return _htmx_error_response(refusal)
+        libre_device, _validation, _selections, error = self.get_live_validated_device(device_id, request)
+        if error is not None:
+            return error
 
-        mapping_hardware, error = self._shown_hardware(request, libre_device)
+        mapping_hardware, error = self._mapping_hardware(libre_device)
         if error is not None:
             return error
 
@@ -2532,13 +2543,11 @@ class AddDeviceTypeMappingView(
         return self.render_dialog_and_row(request, device_id, libre_device)
 
     @staticmethod
-    def _shown_hardware(request, libre_device) -> tuple[str | None, HttpResponse | None]:
-        """Return the mapping key of the live hardware, which the form showed, or the error response."""
+    def _mapping_hardware(libre_device) -> tuple[str | None, HttpResponse | None]:
+        """Return the mapping key of the live hardware, or the error response."""
         hardware = (libre_device.get("hardware") or "").strip()
         if not hardware or hardware == "-":
             return None, _htmx_error_response("Device has no hardware string — cannot create mapping.")
-        if error := _shown_value_refusal(request, "librenms_hardware", hardware):
-            return None, error
 
         # Key the mapping on the NORMALISED hardware string. match_librenms_hardware_to_device_type
         # normalises via the device_type rules before the DeviceTypeMapping lookup, so a mapping
@@ -2571,32 +2580,16 @@ class CreatePlatformFromImportView(
         if _rebind_configured_import_server(self, request.GET) is None:
             return _htmx_error_response("Selected LibreNMS server is no longer configured.")
 
-        libre_device = fetch_device_with_cache(device_id, self.librenms_api)
-        if not libre_device:
-            # 200, not 404 — HTMX fragment; a 4xx makes HTMX skip the swap so this inline alert
-            # would never render in place.
-            return HttpResponse(
-                format_html('<div class="alert alert-danger">{}</div>', ANOTHER_DEVICE_ROW),
-                status=200,
-            )
+        libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
+        if error is not None:
+            return error
 
         librenms_os = (libre_device.get("os") or "").strip().lower()
         manufacturers = list(Manufacturer.objects.all().order_by("name"))
 
-        _, validation, selections = self.get_validated_device_with_selections(device_id, request)
-        device_pk = None
-        selected_manufacturer_pk = None
-        current_platform = None
-        if validation:
-            existing = validation.get("existing_device")
-            if existing:
-                device_pk = existing.pk
-                current_platform = getattr(existing, "platform", None)
-                device_type = getattr(existing, "device_type", None)
-                if device_type:
-                    selected_manufacturer_pk = device_type.manufacturer_id
-
-        htmx_include = import_row_hx_include(device_id)
+        existing = validation["existing_device"]
+        device_type = getattr(existing, "device_type", None)
+        use_sysname, strip_domain = resolve_naming_preferences(request)
 
         return render(
             request,
@@ -2606,15 +2599,18 @@ class CreatePlatformFromImportView(
                 "platform_name": librenms_os,
                 "manufacturers": manufacturers,
                 "form_action": request.path,
-                "device_pk": device_pk,
-                "selected_manufacturer_pk": selected_manufacturer_pk,
+                "device_pk": existing.pk if existing is not None else None,
+                "selected_manufacturer_pk": device_type.manufacturer_id if device_type is not None else None,
                 "server_key": self.librenms_api.server_key,
                 "use_htmx": True,
-                "htmx_include": htmx_include,
-                "declared_vals": _declared_vals(device_id, selections.declared) if validation else "",
+                "htmx_include": import_row_controls(device_id),
+                "declared_vals": _declared_vals(device_id, selections.declared),
+                SHOWN_FIELD: request.GET[SHOWN_FIELD],
+                "use_sysname": use_sysname,
+                "strip_domain": strip_domain,
                 # Enable the "map to existing platform" section of the combined modal.
                 "libre_device": libre_device,
-                "current_platform": current_platform,
+                "current_platform": existing.platform if existing is not None else None,
                 "tracked_version": platform_version_tracking_enabled()
                 and bool(PlatformFacts.from_librenms(libre_device.get("os"), libre_device.get("version")).version),
                 "librenms_version": libre_device.get("version"),
@@ -2652,9 +2648,9 @@ class CreatePlatformFromImportView(
         tracking = platform_version_tracking_enabled()
         named = NewOSPlatform(
             platform_name,
-            request.POST.get("librenms_os") or "",
+            facts.librenms_os,
             manufacturer=manufacturer,
-            reported_version=request.POST.get("librenms_version") or "",
+            reported_version=facts.version,
         )
         if target_model is None:
             outcome = create_os_platform(named, facts, tracking=tracking, actor=request.user)
@@ -2670,8 +2666,6 @@ class CreatePlatformFromImportView(
             )
         reports = platform_reports(outcome, target_model, request.user, named=True)
         if refusal := next((report.text for report in reports if report.level == messages.ERROR), None):
-            # A refusal can come from facts that changed since the row was cached, so the next open reads them again.
-            self._forget_import_row(device_id)
             return _htmx_error_response(refusal)
         logger.info(
             "CreatePlatformFromImportView: platform '%s' for LibreNMS device_id=%s: %s",
@@ -2712,7 +2706,7 @@ class CreatePlatformFromImportView(
                 None,
                 _htmx_error_response("Unable to confirm the target object for platform assignment."),
             )
-        target = None if error is not None else self._assignment_target(request, validation)
+        target = None if error is not None else validation["existing_device"]
         if target is None:
             return live_device, None, None, error
         if error := self._require_create_permissions(request, type(target)):
@@ -2720,19 +2714,6 @@ class CreatePlatformFromImportView(
         checked = checked_import_row(self, target, live_device, device_id, declared=selections.declared)
         refusal = self.host_row_refusal(target, checked)
         return live_device, target, checked, _htmx_error_response(refusal) if refusal else None
-
-    def _assignment_target(self, request, validation):
-        """Return the object that validation matched, or None."""
-        device_pk = None
-        try:
-            device_pk = int((request.POST.get("device_pk") or "").strip())
-        except ValueError:
-            pass
-        existing_obj = validation.get("existing_device") if validation else None
-        if existing_obj is not None and (device_pk is None or device_pk == existing_obj.pk):
-            return existing_obj
-        # Validation found no object, or the hidden device_pk disagrees: never guess which record to change.
-        return None
 
     def _require_create_permissions(self, request, target_model):
         """Return the error of a missing permission; the gate mirrors the sync page's Create & Sync."""
@@ -3532,9 +3513,6 @@ class MergeNetBoxDevicesView(
         offer = import_offers(self, validation, libre_device, declared=selections.declared).requested(Merge(winner_pk))
         if offer.withheld:
             return _htmx_error_response(offer.text)
-        # The live row can match another pair than the one that the user saw, so the request names both devices.
-        if {coerce_model_pk(pk) for pk in request.POST.getlist("candidate_pk")} != merge_candidate_pks(validation):
-            return _htmx_error_response(PAIR_CHANGED)
         winner, donor, checked_moves = offer.plan.winner, offer.plan.donor, offer.plan.checked_moves
         checked_pair = (offer.plan.winner_sync.pk, offer.plan.donor_sync.pk)
         changeable = self.restricted_queryset(Device, "change")
@@ -3833,15 +3811,13 @@ class AddPlatformMappingView(
             return err
 
         # The dialog renders again from this row, so it is as live as the row that the dialog opened with.
-        libre_device, refusal = self.read_live_row(device_id)
-        if refusal is not None:
-            return _htmx_error_response(refusal)
+        libre_device, _validation, _selections, error = self.get_live_validated_device(device_id, request)
+        if error is not None:
+            return error
 
         librenms_os = (libre_device.get("os") or "").strip()
         if not librenms_os or librenms_os == "-":
             return _htmx_error_response("Device has no OS string — cannot create mapping.")
-        if error := _shown_value_refusal(request, "librenms_os", librenms_os):
-            return error
 
         platform_id = request.POST.get("platform_id", "").strip()
         if not platform_id:

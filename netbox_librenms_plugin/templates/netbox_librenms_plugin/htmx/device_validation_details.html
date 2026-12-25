@@ -508,15 +508,14 @@
       </div>
       <form
         hx-post="{% url 'plugins:netbox_librenms_plugin:device_merge_netbox_devices' device_id=libre_device.device_id %}"
-        hx-swap="none"
-        hx-include="#use-sysname-toggle, #strip-domain-toggle">
+        hx-swap="none">
         {% csrf_token %}
         {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+        {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
         <div class="mb-3">
           <div class="text-muted small mb-2">Choose the winner (kept). The other becomes the donor (absorbed):</div>
           {% for direction in merge_directions %}
           {% with candidate=direction.candidate offer=direction.offer %}
-          <input type="hidden" name="candidate_pk" value="{{ candidate.pk }}">
           <div class="form-check mb-1">
             <input class="form-check-input merge-winner-radio" type="radio" name="winner_pk"
                    id="merge-winner-{{ candidate.pk }}-{{ libre_device.device_id }}"
@@ -585,6 +584,7 @@
           <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
           <input type="hidden" name="server_key" value="{{ server_key }}">
           <input type="hidden" name="action" value="migrate_librenms_id">
+          {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
           {% if validation.existing_device.cluster %}
           <input type="hidden" name="cluster_{{ libre_device.device_id }}" value="{{ validation.existing_device.cluster.pk }}">
           {% endif %}
@@ -813,11 +813,11 @@
             <div class="modal-dialog modal-dialog-centered">
               <div class="modal-content">
                 <form hx-post="{% url 'plugins:netbox_librenms_plugin:device_promote_to_host' device_id=libre_device.device_id %}"
-                      hx-swap="none"
-                      hx-include="#use-sysname-toggle, #strip-domain-toggle">
+                      hx-swap="none">
                   {% csrf_token %}
                   <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
                   {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+                  {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
 
                   <div class="modal-header py-2">
                     <h5 class="modal-title" id="promote-modal-label-{{ libre_device.device_id }}">Promote to host of {{ validation.existing_device.name }}</h5>

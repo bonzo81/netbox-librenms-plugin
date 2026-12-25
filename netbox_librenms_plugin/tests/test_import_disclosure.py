@@ -28,7 +28,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_vm,
 )
-from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown, make_user_with_perms
 
 IMPORT_DEVICE_ID = 90210
 HIDDEN_SERIAL = "ZZZ-HIDDEN-SERIAL"
@@ -221,12 +221,16 @@ def test_the_serial_write_guard_names_its_conflict_only_within_the_view_scope(
     with caplog.at_level(logging.WARNING):
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[IMPORT_DEVICE_ID]),
-            {
-                "action": "update_serial",
-                "existing_device_id": target.pk,
-                "existing_device_type": "device",
-                "server_key": server_key,
-            },
+            with_shown(
+                client,
+                IMPORT_DEVICE_ID,
+                {
+                    "action": "update_serial",
+                    "existing_device_id": target.pk,
+                    "existing_device_type": "device",
+                    "server_key": server_key,
+                },
+            ),
             headers={"HX-Request": "true"},
         )
     body = unescape(response.content.decode())

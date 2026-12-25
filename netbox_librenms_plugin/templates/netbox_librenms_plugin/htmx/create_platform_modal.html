@@ -8,7 +8,7 @@
 {#   form_action             - URL the form POSTs to #}
 {#   device_pk               - (optional) NetBox Device/VM pk to also assign the platform to #}
 {#   selected_manufacturer_pk - (optional) Pre-selected manufacturer pk #}
-{#   use_htmx                - (optional) When True adds hx-post/hx-swap attributes #}
+{#   use_htmx                - (optional) When True adds hx-post/hx-swap attributes and posts what the window shows #}
 {#   htmx_include            - (optional) CSS selector string for hx-include #}
 {#   declared_vals           - (optional) JSON for hx-vals: the answer for a row without an address #}
 {#   server_key              - (optional) LibreNMS server key, forwarded as hidden field #}
@@ -32,15 +32,19 @@
 {% endif %}
 <form{% if use_htmx %} hx-post="{{ form_action }}" hx-swap="none"{% if htmx_include %} hx-include="{{ htmx_include }}"{% endif %}{% if declared_vals %} hx-vals="{{ declared_vals }}"{% endif %}{% else %} method="post" action="{{ form_action }}"{% endif %}>
     {% csrf_token %}
+    {% if use_htmx %}
+    {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
+    {% else %}
     <input type="hidden" name="librenms_os" value="{{ librenms_os }}">
     {% if tracked_version %}
     <input type="hidden" name="librenms_version" value="{{ librenms_version }}">
     {% endif %}
-    {% if server_key %}
-    <input type="hidden" name="server_key" value="{{ server_key }}">
-    {% endif %}
     {% if device_pk %}
     <input type="hidden" name="device_pk" value="{{ device_pk }}">
+    {% endif %}
+    {% endif %}
+    {% if server_key %}
+    <input type="hidden" name="server_key" value="{{ server_key }}">
     {% endif %}
     <div class="modal-body">
         <div class="alert alert-info py-2">
