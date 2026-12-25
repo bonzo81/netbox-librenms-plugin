@@ -338,7 +338,7 @@ def test_a_card_update_during_the_import_keeps_the_submit_button_disabled(page):
     expect(page.locator("[data-state='loading']")).to_have_class(re.compile("d-none"))
 
 
-@pytest.mark.parametrize("failure", ["server error", "no connection"])
+@pytest.mark.parametrize("failure", ["server error", "no connection", "refused without a new card"])
 def test_a_failed_card_update_shows_the_choice_that_the_import_has(page, failure):
     """The import leaves device 7 out, so its card must not say that it is a host."""
     held = _open_dialog(page, "controller", (7, 8), withheld=(7,))
@@ -348,6 +348,8 @@ def test_a_failed_card_update_shows_the_choice_that_the_import_has(page, failure
     _wait_for_pending(page, held, 1, 1)
     if failure == "server error":
         held[0].fulfill(status=500, body="The update failed")
+    elif failure == "refused without a new card":
+        held[0].fulfill(content_type="text/html", headers={"HX-Reswap": "none"}, body="")
     else:
         held[0].abort()
     _wait_for_pending(page, held, 1, 0)
