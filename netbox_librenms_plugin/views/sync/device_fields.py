@@ -178,9 +178,13 @@ def _share_locked_source(checked):
     return model.objects.get(pk=checked.source_pk)
 
 
-def _require_host_row(checked, locked_source, destinations):
-    """Decide again, on locked rows, that the checked LibreNMS row may be written to *destinations*."""
-    verdict = recheck(checked, locked_source, destinations=destinations)
+def _require_host_row(checked, locked_source, destinations, values=None):
+    """
+    Decide again, on locked rows, that the checked LibreNMS row may be written to *destinations*.
+
+    *values* are what the write gives *locked_source*.
+    """
+    verdict = recheck(checked, locked_source, destinations=destinations, values=values)
     if not verdict.allowed:
         log_refusal(verdict)
         raise _WriteRefused(verdict.refusal)
@@ -204,7 +208,10 @@ def _write_device_field(view, request, pk, server_key, field, value, action, *, 
             source = None if checked.source_pk == pk else _share_locked_source(checked)
 
             def apply(row):
-                _require_host_row(checked, row if source is None else source, [row])
+                if source is None:
+                    _require_host_row(checked, row, [row], {field: value})
+                else:
+                    _require_host_row(checked, source, [row])
                 old_values.append(getattr(row, field))
                 setattr(row, field, value)
 

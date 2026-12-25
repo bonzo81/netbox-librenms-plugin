@@ -574,15 +574,17 @@ def _lock_chassis(model, pk, actor, source, checked):
     return members
 
 
-def _require_host_row(checked, locked_source, destinations):
+def _require_host_row(checked, locked_source, destinations, values=None):
     """
     Decide again, on locked rows, that the checked LibreNMS row may write its platform to *destinations*.
+
+    *values* are what the write gives *locked_source*.
 
     Raises:
         _Stop: The identity rule refuses the row.
 
     """
-    verdict = recheck(checked, locked_source, destinations=destinations)
+    verdict = recheck(checked, locked_source, destinations=destinations, values=values)
     if not verdict.allowed:
         log_refusal(verdict)
         raise _Stop(PlatformOutcome(OutcomeStatus.BLOCKED, PlatformReason.IDENTITY_REFUSED, refusal=verdict.refusal))
@@ -700,6 +702,8 @@ def _apply_once(seen, model, pk, facts, *, checked, tracking, actor, new_os_plat
         assessment, target = seen["assessment"], seen["target"]
         if target is None or _holds(row.platform_id, target, assessment.os_platform, assessment.tracks_version):
             return False
+        if row.pk == checked.source_pk:
+            _require_host_row(checked, row, [row], {"platform": target})
         seen["platform"] = target
         seen["writing"] = model
         seen["member"] = row

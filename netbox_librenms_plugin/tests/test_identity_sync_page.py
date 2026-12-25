@@ -20,6 +20,7 @@ from netbox_librenms_plugin.tests.conftest import (
     ip_on,
     make_device,
     make_superuser,
+    make_virtual_chassis,
     make_virtual_chassis_members,
     transactional_db_with_all_apps,
 )
@@ -172,6 +173,35 @@ class TestAControllerRowWritesNothing:
         assert _state(device) == before
         assert _writes_to_librenms(stub) == []
         assert texts == [REFUSALS[Reason.CONTROLLER_TYPE]]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("chassis", [False, True], ids=["standalone", "chassis"])
+@pytest.mark.parametrize("view_name", ["update_device_type", "update_device_platform", "create_and_assign_platform"])
+def test_a_write_that_ends_the_controller_model_of_the_object_is_refused(client, stub, view_name, chassis):
+    """Only the old type or platform lets the object have the link, so the new one would make the link refused."""
+    device = _linked("writer-own-controller")
+    if view_name == "update_device_type":
+        device.device_type = DeviceType.objects.create(
+            manufacturer=device.device_type.manufacturer, model="iDRAC9", slug="writer-idrac9"
+        )
+    else:
+        device.platform = Platform.objects.create(name="Dell iDRAC", slug="writer-dell-idrac")
+    device.save()
+    if chassis:
+        make_virtual_chassis("writer-own-controller-vc", make_device("writer-first-member"), device)
+    new_os = "writer-new-os" if view_name == "create_and_assign_platform" else OS_NAME
+    _row(stub, os=new_os, hardware=HARDWARE if view_name == "update_device_type" else "iDRAC 9")
+    if view_name == "update_device_type":
+        _row(stub, os="idrac")
+    before = _state(device)
+
+    data = {"platform_name": new_os, "librenms_os": new_os}
+    texts = _post(client, make_superuser("writer-own-controller-user"), view_name, device, data)
+
+    assert _state(device) == before
+    assert texts == [REFUSALS[Reason.CONTROLLER_TYPE]]
+    assert not Platform.objects.filter(name="writer-new-os").exists()
 
 
 @pytest.mark.django_db
