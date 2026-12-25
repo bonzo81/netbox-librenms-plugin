@@ -1563,12 +1563,13 @@ class SyncInterfacesView(
         # caller. A caller without the grant matches no VLAN, which the warning below names.
         vlan_scope_user = self.vlan_scope_user()
         vlan_groups = self.get_vlan_groups_for_devices(vlan_scope_devices, user=vlan_scope_user)
-        lookup_maps = self._build_vlan_lookup_maps(vlan_groups, user=vlan_scope_user)
+        lookup_maps = self._build_vlan_lookup_maps(vlan_groups, devices=vlan_scope_devices, user=vlan_scope_user)
         self._lookup_maps = lookup_maps
         self._lookup_maps_by_owner = {
             owner.pk: self.restrict_vlan_lookup_maps(
                 lookup_maps,
                 self.filter_vlan_groups_for_device(vlan_groups, owner),
+                device=owner,
             )
             for owner in vlan_scope_devices
         }

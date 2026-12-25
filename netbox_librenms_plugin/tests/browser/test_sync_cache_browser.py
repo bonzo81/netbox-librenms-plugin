@@ -3198,8 +3198,21 @@ def test_vlan_filters_hide_nonmatching_vlan_rows(page):
     assert page.locator("#guests-vlan").evaluate("row => row.style.display") == "none"
 
 
+DEVICE_PAGE_URL = "https://plugin.example.com/dcim/devices/7/librenms-sync/"
+
+
+def _on_device_page(page):
+    """Open a device sync URL, so the VLAN group check can name its device; set_content() keeps the URL."""
+    page.route(
+        DEVICE_PAGE_URL,
+        lambda route: route.fulfill(status=200, content_type="text/html", body="<html><body></body></html>"),
+    )
+    page.goto(DEVICE_PAGE_URL)
+
+
 def test_vlan_group_verification_ignores_a_late_response_for_an_old_selection(page):
     """A late group response must not replace the selected group's row state."""
+    _on_device_page(page)
     page.set_content(
         """
         <input name="csrfmiddlewaretoken" value="test-token">
@@ -3299,6 +3312,7 @@ VLAN_GROUP_ROW_PAGE = """
 @pytest.mark.parametrize("http_status", [500, 200], ids=["http-error", "rejected"])
 def test_a_failed_vlan_group_verification_restores_the_last_verified_group(page, http_status):
     """The row shows the verdict of the last verified group, so a failed verify selects that group again."""
+    _on_device_page(page)
     page.set_content(VLAN_GROUP_ROW_PAGE)
     answers = [
         (200, {"status": "success", "css_class": "text-success", "status_html": '<span id="in-a">In A</span>'}),
@@ -3325,6 +3339,7 @@ def test_a_failed_vlan_group_verification_restores_the_last_verified_group(page,
 
 def test_a_failed_verification_of_a_superseded_group_neither_rolls_back_nor_hides_the_latest(page):
     """A, then B, then A again: the first A request fails late, and the latest A request still decides the row."""
+    _on_device_page(page)
     page.set_content(VLAN_GROUP_ROW_PAGE)
     held = []
     page.route("**/plugins/librenms_plugin/verify-vlan-sync-group/", lambda route: held.append(route))
@@ -3425,6 +3440,7 @@ def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_select
 
 def test_restored_vlan_group_selection_reverifies_only_a_changed_group(page):
     """A restored group must repaint its row without rechecking an unchanged row."""
+    _on_device_page(page)
     page.set_content(
         """
         <input name="csrfmiddlewaretoken" value="test-token">
@@ -3465,7 +3481,7 @@ def test_restored_vlan_group_selection_reverifies_only_a_changed_group(page):
 
     def answer_verification(route):
         payload = json.loads(route.request.post_data)
-        requests.append((payload["vid"], str(payload["vlan_group_id"])))
+        requests.append((payload["device_id"], payload["vid"], str(payload["vlan_group_id"])))
         route.fulfill(
             status=200,
             content_type="application/json",
@@ -3497,7 +3513,7 @@ def test_restored_vlan_group_selection_reverifies_only_a_changed_group(page):
             break
         page.wait_for_timeout(25)
 
-    assert requests == [("501", "2")]
+    assert requests == [("7", "501", "2")]
     page.locator("#restored-group-action").wait_for()
     assert page.locator('[name="vlan_group_501"]').input_value() == "2"
     assert page.locator('[name="vlan_group_502"]').input_value() == "1"

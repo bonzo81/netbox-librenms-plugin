@@ -606,7 +606,7 @@ class TestBuildVlanLookupMaps:
         mixin = self._make_mixin()
         self._make_vlan(700, "MAPS-UNREQUESTED", self._make_group("Maps unrequested"))
 
-        maps = mixin._build_vlan_lookup_maps([])
+        maps = mixin._build_vlan_lookup_maps([], devices=[])
 
         assert maps["vid_to_groups"] == {}
         assert maps["vid_group_to_vlan"] == {}
@@ -620,7 +620,7 @@ class TestBuildVlanLookupMaps:
         group = self._make_group("Maps corp")
         vlan = self._make_vlan(100, "CORP-DATA", group)
 
-        maps = mixin._build_vlan_lookup_maps([group])
+        maps = mixin._build_vlan_lookup_maps([group], devices=[])
 
         assert maps["vid_to_groups"][100] == [group]
         assert maps["vid_group_to_vlan"][(100, group.pk)] == vlan
@@ -633,7 +633,7 @@ class TestBuildVlanLookupMaps:
         mixin = self._make_mixin()
         vlan = self._make_vlan(200, "MGMT")
 
-        maps = mixin._build_vlan_lookup_maps([])
+        maps = mixin._build_vlan_lookup_maps([], devices=[])
 
         assert maps["vid_group_to_vlan"][(200, None)] == vlan
         assert maps["vid_to_vlans"][200] == [vlan]
@@ -648,7 +648,7 @@ class TestBuildVlanLookupMaps:
         vlan_a = self._make_vlan(50, "VLAN50-A", group_a)
         vlan_b = self._make_vlan(50, "VLAN50-B", group_b)
 
-        maps = mixin._build_vlan_lookup_maps([group_a, group_b])
+        maps = mixin._build_vlan_lookup_maps([group_a, group_b], devices=[])
 
         assert set(maps["vid_to_groups"][50]) == {group_a, group_b}
         assert maps["vid_group_to_vlan"][(50, group_a.pk)] == vlan_a
@@ -663,7 +663,7 @@ class TestBuildVlanLookupMaps:
         wanted = self._make_vlan(11, "WANTED", requested)
         unwanted = self._make_vlan(22, "UNWANTED", skipped)
 
-        maps = mixin._build_vlan_lookup_maps([requested])
+        maps = mixin._build_vlan_lookup_maps([requested], devices=[])
 
         assert maps["vid_to_vlans"] == {11: [wanted]}
         assert unwanted not in maps["vid_to_vlans"].get(22, [])
@@ -1079,7 +1079,7 @@ class TestFindVlanInGroupFallback:
         mixin = self._make_mixin()
         group = VLANGroup.objects.create(name="Fallback VLAN group", slug="fallback-vlan-group")
         any_vlan = VLAN.objects.create(vid=100, name="Fallback VLAN", group=group)
-        lookup_maps = mixin._build_vlan_lookup_maps([group])
+        lookup_maps = mixin._build_vlan_lookup_maps([group], devices=[])
 
         result = mixin._find_vlan_in_group(100, None, lookup_maps)
 
@@ -1093,7 +1093,7 @@ class TestFindVlanInGroupFallback:
         mixin = self._make_mixin()
         group = VLANGroup.objects.create(name="Missing VID group", slug="missing-vid-group")
         VLAN.objects.create(vid=100, name="Present VLAN", group=group)
-        lookup_maps = mixin._build_vlan_lookup_maps([group])
+        lookup_maps = mixin._build_vlan_lookup_maps([group], devices=[])
 
         result = mixin._find_vlan_in_group(999, None, lookup_maps)
         assert result is None
@@ -1105,7 +1105,7 @@ class TestFindVlanInGroupFallback:
 
         mixin = self._make_mixin()
         global_vlan = VLAN.objects.create(vid=100, name="Global fallback VLAN")
-        lookup_maps = mixin._build_vlan_lookup_maps([])
+        lookup_maps = mixin._build_vlan_lookup_maps([], devices=[])
 
         result = mixin._find_vlan_in_group(100, "not-a-number", lookup_maps)
 
@@ -1136,7 +1136,7 @@ class TestUpdateInterfaceVlanAssignmentBranches:
         interface = make_interface(make_device(f"vlan-assign-{tag}"), "eth0")
         group = VLANGroup.objects.create(name=f"Assign {tag}", slug=f"assign-{tag}")
         created = [VLAN.objects.create(vid=vid, name=name, group=group) for vid, name in vlans]
-        return mixin, interface, group, mixin._build_vlan_lookup_maps([group]), created
+        return mixin, interface, group, mixin._build_vlan_lookup_maps([group], devices=[]), created
 
     def test_untagged_only_sets_access_mode(self):
         """One untagged VID and no tagged VIDs puts the interface in access mode."""
@@ -1244,7 +1244,7 @@ class TestUpdateInterfaceVlanAssignmentBranches:
         wanted_group = VLANGroup.objects.create(name="Assign single-group wanted", slug="assign-single-wanted")
         wanted = VLAN.objects.create(vid=100, name="WANTED-100", group=wanted_group)
         # Both groups hold VID 100, so only the group id passed in can pick the right one.
-        maps = mixin._build_vlan_lookup_maps([decoy_group, wanted_group])
+        maps = mixin._build_vlan_lookup_maps([decoy_group, wanted_group], devices=[])
 
         result = mixin._update_interface_vlan_assignment(
             interface,

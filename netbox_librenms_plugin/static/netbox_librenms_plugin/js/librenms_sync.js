@@ -3189,6 +3189,7 @@ function initializeVlanSyncGroupSelects() {
 function verifyVlanSyncGroup(select, vid, vlanName, groupId) {
     const csrfToken = document.querySelector('[name=csrfmiddlewaretoken]');
     if (!csrfToken) return;
+    const deviceInfo = getDeviceIdFromUrl();
     // Only the latest group choice may repaint or roll back the row, as in handleVRFChange.
     if (select._vlanGroupVerifyController) {
         select._vlanGroupVerifyController.abort();
@@ -3209,6 +3210,12 @@ function verifyVlanSyncGroup(select, vid, vlanName, groupId) {
         const table = select.closest('table');
         if (table) commitSelectionChange(table);
     };
+    // The device selects the VLANs without a group, so the check cannot run without it.
+    if (!deviceInfo) {
+        rollbackToLastVerified();
+        showErrorToast('The VLAN group check failed: the page names no device.');
+        return;
+    }
 
     fetch('/plugins/librenms_plugin/verify-vlan-sync-group/', {
         method: 'POST',
@@ -3218,6 +3225,7 @@ function verifyVlanSyncGroup(select, vid, vlanName, groupId) {
             'X-CSRFToken': csrfToken.value
         },
         body: JSON.stringify({
+            device_id: deviceInfo.id,
             vid: String(vid),
             name: vlanName,
             vlan_group_id: groupId || null,
