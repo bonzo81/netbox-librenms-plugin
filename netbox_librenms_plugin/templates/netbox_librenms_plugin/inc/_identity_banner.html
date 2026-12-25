@@ -1,23 +1,25 @@
 {% comment %}
 The banner for a stored LibreNMS link that the identity rule refuses.
 
-Context: banner (reason, is_controller, text; optional server_name and sync_url).
+Context: banner (reason, role: host, controller or chassis, text; optional server_name and sync_url).
 {% endcomment %}
 <div class="alert alert-danger d-flex align-items-start" role="alert" data-identity-refusal="{{ banner.reason }}"
-     data-identity-role="{% if banner.is_controller %}controller{% else %}host{% endif %}">
+     data-identity-role="{{ banner.role }}">
     <i class="mdi mdi-link-variant-off me-2 fs-3" aria-hidden="true"></i>
     <div>
-        {% if banner.is_controller %}
+        {% if banner.role == "chassis" %}
+        <strong>The LibreNMS link of this virtual chassis is not clear.</strong>
+        {% elif banner.role == "controller" %}
         <strong>The linked LibreNMS controller is not the out-of-band controller of this object.</strong>
         {% else %}
         <strong>The LibreNMS device is not this object.</strong>
         {% endif %}
         {{ banner.text }}
         <div class="text-muted small mt-1">
-            {% if banner.is_controller %}
+            {% if banner.role == "controller" %}
             Correct the controller link in the LibreNMS custom field of the object.
             {% else %}
-            The plugin writes no name, serial, type, platform or location from this LibreNMS device.
+            The plugin writes no name, serial, type, platform or location from {% if banner.role == "chassis" %}these LibreNMS devices{% else %}this LibreNMS device{% endif %}.
             {% endif %}
             {% if banner.sync_url %}
             LibreNMS server: {{ banner.server_name }}. <a href="{{ banner.sync_url }}">Open the LibreNMS Sync page</a>

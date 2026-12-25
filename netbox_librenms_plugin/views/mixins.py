@@ -14,6 +14,8 @@ from utilities.permissions import get_permission_for_model
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
 from netbox_librenms_plugin.identity_rule import (
+    REFUSALS,
+    Reason,
     Signal,
     can_store,
     checked_host_row,
@@ -30,7 +32,7 @@ from netbox_librenms_plugin.librenms_api import (
     stored_librenms_id,
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
-from netbox_librenms_plugin.server_mappings import MappingRole
+from netbox_librenms_plugin.server_mappings import MappingRole, chassis_links
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode, is_list_of_dicts
 
 logger = logging.getLogger(__name__)
@@ -650,15 +652,25 @@ class LibreNMSAPIMixin:
             return "Device not found in LibreNMS"
         return "Failed to retrieve device info from LibreNMS"
 
-    def identity_banner(self, obj, checked) -> dict | None:
-        """Return the banner for *checked*, the row of a stored link of *obj*, or None when the rule does not refuse it."""
-        if checked.verdict is None or checked.verdict.allowed:
-            return None
-        return {
-            "reason": checked.verdict.reason.value,
-            "is_controller": checked.role is MappingRole.OOB,
-            "text": self.host_row_refusal(obj, checked),
-        }
+    def identity_banners(self, holder, read_rows) -> list[dict]:
+        """
+        Return the banners for the stored links of *holder*: one for each refused row that *read_rows* gives.
+
+        A chassis with links on several members gets one banner, for all of them. The database alone decides that,
+        so it needs no answer of LibreNMS.
+        """
+        if chassis_links(holder, self.librenms_api.server_key).is_split:
+            split = Reason.CHASSIS_SPLIT
+            return [{"role": "chassis", "reason": split.value, "text": REFUSALS[split]}]
+        return [
+            {
+                "role": "controller" if row.role is MappingRole.OOB else "host",
+                "reason": row.verdict.reason.value,
+                "text": self.host_row_refusal(holder, row),
+            }
+            for row in read_rows()
+            if row.verdict is not None and not row.verdict.allowed
+        ]
 
     def scoped_lookup_message(self, error):
         """Return a lookup message; it names the owner of a LibreNMS ID only to a user who may see that object."""

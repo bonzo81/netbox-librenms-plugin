@@ -540,6 +540,11 @@ class ChassisLinks:
         """Return the rows that hold any link."""
         return self.host | self.oob | self.unreadable
 
+    @property
+    def is_split(self) -> bool:
+        """Return whether more than one row holds a link: no link is then the one of the chassis."""
+        return len(self.holders) > 1
+
 
 def _holds_unreadable_link(mapping: MappingState, server: str) -> bool:
     if mapping.container is ContainerStatus.INVALID:
