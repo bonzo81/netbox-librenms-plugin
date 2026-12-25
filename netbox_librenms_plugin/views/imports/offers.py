@@ -30,7 +30,7 @@ from netbox_librenms_plugin.import_utils.device_operations import attach_basis_h
 from netbox_librenms_plugin.import_validation_helpers import (
     LINKED_MATCHES,
     MERGE_WITHHELD,
-    OOB_CONTROLLER_ROLES,
+    is_controller_by_serial,
     merge_candidate_pks,
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
@@ -396,7 +396,7 @@ class ImportOffers(Mapping):
         if serial_action == MERGE_WITHHELD:
             return
         # The values of a controller row do not describe the matched host.
-        if serial_action not in OOB_CONTROLLER_ROLES:
+        if not is_controller_by_serial(validation):
             yield from self._field_operations()
         if validation.get("librenms_id_needs_migration"):
             yield Action.MIGRATE
