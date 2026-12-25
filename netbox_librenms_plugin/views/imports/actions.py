@@ -87,6 +87,7 @@ from netbox_librenms_plugin.import_utils.permissions import VM_IMPORT_PERMISSION
 from netbox_librenms_plugin.import_utils.virtual_chassis import vc_master_view
 from netbox_librenms_plugin.import_validation_helpers import (
     MERGE_WITHHELD,
+    OOB_CONTROLLER_ROLES,
     VM_SITE_PLACEMENT_ISSUE,
     apply_cluster_to_validation,
     apply_host_to_validation,
@@ -2641,7 +2642,7 @@ class CreatePlatformFromImportView(
 
         libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
         if error is None:
-            error = self._withheld_merge_error(validation)
+            error = self._match_error(validation)
         if error is not None:
             return error
 
@@ -2742,11 +2743,14 @@ class CreatePlatformFromImportView(
         return self.render_dialog_and_row(request, device_id, live_device)
 
     @staticmethod
-    def _withheld_merge_error(validation) -> HttpResponse | None:
-        """Return the refusal of a row that also matches an object that the user may not see, or None."""
-        return (
-            _htmx_error_response(OUT_OF_SCOPE_MERGE_MESSAGE) if validation["serial_action"] == MERGE_WITHHELD else None
-        )
+    def _match_error(validation) -> HttpResponse | None:
+        """Return why the platform of the row is not one for the object that it matches, or None."""
+        serial_action = validation["serial_action"]
+        if serial_action == MERGE_WITHHELD:
+            return _htmx_error_response(OUT_OF_SCOPE_MERGE_MESSAGE)
+        if serial_action in OOB_CONTROLLER_ROLES:
+            return _htmx_error_response(REFUSALS[Reason.OWN_CONTROLLER_ID])
+        return None
 
     def _live_target(self, request, device_id):
         """
@@ -2773,7 +2777,7 @@ class CreatePlatformFromImportView(
                 _htmx_error_response("Unable to confirm the target object for platform assignment."),
             )
         if error is None:
-            error = self._withheld_merge_error(validation)
+            error = self._match_error(validation)
         target = None if error is not None else validation["existing_device"]
         if target is None:
             return live_device, None, None, error
