@@ -382,8 +382,8 @@ def test_a_started_import_cannot_start_again_while_the_next_page_loads(page):
     """The answer sends the browser to the page of the background job."""
     held = _open_dialog(page, "host")
     next_url = f"{UPDATE_URL}/job"
-    opened = []
-    page.route(next_url, lambda route: opened.append(route))
+    # The browser keeps the page after an answer without content.
+    page.route(next_url, lambda route: route.fulfill(status=204))
     submit = page.locator("[data-bulk-confirm-submit]")
 
     submit.click()
