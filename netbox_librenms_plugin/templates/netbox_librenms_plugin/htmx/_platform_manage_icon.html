@@ -1,7 +1,7 @@
 {% comment %}
 Compact pencil icon that opens the combined "manage platform" modal (map
 LibreNMS OS to an existing platform, or create a new one). Keeps the platform
-cell uncluttered. Requires: libre_device, platform_window_url (empty: the row gets no platform action).
+cell uncluttered. Requires: libre_device, platform_window_url (absent: the row gets no platform action).
 {% endcomment %}
 {% if platform_window_url and libre_device.os and libre_device.os != "-" %}
 <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-1 ms-1"

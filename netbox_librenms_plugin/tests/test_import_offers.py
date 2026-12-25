@@ -634,6 +634,7 @@ def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client,
     serve(server, hostname="platform-edge-oob", serial=SERIAL)
     dialog = open_dialog(client)
     assert dialog.form(OOB) is not None
+    assert "Map or create platform" not in dialog.html
 
     text = post(client, "create_platform_from_import", platform_name="Controller OS")
 
@@ -647,8 +648,9 @@ def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client,
 def test_a_host_at_a_shared_primary_and_oob_address_can_take_a_new_platform(client, server):
     """The address is also the primary one, and nothing else names a controller."""
     address_match_at_an_oob_ip_that_is_also_primary(server)
+    form = _window(client, open_dialog(client)).form("create_platform_from_import")
 
-    post(client, "create_platform_from_import", platform_name="Shared address OS")
+    post(client, "create_platform_from_import", **form.fields | {"platform_name": "Shared address OS"})
 
     assert Device.objects.get(name="by-address").platform.name == "Shared address OS"
 
@@ -2019,7 +2021,10 @@ def test_no_form_submits_a_field_twice(client, server, build, mode):
 
     dialog = open_dialog(client, **row)
 
-    windows = [dialog, _window(client, dialog)]
+    windows = [dialog]
+    # The row of a controller opens no platform window.
+    if build is not OPERATIONS["attach"][0] or mode == "virtualmachine":
+        windows.append(_window(client, dialog))
     link = dialog.form(LINK, action="link")
     if link is not None:
         windows.append(_confirmation(client, dialog))

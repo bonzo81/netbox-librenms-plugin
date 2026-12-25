@@ -1966,12 +1966,6 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             use_sysname=use_sysname,
             strip_domain=strip_domain,
         )
-        platform_window = ""
-        # The window refuses such a row, so the dialog does not open it.
-        if not host_match_refusal(validation):
-            platform_window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[device_id])
-            platform_window += f"?{urlencode({'server_key': self.librenms_api.server_key, **shown})}"
-
         context = {
             "libre_device": libre_device,
             "validation": validation,
@@ -1979,7 +1973,6 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
             "shown_fields": shown,
-            "platform_window_url": platform_window,
             "declared_label": (
                 DECLARED_LABELS[selections.declared or PRESELECTED_DECLARED]
                 if lacks_address(libre_device) and not validation.get("existing_device")
@@ -1992,8 +1985,13 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         }
 
         context |= self._offer_context(libre_device, validation, selections)
+        existing = validation["existing_device"]
+        # The window refuses the other rows, so the dialog does not open it for them.
+        if not host_match_refusal(validation) and (existing is None or context["row_is_host"]):
+            window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[device_id])
+            query = urlencode({"server_key": self.librenms_api.server_key, **shown})
+            context["platform_window_url"] = f"{window}?{query}"
         # Add sync comparison data for existing devices
-        existing = validation.get("existing_device")
         if existing:
             context["sync_info"] = self._build_sync_info(libre_device, existing, request.user)
             context["existing_id_servers"] = self._build_id_server_info(existing)
@@ -2668,6 +2666,8 @@ class CreatePlatformFromImportView(
         libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
         if error is None:
             error = _host_match_error(validation)
+        if error is None and validation["existing_device"] is not None:
+            _checked, error = self._checked_target(validation, libre_device, device_id, selections)
         if error is not None:
             return error
 
@@ -2798,9 +2798,14 @@ class CreatePlatformFromImportView(
             return live_device, None, None, error
         if error := self._require_create_permissions(request, type(target)):
             return live_device, target, None, error
-        checked = checked_import_row(self, target, live_device, device_id, declared=selections.declared)
+        return live_device, target, *self._checked_target(validation, live_device, device_id, selections)
+
+    def _checked_target(self, validation, row, device_id, selections):
+        """Return the checked *row* for the object that it matches, and the error response when it is not its host."""
+        target = validation["existing_device"]
+        checked = checked_import_row(self, target, row, device_id, declared=selections.declared)
         refusal = self.host_row_refusal(target, checked)
-        return live_device, target, checked, _htmx_error_response(refusal) if refusal else None
+        return checked, _htmx_error_response(refusal) if refusal else None
 
     def _require_create_permissions(self, request, target_model):
         """Return the error of a missing permission; the gate mirrors the sync page's Create & Sync."""
