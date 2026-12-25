@@ -1364,8 +1364,9 @@ class BaseCableTableView(
             links_data, lookup_device, server_key, interface_name_field, alt_name_field
         )
 
-        if self._oob_links_fetch_failed and self.librenms_id is None and not self._host_refusal:
-            self._links_fetch_error = "The out-of-band controller gave no usable links. See server logs for details."
+        if self._oob_links_fetch_failed and self.librenms_id is None:
+            failure = "The out-of-band controller gave no usable links. See server logs for details."
+            self._links_fetch_error = " ".join(filter(None, (self._host_refusal, failure)))
 
         # Both name fields of each remote port, so the far end resolves as widely as the near one.
         self._attach_remote_port_aliases(links_data)

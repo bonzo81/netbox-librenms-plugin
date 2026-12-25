@@ -486,6 +486,35 @@ def test_cable_refresh_keeps_the_oob_rows_and_reports_a_host_discovery_conflict(
 
 
 @pytest.mark.django_db
+def test_cable_refresh_reports_a_host_discovery_conflict_and_a_controller_failure(client, librenms_server, settings):
+    """Another object holds the found host ID and the controller fails: the user gets both causes."""
+    oob_id = 1277
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    owner = make_device("cable-both-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
+    target = make_device(
+        "cable-both-target.example.test",
+        librenms_cf={server_key: {"oob": {"id": oob_id, "type": "bmc"}}},
+    )
+    librenms_server.register(
+        f"/api/v0/devices/{target.name}",
+        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
+        method="GET",
+    )
+    librenms_server.register(f"/api/v0/devices/{oob_id}/links", {"status": "error"}, method="GET", status=500)
+    client.force_login(make_superuser("cable-both-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[target.pk]),
+        {"server_key": server_key},
+        headers={"HX-Request": "true"},
+    )
+    rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
+
+    assert [message for message in rendered_messages if owner.name in message], rendered_messages
+    assert [message for message in rendered_messages if "controller" in message], rendered_messages
+
+
+@pytest.mark.django_db
 def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_controller(
     client, librenms_server, settings
 ):
