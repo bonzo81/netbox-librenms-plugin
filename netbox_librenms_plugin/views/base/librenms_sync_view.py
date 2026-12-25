@@ -223,8 +223,12 @@ class BaseLibreNMSSyncView(
     def _identity_banner(self, lookup_device):
         """Return the banner context: the reason and the text of a refused host row, or that nobody linked it."""
         verdict = self._refused_verdict
+        not_linked = self._found_but_not_linked
         return {
-            "found_but_not_linked": self._found_but_not_linked,
+            "found_but_not_linked": not_linked,
+            # A stored controller supplies rows without a host link, for every user.
+            "controller_rows_only": not_linked
+            and read_mapping(lookup_device).oob_id(self.librenms_api.server_key) is not None,
             "identity_refusal_reason": verdict and verdict.reason.value,
             "identity_refusal": verdict and self.host_row_refusal(lookup_device, self._host_row),
         }

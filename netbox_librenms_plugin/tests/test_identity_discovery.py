@@ -421,3 +421,8 @@ class TestAUserWhoMayNotLinkTheObject:
         rows = cache.get(sync_snapshot_key(device, "links", SERVER))
         assert [row["remote_device"] for row in rows["links"]] == ["leaf-1"], texts
         assert not [text for text in texts if NOT_LINKED_MESSAGE in text]
+        page = _sync_page(client, device)
+        assert "data-librenms-not-linked" in page
+        assert 'id="librenms-sync-tabs"' in page
+        assert "leaf-1" in page
+        assert _stored(device) == {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}
