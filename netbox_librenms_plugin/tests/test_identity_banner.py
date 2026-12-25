@@ -221,7 +221,7 @@ class TestTheSyncPage:
             make_virtual_chassis("banner-merge-vc", make_device("banner-other-member"), winner)
 
         serve(stub, hostname=winner.name, serial=donor.serial)
-        post(client, MERGE, winner_pk=str(winner.pk), candidate_pk=[winner.pk, donor.pk])
+        post(client, MERGE, winner_pk=str(winner.pk))
 
         assert stored(winner)[SERVER]["oob"]["id"] == OOB_ID
         assert Device.objects.get(pk=donor.pk).oob_ip_id is not None
@@ -236,11 +236,11 @@ class TestTheSyncPage:
         donor.save()
         winner = make_device("banner-winner", serial="BANNER-WINNER")
         serve(stub, hostname=winner.name, serial=donor.serial)
-        post(client, MERGE, winner_pk=str(winner.pk), candidate_pk=[winner.pk, donor.pk])
+        post(client, MERGE, winner_pk=str(winner.pk))
 
         last = seed_mapping(make_device("banner-last"), SERVER, own=HOST_ID)
         serve(stub, hostname=last.name, serial=winner.serial)
-        post(client, MERGE, winner_pk=str(last.pk), candidate_pk=[last.pk, winner.pk])
+        post(client, MERGE, winner_pk=str(last.pk))
 
         assert stored(last)[SERVER]["oob"]["id"] == OOB_ID
         assert _banners(_sync_page(client, last)) == set()

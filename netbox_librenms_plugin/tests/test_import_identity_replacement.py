@@ -22,7 +22,8 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     stored_mapping_for_test,
 )
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
-from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+from netbox_librenms_plugin.views.imports.shown import SHOWN_FIELD
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown, make_user_with_perms
 from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
 
 _INTENT_PATTERN = re.compile(rf'name="{INTENT_FIELD}" value="([^"]+)"')
@@ -87,15 +88,19 @@ def _post_action(client, librenms_device_id, obj, action, *, server, object_type
     assert f"/api/v0/devices/{librenms_device_id}" in server.routes
     return client.post(
         _action_url(librenms_device_id),
-        {
-            "action": action,
-            "existing_device_id": obj.pk,
-            "existing_device_type": object_type,
-            "server_key": "secondary",
-            "use-sysname-toggle": "on",
-            "strip-domain-toggle": "off",
-            **extra,
-        },
+        with_shown(
+            client,
+            librenms_device_id,
+            {
+                "action": action,
+                "existing_device_id": obj.pk,
+                "existing_device_type": object_type,
+                "server_key": "secondary",
+                "use-sysname-toggle": "on",
+                "strip-domain-toggle": "off",
+                **extra,
+            },
+        ),
         headers={"HX-Request": "true"},
     )
 
@@ -109,6 +114,11 @@ def _post_confirmation(client, librenms_device_id, token, *, server):
             INTENT_FIELD: token,
             "use-sysname-toggle": "on",
             "strip-domain-toggle": "off",
+            **{
+                name: value
+                for name, value in with_shown(client, librenms_device_id, {"server_key": "secondary"}).items()
+                if name == SHOWN_FIELD
+            },
         },
         headers={"HX-Request": "true"},
     )

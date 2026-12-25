@@ -47,7 +47,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     seed_mapping,
     seed_stored_mapping,
 )
-from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown, make_user_with_perms
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
 from netbox_librenms_plugin.utils import advisory_lock_key
 
@@ -151,6 +151,7 @@ class TestEachAction:
         serve(server, **case.row)
         owner = make_vm(HIDDEN)
         _log_in_without_vm_access(client)
+        shown = with_shown(client, ROW_ID, {"server_key": SERVER})
         read = LibreNMSAPI.get_device_inventory
 
         def bind_during_the_read(api, *args, **kwargs):
@@ -160,7 +161,7 @@ class TestEachAction:
 
         monkeypatch.setattr(LibreNMSAPI, "get_device_inventory", bind_during_the_read)
 
-        text = refused(client, case, Reason.IDENTITY_OWNED)
+        text = refused(client, case, Reason.IDENTITY_OWNED, **shown)
 
         assert owner.name not in text
         assert stored(owner) == {SERVER: ROW_ID}

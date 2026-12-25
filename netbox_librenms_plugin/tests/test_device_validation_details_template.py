@@ -4,7 +4,6 @@ import re
 
 import pytest
 
-from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import bind_librenms_server, make_superuser
 from netbox_librenms_plugin.tests.import_action_cases import (
     HOST_ID,
@@ -107,12 +106,13 @@ class TestRealDialog:
         assert set(form.options["winner_pk"]) == {str(case.target.pk), str(case.donor.pk)}
         assert "donor" not in " ".join(form.fields)
 
-    def test_merge_posts_the_naming_switches_of_the_page(self, client, librenms_server):
-        html = self._open(client, librenms_server, MergeCase)
+    def test_merge_posts_the_naming_preferences_of_the_dialog(self, client, librenms_server):
+        case = MergeCase(librenms_server)
+        serve(librenms_server, HOST_ID, hostname="winner.example.net", ip="198.51.100.74")
+        serve(librenms_server, **case.row)
+        naming = {"use-sysname-toggle": "off", "strip-domain-toggle": "off"}
 
-        (tag,) = [form for form in open_tags(html, "form") if "merge-netbox-devices" in form.get("hx-post", "")]
-
-        assert {"#use-sysname-toggle", "#strip-domain-toggle"} <= set(re.split(r",\s*", tag["hx-include"]))
+        assert naming.items() <= open_dialog(client, **naming).form(MERGE).fields.items()
 
     def test_a_merge_candidate_with_only_a_controller_link_is_not_shown_as_unlinked(self, client, librenms_server):
         case = MergeCase(librenms_server)

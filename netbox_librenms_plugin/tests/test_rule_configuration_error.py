@@ -3,6 +3,7 @@
 import pytest
 from django.urls import reverse
 
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.test_modules_view import _two_server_keys, configure_servers
@@ -191,11 +192,7 @@ def test_a_writer_refuses_the_write_and_names_the_broken_rule(client, server):
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:add_device_type_mapping", kwargs={"device_id": device_id}),
-        {
-            "device_type_id": str(device_type.pk),
-            "server_key": server.server_key,
-            "librenms_hardware": "WS-C9300",
-        },
+        with_shown(client, device_id, {"device_type_id": str(device_type.pk), "server_key": server.server_key}),
         HTTP_HX_REQUEST="true",
     )
 

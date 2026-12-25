@@ -7,10 +7,10 @@ Expects: action, offer (None: the match does not have the action), title; option
 {% elif offer %}
 <form style="display:inline" class="ms-1"
       hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
-      hx-swap="none"
-      hx-include="#use-sysname-toggle, #strip-domain-toggle">
+      hx-swap="none">
   {% csrf_token %}
   {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+  {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
   <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
   <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name }}">
   <input type="hidden" name="action" value="{{ action }}">

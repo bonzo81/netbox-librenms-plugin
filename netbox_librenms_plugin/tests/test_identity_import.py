@@ -25,7 +25,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping, stored_mapping_for_test
-from netbox_librenms_plugin.tests.view_test_helpers import queued_request
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown, queued_request
 
 SERVER = "default"
 ROW_ID = 6601
@@ -123,7 +123,7 @@ def _create_platform(client, name, *, os="drac"):
     """Use the create-platform action of the dialog, with a mapping from *os*."""
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[ROW_ID]),
-        {"server_key": SERVER, "platform_name": name, "librenms_os": os, "create_mapping": "true"},
+        with_shown(client, ROW_ID, {"server_key": SERVER, "platform_name": name, "create_mapping": "true"}),
         headers={"HX-Request": "true"},
     )
     assert response.status_code == 200
@@ -714,7 +714,7 @@ def _act(client, view_name, target, **data):
     target_fields = {"existing_device_id": str(target.pk), "device_pk": str(target.pk)}
     response = client.post(
         reverse(f"plugins:netbox_librenms_plugin:{view_name}", args=[ROW_ID]),
-        {"server_key": SERVER, **target_fields, **data},
+        with_shown(client, ROW_ID, {"server_key": SERVER, **target_fields, **data}),
         headers={"HX-Request": "true"},
     )
     assert response.status_code == 200

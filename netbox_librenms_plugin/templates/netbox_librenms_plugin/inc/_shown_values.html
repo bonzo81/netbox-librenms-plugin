@@ -1,0 +1,8 @@
+{% comment %}
+What the open dialog shows, posted by each of its forms: the digest that the request compares with the live data,
+and the naming preferences that the dialog was rendered with.
+Expects: shown_digest, use_sysname, strip_domain.
+{% endcomment %}
+<input type="hidden" name="shown_digest" value="{{ shown_digest }}">
+<input type="hidden" name="use-sysname-toggle" value="{{ use_sysname|yesno:'on,off' }}">
+<input type="hidden" name="strip-domain-toggle" value="{{ strip_domain|yesno:'on,off' }}">

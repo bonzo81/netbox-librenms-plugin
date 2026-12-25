@@ -93,8 +93,8 @@ def _import_row(declared, role=""):
         "mark_safe": mark_safe,
         "reverse": lambda *args, **kwargs: UPDATE_URL,
     }
-    include = {"_IMPORT_ROW_CONTROL_PREFIXES", "_IMPORT_NAMING_CONTROL_SELECTORS", "import_row_hx_include"}
-    _definitions("import_plan.py", include, namespace)
+    selectors = {"_IMPORT_ROW_CONTROL_PREFIXES", "_IMPORT_NAMING_CONTROL_SELECTORS"}
+    _definitions("import_plan.py", selectors | {"import_row_controls", "import_row_hx_include"}, namespace)
     controls = {"render_netbox_role", "render_declared", "_row_update_attrs"}
     _definitions("tables/device_status.py", controls, namespace)
     roles = [SimpleNamespace(pk=pk, name=f"Role {pk}") for pk in (1, 2)]

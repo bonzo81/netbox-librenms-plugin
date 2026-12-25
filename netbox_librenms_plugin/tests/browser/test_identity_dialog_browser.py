@@ -40,9 +40,14 @@ def _dialog(declared):
             "existing_match_type": "hostname",
             "resolved_name": "matched-device",
         },
-        libre_device={"device_id": 7, "hostname": "matched-device", "sysName": "matched-device"},
+        libre_device={"device_id": 7, "hostname": "matched-device", "sysName": "matched-device", "os": "ios"},
         existing_device_model_name="device",
         server_key="default",
+        shown_digest="digest-of-the-dialog",
+        use_sysname=True,
+        strip_domain=False,
+        platform_window_url=f"{ORIGIN}/platform_window?shown_digest=digest-of-the-dialog",
+        import_row_controls="#device-row-7 [name=object_type_7]",
         offers={},
         host_action="link",
         host_offer={"withheld": withheld, "text": "Only a host can be linked." if withheld else "", "reason": ""},
@@ -60,7 +65,9 @@ def dialog(page):
     """Open the dialog over an import row that has its own control for the same device."""
     page.set_content(
         '<table><tbody><tr id="device-row-7"><td><select name="declared_7">'
-        '<option value="host" selected>Host</option></select></td></tr></tbody></table>'
+        '<option value="host" selected>Host</option></select>'
+        '<input type="hidden" name="object_type_7" value="device"></td></tr></tbody></table>'
+        '<input type="checkbox" id="use-sysname-toggle" name="use-sysname-toggle">'
         f'<div id="htmx-modal-content">{_dialog("host")}</div>'
     )
     page.add_script_tag(path=HTMX_PATH)
@@ -96,7 +103,7 @@ def test_a_changed_choice_renders_the_offers_again(dialog):
 
 
 def test_a_request_of_the_dialog_carries_the_choice_of_the_dialog(dialog):
-    """The control of the import row behind the dialog does not answer for it."""
+    """The controls of the import page behind the dialog do not answer for it."""
     posted = []
 
     def answer(route):
@@ -110,6 +117,17 @@ def test_a_request_of_the_dialog_carries_the_choice_of_the_dialog(dialog):
         dialog.get_by_role("button", name="Link to LibreNMS").click()
 
     assert (posted[0]["declared_7"], posted[0]["action"]) == (["host"], ["link"])
+    assert (posted[0]["shown_digest"], posted[0]["use-sysname-toggle"]) == (["digest-of-the-dialog"], ["on"])
+
+
+def test_the_platform_window_gets_the_digest_of_the_dialog_and_the_controls_of_the_row(dialog):
+    dialog.route(f"{ORIGIN}/platform_window**", lambda route: route.fulfill(content_type="text/html", body=""))
+
+    with dialog.expect_request(f"{ORIGIN}/platform_window**") as asked:
+        dialog.get_by_role("button", name="Map or create platform").click()
+
+    query = parse_qs(urlsplit(asked.value.url).query)
+    assert (query["shown_digest"], query["object_type_7"]) == (["digest-of-the-dialog"], ["device"])
 
 
 @pytest.mark.parametrize("status", [200, 403])

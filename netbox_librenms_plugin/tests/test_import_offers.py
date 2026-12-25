@@ -18,6 +18,7 @@ from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.models import DeviceTypeMapping, PlatformMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
+from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     ip_on,
@@ -50,9 +51,9 @@ from netbox_librenms_plugin.tests.import_action_cases import (
     serve,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
-from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
-from netbox_librenms_plugin.views.imports.actions import SHOWN_VALUE_CHANGED
-from netbox_librenms_plugin.views.imports.offers import DEVICE_GONE, NOT_CHANGEABLE, PAIR_CHANGED
+from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, with_shown
+from netbox_librenms_plugin.views.imports.offers import DEVICE_GONE, NOT_CHANGEABLE
+from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED, SHOWN_FACTS, SHOWN_FIELD
 
 ACTIONS = (
     "link",
@@ -65,6 +66,7 @@ ACTIONS = (
     "migrate_librenms_id",
 )
 DECLARED = f"declared_{ROW_ID}"
+MAP_TYPE, MAP_PLATFORM = "add_device_type_mapping", "add_platform_mapping"
 
 
 @pytest.fixture
@@ -166,6 +168,11 @@ def name_match_with_another_type(server):
 def name_match_with_another_type_and_another_host(server):
     name_match_with_another_type(server)
     seed_mapping(Device.objects.get(name="link.example.net"), SERVER, own=HOST_ID)
+
+
+def name_match_with_another_host(server):
+    seed_mapping(LinkCase(server).target, SERVER, own=HOST_ID)
+    serve(server, hostname="link.example.net")
 
 
 def name_match_with_a_type_that_the_platform_refuses(server):
@@ -454,9 +461,8 @@ def _promotions(dialog, data, answer):
 
 def _merges(dialog, winner, answer):
     form = dialog.form(MERGE)
-    candidates = form.fields["candidate_pk"] if form is not None else [str(winner.pk)]
     offered = form is not None and form.enabled and str(winner.pk) in form.options.get("winner_pk", [])
-    yield MERGE, {"winner_pk": str(winner.pk), "candidate_pk": candidates} | answer, form if offered else None
+    yield MERGE, {"winner_pk": str(winner.pk)} | answer, form if offered else None
 
 
 @pytest.mark.django_db
@@ -675,63 +681,252 @@ class TestTheStateThatTheWriteLeaves:
         assert Device.objects.get(pk=target.pk).device_type_id == target.device_type_id
 
 
+def _window(client, dialog):
+    """Open the platform window with the button of *dialog*."""
+    (button,) = [tag for tag in open_tags(dialog.html, "button") if tag.get("aria-label") == "Map or create platform"]
+    response = client.get(button["hx-get"], headers={"HX-Request": "true"})
+    return read_dialog(response.content.decode())
+
+
+def _confirmation(client, dialog):
+    """Ask to replace the host link of the matched Device, and return the confirmation."""
+    return read_dialog(post(client, LINK, **dialog.form(LINK, action="link").fields | {"force": "on"}))
+
+
+def _dialog(_client, dialog):
+    return dialog
+
+
+# Each operation: the state that offers it, the window that has its form, its view, and the fields that the user picks.
+OPERATIONS = {
+    "link": (_state_of(LinkCase), _dialog, LINK, {"action": "link"}),
+    "update": (serial_match_with_another_name, _dialog, LINK, {"action": "update"}),
+    "update_serial": (name_match_with_another_serial, _dialog, LINK, {"action": "update_serial"}),
+    "update_type": (linked_with_drift, _dialog, LINK, {"action": "update_type"}),
+    "sync_name": (linked_with_drift, _dialog, LINK, {"action": "sync_name"}),
+    "sync_serial": (linked_with_drift, _dialog, LINK, {"action": "sync_serial"}),
+    "sync_platform": (linked_with_drift, _dialog, LINK, {"action": "sync_platform"}),
+    "migrate": (legacy_id_with_the_serial, _dialog, LINK, {"action": "migrate_librenms_id"}),
+    "replace": (name_match_with_another_host, _confirmation, LINK, {}),
+    "attach": (_state_of(AttachCase), _dialog, OOB, {}),
+    "promote": (_state_of(PromoteCase), _dialog, PROMOTE, {}),
+    "merge": (_state_of(MergeCase), _dialog, MERGE, {}),
+    "map_type": (_state_of(LinkCase), _dialog, MAP_TYPE, {}),
+    "map_platform": (_state_of(LinkCase), _window, MAP_PLATFORM, {}),
+    "create_platform": (_state_of(LinkCase), _window, "create_platform_from_import", {"platform_name": "Shown OS"}),
+}
+
+
+def _submission(client, operation):
+    """Open the dialog of the served row, and return the view and the fields that *operation* submits from it."""
+    _build, window, view, picked = OPERATIONS[operation]
+    dialog = window(client, open_dialog(client))
+    fields = dialog.form(view, **{name: value for name, value in picked.items() if name == "action"}).fields | picked
+    if view == MERGE:
+        fields["winner_pk"] = str(Device.objects.get(name="merge.example.net").pk)
+    elif view == MAP_TYPE:
+        fields["device_type_id"] = str(_device_type("Chosen type").pk)
+    elif view == MAP_PLATFORM:
+        fields["platform_id"] = str(Platform.objects.create(name="Chosen", slug="chosen").pk)
+    return view, fields
+
+
+def _records():
+    """Return every record that an operation of the dialog can write."""
+    models = (DeviceTypeMapping, PlatformMapping, Platform, Interface, IPAddress)
+    return _snapshot(), [list(model.objects.order_by("pk").values()) for model in models]
+
+
+def _submitted(client, view, fields):
+    """Return whether the request wrote, whether it was refused because the data changed, and its text."""
+    before = _records()
+    text = post(client, view, **fields)
+    return _records() != before, SHOWN_CHANGED in text, text
+
+
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
-class TestTheRequestWritesWhatTheFormShowed:
-    def test_a_merge_of_another_pair_is_refused(self, client, server):
-        case = MergeCase(server)
-        serve(server, **case.row)
-        form = open_dialog(client).form(MERGE)
-        seed_mapping(make_device("unseen-donor", serial="UNSEEN-SERIAL"), SERVER, own=99872)
-        serve(server, 99872, hostname="unseen-donor", ip="198.51.100.74")
-        serve(server, **{**case.row, "serial": "UNSEEN-SERIAL"})
-        before = _snapshot()
+@pytest.mark.parametrize("operation", OPERATIONS)
+class TestTheRequestWritesWhatTheDialogShowed:
+    """Each operation writes from its own open dialog, and refuses when that dialog showed other data."""
 
-        text = post(client, MERGE, **form.fields)
+    @pytest.fixture(autouse=True)
+    def _state(self, server, operation):
+        OPERATIONS[operation][0](server)
 
-        assert (PAIR_CHANGED in text, _snapshot() == before) == (True, True)
+    def test_the_open_dialog_writes(self, client, operation):
+        written, refused, text = _submitted(client, *_submission(client, operation))
 
-    def test_a_merge_that_names_no_donor_is_refused(self, client, server):
-        case = MergeCase(server)
-        serve(server, **case.row)
+        assert (written, refused) == (True, False), text
 
-        assert not _written(client, MERGE, {"winner_pk": str(case.target.pk)})[0]
-        assert _written(client, MERGE, case.data)[0]
+    @pytest.mark.parametrize("fact", SHOWN_FACTS)
+    def test_a_changed_fact_is_refused(self, client, server, operation, fact):
+        submission = _submission(client, operation)
+        (row,) = server.routes[f"GET /api/v0/devices/{ROW_ID}"][1]["devices"]
+        row[fact] = "198.51.100.99" if fact == "ip" else f"other {row.get(fact)}"
 
-    def test_a_device_type_mapping_of_another_hardware_is_refused(self, client, server):
-        case = LinkCase(server)
-        serve(server, **case.row, hardware="Shown hardware")
-        form = open_dialog(client).form("add_device_type_mapping")
-        serve(server, **case.row, hardware="Other hardware")
+        written, refused, text = _submitted(client, *submission)
 
-        assert SHOWN_VALUE_CHANGED in post(client, "add_device_type_mapping", **form.fields)
-        assert not DeviceTypeMapping.objects.exists()
+        assert (written, refused) == (False, True), text
 
-        serve(server, **case.row, hardware="Shown hardware")
-        post(client, "add_device_type_mapping", **form.fields)
-        assert DeviceTypeMapping.objects.get().librenms_hardware == "shown hardware"
+    @pytest.mark.parametrize("digest", ["", "0" * 64], ids=["missing", "wrong"])
+    def test_a_request_without_the_digest_is_refused(self, client, operation, digest):
+        view, fields = _submission(client, operation)
 
-    def test_a_platform_mapping_or_a_new_platform_for_another_os_is_refused(self, client, server):
-        case = LinkCase(server)
-        serve(server, **case.row, os="shown-os")
-        response = client.get(
-            reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[ROW_ID]), {"server_key": SERVER}
-        )
-        modal = read_dialog(response.content.decode())
-        platform = Platform.objects.create(name="Chosen", slug="chosen")
-        serve(server, **case.row, os="other-os")
+        written, refused, text = _submitted(client, view, fields | {SHOWN_FIELD: digest})
 
-        mapping = modal.form("add_platform_mapping").fields | {"platform_id": str(platform.pk)}
-        assert SHOWN_VALUE_CHANGED in post(client, "add_platform_mapping", **mapping)
-        created = modal.form("create_platform_from_import").fields
-        post(client, "create_platform_from_import", **created, create_mapping="1")
-        assert not PlatformMapping.objects.exists()
-        assert list(Platform.objects.all()) == [platform]
-        assert Device.objects.get(pk=case.target.pk).platform is None
+        assert (written, refused) == (False, True), text
 
-        serve(server, **case.row, os="shown-os")
-        post(client, "add_platform_mapping", **mapping)
-        assert PlatformMapping.objects.get().librenms_os == "shown-os"
+
+class _ReadRecorder(dict):
+    """A LibreNMS row that keeps the names of the facts that its readers ask for."""
+
+    def __init__(self, row, read):
+        super().__init__(row)
+        self._read = read
+
+    def __getitem__(self, name):
+        self._read.add(name)
+        return super().__getitem__(name)
+
+    def get(self, name, default=None):
+        self._read.add(name)
+        return super().get(name, default)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_an_operation_reads_no_fact_that_the_digest_leaves_out(client, server, operation, monkeypatch):
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+
+    OPERATIONS[operation][0](server)
+    submission = _submission(client, operation)
+    request_row, read = LibreNMSAPI.get_device_info, set()
+
+    def recorded(api, *args, **kwargs):
+        found, row = request_row(api, *args, **kwargs)
+        return found, _ReadRecorder(row, read)
+
+    monkeypatch.setattr(LibreNMSAPI, "get_device_info", recorded)
+
+    assert _submitted(client, *submission)[0]
+    # The ID names the row, the table adds "_validation" to it, and the status is only shown.
+    assert read - {"device_id", "_validation", "status"} == set(SHOWN_FACTS)
+
+
+def _another_match():
+    Device.objects.filter(name="link.example.net").update(name="moved-away")
+    make_device("link.example.net")
+
+
+def _another_host_link():
+    seed_mapping(Device.objects.get(name="link.example.net"), SERVER, own=HOST_ID)
+
+
+def _another_donor():
+    Device.objects.filter(serial=SERIAL).update(serial="MOVED-SERIAL")
+    make_device("unseen-donor", serial=SERIAL)
+
+
+def _another_type():
+    DeviceTypeMapping.objects.create(librenms_hardware="row type", netbox_device_type=_device_type("Unseen type"))
+
+
+def _another_platform():
+    Platform.objects.filter(name="ios").update(name="Shown", slug="shown")
+    Platform.objects.create(name="ios", slug="ios")
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+class TestTheNetBoxObjectsThatTheDialogShowed:
+    @pytest.mark.parametrize(
+        ("operation", "change"),
+        [
+            ("link", _another_match),
+            ("link", _another_host_link),
+            ("map_type", _another_match),
+            ("merge", _another_donor),
+            ("update_type", _another_type),
+            ("sync_platform", _another_platform),
+        ],
+    )
+    def test_another_match_is_refused(self, client, server, operation, change):
+        OPERATIONS[operation][0](server)
+        submission = _submission(client, operation)
+        change()
+
+        written, refused, text = _submitted(client, *submission)
+
+        assert (written, refused) == (False, True), text
+
+    def test_a_new_platform_goes_to_no_device_that_the_window_did_not_show(self, client, server):
+        serve(server, hostname="late-match.example.net")
+        submission = _submission(client, "create_platform")
+        make_device("late-match.example.net")
+
+        written, refused, text = _submitted(client, *submission)
+
+        assert (written, refused) == (False, True), text
+
+    def test_the_platform_window_opens_only_for_the_data_of_the_dialog(self, client, server):
+        LinkCase(server)
+        serve(server, hostname="link.example.net")
+        dialog = open_dialog(client)
+        serve(server, hostname="link.example.net", os="other")
+
+        window = _window(client, dialog)
+
+        assert SHOWN_CHANGED in window.html
+        assert window.forms == []
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+class TestTheOpenDialogStaysUsable:
+    """A choice of the user, or an action that renders the dialog again, gives no false refusal."""
+
+    @pytest.mark.parametrize("use_sysname", ["on", "off"])
+    def test_a_naming_switch_changed_behind_the_dialog(self, client, server, user, use_sysname):
+        """The request writes the name that the dialog showed, not the name of the new preference."""
+        device = seed_mapping(make_device("old-name"), SERVER, own=ROW_ID)
+        serve(server, hostname="by-hostname", sysName="by-sysname")
+        form = open_dialog(client, **{"use-sysname-toggle": use_sysname}).form(LINK, action="sync_name")
+        user.config.set("plugins.netbox_librenms_plugin.use_sysname", use_sysname == "off", commit=True)
+
+        written, refused, text = _submitted(client, LINK, form.fields)
+
+        device.refresh_from_db()
+        assert (written, refused) == (True, False), text
+        assert device.name == ("by-sysname" if use_sysname == "on" else "by-hostname")
+
+    @pytest.mark.parametrize(
+        ("os", "answer", "view"), [("ios", "host", LINK), ("ios", "controller", OOB), ("idrac", "controller", OOB)]
+    )
+    def test_the_host_or_controller_choice(self, client, server, os, answer, view):
+        device = make_device("answered.example.net")
+        serve(server, hostname=device.name, os=os, ip="")
+        url = open_dialog(client).declared_url
+        response = client.get(f"{url}&{DECLARED}={answer}", headers={"HX-Request": "true"})
+        form = read_dialog(response.content.decode()).form(view)
+
+        written, refused, text = _submitted(client, view, form.fields)
+
+        assert (written, refused) == (True, False), text
+
+    def test_a_second_action_after_a_mapping(self, client, server):
+        device = linked_with_drift(server)
+        serve(server, hostname="drift", hardware="Unmapped hardware")
+        fields = open_dialog(client).form(MAP_TYPE).fields | {"device_type_id": str(_device_type("Row type").pk)}
+
+        dialog = read_dialog(post(client, MAP_TYPE, **fields))
+        form = dialog.form(LINK, action="update_type")
+
+        assert _submitted(client, LINK, form.fields | {SHOWN_FIELD: fields[SHOWN_FIELD]})[:2] == (False, True)
+        assert _submitted(client, LINK, form.fields)[:2] == (True, False)
+        device.refresh_from_db()
+        assert device.device_type == _device_type("Row type")
 
 
 @pytest.mark.django_db
@@ -783,12 +978,13 @@ def test_a_merge_candidate_that_disappears_gives_a_refusal(client, server, gone,
                 Device.objects.filter(pk=getattr(case, gone).pk).delete()
         return result
 
+    shown = with_shown(client, ROW_ID, {"server_key": SERVER})
     with connection.execute_wrapper(delete):
-        text = post(client, MERGE, **case.data)
+        text = post(client, MERGE, **case.data, **shown)
 
     assert len(reads) >= read
     assert not Device.objects.filter(pk=getattr(case, gone).pk).exists()
-    assert DEVICE_GONE in text or NOT_CHANGEABLE in text
+    assert any(refusal in text for refusal in (SHOWN_CHANGED, DEVICE_GONE, NOT_CHANGEABLE))
 
 
 @pytest.mark.django_db

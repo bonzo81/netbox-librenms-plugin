@@ -720,7 +720,7 @@ def test_import_row_hx_include_covers_the_complete_state():
 @pytest.mark.django_db
 def test_import_mapping_forms_render_the_complete_row_state(client, monkeypatch, settings):
     """Both mapping views must render the canonical selector instead of an empty include."""
-    from netbox_librenms_plugin.import_plan import import_row_hx_include
+    from netbox_librenms_plugin.import_plan import import_row_controls
     from netbox_librenms_plugin.tests._html_helpers import open_tags
     from netbox_librenms_plugin.tests.conftest import make_superuser
 
@@ -761,14 +761,18 @@ def test_import_mapping_forms_render_the_complete_row_state(client, monkeypatch,
             query,
             HTTP_HX_REQUEST="true",
         )
+        (platform_button,) = [
+            button
+            for button in open_tags(details_response.content.decode(), "button")
+            if button.get("aria-label") == "Map or create platform"
+        ]
         platform_response = client.get(
-            _plugin_url("create_platform_from_import", kwargs={"device_id": source_device_id}),
-            query,
-            HTTP_HX_REQUEST="true",
+            f"{platform_button['hx-get']}&object_type_{source_device_id}=device", HTTP_HX_REQUEST="true"
         )
 
-    expected_include = import_row_hx_include(source_device_id)
+    expected_include = import_row_controls(source_device_id)
     assert details_response.status_code == 200
+    assert platform_button["hx-include"] == expected_include
     details_forms = {
         form.get("id"): form for form in open_tags(details_response.content.decode(), "form") if form.get("id")
     }

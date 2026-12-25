@@ -9,6 +9,7 @@ validation (existing_device), libre_device (device_id) and server_key.
   {% csrf_token %}
   <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
   {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+  {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
   {% include "netbox_librenms_plugin/htmx/_oob_interface_select.html" %}
   <button type="submit" class="btn btn-sm btn-primary">
     <i class="mdi mdi-chip"></i> Add as OOB to {{ validation.existing_device.name }}

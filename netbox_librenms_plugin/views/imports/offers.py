@@ -77,7 +77,6 @@ ATTACH_BASIS_LOST = (
     "This LibreNMS device does not match the NetBox device as its out-of-band controller. Refresh and try again."
 )
 DEVICE_GONE = "One of the devices no longer exists; it may have been deleted concurrently."
-PAIR_CHANGED = "The two NetBox devices of this merge changed since the details were opened. Open them again."
 SAME_SYNC_DEVICE = (
     "Winner and donor resolve to the same LibreNMS sync device (they are members of the same virtual chassis); "
     "there is nothing to merge."

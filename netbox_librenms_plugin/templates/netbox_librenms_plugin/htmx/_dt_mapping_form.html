@@ -11,12 +11,12 @@ Optional context:
 {% endcomment %}
 <form hx-post="{% url 'plugins:netbox_librenms_plugin:add_device_type_mapping' device_id=libre_device.device_id %}"
       hx-swap="none"
-      hx-include="{{ import_row_hx_include }}"
+      hx-include="{{ import_row_controls }}"
       class="mt-1"
       id="dt-mapping-form-{{ libre_device.device_id }}">
   {% csrf_token %}
   {% if server_key %}<input type="hidden" name="server_key" value="{{ server_key }}">{% endif %}
-  <input type="hidden" name="librenms_hardware" value="{{ libre_device.hardware }}">
+  {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
   <div class="position-relative">
     <label for="dt-search-{{ libre_device.device_id }}" class="visually-hidden">
       Search device types
