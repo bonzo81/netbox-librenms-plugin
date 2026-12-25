@@ -1694,8 +1694,10 @@ def validate_device_for_import(  # noqa: C901
                         # wrongly read is_oob_ip as False.
                         is_oob_ip = device.oob_ip_id is not None and matching_ips.filter(pk=device.oob_ip_id).exists()
                         has_primary_ip = bool(device.primary_ip4_id or device.primary_ip6_id)
-                        # A row at the device's oob_ip is an OOB candidate, also when nothing names its type.
-                        if is_oob_ip or (oob_type and not has_primary_ip):
+                        # The attach action accepts only a row that the identity rule reads as a controller.
+                        if (is_oob_ip or (oob_type and not has_primary_ip)) and host_verdict(
+                            device, server_key, RowFacts.from_row(libre_device), signal=Signal.NEW
+                        ).controller_evidence:
                             link_owner = get_librenms_sync_device(device, server_key) or device
                             if not read_mapping(link_owner).has_oob(server_key):
                                 result["existing_device"] = device

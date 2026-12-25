@@ -1475,6 +1475,41 @@ class TestBulkImportConfirmViewIntegration:
         assert response.status_code == 200
         assert b"Bulk import blocked" not in response.content
 
+    def test_a_host_at_a_shared_primary_and_oob_address_blocks_no_row_of_the_link_owner(
+        self, settings, librenms_server
+    ):
+        """The address of row 71 is also the primary one of a member, so the row is no controller of the chassis."""
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+        server_key = "confirm-integration-shared"
+        owner = make_device("confirm-integration-shared-owner", librenms_cf={server_key: {"id": 72}})
+        member = make_device("confirm-integration-shared-member")
+        member.oob_ip = member.primary_ip4 = make_ip("198.18.0.71/32", assigned_object=make_interface(member, "mgmt0"))
+        member.save()
+        make_virtual_chassis("confirm-integration-shared-chassis", owner, member)
+        for device_id, hostname in ((71, "confirm-integration-shared-row"), (72, owner.name)):
+            librenms_server.device_info_response(
+                device_id=device_id,
+                hostname=hostname,
+                hardware="Test collision hardware",
+                os="test-collision-os",
+                serial="",
+                ip=f"198.18.0.{device_id}",
+            )
+            librenms_server.vc_inventory_callable(device_id, [], {})
+        view = self._make_view(settings, librenms_server, server_key)
+        request = make_view_request(
+            "post",
+            {"server_key": server_key, "select": ["71", "72"], "use_sysname": "true", "strip_domain": "false"},
+            user=make_view_user("confirm-integration-shared-user", []),
+            HTTP_HX_REQUEST="true",
+        )
+
+        response = post_view(view, request)
+
+        assert response.status_code == 200
+        assert b"Bulk import blocked" not in response.content
+
 
 @pytest.mark.django_db
 class TestBulkImportDevicesViewPost:

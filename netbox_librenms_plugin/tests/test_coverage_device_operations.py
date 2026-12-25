@@ -1401,6 +1401,23 @@ class TestValidateDeviceForImport:
         assert result["oob_candidate"] is None
         assert result["serial_action"] != "oob_candidate"
 
+    @pytest.mark.parametrize("owner_oob", [None, 7276], ids=["free", "taken"])
+    def test_an_oob_ip_match_reads_and_offers_the_link_owner_of_the_chassis(self, owner_oob):
+        owner = make_device("validation-ip-owner-master")
+        member = make_device("validation-ip-owner-member")
+        make_virtual_chassis("validation-ip-owner-chassis", owner, member)
+        seed_mapping(owner, SERVER_KEY, own=7275, oob=owner_oob, oob_type="idrac" if owner_oob else None)
+        member.oob_ip = make_ip("198.18.20.6/32")
+        member.save()
+
+        result = self._validate(
+            _device_payload(7277, hostname="validation-ip-owner-row", os="idrac", serial="-", ip="198.18.20.6")
+        )
+
+        assert (result["existing_device"], result["existing_match_type"]) == (member, "primary_ip")
+        candidate = result["oob_candidate"]
+        assert (candidate and candidate["device"]) == (None if owner_oob else owner)
+
     def test_linked_oob_ip_is_informational_instead_of_a_new_candidate(self):
         device = make_device(
             "validation-linked-oob-ip",
