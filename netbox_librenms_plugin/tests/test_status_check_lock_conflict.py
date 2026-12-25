@@ -7,11 +7,12 @@ claims is also an unknown status.
 """
 
 import pytest
+from django.core.cache import cache
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
+from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE, librenms_id_cache_key
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     make_cluster,
@@ -101,6 +102,8 @@ def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, setting
         _chassis, (donor, member) = make_virtual_chassis_members(f"status-retired-{number}")
         retired += [retire_into(donor, winner, "default"), member]
         librenms_server.register_device_row(member.name, 4410 + number, hostname=member.name)
+    # A search before the merge can leave the ID of a donor in the cache.
+    cache.set(librenms_id_cache_key(retired[0], "default"), 4420, timeout=300)
     client.force_login(make_superuser("status-retired-user"))
 
     with CaptureQueriesContext(connection) as queries:
