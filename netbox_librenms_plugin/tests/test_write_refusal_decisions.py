@@ -23,6 +23,9 @@ import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 DEVICE_FIELDS = "views/sync/device_fields.py"
+DEVICE_LOCATION = "views/sync/devices.py"
+IDENTITY_RULE = "identity_rule.py"
+VIEW_MIXINS = "views/mixins.py"
 SYNC_PAGE = "views/base/librenms_sync_view.py"
 STACK = "import_utils/virtual_chassis.py"
 DEVICE_IMPORT = "import_utils/device_operations.py"
@@ -42,7 +45,18 @@ class Action:
     pages: tuple
     # Functions that read the facts of both sides and call the decision; a call to one counts as a call to it.
     readers: tuple = field(default=())
+    # Writers of the action that still have other refusals without a decision; the text and permission scans skip them.
+    unscanned: tuple = field(default=())
 
+
+_WRITERS_WITH_OWN_TEXTS = (
+    (DEVICE_FIELDS, "UpdateDevicePlatformView.post"),
+    (DEVICE_FIELDS, "CreateAndAssignPlatformView.post"),
+    (DEVICE_FIELDS, "ConvertLegacyLibreNMSIdView.post"),
+    (DEVICE_LOCATION, "UpdateDeviceLocationView.post"),
+)
+# A call through a table of the package can call each function that the table holds.
+CALL_TABLES = {"_VERDICTS": frozenset({"host_verdict", "oob_verdict"})}
 
 ACTIONS = {
     "sync device name": Action(
@@ -55,6 +69,33 @@ ACTIONS = {
         "device_type_refusal",
         writers=((DEVICE_FIELDS, "UpdateDeviceTypeView.post"),),
         pages=((SYNC_PAGE, "BaseLibreNMSSyncView.get_librenms_device_info"),),
+    ),
+    "sync a field from the identity row": Action(
+        "host_verdict",
+        writers=(
+            (DEVICE_FIELDS, "UpdateDeviceNameView.post"),
+            (DEVICE_FIELDS, "UpdateDeviceTypeView.post"),
+            (DEVICE_FIELDS, "UpdateDeviceSerialView.post"),
+            (DEVICE_FIELDS, "_write_device_serial"),
+            (DEVICE_FIELDS, "AssignVCSerialView._assign_checked_serials"),
+            (DEVICE_FIELDS, "AssignVCSerialView._assign_member_serial"),
+            *_WRITERS_WITH_OWN_TEXTS,
+        ),
+        pages=((SYNC_PAGE, "BaseLibreNMSSyncView.get"),),
+        readers=(
+            (IDENTITY_RULE, "_checked"),
+            (IDENTITY_RULE, "check_row"),
+            (IDENTITY_RULE, "_bound_row"),
+            (IDENTITY_RULE, "checked_host_row"),
+            (IDENTITY_RULE, "recheck"),
+            (VIEW_MIXINS, "LibreNMSAPIMixin.live_host_row"),
+            (DEVICE_FIELDS, "_checked_row_or_redirect"),
+            (DEVICE_FIELDS, "_live_platform_row"),
+            (DEVICE_FIELDS, "CreateAndAssignPlatformView._bound_live_row"),
+            (DEVICE_FIELDS, "_require_host_row"),
+            (SYNC_PAGE, "BaseLibreNMSSyncView._read_host_row"),
+        ),
+        unscanned=_WRITERS_WITH_OWN_TEXTS,
     ),
     "sync device serial": Action(
         "device_serial_refusal",
@@ -240,6 +281,13 @@ REPORTERS = {
 def _callee(node):
     func = node.func
     return func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+
+
+def _callees(node):
+    """Return the names that a call can call: one, or each function of a table of ``CALL_TABLES``."""
+    if isinstance(node.func, ast.Subscript) and isinstance(node.func.value, ast.Name):
+        return CALL_TABLES.get(node.func.value.id, frozenset())
+    return {_callee(node)}
 
 
 def _function(tree, qualname):
@@ -496,7 +544,7 @@ def _executed_nodes(function):
 
 def calls(function, names):
     """Return whether *function* calls one of *names* in the code that it runs."""
-    return any(isinstance(node, ast.Call) and _callee(node) in names for node in _executed_nodes(function))
+    return any(isinstance(node, ast.Call) and _callees(node) & set(names) for node in _executed_nodes(function))
 
 
 def _permission_assignments(nodes):
@@ -565,7 +613,8 @@ def test_each_writer_and_page_calls_the_decision_of_its_action(name):
 @pytest.mark.parametrize(
     "path, qualname",
     sorted(
-        {(path, qualname) for action in ACTIONS.values() for path, qualname in action.writers} | set(SCANNED_HELPERS)
+        {writer for action in ACTIONS.values() for writer in set(action.writers) - set(action.unscanned)}
+        | set(SCANNED_HELPERS)
     ),
 )
 def test_a_writer_refusal_carries_no_own_text(path, qualname):
@@ -574,10 +623,21 @@ def test_a_writer_refusal_carries_no_own_text(path, qualname):
 
 @pytest.mark.parametrize(
     "path, qualname",
-    sorted({(path, qualname) for action in ACTIONS.values() for path, qualname in action.writers if "." in qualname}),
+    sorted(
+        writer
+        for writer in {writer for action in ACTIONS.values() for writer in set(action.writers) - set(action.unscanned)}
+        if "." in writer[1]
+    ),
 )
 def test_a_writer_reads_its_permissions_from_a_call(path, qualname):
     assert literal_permissions(_tree(path), qualname) == []
+
+
+def test_a_call_table_names_the_functions_that_the_package_table_holds():
+    from netbox_librenms_plugin import identity_rule
+
+    for table, names in CALL_TABLES.items():
+        assert {function.__name__ for function in getattr(identity_rule, table).values()} == names
 
 
 def test_every_registered_function_exists():
