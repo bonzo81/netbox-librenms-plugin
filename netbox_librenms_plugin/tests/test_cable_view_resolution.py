@@ -663,6 +663,28 @@ class TestPrepareContextIncompleteRefresh:
             "the previous serial row must survive a refresh that could not read the serial source"
         )
 
+    def test_the_serial_rows_of_a_removed_host_end_with_the_next_refresh(self, librenms_server, settings):
+        """Only the controller is linked now, and the user cannot read the console ports."""
+        from dcim.models import Device
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.tests.conftest import make_serial_device
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+        server_key = _point_at(settings, librenms_server.url)
+        device, _, _ = make_serial_device("ctx-serialgone-device", csp_names=["ttyS0"])
+        seed_stored_mapping(device, {server_key: {"oob": {"id": 8803, "type": "bmc"}}}, save=True)
+        librenms_server.register("/api/v0/devices/8803/links", {"status": "ok", "links": []})
+        librenms_server.register("/api/v0/devices/8803/ports", {"status": "ok", "ports": []})
+        view = _api_view(grant(make_user_with_perms("ctx-serialgone-user", []), "view", Device), server_key)
+        cache_key = view.get_cache_key(device, "links", server_key)
+        old_row = {"_source": "serial", "device_id": device.pk, "local_port": "ttyS0", "remote_device": "some-router"}
+        cache.set(cache_key, {"links": [old_row], "snapshot_token": "prior"}, timeout=300)
+
+        view._prepare_context(view.request, device, fetch_fresh=True, server_key=server_key)
+
+        assert cache.get(cache_key)["links"] == []
+
 
 @pytest.mark.django_db
 class TestPrepareContextReadOnlyDonor:
