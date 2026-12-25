@@ -16,6 +16,7 @@ Optional context:
       id="dt-mapping-form-{{ libre_device.device_id }}">
   {% csrf_token %}
   {% if server_key %}<input type="hidden" name="server_key" value="{{ server_key }}">{% endif %}
+  <input type="hidden" name="librenms_hardware" value="{{ libre_device.hardware }}">
   <div class="position-relative">
     <label for="dt-search-{{ libre_device.device_id }}" class="visually-hidden">
       Search device types

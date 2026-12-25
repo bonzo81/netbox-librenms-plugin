@@ -437,6 +437,13 @@ def _rebind_configured_import_server(view, data) -> str | None:
     return view.rebind_api_for_server(parsed_server.server_key)
 
 
+def _shown_value_refusal(request, field, live) -> HttpResponse | None:
+    """Return the error response when the posted *field*, the LibreNMS value that the form showed, is not *live*."""
+    if (request.POST.get(field) or "").strip().casefold() == live.casefold():
+        return None
+    return _htmx_error_response(SHOWN_VALUE_CHANGED)
+
+
 def _mapping_change_is_allowed(view, model, pk) -> bool:
     """Return whether the current user may change the resolved mapping row."""
     return view.restricted_queryset(model, "change").filter(pk=pk).exists()
@@ -569,6 +576,7 @@ def _identity_refusal_response(verdict) -> HttpResponse:
 
 # The link that the action was offered for is no longer there.
 _IDENTITY_CHANGED = REFUSALS[Reason.IDENTITY_CHANGED]
+SHOWN_VALUE_CHANGED = "LibreNMS now reports another value than the form shows. Open the details again."
 
 
 def _oob_ip_rule(request, ip_str):
@@ -2447,21 +2455,9 @@ class AddDeviceTypeMappingView(
         if refusal is not None:
             return _htmx_error_response(refusal)
 
-        hardware = (libre_device.get("hardware") or "").strip()
-        if not hardware or hardware == "-":
-            return _htmx_error_response("Device has no hardware string — cannot create mapping.")
-
-        # Key the mapping on the NORMALISED hardware string. match_librenms_hardware_to_device_type
-        # normalises via the device_type rules before the DeviceTypeMapping lookup, so a mapping
-        # saved under the raw value (e.g. "WS-C9300" when a rule strips it to "C9300") would never
-        # be found by the revalidation below. Strip the rule output too: DeviceTypeMapping.clean()
-        # strips before save, so an untrimmed key (e.g. " C9300 ") would miss the stored "c9300"
-        # mapping and take the add path, then fail uniqueness validation generically on save.
-        from netbox_librenms_plugin.utils import apply_normalization_rules
-
-        mapping_hardware = (apply_normalization_rules(value=hardware, scope="device_type") or "").strip()
-        if not mapping_hardware or mapping_hardware == "-":
-            return _htmx_error_response("Device hardware normalised to an empty value — cannot create mapping.")
+        mapping_hardware, error = self._shown_hardware(request, libre_device)
+        if error is not None:
+            return error
 
         device_type_id = request.POST.get("device_type_id", "").strip()
         if not device_type_id:
@@ -2516,6 +2512,28 @@ class AddDeviceTypeMappingView(
             return error
 
         return self.render_dialog_and_row(request, device_id, libre_device)
+
+    @staticmethod
+    def _shown_hardware(request, libre_device) -> tuple[str | None, HttpResponse | None]:
+        """Return the mapping key of the live hardware, which the form showed, or the error response."""
+        hardware = (libre_device.get("hardware") or "").strip()
+        if not hardware or hardware == "-":
+            return None, _htmx_error_response("Device has no hardware string — cannot create mapping.")
+        if error := _shown_value_refusal(request, "librenms_hardware", hardware):
+            return None, error
+
+        # Key the mapping on the NORMALISED hardware string. match_librenms_hardware_to_device_type
+        # normalises via the device_type rules before the DeviceTypeMapping lookup, so a mapping
+        # saved under the raw value (e.g. "WS-C9300" when a rule strips it to "C9300") would never
+        # be found by the revalidation below. Strip the rule output too: DeviceTypeMapping.clean()
+        # strips before save, so an untrimmed key (e.g. " C9300 ") would miss the stored "c9300"
+        # mapping and take the add path, then fail uniqueness validation generically on save.
+        from netbox_librenms_plugin.utils import apply_normalization_rules
+
+        mapping_hardware = (apply_normalization_rules(value=hardware, scope="device_type") or "").strip()
+        if not mapping_hardware or mapping_hardware == "-":
+            return None, _htmx_error_response("Device hardware normalised to an empty value — cannot create mapping.")
+        return mapping_hardware, None
 
 
 class CreatePlatformFromImportView(
@@ -3808,6 +3826,8 @@ class AddPlatformMappingView(
         librenms_os = (libre_device.get("os") or "").strip()
         if not librenms_os or librenms_os == "-":
             return _htmx_error_response("Device has no OS string — cannot create mapping.")
+        if error := _shown_value_refusal(request, "librenms_os", librenms_os):
+            return error
 
         platform_id = request.POST.get("platform_id", "").strip()
         if not platform_id:

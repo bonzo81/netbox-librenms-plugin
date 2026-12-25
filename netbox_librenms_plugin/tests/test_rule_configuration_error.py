@@ -191,7 +191,11 @@ def test_a_writer_refuses_the_write_and_names_the_broken_rule(client, server):
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:add_device_type_mapping", kwargs={"device_id": device_id}),
-        {"device_type_id": str(device_type.pk), "server_key": server.server_key},
+        {
+            "device_type_id": str(device_type.pk),
+            "server_key": server.server_key,
+            "librenms_hardware": "WS-C9300",
+        },
         HTTP_HX_REQUEST="true",
     )
 
