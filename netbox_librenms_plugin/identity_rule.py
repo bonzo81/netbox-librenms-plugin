@@ -462,7 +462,7 @@ def host_verdict(
     owner = get_librenms_sync_device(obj, server) or obj
 
     reasons, evidence = set(), set()
-    if len(links.holders) > 1:
+    if links.is_split:
         reasons.add(Reason.CHASSIS_SPLIT)
     if chassis_holder_refusal(links, obj.pk) and mapping.own_id(server) != facts.device_id:
         reasons.add(Reason.LINK_HELD_ELSEWHERE)
@@ -536,7 +536,7 @@ def oob_verdict(
     links = chassis_links(owner, server)
 
     reasons = set()
-    if len(links.holders) > 1:
+    if links.is_split:
         reasons.add(Reason.CHASSIS_SPLIT)
     if chassis_holder_refusal(links, owner.pk) and mapping.oob_id(server) != facts.device_id:
         reasons.add(Reason.LINK_HELD_ELSEWHERE)

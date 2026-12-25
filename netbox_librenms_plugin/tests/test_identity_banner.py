@@ -224,3 +224,38 @@ class TestTheSyncPage:
 
         assert stored(last)[SERVER]["oob"]["id"] == OOB_ID
         assert _banners(_sync_page(client, last)) == set()
+
+
+@pytest.mark.django_db
+class TestASplitChassis:
+    """One member holds the host link, and another member holds the controller link of the same server."""
+
+    @pytest.fixture(params=["answers", "unavailable"])
+    def members(self, request, stub):
+        host = seed_mapping(make_device("banner-split-host"), SERVER, own=HOST_ID)
+        bmc = seed_stored_mapping(
+            make_device("banner-split-bmc"), {SERVER: {"oob": {"id": OOB_ID, "type": "idrac"}}}, save=True
+        )
+        other = make_device("banner-split-other")
+        make_virtual_chassis("banner-split-vc", host, bmc, other)
+        if request.param == "unavailable":
+            stub.register(f"/api/v0/devices/{HOST_ID}", {"status": "error"}, status=500, method="GET")
+        return host, bmc, other
+
+    def test_each_member_shows_one_banner(self, client, stub, members):
+        _viewer(client)
+
+        for member in members:
+            fragment = _get(client, _placeholder(_get(client, member.get_absolute_url())))
+            for html in (fragment, _sync_page(client, member)):
+                assert _banners(html) == {("chassis", Reason.CHASSIS_SPLIT)}
+                assert html.count("data-identity-refusal") == 1
+
+    def test_the_banner_names_no_hidden_member(self, client, stub, members):
+        host, bmc, other = members
+        _viewer(client, constraints={"pk": other.pk})
+
+        for html in (_get(client, _fragment_url(other)), _sync_page(client, other)):
+            assert _banners(html) == {("chassis", Reason.CHASSIS_SPLIT)}
+            for value in (host.name, bmc.name, str(HOST_ID), str(OOB_ID)):
+                assert value not in html

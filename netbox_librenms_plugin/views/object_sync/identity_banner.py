@@ -11,7 +11,7 @@ from django.views import View
 from utilities.views import get_viewname
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.identity_rule import Discovery, checked_host_row, checked_oob_row
+from netbox_librenms_plugin.identity_rule import CheckedRow, Discovery, checked_host_row, checked_oob_row
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI, build_librenms_api
 from netbox_librenms_plugin.server_mappings import mapped_device_servers, read_mapping
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device, installation_default_server_key
@@ -47,14 +47,16 @@ class IdentityBannerView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObject
 
     def _banners(self, obj, server_key, holder) -> Iterator[dict]:
         self._librenms_api = build_librenms_api(server_key)
-        rows = [checked_oob_row(self.librenms_api, holder, live=False)]
-        if read_mapping(holder).own_id(server_key) is not None:
-            rows.insert(0, checked_host_row(self.librenms_api, holder, live=False, discovery=Discovery.NONE))
         sync_page = reverse(get_viewname(obj, "librenms_sync"), args=[obj.pk])
-        for row in rows:
-            if banner := self.identity_banner(holder, row):
-                yield {
-                    **banner,
-                    "server_name": LibreNMSAPI.get_available_servers()[server_key],
-                    "sync_url": f"{sync_page}?{urlencode({'server_key': server_key})}",
-                }
+        for banner in self.identity_banners(holder, lambda: self._rows(holder)):
+            yield {
+                **banner,
+                "server_name": LibreNMSAPI.get_available_servers()[server_key],
+                "sync_url": f"{sync_page}?{urlencode({'server_key': server_key})}",
+            }
+
+    def _rows(self, holder) -> Iterator[CheckedRow]:
+        """Read and check the rows of the links that *holder* stores."""
+        if read_mapping(holder).own_id(self.librenms_api.server_key) is not None:
+            yield checked_host_row(self.librenms_api, holder, live=False, discovery=Discovery.NONE)
+        yield checked_oob_row(self.librenms_api, holder, live=False)

@@ -233,13 +233,14 @@ class BaseLibreNMSSyncView(
 
     def _identity_context(self, lookup_device):
         """Return the banner context: each refused row of the page, or that nobody linked the host row."""
-        rows = [row for row in (self._host_row, self._oob_row) if row is not None]
-        banners = [self.identity_banner(lookup_device, row) for row in rows]
+        # The page reads both rows, or none.
+        rows = (self._host_row, self._oob_row)
+        banners = self.identity_banners(lookup_device, lambda: rows) if None not in rows else []
         return {
             "found_but_not_linked": self._found_but_not_linked,
             "controller_rows_only": self._controller_rows_only,
             "host_row_refused": self._refused_verdict is not None,
-            "identity_banners": [banner for banner in banners if banner is not None],
+            "identity_banners": banners,
         }
 
     @staticmethod
