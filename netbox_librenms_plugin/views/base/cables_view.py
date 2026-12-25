@@ -3750,8 +3750,8 @@ class CableRemotePickerView(BaseCableTableView):
         initial_devices = []
         label = (row or {}).get("remote_device")
         if row and label:
-            device, found, _ = self.get_device_by_id_or_name(None, label)
-            # The label match runs against the plain manager (it is shared with the render path),
+            device, found, _ = self.get_device_by_id_or_name(row.get("remote_device_id"), label, server_key)
+            # The match runs against the plain manager (it is shared with the render path),
             # so keep the prefill inside the user's own scope.
             if found and self.restricted_queryset(Device).filter(pk=device.pk).exists():
                 initial_devices = [device]

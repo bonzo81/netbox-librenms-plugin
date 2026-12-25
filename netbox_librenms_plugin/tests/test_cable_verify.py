@@ -845,6 +845,25 @@ class TestNameFallbackSkipsTheControllersHost:
         assert row["can_create_cable"] is False
 
     @pytest.mark.parametrize("neighbour", _NEIGHBOURS)
+    def test_the_remote_picker_suggests_no_neighbour(self, client, neighbour):
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+
+        tag = f"picker-ctl-{neighbour}"
+        local, _named = _controller_advertises_its_host(tag, neighbour)
+        client.force_login(make_superuser(f"{tag}-user"))
+
+        with _server_settings(SERVER_KEY):
+            response = client.get(
+                reverse("plugins:netbox_librenms_plugin:cable_remote_picker", args=[local.pk]),
+                {"row_id": "100", "server_key": SERVER_KEY},
+            )
+
+        assert response.status_code == 200
+        assert response.context["initial_devices"] == []
+
+    @pytest.mark.parametrize("neighbour", _NEIGHBOURS)
     def test_the_table_resolves_no_neighbour(self, client, neighbour):
         from django.urls import reverse
 
