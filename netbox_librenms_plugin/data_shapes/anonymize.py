@@ -342,6 +342,7 @@ _XOS_PORT_TOKEN_RE = re.compile(_XOS_PORT_RE)
 # The complete list of token forms that a recording keeps; _PORT_TOKEN_RE only finds where a token ends.
 # The 10-digit limit fits an ifIndex and excludes a MAC without separators.
 _NUM = r"\d{1,10}"
+_BOUNDED_LINUX_IF_RE = rf"(?:swp\d+s\d+|{_LINUX_TUNNEL_IF_RE}|{_LINUX_PREDICTABLE_IF_RE})".replace(r"\d+", _NUM)
 _PREFIXED = rf"(?:{_IF_PREFIXES})-?{_NUM}"
 _KEPT_PORT_FORM_RE = re.compile(
     rf"(?:{_DIGITLESS_IF_NAMES})(?:\.{_NUM})?"
@@ -351,7 +352,7 @@ _KEPT_PORT_FORM_RE = re.compile(
     # Check Point slot and port with a VLAN: eth1-01.100. The leading zero excludes an IPv4 octet.
     rf"|{_PREFIXED}-0[1-9]\.{_NUM}"
     # A name without a slot path, with one sub-unit, one channel, or an alias of a sub-unit.
-    rf"|(?:swp\d+s\d+|{_LINUX_TUNNEL_IF_RE}|{_LINUX_PREDICTABLE_IF_RE}|{_PREFIXED})"
+    rf"|(?:{_BOUNDED_LINUX_IF_RE}|{_PREFIXED})"
     rf"(?:\.{_NUM})?(?::\d{{1,3}})?[/.:]?"
     # Nokia LAG SAP: lag-1:10.100.
     rf"|lag-?{_NUM}:{_NUM}(?:\.{_NUM})?"
@@ -490,8 +491,8 @@ _DOTTED_NUMBER_RE = re.compile(r"(?:\d+:)?\d+(?:\.\d+)+")
 # A name keeps at most one ".N" sub-unit part: two or more trailing parts can hold IPv4 octets.
 _TWO_SUB_UNITS_RE = re.compile(r"\.\d+\.\d+\Z")
 # Final check: no kept name may hold two or more ".N" parts, or MAC or IPv6 text, anywhere.
-_TWO_DOTTED_PARTS_RE = re.compile(r"\.\d.*\.\d")
-_SUB_UNIT_RE = re.compile(rf"(.+)\.({_NUM})")
+_TWO_DOTTED_PARTS_RE = re.compile(r"\.\d.*\.\d", re.DOTALL)
+_SUB_UNIT_RE = re.compile(rf"(.+)\.({_NUM})", re.DOTALL)
 # No start boundary: a prefix such as "lte" ends in a hex letter, so a boundary would hide "lte2001:...".
 _COLON_RUN_RE = re.compile(r"[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}")
 _INTERFACE_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")

@@ -1630,6 +1630,27 @@ def _anonymized_if_names(names):
     return dict(zip(names, (port["ifName"] for port in out), strict=True))
 
 
+@pytest.mark.parametrize("prefix", ["gre", "ip6tnl", "ens", "enp1s", "eno1np", "ens3f", "eno1d", "swp1s"])
+def test_a_linux_name_keeps_no_long_number(prefix):
+    """A long number can be a serial or an account number; ten digits still fit an ifIndex."""
+    kept, hashed = f"{prefix}1234567890", f"{prefix}12345678901234567890"
+
+    names = _anonymized_if_names([kept, hashed])
+
+    assert names[kept] == kept
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", names[hashed])
+
+
+def test_a_sub_unit_of_a_name_with_a_line_break_keeps_its_port():
+    names = _anonymized_if_names(["tenant\nuplink", "tenant\nuplink.100", "ge.10\nx.20"])
+
+    port = names["tenant\nuplink"]
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", port)
+    assert names["tenant\nuplink.100"] == f"{port}.100"
+    # Two ".N" parts are hashed whole, also across a line break.
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", names["ge.10\nx.20"])
+
+
 def test_no_kept_name_carries_two_sub_units_or_dotted_numbers():
     """A kept name has at most one ".N" part, and a kept number token has none."""
     numbers = ["1", "9", "10", "48", "100", "192", "999", "1000"]
