@@ -34,7 +34,7 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     devices_with_serial,
     serials_match,
 )
-from netbox_librenms_plugin.import_validation_helpers import merge_candidate_pks
+from netbox_librenms_plugin.import_validation_helpers import LINKED_MATCHES, MERGE_WITHHELD, merge_candidate_pks
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.platform_versions import (
     PlatformFacts,
@@ -257,7 +257,7 @@ def checked_import_row(
 
 def needs_declared(row, validation) -> bool:
     """Return whether the user must say what *row* is: it has no address, and it matches an object without its link."""
-    linked = validation.get("existing_match_type") in ("librenms_id", "librenms_oob")
+    linked = validation.get("existing_match_type") in LINKED_MATCHES
     return validation.get("existing_device") is not None and not linked and lacks_address(row)
 
 
@@ -413,10 +413,12 @@ class ImportOffers(Mapping):
         # The row of the linked controller says nothing about the host.
         if existing is None or match == "librenms_oob":
             return
+        serial_action = validation.get("serial_action")
+        if serial_action == MERGE_WITHHELD:
+            return
         yield from self._field_operations()
         if validation.get("librenms_id_needs_migration"):
             yield Action.MIGRATE
-        serial_action = validation.get("serial_action")
         if serial_action == "merge_netbox_devices":
             yield from map(Merge, sorted(merge_candidate_pks(validation)))
             return

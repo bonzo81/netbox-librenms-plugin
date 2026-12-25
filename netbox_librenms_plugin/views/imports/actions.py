@@ -81,6 +81,7 @@ from netbox_librenms_plugin.import_utils.device_operations import (
     identity_blocks_import,
     match_import_device_type,
 )
+from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
     candidate_vc_serial_keys,
     DeviceSerialLookup,
@@ -88,6 +89,7 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     vc_serial_key,
 )
 from netbox_librenms_plugin.import_validation_helpers import (
+    MERGE_WITHHELD,
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
@@ -1970,6 +1972,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         context = {
             "libre_device": libre_device,
             "validation": validation,
+            "merge_withheld": validation["serial_action"] == MERGE_WITHHELD,
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
@@ -2620,6 +2623,8 @@ class CreatePlatformFromImportView(
             return _htmx_error_response("Selected LibreNMS server is no longer configured.")
 
         libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
+        if error is None:
+            error = self._withheld_merge_error(validation)
         if error is not None:
             return error
 
@@ -2719,6 +2724,13 @@ class CreatePlatformFromImportView(
 
         return self.render_dialog_and_row(request, device_id, live_device)
 
+    @staticmethod
+    def _withheld_merge_error(validation) -> HttpResponse | None:
+        """Return the refusal of a row that also matches an object that the user may not see, or None."""
+        return (
+            _htmx_error_response(OUT_OF_SCOPE_MERGE_MESSAGE) if validation["serial_action"] == MERGE_WITHHELD else None
+        )
+
     def _live_target(self, request, device_id):
         """
         Read the live row, and find and check the object that it matches.
@@ -2743,6 +2755,8 @@ class CreatePlatformFromImportView(
                 None,
                 _htmx_error_response("Unable to confirm the target object for platform assignment."),
             )
+        if error is None:
+            error = self._withheld_merge_error(validation)
         target = None if error is not None else validation["existing_device"]
         if target is None:
             return live_device, None, None, error

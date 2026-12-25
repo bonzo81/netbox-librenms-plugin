@@ -383,7 +383,7 @@
                       </span>
                     {% endif %}
                     {% endwith %}
-                    {% include "netbox_librenms_plugin/htmx/_platform_manage_icon.html" %}
+                    {% if not merge_withheld %}{% include "netbox_librenms_plugin/htmx/_platform_manage_icon.html" %}{% endif %}
                   {% elif validation.platform.platform %}
                     {# New import: the platform is assigned on import #}
                     {% with assessment=validation.platform.assessment %}
