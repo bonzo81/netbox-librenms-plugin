@@ -177,7 +177,8 @@ def _serial_decision(
         same = compare(device.serial, incoming, context) is Comparison.SAME
         if serial_matched and not same:
             return SERIAL_MATCH_LOST, None
-        conflict = other_device_holder(device, incoming, rules=rules) if same else None
+        # A new type can give the incoming serial an identity that validation could not look up.
+        conflict = other_device_holder(device, incoming, rules=rules) if same or not admitted else None
     else:
         try:
             assignment = device_assignment(device, incoming, rules=rules, context=context)
