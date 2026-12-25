@@ -2407,6 +2407,7 @@ class DeviceConflictActionView(
                 serial_matched=plan.serial_matched,
                 locked=True,
                 scope=scope,
+                planned=plan.serial,
             )
             if refusal:
                 return _htmx_error_response(refusal)
@@ -2442,6 +2443,7 @@ class DeviceConflictActionView(
                 user=self.request.user,
                 locked=True,
                 scope=scope,
+                planned=plan.serial,
             )
             if refusal:
                 return _htmx_error_response(refusal)

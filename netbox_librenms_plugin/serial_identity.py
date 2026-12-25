@@ -311,6 +311,15 @@ def is_identity(value, context: SerialContext) -> bool:
     return not context.unavailable and bool(context._key(value))
 
 
+def follows_plan(device, value: str | None, planned: str | None) -> bool:
+    """
+    Return whether a write that stores the text *value* on *device* does what its offer *planned*; None stores nothing.
+
+    A planned text that the Device has by now needs no write.
+    """
+    return value == planned or (value is None and device.serial == planned)
+
+
 def stored_form_differs(stored, incoming, context: SerialContext) -> bool:
     """Return whether *stored* names the hardware of *incoming* but is not the form a writer stores for it."""
     # The exact stored text: padding around a matching serial is another form too.

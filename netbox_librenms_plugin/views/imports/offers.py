@@ -27,7 +27,12 @@ from netbox_librenms_plugin.identity_rule import (
     storable_pks,
 )
 from netbox_librenms_plugin.import_utils.device_operations import attach_basis_holds, oob_type_of_row
-from netbox_librenms_plugin.import_validation_helpers import LINKED_MATCHES, MERGE_WITHHELD, merge_candidate_pks
+from netbox_librenms_plugin.import_validation_helpers import (
+    LINKED_MATCHES,
+    MERGE_WITHHELD,
+    OOB_CONTROLLER_ROLES,
+    merge_candidate_pks,
+)
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.models import RuleConfigurationError
 from netbox_librenms_plugin.platform_versions import (
@@ -390,7 +395,9 @@ class ImportOffers(Mapping):
         serial_action = validation.get("serial_action")
         if serial_action == MERGE_WITHHELD:
             return
-        yield from self._field_operations()
+        # The values of a controller row do not describe the matched host.
+        if serial_action not in OOB_CONTROLLER_ROLES:
+            yield from self._field_operations()
         if validation.get("librenms_id_needs_migration"):
             yield Action.MIGRATE
         if serial_action == "merge_netbox_devices":
