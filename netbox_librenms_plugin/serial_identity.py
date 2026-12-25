@@ -956,8 +956,16 @@ def retype_conflict(device, device_type, *, rules: SerialRules, scope: RetypeSco
 
 
 def retype_held(device, device_type, *, rules: SerialRules) -> bool:
-    """Return whether ``retype_conflict`` refuses *device_type* on *device* now; a page reads it without locks."""
-    return _retype_refused(device, device_type, rules=rules, scope=retype_scope(device))
+    """
+    Return whether ``retype_conflict`` refuses *device_type* on *device* now; a page reads it without locks.
+
+    Raises:
+        RuleConfigurationError: A serial rule that ``retype_lock`` reads for the write is broken.
+
+    """
+    scope = retype_scope(device)
+    _probe_keys([serial for _pk, serial in (*scope.devices, *scope.modules)], rules)
+    return _retype_refused(device, device_type, rules=rules, scope=scope)
 
 
 def _retype_refused(device, device_type, *, rules: SerialRules, scope: RetypeScope) -> bool:
