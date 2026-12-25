@@ -2943,8 +2943,10 @@ class BaseCableTableView(
             snapshot = self._read_cached_cable_snapshot(cache_key)
         if snapshot is None:
             return None
-        if self._links_only_controller(cache_device, server_key):
+        # A page without a usable server has no server key.
+        if server_key and self._links_only_controller(cache_device, server_key):
             snapshot["links"] = [link for link in snapshot["links"] if link.get("_source") == OOB_INVENTORY_SOURCE]
+            snapshot["incomplete_sources"] = [source for source in snapshot["incomplete_sources"] if source == "OOB"]
 
         raw_links = self._store_raw_cable_links(snapshot, cache_key, fetch_fresh)
         if raw_links is None:
