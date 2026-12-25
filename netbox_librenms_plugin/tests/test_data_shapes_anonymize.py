@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from ipaddress import ip_address, ip_network
+from itertools import islice, product
 import re
 
 import pytest
@@ -1504,6 +1505,305 @@ def test_port_token_underscore_annotation_is_dropped(raw, token):
     assert raw.split("_", 1)[1] not in out  # the annotation tail is gone
 
 
+_VENDOR_DEFAULT_PORT_NAMES = [
+    # RouterOS default interface names.
+    "ether1",
+    "ether24",
+    "sfp1",
+    "sfp-sfpplus1",
+    "sfpplus1",
+    "sfp28-1",
+    "qsfpplus1-1",
+    "qsfp28-1-1",
+    "qsfp56-dd-1-1",
+    "combo1",
+    "wlan1",
+    "wlan60-1",
+    "wifi1",
+    "lte1",
+    # Extreme XOS: slot:port on a stack or chassis, a bare port number on a standalone switch.
+    "1:1",
+    "2:48",
+    "1",
+    "48",
+    "Mgmt",
+]
+
+
+@pytest.mark.parametrize("name", _VENDOR_DEFAULT_PORT_NAMES)
+def test_vendor_default_port_name_preserved_verbatim(name):
+    """A RouterOS or XOS default port name identifies nobody, so it survives anonymization unchanged."""
+    rec = _ports({"port_id": 1, "ifName": name, "ifDescr": name, "ifType": "ethernetCsmacd"})
+    port = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]
+    assert port["ifName"] == name
+    assert port["ifDescr"] == name
+
+
+@pytest.mark.parametrize(
+    "custom",
+    [
+        "ether-uplink-to-acme",
+        "bridge-customerX",
+        "vlan-acme",
+        "sfp-uplink-acme",
+        "wlan-guest-acme",
+        "lte-backup-acme",
+        "combo-office",
+        "Mgmt-acme",
+        "Mgmtacme",
+        "Mgmt.100",
+        "1:1:1",
+        "1-acme",
+        "1:1-acme",
+        # Long or zero-led numbers can be circuit IDs or MAC/IPv6 parts, not port numbers.
+        "4471",
+        "0011",
+        "00:11:22:33:44:55",
+        "2620:0:2d0:200::7",
+        "200:1::7",
+    ],
+)
+def test_vendor_default_near_miss_pseudonymized(custom):
+    """Free text that only starts like a RouterOS or XOS port name is still hashed."""
+    rec = _ports({"port_id": 1, "ifName": custom, "ifType": "ethernetCsmacd"})
+    out = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]["ifName"]
+    assert out.startswith("iface-")
+    assert custom not in out
+
+
+@pytest.mark.parametrize(
+    "raw, token",
+    [
+        ("ether1_customerA", "ether1"),
+        ("sfp-sfpplus1_isp-acme", "sfp-sfpplus1"),
+        ("1:1 to core-rtr01", "1:1"),
+        ("1 to core-rtr01", "1"),
+        ("Mgmt to oob-sw01", "Mgmt"),
+        ("ether1.100", "ether1.100"),
+        ("ether1-customer", "ether1"),
+        ("qsfpplus1-1-uplink", "qsfpplus1-1"),
+        ("eth1-customer", "eth1"),
+        ("ge-0/0/0-uplink", "ge-0/0/0"),
+    ],
+)
+def test_vendor_default_port_token_keeps_only_the_token(raw, token):
+    """A RouterOS or XOS port name with a free-text tail keeps only the port name."""
+    rec = _ports({"port_id": 1, "ifName": raw, "ifType": "ethernetCsmacd"})
+    out = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]["ifName"]
+    assert out == token
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "10.20",
+        "192.168",
+        "1.5",
+        "192.168.1",
+        "10.20.30",
+        "172.16.5",
+        "1.2.3.4.5",
+        "10.20.30.40.50",
+        "192.168.1.0.100",
+        "10.0.0.",
+        "172.16.5/24",
+        "172.16.5.1/24",
+        # XOS has no ".N" sub-unit, and an XOS slot:port base can carry IPv4 octets.
+        "2:48.100",
+        "1:10.20.30",
+        "192:168.1.10",
+        "1:192.168",
+        "2:48.100 to core-rtr01",
+    ],
+)
+def test_dotted_number_fragment_is_hashed_whole(value):
+    """A dotted-number value can hold part of an IPv4 address, so no part of it survives."""
+    rec = _ports({"port_id": 1, "ifName": value, "ifType": "ethernetCsmacd"})
+    out = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]["ifName"]
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", out)
+
+
+def _anonymized_if_names(names):
+    """Anonymize *names* as ifName values of one recording and map each raw name to its output."""
+    ports = [{"port_id": i, "ifName": name, "ifType": "ethernetCsmacd"} for i, name in enumerate(names, 1)]
+    out = _response(anonymize_recording(_ports(*ports)), "GET /api/v0/devices/1/ports")["ports"]
+    return dict(zip(names, (port["ifName"] for port in out), strict=True))
+
+
+@pytest.mark.parametrize("prefix", ["gre", "ip6tnl", "ens", "enp1s", "eno1np", "ens3f", "eno1d", "swp1s"])
+def test_a_linux_name_keeps_no_long_number(prefix):
+    """A long number can be a serial or an account number; ten digits still fit an ifIndex."""
+    kept, hashed = f"{prefix}1234567890", f"{prefix}12345678901234567890"
+
+    names = _anonymized_if_names([kept, hashed])
+
+    assert names[kept] == kept
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", names[hashed])
+
+
+def test_a_sub_unit_of_a_name_with_a_line_break_keeps_its_port():
+    names = _anonymized_if_names(["tenant\nuplink", "tenant\nuplink.100", "ge.10\nx.20"])
+
+    port = names["tenant\nuplink"]
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", port)
+    assert names["tenant\nuplink.100"] == f"{port}.100"
+    # Two ".N" parts are hashed whole, also across a line break.
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", names["ge.10\nx.20"])
+
+
+def test_no_kept_name_carries_two_sub_units_or_dotted_numbers():
+    """A kept name has at most one ".N" part, and a kept number token has none."""
+    numbers = ["1", "9", "10", "48", "100", "192", "999", "1000"]
+    number_bases = numbers + [f"{a}:{b}" for a in numbers for b in numbers]
+    token_only_bases = [*number_bases, "Mgmt"]  # XOS names take no ".N" part
+    named_bases = ["ge-0/0/0", "Gi0/0/0", "ether1", "eth0", "1/1", "1/1/1", "A/1", "irb", "xyz"]
+    tails = ("", ".100", ".20.30", ".168.1.10", ".1.2.3.4")
+    # One recording for each name, because a port with the base name makes ".N" a sub-unit.
+    names = [f"{base}{tail}" for base in token_only_bases + named_bases for tail in tails]
+    anonymized = {name: _anonymized_if_names([name])[name] for name in names}
+    kept = {base for base in token_only_bases + named_bases if anonymized[base] == base}
+    # "1000" is not an XOS port number, and "xyz" has no known prefix.
+    assert kept == {base for base in token_only_bases if "1000" not in base} | set(named_bases) - {"xyz"}
+    whole = re.compile(r"iface-[0-9a-f]{6}")
+    leaked = {
+        name: value
+        for name, value in anonymized.items()
+        if (name.count(".") >= 2 or (name.count(".") == 1 and name.split(".")[0] in token_only_bases))
+        and not whole.fullmatch(value)
+    }
+    assert leaked == {}
+    sub_units = {base: anonymized[f"{base}.100"] for base in kept - set(token_only_bases)}
+    assert sub_units == {base: f"{base}.100" for base in kept - set(token_only_bases)}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ge-0/0/0.10.20.30.40",
+        "1/1.10.20",
+        "xyz.10.20",
+        "Gi0/0/0.1.2",
+        "ge-0/0/0.10.20 to core-rtr01",
+        "iface-abc123.10.20",
+    ],
+)
+def test_name_with_two_sub_unit_parts_is_hashed_whole(value):
+    """Two or more ".N" parts can hold IPv4 octets, so no part of the name survives."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sfp-00:11:22:33:44:55",
+        "sfp-2001:4860:4860::8888",
+        "ge-00:11:22:33:44:55",
+        "eth0-00-11-22-33-44-55",
+        "ether1:2001:db8:1",
+        "ether1-00:11:22 to core-rtr01",
+        # A hex letter at the end of the prefix must not hide the address text after it.
+        "lte2001:4860:4860::8888",
+        "lte00:11:22:33:44:55",
+        "lte00-11-22-33-44-55",
+    ],
+)
+def test_name_with_mac_or_ipv6_text_is_hashed_whole(value):
+    """A port prefix followed by MAC or IPv6 text keeps no part of it."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
+
+
+@pytest.mark.parametrize(
+    "name", ["ge-0/0/0.100", "Gi0/0/0.100", "ether1.100", "1:1", "1", "sfp-1", "xe-0/0/0:1", "qsfp28-1-1", "lte1"]
+)
+def test_name_with_one_sub_unit_part_or_none_is_kept(name):
+    """A port name with at most one ".N" sub-unit part survives unchanged."""
+    assert _anonymized_if_names([name])[name] == name
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Two dotted parts with another separator between them.
+        "ether1.10-20.30",
+        "ether1.10/20.30",
+        "eth1.10:20.30",
+        "ether1.10/24",
+        # A dash or a colon before a dotted number.
+        "ether1-192.168",
+        "ether1:192.168",
+        "eth1-192.168 to core-rtr01",
+        # Address text that continues after the last digit of the token.
+        "lte00-11-22-33-44-aa",
+        "lte00-11-aa-bb-cc-dd",
+        "lte0011.22aa.bbcc",
+        "lte001122aabbcc",
+        "sfp-2001:db8::1",
+        "sfp-2001:db8::1 to core-rtr01",
+        "ge-2001:db8::1",
+        # Address text that has digits only.
+        "lte001122334455",
+        "lte00-11-22-33-44",
+        "sfp-2001:4860",
+        # A hex letter that touches the last digit, also when other text follows the hex letters.
+        "lte0011223344aaz",
+        "lte0011.22aaz",
+        "ge001122aabbccz",
+        "eth0backup",
+        # A customer name in a slot path.
+        "1/acme5",
+    ],
+)
+def test_token_outside_the_port_name_forms_is_hashed_whole(value):
+    """A token that is not a listed port-name form can hold address text, so no part of it survives."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "irb.100",
+        "swp1s1.10",
+        "ip6tnl0",
+        "eno17395np0",
+        "eth1-03",
+        "eth1-01.100",  # Check Point Gaia VLAN interface
+        "eth0:1",
+        "eth0.100:1",
+        "lag-1:10.100",
+        "ge100-0/0/38",
+        "esa-2/1/",
+        "gr-0/0/0.1234",
+        "xe-1/1/3:2.2213",
+        "Serial0/0/0:1.100",
+        "TenGigE0/0/0/7",
+        "Ethernet1/19",
+        "1/1/c31/3",
+        "2/x1/1/c10/1",
+        "2/g1",
+        "A/1",
+        "Loopback2147483647",
+    ],
+)
+def test_each_port_name_form_is_kept(name):
+    """A name in a listed port-name form survives unchanged, also before a free-text tail."""
+    for value in (name, f"{name} to core-rtr01"):
+        assert _anonymized_if_names([value]) == {value: name}
+
+
+@pytest.mark.parametrize("value", ["ether1-10.20", "eth1-08.10.20", "eth1-10.100", "eth1-01-1.100"])
+def test_only_a_zero_padded_port_part_takes_a_sub_unit(value):
+    """A dash part without a leading zero can be an IPv4 octet, so it takes no ".N" part."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([value])[value])
+
+
+def test_hashed_base_keeps_its_one_sub_unit_part():
+    """A hashed base followed by one ".N" part keeps that part, also when the hash hex ends in digits."""
+    names = [f"custom-{i}.5" for i in range(200)]
+    outputs = list(_anonymized_if_names(names).values())
+    assert all(re.fullmatch(r"iface-[0-9a-f]{6}\.5", out) for out in outputs)
+    assert any(out[-3].isdigit() for out in outputs)  # some hash hex ends in a digit
+
+
 def test_ifdescr_keeps_port_token_drops_freetext_annotation():
     """An ifDescr with a leading port token + free-text annotation keeps only the token (no infra leak)."""
     rec = _ports(
@@ -1716,6 +2016,409 @@ def test_anonymization_preserves_a_custom_base_subinterface_relationship(recordi
     assert resolve(anonymized) == {ports[1]["port_id"]: ports[0]["port_id"]}
     assert names[0].startswith("iface-") and names[1] == f"{names[0]}.100"
     assert "tenantlink" not in str(anonymized)
+
+
+@pytest.mark.parametrize("field", ["ifName", "ifDescr"])
+@pytest.mark.parametrize("base", ["ether1", "eth1"])
+@pytest.mark.parametrize("tail", ["-vlan200", "_customer", " to core-rtr01"])
+def test_annotated_name_does_not_take_the_name_of_another_port(recording_server, field, base, tail):
+    """A shortened name that another port holds is hashed, so a sub-unit still finds its parent."""
+    names = (base, f"{base}{tail}", f"{base}.100")
+    rec = _ports(*({"port_id": i, field: name, "ifType": "ethernetCsmacd"} for i, name in enumerate(names, 1)))
+    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
+
+    def resolve(recording):
+        _server, api = recording_server(recording)
+        _ports_ok, ports = api.get_ports(recording["device_id"])
+        _stack_ok, stack = api.get_port_stack(recording["device_id"])
+        return api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})["sub_interfaces"]
+
+    anonymized = anonymize_recording(rec)
+    parent, annotated, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
+
+    assert resolve(rec) == {3: 1}
+    assert resolve(anonymized) == {child["port_id"]: parent["port_id"]}
+    assert (parent[field], child[field]) == (base, f"{base}.100")
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", annotated[field])
+
+
+@pytest.mark.parametrize("field", ["ifName", "ifDescr"])
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("wlan60-station-1", "wlan60-station-2"),  # RouterOS 60 GHz stations
+        ("MgmtEth0/RSP0/CPU0/0", "MgmtEth0/RSP0/CPU0/1"),  # IOS-XR management ports
+        ("ether1-red", "ether1-blue"),
+    ],
+)
+def test_names_with_the_same_token_stay_distinct(field, names):
+    """Two names that shorten to one token are both hashed, also when no port has the token as its name."""
+    rec = _ports(*({"port_id": i, field: name, "ifType": "ethernetCsmacd"} for i, name in enumerate(names, 1)))
+    first, second = (
+        port[field] for port in _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"]
+    )
+    assert first != second
+    assert all(re.fullmatch(r"iface-[0-9a-f]{6}", name) for name in (first, second))
+
+
+@pytest.mark.parametrize("field", ["ifName", "ifDescr"])
+@pytest.mark.parametrize(
+    "base",
+    [
+        "ether1-customer",
+        "ether1_customer",
+        "ether1-cafe",
+        "5",  # Prisma SD-WAN port with a VLAN sub-interface
+        "wlan-1-1",  # Zyxel SSID interface
+    ],
+)
+def test_sub_unit_stays_paired_when_its_name_is_not_kept(recording_server, field, base):
+    """A port and its sub-unit take one pseudonym when the recording cannot keep both names."""
+    rec = _ports(
+        *({"port_id": i, field: name, "ifType": "ethernetCsmacd"} for i, name in ((1, base), (2, f"{base}.100")))
+    )
+    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
+
+    def resolve(recording):
+        _server, api = recording_server(recording)
+        _ports_ok, ports = api.get_ports(recording["device_id"])
+        _stack_ok, stack = api.get_port_stack(recording["device_id"])
+        return api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})["sub_interfaces"]
+
+    anonymized = anonymize_recording(rec)
+    parent, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
+
+    assert resolve(rec) == {2: 1}
+    assert resolve(anonymized) == {child["port_id"]: parent["port_id"]}
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", parent[field])
+    assert child[field] == f"{parent[field]}.100"
+
+
+@pytest.mark.parametrize(
+    ("base", "name"),
+    [
+        ("10.20", "10.20.30"),
+        ("ge-0/0/0.10", "ge-0/0/0.10.30"),
+        ("ether1-customer.10", "ether1-customer.10.30"),
+        ("ether1.10-20", "ether1.10-20.30"),
+        ("ether1", "ether1.001122334455"),
+        ("", "4471"),
+        ("tenantlink", "tenantlink.001122334455"),
+        ("tenantlink.10-20", "tenantlink.10-20.30"),
+    ],
+)
+def test_number_that_is_no_sub_unit_is_hashed_whole_next_to_its_base(base, name):
+    """A port with the text before the number does not make address or circuit text a sub-unit."""
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([base, name])[name])
+
+
+@pytest.mark.parametrize(
+    ("names", "advertised", "port_index"),
+    [
+        ([("ether1-red", "ether1-red"), ("ether1-blue", "ether1-blue")], "ether1-red", 0),
+        ([("ether1-acme", "ether1-acme"), ("ether1", "ether1")], "ether1-acme", 0),
+        # The ifDescr of the other port has the text that a shortened ifName would take.
+        ([("ether1-red", "eth2"), ("ether2", "ether1")], "ether1-red", 0),
+        # Two ports hold the name, so it finds no port.
+        ([("5", "eth1"), ("5.100", "5")], "5", None),
+        # No port holds the name, so it must not find the port that has the shortened name.
+        ([("ether1", "ether1"), ("ether2", "ether2")], "ether1-acme", None),
+        # The cables tab ignores case.
+        ([("eth1-red", "eth1-red"), ("eth1-blue", "eth1-blue")], "Eth1-red", 0),
+        ([("eth1-red", "eth1-red")], "eth1-RED", 0),
+        ([("customer", "customer"), ("customer.100", "customer.100")], "Customer.100", 1),
+        ([("GigabitEthernet0/1", "uplink")], "gigabitethernet0/1", 0),
+        ([("Loopback", "eth1"), ("loopback", "eth2")], "loopback", None),
+        # U+FB06 folds to "st", so the two spellings have different lengths.
+        ([("FastEthernet1private", "FastEthernet1private")], "Fa\ufb06Ethernet1private", 0),
+    ],
+)
+def test_remote_port_of_a_recorded_device_finds_the_same_port(recording_server, names, advertised, port_index):
+    """A link back to the recorded device, without a remote port ID, finds by name what the raw link finds."""
+    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+
+    ports = [
+        {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "other"}
+        for i, (if_name, if_descr) in enumerate(names, 1)
+    ]
+    rec = _ports(*ports)
+    link = {"id": 1, "local_port_id": 2, "remote_device_id": 1, "remote_port_id": None, "remote_port": advertised}
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+
+    def matched_port(recording):
+        view = BaseCableTableView()
+        _server, view._librenms_api = recording_server(recording)
+        rows = [dict(_response(recording, "GET /api/v0/devices/1/links")["links"][0])]
+        view._attach_remote_port_aliases(rows)
+        return rows[0].get("remote_port_key")
+
+    def expected_port(recording):
+        rows = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
+        return None if port_index is None else rows[port_index]["port_id"]
+
+    for recording in (rec, anonymize_recording(rec)):
+        assert matched_port(recording) == expected_port(recording)
+
+
+@pytest.mark.parametrize("remote_device_id", [1, 9, 0])
+@pytest.mark.parametrize("local_is_base", [False, True])
+@pytest.mark.parametrize("base", ["5", "wlan-1-1", "ether1-customer"])
+def test_remote_sub_unit_is_still_masked_by_its_port(recording_server, base, local_is_base, remote_device_id):
+    """A neighbour that reports a port and its sub-unit on one link still gives one cable row."""
+    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+
+    rec = _ports({"port_id": 1, "ifName": base if local_is_base else "ether9", "ifType": "ethernetCsmacd"})
+    rec["responses"]["GET /api/v0/devices/1/links"] = {
+        "status": "ok",
+        "links": [
+            {
+                "id": i,
+                "local_port_id": 1,
+                "remote_device_id": remote_device_id,
+                "remote_hostname": "neighbour",
+                "remote_port_id": None,
+                "remote_port": name,
+            }
+            for i, name in enumerate((base, f"{base}.100"), 1)
+        ],
+    }
+
+    def remote_ports(recording):
+        _server, api = recording_server(recording)
+        _links_ok, links = api.get_device_links(recording["device_id"])
+        return [row["remote_port"] for row in BaseCableTableView._collect_cable_links(links["links"], {}, {}, "main")]
+
+    assert remote_ports(rec) == [base]
+    assert len(remote_ports(anonymize_recording(rec))) == 1
+
+
+@pytest.mark.parametrize("other_name", ["ether1", "ether1-blue", "ether1-red.100"])
+def test_names_of_a_neighbour_do_not_change_the_names_of_a_port(other_name):
+    """Only the ports of one device can have a name conflict or a sub-unit relation."""
+    rec = _ports({"port_id": 1, "ifName": "ether1-red", "ifDescr": "ether1-red", "ifType": "ethernetCsmacd"})
+    link = {"id": 1, "local_port_id": 1, "remote_device_id": 9, "remote_port": other_name}
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+
+    port = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]
+
+    assert (port["ifName"], port["ifDescr"]) == ("ether1", "ether1")
+
+
+def test_a_controller_port_does_not_take_the_name_of_a_host_port():
+    """The interfaces tab puts the ports of a host and its OOB controller on one NetBox device."""
+    rec = _ports({"port_id": 1, "ifName": "eth0-red", "ifType": "ethernetCsmacd"})
+    controller_port = {"port_id": 2, "ifName": "eth0", "ifType": "ethernetCsmacd"}
+    rec["responses"]["GET /api/v0/devices/2/ports"] = {"status": "ok", "ports": [controller_port]}
+    rec["meta"] = {"oob_id": 2}
+    link = {"id": 1, "local_port_id": 1, "remote_device_id": 2, "remote_port": "eth0-red"}
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+
+    anonymized = anonymize_recording(rec)
+    responses = anonymized["responses"]
+    host = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]
+    controller = responses[f"GET /api/v0/devices/{anonymized['meta']['oob_id']}/ports"]["ports"][0]
+
+    assert controller["ifName"] == "eth0"
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", host["ifName"])
+    # A link to a recorded device reads the same name map.
+    assert _response(anonymized, "GET /api/v0/devices/1/links")["links"][0]["remote_port"] == host["ifName"]
+
+
+def test_two_ports_with_the_same_two_names_keep_the_names_apart(recording_server):
+    """Two names that the same two ports hold still conflict, so a sub-unit still finds its parent."""
+    names = [("ether1", "ether1-red"), ("ether1-red", "ether1"), ("ether1.100", "ether9")]
+    rec = _ports(
+        *(
+            {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "ethernetCsmacd"}
+            for i, (if_name, if_descr) in enumerate(names, 1)
+        )
+    )
+    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
+
+    def resolve(recording):
+        _server, api = recording_server(recording)
+        _ports_ok, ports = api.get_ports(recording["device_id"])
+        _stack_ok, stack = api.get_port_stack(recording["device_id"])
+        relationships = api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})
+        index = {port["port_id"]: i for i, port in enumerate(ports["ports"])}
+        return {index[child]: index[parent] for child, parent in relationships["sub_interfaces"].items()}
+
+    assert resolve(rec) == resolve(anonymize_recording(rec)) == {2: 0}
+
+
+def test_anonymization_keeps_each_name_relation_of_two_ports(recording_server):
+    """For each pair of names, the sub-interface edges and the ports a name finds stay the same."""
+    names = [
+        *("ether1", "ether1-red", "ether1_blue", "ether1.100", "ether1.100 to core", "ether1-red.100"),
+        *("eth1", "Eth1-red", "Eth1.100", "5", "5.100", "wlan-1-1", "wlan-1-1.100", "custom", "custom.100"),
+        *("eth1-red", "ETH1-Red.100", "Custom", "CUSTOM.100", "WLAN-1-1"),
+    ]
+    ports = [
+        {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "ethernetCsmacd"}
+        for i, (if_name, if_descr) in enumerate(((a, b) for a in names for b in names), 1)
+    ]
+    _server, api = recording_server(_ports())
+
+    def relations(rows):
+        index = {row["port_id"]: i for i, row in enumerate(rows)}
+        fields, found = ("ifName", "ifDescr"), {}
+        for field in fields:
+            resolved = api.resolve_port_relationships(rows, [], lag_patterns={}, interface_name_field=field)
+            found[field] = {index[child]: index[parent] for child, parent in resolved["sub_interfaces"].items()}
+        pairs = [(rows[0][a], rows[1][b]) for a in fields for b in fields]
+        found["same name"] = [(a == b, a.casefold() == b.casefold()) for a, b in pairs]
+        return found
+
+    changed = []
+    for name in names:
+        for port in ports:
+            rows = [port, {"port_id": 1000, "ifName": name, "ifDescr": name, "ifType": "ethernetCsmacd"}]
+            out = _response(anonymize_recording(_ports(*rows)), "GET /api/v0/devices/1/ports")["ports"]
+            if relations(rows) != relations(out):
+                changed.append((port["ifName"], port["ifDescr"], name))
+    assert changed == []
+
+
+@pytest.mark.parametrize("remote_device_id", [1, 9, 0])
+def test_a_shortened_remote_port_does_not_mask_a_sub_unit(recording_server, remote_device_id):
+    """Two links stay two cable rows when the raw names are not a port and its sub-unit."""
+    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+
+    rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
+    link = {"local_port_id": 1, "remote_device_id": remote_device_id, "remote_hostname": "neighbour"}
+    names = ("ether1-red", "ether1.100")
+    links = [{**link, "id": i, "remote_port_id": None, "remote_port": name} for i, name in enumerate(names, 1)]
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": links}
+
+    for recording in (rec, anonymize_recording(rec)):
+        _server, api = recording_server(recording)
+        _links_ok, found = api.get_device_links(recording["device_id"])
+        assert len(BaseCableTableView._collect_cable_links(found["links"], {}, {}, "main")) == 2
+
+
+def test_a_port_name_is_kept_when_a_link_spells_it_in_another_case():
+    """The other spelling shows nothing more than the kept name, so the port does not lose its name."""
+    rec = _ports({"port_id": 1, "ifName": "Port-channel1", "ifType": "propVirtual"})
+    link = {"id": 1, "local_port_id": 1, "remote_device_id": 1, "remote_port": "PORT-CHANNEL1"}
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+
+    anonymized = anonymize_recording(rec)
+
+    assert _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]["ifName"] == "Port-channel1"
+    assert _response(anonymized, "GET /api/v0/devices/1/links")["links"][0]["remote_port"] == "PORT-CHANNEL1"
+
+
+def test_a_port_name_is_kept_when_a_sub_unit_spells_it_in_another_case():
+    """Nokia SR OS reports both "lag-11.100" and "LAG-11.111" on one LAG "lag-11"."""
+    names = ["lag-11", "lag-11.100", "LAG-11.111"]
+    assert _anonymized_if_names(names) == {name: name for name in names}
+
+
+def test_the_other_case_of_a_name_does_not_cut_it():
+    """The longest token of the spellings is kept, because the predictable Linux names are lower case."""
+    port = {"port_id": 1, "ifName": "eno1np0.100", "ifDescr": "eno1NP0.100", "ifType": "l2vlan"}
+    out = _response(anonymize_recording(_ports(port)), "GET /api/v0/devices/1/ports")["ports"][0]
+    assert (out["ifName"], out["ifDescr"]) == ("eno1np0.100", "eno1NP0.100")
+
+
+def test_sub_units_that_differ_only_in_case_keep_their_number():
+    """Two ports with such names are already different, so no name needs a hash of the whole value."""
+    names = _anonymized_if_names(["Custom.100", "custom.100", "eth1-red", "Eth1-red"])
+    first, second = names["Custom.100"], names["custom.100"]
+    assert first != second and first.casefold() == second.casefold()
+    assert re.fullmatch(r"(?i:iface)-[0-9a-f]{6}\.100", first)
+    assert (names["eth1-red"], names["Eth1-red"]) == ("eth1", "Eth1")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Mgmt.100",  # XOS has no ".N"
+        "lte0aabb.0011",
+        "eth1-cafe.0011",
+        "sfp-192.168.1.10",
+        "sfp-00:11:22:33:44:55",
+        "lte0011.2233.4455",
+        "lte2001:db8::1",
+    ],
+)
+def test_a_name_that_is_hashed_whole_in_one_spelling_shows_no_part_in_another(name):
+    """The prefixes are case-sensitive, so the rules can find address text in only one of the spellings."""
+    names = _anonymized_if_names([name.upper(), name])
+    assert len(set(names.values())) == 2 and len({out.casefold() for out in names.values()}) == 1
+    assert all(re.fullmatch(r"(?i:iface)-[0-9A-Fa-f]{6}", out) for out in names.values())
+
+
+def _case_variants(name, count):
+    """Return *count* spellings of *name* that differ only in case."""
+    return ["".join(letters) for letters in islice(product(*((char, char.upper()) for char in name)), count)]
+
+
+def test_each_spelling_of_one_name_stays_different():
+    """The hyphen of a pseudonym has no upper case, so it cannot tell two spellings apart."""
+    names = _anonymized_if_names(_case_variants("custom", 64))
+    assert len(set(names.values())) == 64
+    assert len({name.casefold() for name in names.values()}) == 1
+
+
+def test_more_spellings_than_a_pseudonym_can_have_are_refused():
+    """No two ports get one name when the letters of the pseudonym are used up."""
+    # The pseudonym "iface-025006" of this name has five letters, so it has 32 spellings.
+    names = _case_variants("storage", 33)
+    with pytest.raises(RuntimeError, match="too many"):
+        _anonymized_if_names(names)
+
+
+def test_names_that_differ_only_in_case_stay_the_same_when_anonymized_again():
+    """A recording is anonymized again when it is submitted, so each pseudonym form must stay."""
+    ports = [{"port_id": i, "ifName": name, "ifType": "other"} for i, name in enumerate(("Custom", "custom"), 1)]
+    once = anonymize_recording(_ports(*ports))
+    names = [port["ifName"] for port in _response(once, "GET /api/v0/devices/1/ports")["ports"]]
+
+    assert names[0] != names[1] and names[0].casefold() == names[1].casefold()
+    again = _response(anonymize_recording(once), "GET /api/v0/devices/1/ports")["ports"]
+    assert [port["ifName"] for port in again] == names
+
+
+def test_a_neighbour_keeps_its_own_name_map():
+    """Two neighbours can advertise names with one token, because their ports are not the same port."""
+    rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
+    names = [(7, "", "ether1-red"), (8, "", "ether1-blue"), (0, "a", "ether2-red"), (0, "b", "ether2-blue")]
+    # A row without an ID and without a hostname names no known neighbour.
+    names += [(0, "", "ether3-red"), (0, "", "ether3-blue")]
+    rec["responses"]["GET /api/v0/devices/1/links"] = {
+        "status": "ok",
+        "links": [
+            {
+                "id": i,
+                "local_port_id": 1,
+                "remote_device_id": device,
+                "remote_hostname": hostname,
+                "remote_port": name,
+            }
+            for i, (device, hostname, name) in enumerate(names, 1)
+        ],
+    }
+
+    links = _response(anonymize_recording(rec), "GET /api/v0/devices/1/links")["links"]
+
+    assert [link["remote_port"] for link in links] == ["ether1", "ether1", "ether2", "ether2", "ether3", "ether3"]
+
+
+def test_one_annotated_name_in_two_responses_keeps_its_token():
+    """The same name in the port list and in the port detail is one name, not a conflict."""
+    port = {"port_id": 1, "ifName": "ether1-customer", "ifType": "ethernetCsmacd"}
+    rec = _ports(dict(port))
+    rec["responses"]["GET /api/v0/ports/1"] = {"status": "ok", "port": [dict(port)]}
+    responses = anonymize_recording(rec)["responses"].values()
+    assert [p["ifName"] for body in responses for p in body.get("ports", body.get("port"))] == ["ether1", "ether1"]
+
+
+def test_annotated_description_keeps_the_token_of_its_own_port():
+    """The ifName of a port does not make the shortened ifDescr of the same port a conflict."""
+    rec = _ports({"port_id": 1, "ifName": "ether1", "ifDescr": "ether1-customer", "ifType": "ethernetCsmacd"})
+    port = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]
+    assert (port["ifName"], port["ifDescr"]) == ("ether1", "ether1")
 
 
 def test_transceiver_serial_and_model_pseudonymized_optics_preserved():
