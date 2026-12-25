@@ -1193,13 +1193,17 @@ class TestWriters:
         with pytest.raises(RuleConfigurationError):
             retype_held(member, new_type, rules=SerialRules.load())
 
-    def test_a_member_type_change_with_modules_reads_no_master_rule(self):
-        """Only the Module serials change context: the member's Device serial keeps the master's context."""
-        from netbox_librenms_plugin.serial_identity import SerialRules, retype_held
+    def test_a_page_stops_on_each_broken_rule_that_the_locks_of_a_type_change_read(self):
+        """The locks of the Module serials read the rules of every manufacturer, also the rule of the chassis master."""
+        from netbox_librenms_plugin.models import RuleConfigurationError
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_held, retype_lock, retype_scope
 
         member, new_type = _member_with_broken_rule("member-retype-module-master", broken="master", with_module=True)
 
-        assert retype_held(member, new_type, rules=SerialRules.load()) is False
+        with pytest.raises(RuleConfigurationError):
+            retype_lock(retype_scope(member), rules=SerialRules.load())
+        with pytest.raises(RuleConfigurationError):
+            retype_held(member, new_type, rules=SerialRules.load())
 
     def test_a_member_is_skipped_when_another_device_holds_its_key_under_the_master_rules(self):
         from dcim.models import Device

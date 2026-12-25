@@ -715,6 +715,11 @@ def assignment_lock(serials: Iterable, *, model, rules: SerialRules) -> None:
         acquire_advisory_transaction_lock(identity)
 
 
+def read_lock_rules(serials: Iterable, *, rules: SerialRules) -> None:
+    """Read each serial rule that ``assignment_lock`` reads for *serials*, so a page stops on the broken rule that stops the write."""
+    _probe_keys([_text(serial) for serial in serials], rules)
+
+
 @dataclass(frozen=True)
 class Assignment:
     """
@@ -964,7 +969,7 @@ def retype_held(device, device_type, *, rules: SerialRules) -> bool:
 
     """
     scope = retype_scope(device)
-    _probe_keys([serial for _pk, serial in (*scope.devices, *scope.modules)], rules)
+    read_lock_rules([serial for _pk, serial in (*scope.devices, *scope.modules)], rules=rules)
     return _retype_refused(device, device_type, rules=rules, scope=scope)
 
 

@@ -12,7 +12,7 @@ from netbox_librenms_plugin.platform_versions import platform_version_tracking_e
 from netbox_librenms_plugin.serial_identity import SerialRules
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.views.imports.oob_ip import decide_oob_ip
-from netbox_librenms_plugin.views.imports.serials import serial_state
+from netbox_librenms_plugin.views.imports.serials import serial_contexts, serial_state
 
 SHOWN_FIELD = "shown_digest"
 SHOWN_CHANGED = "The LibreNMS or NetBox data changed since the details were opened. Open the details again."
@@ -62,8 +62,8 @@ def shown_digest(request, row, validation, server_key) -> str:
         platform_version_tracking_enabled(),
         _shown_oob_ip(request, row, validation, server_key),
         astuple(serial_state(validation["existing_device"], row.get("serial"), rules=serial_rules, user=request.user)),
-        # A forced type change stores the serial under the rules of the new type.
-        serial_rules.digest,
+        # A forced type change stores the serial under the rules that the new type gives.
+        serial_contexts(validation["existing_device"], device_type, row.get("serial"), rules=serial_rules),
     ]
     # Keyed, because the match can include an object that the user may not view.
     return salted_hmac(__name__, json.dumps(shown), algorithm="sha256").hexdigest()
