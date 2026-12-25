@@ -366,6 +366,22 @@ def merge_that_would_lose_a_controller(server):
     serve(server, hostname=named.name, serial=SERIAL)
 
 
+def _merge_of_a_split_chassis(server, side):
+    case = MergeCase(server)
+    sibling = seed_mapping(make_device("split-sibling"), SERVER, oob=DONOR_ID + 1)
+    make_virtual_chassis("split-chassis", getattr(case, side), sibling)
+    serve(server, HOST_ID, hostname="winner.example.net", ip="198.51.100.74")
+    serve(server, **case.row)
+
+
+def merge_with_a_split_winner(server):
+    _merge_of_a_split_chassis(server, "target")
+
+
+def merge_with_a_split_donor(server):
+    _merge_of_a_split_chassis(server, "donor")
+
+
 STATES = [
     *map(_state_of, (LinkCase, AttachCase, PromoteCase, MergeCase)),
     linked_with_drift,
@@ -406,6 +422,8 @@ STATES = [
     merge_with_full_slots,
     merge_inside_one_chassis,
     merge_that_would_lose_a_controller,
+    merge_with_a_split_winner,
+    merge_with_a_split_donor,
 ]
 
 

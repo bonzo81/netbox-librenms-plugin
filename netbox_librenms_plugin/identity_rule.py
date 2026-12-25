@@ -581,9 +581,12 @@ def merge_trigger_verdict(
     Decide whether the row of *facts* may suggest the merge of the Devices *candidates*.
 
     The merge does not bind this row, so no builder accepts the result. The controller of another Device proves
-    nothing about the pair, and neither does a row without an address, unless the user *declared* what it is.
+    nothing about the pair, and neither does a row without an address, unless the user *declared* what it is. No
+    link of a split chassis is the one of the chassis, so such a chassis takes and gives none.
     """
-    reasons = set()
+    candidates, reasons = tuple(candidates), set()
+    if any(chassis_links(candidate, server).is_split for candidate in candidates):
+        reasons.add(Reason.CHASSIS_SPLIT)
     if not facts.addresses and declared is None:
         reasons.add(Reason.ADDRESS_UNKNOWN)
     if holders := _oob_ip_holders(facts.addresses):

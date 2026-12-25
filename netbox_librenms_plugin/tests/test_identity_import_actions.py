@@ -142,6 +142,37 @@ class TestEachAction:
 
         refused(client, case, Reason.CONTROLLER_TYPE)
 
+    @pytest.mark.parametrize("side", ["target", "donor"])
+    def test_a_merge_of_a_split_chassis_is_refused(self, client, server, side):
+        case = MergeCase(server)
+        sibling = seed_mapping(make_device("split-sibling"), SERVER, oob=DONOR_ID + 1)
+        make_virtual_chassis("split-chassis", getattr(case, side), sibling)
+        serve(server, **case.row)
+
+        refused(client, case, Reason.CHASSIS_SPLIT)
+
+        assert stored(sibling) == {SERVER: {"oob": {"id": DONOR_ID + 1, "type": "oob"}}}
+
+    @pytest.mark.parametrize("side", ["target", "donor"])
+    def test_a_merge_of_a_chassis_that_another_request_splits_is_refused(self, client, server, side):
+        """The sibling gets its link after the offer, before the merge locks the members."""
+        case = MergeCase(server)
+        sibling = make_device("split-sibling")
+        make_virtual_chassis("split-chassis", getattr(case, side), sibling)
+        serve(server, **case.row)
+        split = []
+
+        def split_the_chassis(execute, sql, params, many, context):
+            if "FOR UPDATE" in sql and not split:
+                split.append(True)
+                seed_mapping(sibling, SERVER, oob=DONOR_ID + 1)
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(split_the_chassis):
+            refused(client, case, Reason.CHASSIS_SPLIT)
+
+        assert split
+
     @pytest.mark.parametrize("build", [LinkCase, AttachCase, PromoteCase])
     def test_an_id_that_another_object_got_after_the_match_is_refused(self, client, server, build, monkeypatch):
         """The user of this request may not view the owner, so the text does not name it."""
