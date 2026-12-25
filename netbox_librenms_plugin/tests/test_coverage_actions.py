@@ -5122,6 +5122,66 @@ class TestDeviceConflictActionBranches:
         assert details.context["offers"][Action.LINK].withheld
         assert b'name="action" value="link"' not in details.content
 
+    def test_a_reported_type_that_changes_its_maker_before_the_lock_writes_no_unshown_serial(self):
+        """The offer planned no serial change; under the new maker of the type the locked write would make one."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.views.imports.serials import SERIAL_PLAN_CHANGED
+
+        view = self._make_view()
+        target = make_device("branches-type-maker", serial="BEFORE123")
+        target.primary_ip4 = ip_on(target, f"{ROW_ADDRESS}/32", "mgmt0")
+        target.save()
+        new_maker = Manufacturer.objects.create(name="Type maker", slug="type-maker")
+        plain_maker = Manufacturer.objects.create(name="Type maker plain", slug="type-maker-plain")
+        for maker in (target.device_type.manufacturer, new_maker):
+            NormalizationRule.objects.create(
+                scope="serial", match_pattern=r"^OLD-(.+)$", replacement=r"\1", manufacturer=maker
+            )
+        reported_type = DeviceType.objects.create(
+            manufacturer=new_maker, model="Type maker", slug="type-maker", part_number="TYPE-MAKER"
+        )
+        self._register_device(42, f"{target.name}-renamed", serial="OLD-0", hardware=reported_type.part_number)
+        request = self._request("update", target, "branches-type-maker-user", force="on")
+
+        def change_the_maker():
+            DeviceType.objects.filter(pk=reported_type.pk).update(manufacturer=plain_maker)
+
+        response = _post_at_the_first_lock(view, request, 42, change_the_maker)
+
+        self._assert_htmx_error(response, SERIAL_PLAN_CHANGED)
+        reloaded = Device.objects.get(pk=target.pk)
+        assert (reloaded.serial, reloaded.device_type_id) == ("BEFORE123", target.device_type_id)
+        assert stored_mapping_for_test(reloaded) is None
+
+    def test_a_serial_match_as_the_controller_offers_no_write_on_the_host(self, client):
+        """The controller reports the serial of its host in another form, and another hardware."""
+        from dcim.models import Device, DeviceType
+
+        _seed_decorated_serial_rule()
+        target = make_device("branches-controller-fields", serial="CONTROLLER-SN-1")
+        DeviceType.objects.create(
+            manufacturer=target.device_type.manufacturer,
+            model="Controller fields",
+            slug="controller-fields",
+            part_number="CONTROLLER-FIELDS",
+        )
+        self._register_device(42, f"{target.name}-oob", serial="S/N CONTROLLER-SN-1", hardware="CONTROLLER-FIELDS")
+        client.force_login(make_view_user("branches-controller-fields-user", [("change", Device)]))
+        details = client.get(
+            url_for("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": 42}),
+            {"server_key": self.server_key},
+            HTTP_HX_REQUEST="true",
+        )
+        validation = details.context["validation"]
+        assert (validation["existing_match_type"], validation["serial_action"]) == ("serial", "oob_candidate")
+
+        offers = details.context["offers"]
+
+        assert offers[Action.ATTACH_OOB] is not None
+        assert [action for action, offer in offers.items() if offer is not None and action != Action.ATTACH_OOB] == []
+
     def test_a_type_update_is_withheld_when_a_broken_serial_rule_stops_its_locks(self, client):
         """The locks of a type change read the rules of every manufacturer, so the dialog reads them too."""
         from dcim.models import Device, DeviceType, Manufacturer

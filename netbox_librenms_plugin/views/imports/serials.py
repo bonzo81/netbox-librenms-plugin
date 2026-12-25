@@ -22,6 +22,7 @@ from netbox_librenms_plugin.serial_identity import (
     compare,
     device_assignment,
     display,
+    follows_plan,
     is_identity,
     locked_context,
     locked_device_type,
@@ -39,6 +40,7 @@ from netbox_librenms_plugin.utils import exception_text_for
 logger = logging.getLogger(__name__)
 
 SERIAL_MATCH_LOST = "The serial no longer identifies this device alone. Refresh the validation and retry."
+SERIAL_PLAN_CHANGED = "What this action does with the LibreNMS serial changed. Open the details again."
 NO_VALID_SERIAL = "No valid serial from LibreNMS"
 # The serial has an identity only under the current type, and the action saves another type.
 FORCED_TYPE_SERIAL_NO_IDENTITY = (
@@ -108,12 +110,23 @@ def lock_serials(device, incoming, *, rules: SerialRules, retypes: bool) -> Rety
 
 
 def set_row_values(
-    device, fields, use, incoming, *, rules: SerialRules, user, serial_matched=False, locked=False, scope=None
+    device,
+    fields,
+    use,
+    incoming,
+    *,
+    rules: SerialRules,
+    user,
+    serial_matched=False,
+    locked=False,
+    scope=None,
+    planned=None,
 ) -> tuple[str | None, list[str]]:
     """
     Set *fields* and the serial *incoming* on *device*, and return why the serials refuse it, and the changed columns.
 
-    The dialog decides on a copy. A writer passes the *locked* row, and the *scope* of :func:`lock_serials`.
+    The dialog decides on a copy. A writer passes the *locked* row, the *scope* of :func:`lock_serials`, and the
+    serial that its offer *planned* to store: the write stores no other one.
     """
     if not locked and use is not SerialUse.IGNORE:
         read_lock_rules([incoming], rules=rules)
@@ -133,6 +146,8 @@ def set_row_values(
     )
     if refusal:
         return refusal, []
+    if locked and not follows_plan(device, serial, planned):
+        return SERIAL_PLAN_CHANGED, []
     if serial is not None:
         device.serial = serial
     if device_type is not None and (
