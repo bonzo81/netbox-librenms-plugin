@@ -1460,10 +1460,11 @@ class TestMergeLinks:
         assert stored_mapping_for_test(winner)["default"] == winner_entry
         assert stored_mapping_for_test(donor)["default"] == donor_entry
 
+    @pytest.mark.parametrize("winner_oob_id", [99, "99"])
     @pytest.mark.parametrize(("donor_host", "helps"), [(99, False), (42, True)])
-    def test_a_refused_merge_names_the_winner_link_only_when_its_removal_helps(self, donor_host, helps):
+    def test_a_refused_merge_names_the_winner_link_only_when_its_removal_helps(self, donor_host, helps, winner_oob_id):
         """The donor holds the winner's OOB ID too, so that ID would take the free slot again."""
-        winner = self._make_dev("eve-ng-02", {"default": {"id": 42, "oob": {"id": 99, "type": "idrac"}}})
+        winner = self._make_dev("eve-ng-02", {"default": {"id": 42, "oob": {"id": winner_oob_id, "type": "idrac"}}})
         donor = self._make_dev("router-spare", {"default": {"id": donor_host, "oob": {"id": 77, "type": "ilo"}}})
 
         with pytest.raises(ValueError, match="Cannot merge") as refused:
