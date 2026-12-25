@@ -1765,9 +1765,13 @@ def remove_new_object_refusal(validation: dict) -> None:
             issues.remove(text)
 
 
-def has_new_object_refusal(validation: dict) -> bool:
-    """Return whether *validation* has the refusal that :func:`set_new_object_refusal` added."""
-    return any(text in _NEW_OBJECT_REFUSALS for text in validation.get("issues") or ())
+def identity_blocks_import(validation: dict) -> bool:
+    """Return whether the row is ambiguous or refused as a new object, so the import creates nothing from it."""
+    return (
+        bool(validation.get("ambiguous_librenms_id"))
+        or validation.get("existing_match_type") == "ambiguous_hostname_or_serial"
+        or any(text in _NEW_OBJECT_REFUSALS for text in validation.get("issues") or ())
+    )
 
 
 def _validate_and_insert(row, _mapping_fields=frozenset()):

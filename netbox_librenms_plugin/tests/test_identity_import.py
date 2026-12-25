@@ -538,6 +538,15 @@ class TestRowWithoutAnAddress:
         assert ("select" in submitted) == (declared == "host")
         assert bool(root.xpath("//button[@type='submit']/@disabled")) == (declared == "controller")
 
+    def test_the_confirmation_submits_no_row_whose_id_two_devices_hold(self, client, seed):
+        for name in ("identity-import-first", "identity-import-second"):
+            make_device(name, librenms_cf={SERVER: ROW_ID})
+
+        text = _confirm(client, seed["role"], **_declare("host"))
+
+        assert f'id="bulk-entry-{ROW_ID}"' in text
+        assert 'name="select"' not in text
+
     def test_an_update_of_a_refused_card_can_accept_it(self, client, seed):
         """The form has no selection for a refused card, so the update names the card."""
         data = {"server_key": SERVER, f"role_{ROW_ID}": str(seed["role"].pk), "updated_card": str(ROW_ID)}
