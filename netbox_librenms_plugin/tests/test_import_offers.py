@@ -229,6 +229,11 @@ def serial_match_with_another_name(server):
     serve(server, hostname="new-name.example.net", serial=SERIAL)
 
 
+def serial_match_of_a_controller_that_only_its_sysname_names(server):
+    make_device("edge", serial=SERIAL)
+    serve(server, hostname="edge-mgmt.example.net", sysName="edge-oob", serial=SERIAL)
+
+
 def serial_match_with_the_same_name_in_a_chassis(server):
     holder = seed_mapping(make_device("chassis-holder"), SERVER, own=HOST_ID)
     make_virtual_chassis("offer-vc", holder, make_device("chassis-member", serial=SERIAL))
@@ -478,6 +483,7 @@ STATES = [
     name_match_of_the_controller_with_a_taken_slot,
     name_match_with_a_generic_controller_name,
     serial_match_with_another_name,
+    serial_match_of_a_controller_that_only_its_sysname_names,
     serial_match_with_the_same_name_in_a_chassis,
     address_match,
     address_match_at_the_oob_ip,
@@ -651,6 +657,19 @@ def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client,
     assert REFUSALS[Reason.OWN_CONTROLLER_ID] in text
     assert not Platform.objects.filter(name="Controller OS").exists()
     assert Device.objects.get(pk=host.pk).platform is None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_serial_match_with_an_oob_sysname_is_offered_only_as_the_controller(client, server):
+    """LibreNMS often knows a device by its address, so the hostname says nothing about the role."""
+    serial_match_of_a_controller_that_only_its_sysname_names(server)
+    dialog = open_dialog(client)
+    assert dialog.form(LINK, action="update") is None
+
+    post(client, OOB, **dialog.form(OOB).fields)
+
+    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": {"id": ROW_ID, "type": "oob"}}}
 
 
 @pytest.mark.django_db
