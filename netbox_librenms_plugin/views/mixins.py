@@ -610,12 +610,13 @@ class LibreNMSAPIMixin:
             self._librenms_api = LibreNMSAPI()
         return self._librenms_api
 
-    def resolve_librenms_id(self, obj, *, store=None):
+    def resolve_librenms_id(self, obj, *, store=None, merged=None):
         """
         Return ``(LibreNMS ID, None)``, or ``(None, lookup error)`` when *obj* has none that this request can use.
 
         A discovery stores the ID. A user who may not store it gets no discovery and a :class:`NotLinkedError`.
-        A caller that only shows the ID passes *store* False to discover it without a write.
+        A caller that only shows the ID passes *store* False to discover it without a write. A list passes *merged*,
+        whether a merge retired *obj*, from one query (``merged_pks``).
         """
         if store is None:
             store = can_store(self.request.user, obj)
@@ -623,7 +624,7 @@ class LibreNMSAPIMixin:
                 librenms_id = coerce_librenms_id(stored_librenms_id(obj, self.librenms_api.server_key))
                 return librenms_id, NotLinkedError(NOT_LINKED_MESSAGE) if librenms_id is None else None
         try:
-            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj, store=store)), None
+            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj, store=store, merged=merged)), None
         except LibreNMSIDConflictError as exc:
             return None, LibreNMSLookupError(str(exc), conflict=exc.conflict, named_message=exc.named_message)
 

@@ -532,11 +532,16 @@ def _chassis_rows(obj):
 
 @dataclass(frozen=True)
 class ChassisLinks:
-    """The pks of the rows of a chassis that hold a host ID, an OOB link, or a value that no reader decodes, on one server."""
+    """
+    The pks of the rows of a chassis that hold a host ID, an OOB link, or a value that no reader decodes, on one server.
+
+    ``retired`` has the rows that record a migration marker: each one was the donor of a merge.
+    """
 
     host: frozenset
     oob: frozenset
     unreadable: frozenset
+    retired: frozenset
 
     @property
     def holders(self) -> frozenset:
@@ -548,6 +553,15 @@ class ChassisLinks:
         """Return whether more than one row holds a link: no link is then the one of the chassis."""
         return len(self.holders) > 1
 
+    @property
+    def is_merged(self) -> bool:
+        """
+        Return whether a merge moved the links of the chassis to another device.
+
+        The merge marks the member that held the link, so another member can be the link owner after it.
+        """
+        return bool(self.retired)
+
 
 def _holds_unreadable_link(mapping: MappingState, server: str) -> bool:
     if mapping.container is ContainerStatus.INVALID:
@@ -556,20 +570,40 @@ def _holds_unreadable_link(mapping: MappingState, server: str) -> bool:
     return entry is not None and entry.oob_malformed
 
 
+def _records_migration(mapping: MappingState, server: str) -> bool:
+    entry = mapping.server(server)
+    return entry is not None and entry.migration.recorded
+
+
 def link_holders(rows, server: str) -> ChassisLinks:
-    """Return which of *rows* hold a link on *server*; the one reader of the chassis link holders."""
+    """Return which of *rows* hold a link or a migration marker on *server*; the one reader of the chassis links."""
     server = require_server_key(server)
     mappings = [(row.pk, read_mapping(row)) for row in rows]
     return ChassisLinks(
         host=frozenset(pk for pk, mapping in mappings if mapping.own_id(server) is not None),
         oob=frozenset(pk for pk, mapping in mappings if mapping.has_oob(server)),
         unreadable=frozenset(pk for pk, mapping in mappings if _holds_unreadable_link(mapping, server)),
+        retired=frozenset(pk for pk, mapping in mappings if _records_migration(mapping, server)),
     )
 
 
 def chassis_links(obj, server: str) -> ChassisLinks:
     """Return the link holders of the virtual chassis of *obj*, or of *obj* alone outside a chassis."""
     return link_holders(_chassis_rows(obj), server)
+
+
+def merged_pks(objs, server: str) -> frozenset:
+    """Return the pks of the Devices or VMs *objs*, all of one model, that a merge retired; one query for the members."""
+    objs = list(objs)
+    rows_of = {obj.pk: [obj] for obj in objs}
+    if chassis := {obj.virtual_chassis_id for obj in objs if getattr(obj, "virtual_chassis_id", None) is not None}:
+        members = {}
+        found = type(objs[0]).objects.filter(virtual_chassis_id__in=chassis)
+        for member in found.only("pk", "virtual_chassis_id", _STORAGE_FIELD):
+            members.setdefault(member.virtual_chassis_id, []).append(member)
+        for obj in objs:
+            rows_of[obj.pk] += members.get(obj.virtual_chassis_id, [])
+    return frozenset(pk for pk, rows in rows_of.items() if link_holders(rows, server).is_merged)
 
 
 # It names no device, because the viewer may not see the member that holds the link.
@@ -1412,6 +1446,13 @@ def _merge_refusal(winner, donor, stuck, *, removal_helps) -> str:
     return f"{text}, or remove the OOB link from '{winner.name}'." if removal_helps else f"{text}."
 
 
+# It names no device: the import preview shows it too.
+MERGE_PREVIOUS_WINNER = (
+    "Cannot merge: the device to merge is the winner of an earlier merge on this server. The earlier donor would then "
+    "point to a retired device."
+)
+
+
 def merge_geometry(winner, donor, server: str) -> MergeGeometry:
     """
     Decide where the links of *donor* on *server* go when it merges into *winner*.
@@ -1421,10 +1462,13 @@ def merge_geometry(winner, donor, server: str) -> MergeGeometry:
     without an ID is not a free slot.
 
     Raises:
-        ValueError: A side holds a legacy or corrupt value, or a donor link has no place in the winner.
+        ValueError: A side holds a legacy or corrupt value, a donor link has no place in the winner, or the chassis
+            of *donor* won an earlier merge.
 
     """
     server = require_server_key(server)
+    if retired_donor_pks((row.pk for row in _chassis_rows(donor)), server):
+        raise ValueError(MERGE_PREVIOUS_WINNER)
     winner_id, winner_oob, winner_oob_id = _merge_entry("winner", winner, server)
     donor_id, donor_oob, donor_oob_id = _merge_entry("donor", donor, server)
     own, oob = MappingRole.OWN, MappingRole.OOB
@@ -1496,8 +1540,7 @@ def merge_links(winner, donor, server: str, *, verdicts: Iterable, at: str | Non
     each move of :func:`merge_geometry`, with its transfer out of *donor*.
 
     Raises:
-        ValueError: A side holds a legacy or corrupt value, a donor link has no place in the winner, or *verdicts*
-            does not allow each move.
+        ValueError: :func:`merge_geometry` refuses the merge, or *verdicts* does not allow each move.
 
     """
     server = require_server_key(server)

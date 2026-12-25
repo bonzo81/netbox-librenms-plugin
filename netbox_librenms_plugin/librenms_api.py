@@ -548,7 +548,7 @@ class LibreNMSAPI:
         """Return the LibreNMS ID cached for *obj* on the server, or None."""
         return cache.get(librenms_id_cache_key(obj, server_key or self.server_key))
 
-    def get_librenms_id(self, obj, *, store):
+    def get_librenms_id(self, obj, *, store, merged=None):
         """
         Resolve the LibreNMS device ID of a Device or VM: the stored one, the cached one, or a discovered one.
 
@@ -556,6 +556,7 @@ class LibreNMSAPI:
             obj: Device or VirtualMachine.
             store (bool): Whether a discovered ID is stored on *obj*, or cached for an object that stores
                 no mapping. Pass True only when the user may write it (``identity_rule.can_store``).
+            merged (bool | None): Whether a merge retired *obj*, from a caller that read it for a list.
 
         Returns:
             int | None: LibreNMS device ID, or None when LibreNMS has no row for the object.
@@ -569,7 +570,7 @@ class LibreNMSAPI:
         librenms_id = self.get_stored_librenms_id(obj)
         if librenms_id is not None:
             return librenms_id
-        found = discover_host(self, obj, store=store)
+        found = discover_host(self, obj, store=store, merged=merged)
         if found.message is not None:
             raise refused_row_error(obj, found)
         return found.device_id

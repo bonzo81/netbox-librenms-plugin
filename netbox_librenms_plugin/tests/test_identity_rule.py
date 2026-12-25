@@ -37,6 +37,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    retire_into,
     seed_stored_mapping,
     seed_stored_mapping_row,
     stored_mapping_for_test,
@@ -65,11 +66,6 @@ def _set_oob_ip(device, address=ADDRESS):
 
 def _link(obj, entry):
     return seed_stored_mapping(obj, {SERVER: entry}, save=True)
-
-
-def _retire_into(donor, winner, server=SERVER, **entry):
-    marker = {"device_id": winner.pk, "server_key": server, "at": "2026-01-01T00:00:00Z"}
-    return seed_stored_mapping(donor, {server: {"_migrated_to": marker, **entry}}, save=True)
 
 
 def _platform(name):
@@ -267,6 +263,33 @@ class TestAddressRules:
 
 
 @pytest.mark.django_db
+class TestARetiredChassis:
+    """A merge moved the links of the chassis to another device, so no member takes a new link."""
+
+    @pytest.mark.parametrize("decide", [host_verdict, oob_verdict])
+    @pytest.mark.parametrize("signal", [Signal.NEW, Signal.CACHED, Signal.STORED])
+    def test_the_donor_and_its_chassis_get_no_link(self, decide, signal):
+        _chassis, (donor, member) = make_virtual_chassis_members("rule-retired")
+        winner = make_device("rule-retired-winner")
+        facts = RowFacts.from_row(_row())
+        assert decide(member, SERVER, facts, signal=signal).allowed
+        retire_into(donor, winner, SERVER)
+
+        for device in (donor, member):
+            assert decide(device, SERVER, facts, signal=signal).reasons == {Reason.MERGED}
+            assert decide(device, "secondary", facts, signal=signal).allowed
+        assert decide(winner, SERVER, facts, signal=signal).allowed
+
+    @pytest.mark.parametrize("side", [0, 1])
+    def test_a_retired_chassis_takes_part_in_no_other_merge(self, side):
+        pair = [make_device("trigger-kept"), make_device("trigger-serial")]
+        sibling = retire_into(make_device("trigger-sibling"), make_device("trigger-earlier"), SERVER)
+        make_virtual_chassis("trigger-chassis", pair[side], sibling)
+
+        assert merge_trigger_verdict(RowFacts.from_row(_row()), pair, SERVER).reasons == {Reason.MERGED}
+
+
+@pytest.mark.django_db
 class TestAddressScope:
     """The Devices whose OOB IP belongs to an object."""
 
@@ -274,23 +297,23 @@ class TestAddressScope:
         winner = make_device("scope-winner")
         _chassis, (donor, donor_member) = make_virtual_chassis_members("scope-donor")
         first_donor = make_device("scope-first-donor")
-        _retire_into(donor, winner)
-        _retire_into(first_donor, donor_member)
+        retire_into(donor, winner, SERVER)
+        retire_into(first_donor, donor_member, SERVER)
         make_device("scope-outsider")
 
         assert address_scope(winner, SERVER) == {winner.pk, donor.pk, donor_member.pk, first_donor.pk}
 
     def test_a_marker_cycle_ends(self):
         first, second = make_device("scope-cycle-a"), make_device("scope-cycle-b")
-        _retire_into(first, second)
-        _retire_into(second, first)
+        retire_into(first, second, SERVER)
+        retire_into(second, first, SERVER)
 
         assert address_scope(first, SERVER) == {first.pk, second.pk}
 
     def test_a_marker_beside_a_live_link_or_of_another_server_adds_nothing(self):
         winner = make_device("scope-plain-winner")
-        _retire_into(make_device("scope-live-donor"), winner, id=9)
-        _retire_into(make_device("scope-other-server"), winner, server="secondary")
+        retire_into(make_device("scope-live-donor"), winner, SERVER, id=9)
+        retire_into(make_device("scope-other-server"), winner, "secondary")
 
         assert address_scope(winner, SERVER) == {winner.pk}
 
@@ -302,7 +325,7 @@ class TestAddressScope:
         """The first stored read after a merge must not refuse the link that the merge moved."""
         winner = _link(make_device("scope-merged-winner"), HOST_ID)
         donor = _set_oob_ip(make_device("scope-merged-donor"))
-        _retire_into(donor, winner)
+        retire_into(donor, winner, SERVER)
 
         assert _verdict(winner, Signal.STORED).allowed
 

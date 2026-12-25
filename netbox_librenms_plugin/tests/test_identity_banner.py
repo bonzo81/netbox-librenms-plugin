@@ -22,7 +22,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.import_action_cases import MERGE, SERVER, hold_oob_ip, post, serve, stored
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import retire_into, seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
 HOST, CONTROLLER = "host", "controller"
@@ -253,22 +253,20 @@ class TestTheSyncPage:
         assert Device.objects.get(pk=donor.pk).oob_ip_id is not None
         for html in (_sync_page(client, winner), _get(client, _fragment_url(winner))):
             assert _banners(html) == set()
+        # The page of the donor shows the migration.
+        for html in (_sync_page(client, donor), _get(client, _fragment_url(donor))):
+            assert _banners(html) == set()
 
-    def test_a_second_merge_leaves_no_banner(self, client, stub):
-        client.force_login(make_superuser("banner-second-merge-user"))
+    def test_a_merge_chain_leaves_no_banner(self, client, stub):
+        """The OOB IP stays on the first donor, and its marker names a device that a second merge retired."""
         stub.register_device_row(OOB_ID, OOB_ID, ip=OOB_IP, hostname="banner-donor", os="ios")
-        donor = seed_mapping(make_device("banner-donor", serial="BANNER-DONOR"), SERVER, own=OOB_ID)
+        last = seed_mapping(make_device("banner-last"), SERVER, own=HOST_ID, oob=OOB_ID)
+        winner = retire_into(make_device("banner-winner"), last, SERVER)
+        donor = retire_into(make_device("banner-donor"), winner, SERVER)
         donor.oob_ip = ip_on(donor, f"{OOB_IP}/32", "mgmt0")
         donor.save()
-        winner = make_device("banner-winner", serial="BANNER-WINNER")
-        serve(stub, hostname=winner.name, serial=donor.serial)
-        post(client, MERGE, winner_pk=str(winner.pk))
+        _viewer(client)
 
-        last = seed_mapping(make_device("banner-last"), SERVER, own=HOST_ID)
-        serve(stub, hostname=last.name, serial=winner.serial)
-        post(client, MERGE, winner_pk=str(last.pk))
-
-        assert stored(last)[SERVER]["oob"]["id"] == OOB_ID
         assert _banners(_sync_page(client, last)) == set()
 
 
