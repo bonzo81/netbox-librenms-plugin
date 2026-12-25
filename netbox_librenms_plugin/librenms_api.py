@@ -574,6 +574,8 @@ class LibreNMSAPI:
         """
         from netbox_librenms_plugin.identity_rule import checked_cached_id, discover_host
 
+        if merged:
+            return None
         found = checked_cached_id(obj, self.server_key)
         if found is None:
             librenms_id = bound_librenms_id(obj, self.server_key)
