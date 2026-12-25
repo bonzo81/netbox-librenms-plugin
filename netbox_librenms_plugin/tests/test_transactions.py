@@ -37,6 +37,7 @@ from netbox_librenms_plugin.transactions import (
     run_transaction,
     saved_in_scope,
     update_existing_row,
+    savepoint_with_events,
 )
 from netbox_librenms_plugin.server_mappings import (
     LibreNMSPortBindingBusy,
@@ -941,3 +942,28 @@ def test_a_committed_event_for_an_object_the_request_already_queued_is_kept_as_w
 
     assert len(events) == 2
     assert events[0] is not events[1]
+
+
+# ---------------------------------------------------------------------------
+# savepoint_with_events
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("refused", [True, False])
+def test_a_savepoint_that_rolls_back_drops_the_events_of_its_block(refused):
+    from dcim.models import Site
+
+    with _netbox_request_context():
+        _site("before-the-block")
+        try:
+            with savepoint_with_events():
+                _site("in-the-block")
+                if refused:
+                    raise LookupError
+        except LookupError:
+            pass
+        names = [event["object"].name for event in _queued_events().values()]
+
+    assert names == ["before-the-block"] + ([] if refused else ["in-the-block"])
+    assert Site.objects.filter(name="in-the-block").exists() is (not refused)

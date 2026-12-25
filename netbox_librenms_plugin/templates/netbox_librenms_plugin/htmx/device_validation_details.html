@@ -753,7 +753,7 @@
                   <td class="py-0 pe-3"><span class="badge bg-purple-lt"><i class="mdi mdi-chip"></i> OOB</span></td>
                   <td class="py-0 pe-3 text-muted">--</td>
                   <td class="py-0 pe-3 text-muted"><i class="mdi mdi-arrow-right"></i></td>
-                  <td class="py-0">#{{ libre_device.device_id }} <span class="text-muted">({{ offers.attach_oob.plan.oob_type }}{% if libre_device.ip %}, {{ libre_device.ip }}{% endif %})</span></td>
+                  <td class="py-0">#{{ libre_device.device_id }} <span class="text-muted">({{ offers.attach_oob.plan.oob_type }}{% if not oob_ip.reason %}, {{ libre_device.ip }}{% endif %})</span></td>
                 </tr>
               </tbody>
             </table>

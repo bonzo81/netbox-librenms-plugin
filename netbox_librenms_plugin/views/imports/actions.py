@@ -98,7 +98,6 @@ from netbox_librenms_plugin.import_validation_helpers import (
     reset_cluster,
 )
 from netbox_librenms_plugin.ip_addressing import parse_host_address
-from netbox_librenms_plugin.ip_rules import ip_rules_for_request
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.librenms_ids import row_identity_matches
 from netbox_librenms_plugin.platform_versions import (
@@ -138,6 +137,7 @@ from netbox_librenms_plugin.tables.device_status import DeviceImportTable
 from netbox_librenms_plugin.transactions import (
     classify_conflict,
     lock_and_snapshot,
+    savepoint_with_events,
     update_existing_row,
 )
 from netbox_librenms_plugin.utils import (
@@ -150,7 +150,6 @@ from netbox_librenms_plugin.utils import (
     normalize_serial,
     normalize_stack_serial,
     resolve_naming_preferences,
-    same_host,
     save_interface_name_preference,
     save_user_pref,
     set_device_ip_fk,
@@ -180,6 +179,15 @@ from netbox_librenms_plugin.views.imports.offers import (
     needs_declared,
     serial_conflict,
     serial_differs,
+)
+from netbox_librenms_plugin.views.imports.oob_ip import (
+    OOB_IP_TEXTS,
+    OobIpReason,
+    address_is_free_for,
+    decide_oob_ip,
+    find_oob_address,
+    may_add,
+    usable_oob_interfaces,
 )
 from netbox_librenms_plugin.views.imports.shown import (
     SHOWN_CHANGED,
@@ -575,48 +583,12 @@ def _identity_refusal_response(verdict) -> HttpResponse:
 _IDENTITY_CHANGED = REFUSALS[Reason.IDENTITY_CHANGED]
 
 
-def _oob_ip_rule(request, ip_str):
-    """Return the IP mapping that ignores *ip_str* in the global table, or None; an invalid address is refused later."""
-    try:
-        address = parse_host_address(ip_str)
-    except ValueError:
-        return None
-    return ip_rules_for_request(request).decide(address, None)
+class _OobIpRefused(Exception):
+    """The attach sets no OOB IP; the savepoint around it rolls back."""
 
-
-class _OobIpClaimed(Exception):
-    """The locked OOB address is no longer free to re-home to the interface."""
-
-
-def _oob_ip_is_reassignable(candidate, interface) -> bool:
-    """
-    Return whether *candidate* may be re-homed to *interface* without taking another device's IP.
-
-    Shared by the pre-lock refusal and the post-lock re-verify so the two readings cannot drift.
-
-    Args:
-        candidate: The existing IPAddress row matching the requested host address.
-        interface: The interface the caller wants the address assigned to.
-
-    Returns:
-        bool: True when the row is free or already on this device, and no other device
-            references it through primary_ip4/primary_ip6/oob_ip.
-
-    """
-    from dcim.models import Device
-    from django.db.models import Q
-
-    assigned = candidate.assigned_object
-    if not (assigned is None or getattr(assigned, "device_id", None) == interface.device_id):
-        return False
-    # An unassigned row can still be ANOTHER device's primary_ip4/primary_ip6/oob_ip — a direct
-    # Device FK, separate from assigned_object and UNIQUE per address. Claiming it would trip that
-    # constraint and roll the whole attach back with an opaque IntegrityError.
-    return not (
-        Device.objects.filter(Q(primary_ip4=candidate) | Q(primary_ip6=candidate) | Q(oob_ip=candidate))
-        .exclude(pk=interface.device_id)
-        .exists()
-    )
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _acquire_serial_assignment_lock(serial: str) -> None:
@@ -849,7 +821,7 @@ class DeviceImportHelperMixin:
         if refusal is not None:
             return None, None, None, _htmx_error_response(refusal)
         row, validation, selections = self.get_validated_device_with_selections(device_id, request, libre_device=row)
-        digest = shown_digest(row, validation, self.librenms_api.server_key)
+        digest = shown_digest(request, row, validation, self.librenms_api.server_key)
         if not shown_is_current(request.POST if request.method == "POST" else request.GET, digest):
             return None, None, None, _htmx_error_response(SHOWN_CHANGED)
         return row, validation, selections, None
@@ -1878,13 +1850,6 @@ class DeviceVCDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         )
 
 
-def _usable_oob_interfaces(user, device):
-    """Return the interfaces of *device* that *user* may choose for the OOB IP; the form and its request share it."""
-    from dcim.models import Interface
-
-    return Interface.objects.restrict(user, "view").filter(device=device)
-
-
 def _suggest_oob_interface(device, oob_candidate, interfaces=None):
     """
     Suggest an interface (and default new-interface name) for an OOB IP.
@@ -1962,7 +1927,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         # The control of the dialog answers for itself, so its forms do not repeat the answer.
         choices = replace(selections, declared=None) if needs_declared(libre_device, validation) else selections
         shown = shown_fields(
-            shown_digest(libre_device, validation, self.librenms_api.server_key),
+            shown_digest(request, libre_device, validation, self.librenms_api.server_key),
             choices,
             use_sysname=use_sysname,
             strip_domain=strip_domain,
@@ -2005,6 +1970,8 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
 
     def _offer_context(self, libre_device, validation, selections) -> dict:
         """Return what the dialog shows of the import offers, and of the answer for a row without an address."""
+        from dcim.models import Interface
+
         declared = selections.declared or PRESELECTED_DECLARED
         offers = import_offers(self, validation, libre_device, declared=declared)
         host_action = next((action for action in HOST_ACTIONS if action in offers), None)
@@ -2027,13 +1994,14 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
                 "declared_url": self._declared_url(offers.device_id, validation, selections),
             }
         if attach is not None and not attach.withheld:
-            interfaces = list(_usable_oob_interfaces(self.request.user, attach.plan.owner))
+            interfaces = list(usable_oob_interfaces(self.request.user, attach.plan.owner))
             suggested_pk, new_name = _suggest_oob_interface(
                 attach.plan.owner, {"type": attach.plan.oob_type}, interfaces=interfaces
             )
             context |= {
                 "attach_link": _describe_existing_librenms_link(attach.plan.owner, self.librenms_api.server_key),
-                "sets_oob_ip": self._sets_oob_ip(attach.plan.owner, libre_device),
+                "oob_ip": decide_oob_ip(self.request, attach.plan.owner, libre_device.get("ip")),
+                "can_add_interface": may_add(self.request.user, Interface),
                 "oob_interfaces": interfaces,
                 "oob_suggested_interface_id": suggested_pk,
                 "oob_default_new_name": new_name,
@@ -2116,11 +2084,6 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         if (held["host_id"] or held["oob_id"]) and visible_object_label(holder, self.request.user):
             return held | {"through": holder}
         return link
-
-    def _sets_oob_ip(self, owner, libre_device) -> bool:
-        """Return whether an attach to *owner* writes its OOB IP: the row has an address that no rule ignores, and the slot is free."""
-        address = libre_device.get("ip")
-        return bool(address) and owner.oob_ip_id is None and _oob_ip_rule(self.request, address) is None
 
     def _merge_context(self, validation, offers) -> dict:
         """Return the two directions of the merge; the first one that is possible is selected."""
@@ -2891,133 +2854,16 @@ class AddAsOOBView(
             except ValueError as exc:
                 return _htmx_error_response(f"Invalid OOB data: {exc}")
 
-            update_fields = []
-
-            # Buffer OOB status messages and emit them only after the transaction
-            # commits — a message queued before _save_device() would survive a
-            # rollback and falsely claim the OOB link/IP was applied.
-            deferred_messages = []
-
-            # Set device.oob_ip from an interface-assigned IPAddress. NetBox
-            # requires oob_ip be assigned to one of the device's interfaces, so
-            # the user picks (or creates) the interface to hang the OOB IP on
-            # via the OOB-attach form. The linkage (attach_oob) saves with the device below.
-            if oob_ip_str and sync_device.oob_ip_id is None:
-                # The top-level gate only authorizes ("change", Device), but the
-                # IP-set sub-flow can create an Interface, create an IPAddress, or
-                # re-home an existing one. Require the model perms the requested
-                # operation actually needs; if missing, skip the IP-set (the link
-                # still commits) rather than hard-failing — a return here would
-                # roll back the whole transaction, including the linkage.
-                # The attach writes into the global table, so only a mapping without a VRF can ignore the address.
-                ip_rule = _oob_ip_rule(request, oob_ip_str)
-                perm_warning = (
-                    None if ip_rule else self._missing_oob_ip_permissions(request, oob_ip_str, device=sync_device)
-                )
-                oob_iface, iface_reason = (
-                    (None, None) if ip_rule or perm_warning else self._resolve_oob_interface(request, sync_device)
-                )
-                if ip_rule:
-                    deferred_messages.append(
-                        (messages.WARNING, f"OOB linked, but OOB IP {oob_ip_str} not set: {ip_rule.reason}.")
-                    )
-                elif perm_warning:
-                    deferred_messages.append((messages.WARNING, perm_warning))
-                elif iface_reason == "permission_add":
-                    # A concurrent delete turned an interface reuse into a create after the
-                    # pre-flight; the write-time re-check refused it for an add-lacking user.
-                    deferred_messages.append(
-                        (
-                            messages.WARNING,
-                            f"OOB linked, but OOB IP {oob_ip_str} not set — you lack permission to add an interface.",
-                        )
-                    )
-                elif iface_reason == "invalid_name":
-                    deferred_messages.append(
-                        (
-                            messages.WARNING,
-                            f"OOB linked, but OOB IP {oob_ip_str} not set — the chosen interface name is "
-                            "invalid (too long or contains unsupported characters).",
-                        )
-                    )
-                elif iface_reason == "unavailable":
-                    deferred_messages.append(
-                        (
-                            messages.WARNING,
-                            f"OOB linked, but OOB IP {oob_ip_str} not set — the chosen interface is not "
-                            "available to you. Choose another interface or another name.",
-                        )
-                    )
-                elif oob_iface is None:
-                    deferred_messages.append(
-                        (
-                            messages.INFO,
-                            "OOB linked. Choose an interface in the OOB form to also set the device's OOB IP.",
-                        )
-                    )
-                else:
-                    try:
-                        oob_ip, attach_reason = self._attach_oob_ip(request, oob_ip_str, oob_iface)
-                    except ValidationError as exc:
-                        from ipam.models import IPAddress
-
-                        refusal = exception_text_for(exc, IPAddress, request.user)
-                        deferred_messages.append(
-                            (messages.WARNING, f"OOB linked, but OOB IP {oob_ip_str} not set — {refusal}")
-                        )
-                    else:
-                        if oob_ip is None:
-                            if attach_reason == "permission_change":
-                                msg = (
-                                    f"OOB linked, but OOB IP {oob_ip_str} not set — you lack permission "
-                                    "to reassign the existing IP address."
-                                )
-                            elif attach_reason == "permission_add":
-                                msg = (
-                                    f"OOB linked, but OOB IP {oob_ip_str} not set — you lack permission "
-                                    "to add a new IP address."
-                                )
-                            else:
-                                msg = (
-                                    f"OOB linked, but couldn't set OOB IP {oob_ip_str} "
-                                    "(invalid, or already assigned to another device)."
-                                )
-                            deferred_messages.append((messages.WARNING, msg))
-                        else:
-                            # Guarded write: set_device_ip_fk() enforces that oob_ip is assigned to
-                            # an interface on sync_device (it is — _attach_oob_ip() just hung it
-                            # on oob_iface) before the batched update_fields save below, which skips
-                            # full_clean() and would otherwise accept an off-device address.
-                            update_fields.append(set_device_ip_fk(sync_device, "oob_ip", oob_ip, save=False))
-                            deferred_messages.append(
-                                (messages.INFO, f"Set OOB IP {oob_ip_str} on interface {oob_iface.name}.")
-                            )
-            elif oob_ip_str:
-                # The device already has an OOB IP set. Don't silently overwrite it — that could
-                # clobber an operator-set address — but don't let the user believe the controller's
-                # IP was applied either. Surface that the existing OOB IP was kept when it differs
-                # from the LibreNMS controller's IP (an equal one needs no message; it's correct).
-                existing_oob_host = str(parse_host_address(str(sync_device.oob_ip)))
-                # Compare version-aware (same_host parses both sides) so an equal address in a
-                # different textual form — expanded vs compressed IPv6, or hex case — isn't reported
-                # as "a different OOB IP". A raw != would warn on 2001:db8::1 vs 2001:0db8:...:0001.
-                if not same_host(existing_oob_host, oob_ip_str):
-                    deferred_messages.append(
-                        (
-                            messages.WARNING,
-                            f"OOB linked, but OOB IP {oob_ip_str} not set — the device already has a "
-                            f"different OOB IP ({existing_oob_host}). Clear the existing OOB IP first "
-                            "to set the controller's IP.",
-                        )
-                    )
+            # The link is saved with the device below, also when the OOB IP is not set.
+            update_fields, deferred_messages = self._set_oob_ip(request, sync_device, oob_ip_str)
 
             if err := _save_device(
                 sync_device, update_fields, checked=checked, request=request, mapping=mapping_change
             ):
                 # _save_device returns an error response (it doesn't raise), so returning
                 # here would exit the atomic block normally and COMMIT the Interface/IP
-                # rows created above by _resolve_oob_interface()/_attach_oob_ip(). Mark the
-                # transaction rollback-only so those side effects are discarded too.
+                # rows created above by _set_oob_ip(). Mark the transaction rollback-only
+                # so those side effects are discarded too.
                 transaction.set_rollback(True)
                 return err
 
@@ -3055,119 +2901,42 @@ class AddAsOOBView(
         response["HX-Trigger"] = json.dumps({"validationRefresh": {"deviceId": device_id}})
         return response
 
-    @staticmethod
-    def _missing_oob_ip_permissions(request, ip_str, device=None):
+    def _set_oob_ip(self, request, device, address) -> tuple[list[str], list[tuple]]:
         """
-        Return a warning string naming missing perms for the OOB-IP set, or None.
+        Set the OOB IP of the locked *device* to the row address *address* on the interface that the form names.
 
-        The OOB-attach view authorizes ``("change", Device)`` at the top, but the
-        IP-set sub-flow can additionally create an :class:`Interface` (when the user
-        picks ``__new__``), create an :class:`IPAddress` (no record for the host yet),
-        or re-home an existing one. Check the model perms the requested operation
-        actually needs so a caller with only Device-change rights can't mutate
-        Interface/IPAddress through this view.
-
-        A malformed *ip_str* short-circuits to an invalid-IP warning: the
-        ``address__net_host`` preflight below would raise on it, and
-        _attach_oob_ip() would reject it anyway, so surface the same non-attachable
-        outcome here.
-
-        Args:
-            request: The current HTTP request (source of the interface selection).
-            ip_str (str): The OOB IP address to attach.
-            device: The target device, used to check whether a named interface
-                already exists.
+        The caller saves the changed columns, and queues the messages after its commit. A refusal keeps the link and
+        rolls back the interface that the request created.
 
         Returns:
-            str | None: A warning naming the missing permission(s) or invalid IP, or
-                None when no extra permission is needed.
+            tuple: The changed columns of *device*, and the level and the text of each message.
 
         """
-        from dcim.models import Interface
         from ipam.models import IPAddress
-        from utilities.permissions import get_permission_for_model
 
-        try:
-            canonical_host = str(parse_host_address(ip_str))
-        except ValueError:
-            return f"OOB linked, but OOB IP {ip_str} not set — the IP address is invalid."
-
-        needed = []
-        iface_id = (request.POST.get("oob_interface_id") or "").strip()
-        new_iface_name = (request.POST.get("oob_new_interface_name") or "").strip()
-        # No interface target selected — empty, or "__new__" without a name — means
-        # _resolve_oob_interface() returns no interface and oob_ip is never set, so neither an
-        # Interface nor an IPAddress mutation runs. Don't demand add/change perms (or emit a
-        # permission warning) for a write that won't happen; that just blocks the intended
-        # "choose an interface" flow with a misleading error.
-        has_interface_target = (iface_id and iface_id != "__new__") or (iface_id == "__new__" and bool(new_iface_name))
-        if not has_interface_target:
-            return None
-        if iface_id == "__new__" and new_iface_name:
-            # _resolve_oob_interface() reuses an existing (device, name) interface, so no
-            # Interface write happens then. Only require 'add' when it doesn't already
-            # exist, so a change-Device user picking an existing name isn't needlessly
-            # blocked. This is an unlocked pre-flight for the warning UX only —
-            # _resolve_oob_interface() re-verifies 'add' from the locked row before any
-            # real create, so a create-via-race can't slip past this read.
-            usable = _usable_oob_interfaces(request.user, device).filter(name=new_iface_name)
-            exists = device is not None and usable.exists()
-            if not exists:
-                needed.append(("add", Interface))
-
-        # Creating a new IPAddress needs 'add'; re-homing an existing one needs 'change'.
-        # But _attach_oob_ip() does NOT save when the existing IP is already assigned to
-        # the selected interface — in that case no IPAddress mutation occurs, so a user
-        # with only Device-change rights should not be blocked.
-        # Mirror _attach_oob_ip's ambiguity rule: net_host ignores prefix length, so more
-        # than one row can match. Fetch up to two so an ambiguous match (which the write
-        # path refuses) conservatively requires 'change' here rather than wrongly taking
-        # the already-on-selected-interface shortcut and waving the request through.
-        # Global table only (vrf__isnull) — the write path never touches VRF rows: it
-        # creates a global /32, so a same-host address in a tenant VRF must demand 'add',
-        # not 'change'.
-        matches = list(IPAddress.objects.filter(address__net_host=canonical_host, vrf__isnull=True)[:2])
-        ambiguous = len(matches) > 1
-        existing = matches[0] if matches else None
-        if existing is None:
-            needed.append(("add", IPAddress))
-        else:
-            already_on_selected_iface = False
-            if not ambiguous:
-                # Resolve the interface the IP would actually land on, mirroring
-                # _resolve_oob_interface(): an explicit PK, or — for the "__new__" branch — the
-                # existing (device, name) interface it reuses when one already exists. If the IP
-                # is already assigned there, _attach_oob_ip() is a no-op, so a change-Device-only
-                # user must not be blocked on change-IPAddress.
-                selected_iface_pk = None
-                if iface_id and iface_id != "__new__":
-                    # Read the id exactly as _resolve_oob_interface does, or the two disagree.
-                    selected_iface_pk = coerce_model_pk(iface_id)
-                elif iface_id == "__new__" and new_iface_name and device is not None:
-                    selected_iface_pk = (
-                        _usable_oob_interfaces(request.user, device)
-                        .filter(name=new_iface_name)
-                        .values_list("pk", flat=True)
-                        .first()
-                    )
-                if selected_iface_pk is not None:
-                    # Compare the assigned-object TYPE too: assigned_object is a GenericForeignKey,
-                    # so a different model (e.g. a VMInterface) sharing the selected Interface's pk
-                    # must not be treated as "already on the selected interface" and wave the
-                    # change-IPAddress permission through.
-                    assigned = existing.assigned_object
-                    already_on_selected_iface = isinstance(assigned, Interface) and assigned.pk == selected_iface_pk
-            if not already_on_selected_iface:
-                needed.append(("change", IPAddress))
-
-        missing = [
-            perm
-            for action, model in needed
-            if not request.user.has_perm(perm := get_permission_for_model(model, action))
-        ]
-        if missing:
-            return f"OOB linked, but OOB IP not set — missing permission(s): {', '.join(missing)}."
-        return None
+        decision = decide_oob_ip(request, device, address)
+        if decision.reason in (OobIpReason.NO_ADDRESS, OobIpReason.ALREADY_SET):
+            return [], []
+        refusal = decision.text
+        if decision.reason is None:
+            try:
+                with savepoint_with_events():
+                    interface, reason = self._resolve_oob_interface(request, device)
+                    if interface is None and reason is None:
+                        text = "OOB linked. Choose an interface in the OOB form to also set the device's OOB IP."
+                        return [], [(messages.INFO, text)]
+                    if reason is None:
+                        oob_ip, reason = self._attach_oob_ip(request, address, interface)
+                    if reason is not None:
+                        raise _OobIpRefused(reason)
+            except _OobIpRefused as refused:
+                refusal = OOB_IP_TEXTS[refused.reason]
+            except ValidationError as exc:
+                refusal = exception_text_for(exc, IPAddress, request.user)
+            else:
+                column = set_device_ip_fk(device, "oob_ip", oob_ip, save=False)
+                return [column], [(messages.INFO, f"Set OOB IP {address} on interface {interface.name}.")]
+        return [], [(messages.WARNING, f"OOB linked, but OOB IP {address} not set: {refusal}")]
 
     @staticmethod
     def _resolve_oob_interface(request, device):
@@ -3177,11 +2946,8 @@ class AddAsOOBView(
         Reads ``oob_interface_id`` from the OOB-attach form: an interface PK, or the
         sentinel ``"__new__"`` to create one named ``oob_new_interface_name``.
 
-        The caller runs inside ``transaction.atomic()``. The add-vs-reuse permission
-        decision can only be made from the locked row: the unlocked pre-flight in
-        ``_missing_oob_ip_permissions`` can race a concurrent delete and wave through
-        a change-Device-only user, so re-verify ``add`` here before creating.
-        Symmetric to the re-check in :meth:`_attach_oob_ip`.
+        The caller runs inside ``transaction.atomic()``. Only the locked row decides
+        between reuse and create, so the ``add`` permission is checked here.
 
         Args:
             request: The current HTTP request (source of the interface selection).
@@ -3189,15 +2955,12 @@ class AddAsOOBView(
 
         Returns:
             tuple: ``(interface, None)`` on success, ``(None, None)`` when no
-                selection was made, ``(None, "permission_add")`` when creating is
-                required but the user lacks Interface ``add``, ``(None, "invalid_name")``
-                for a malformed new name, or ``(None, "unavailable")`` when the
-                requested interface is outside the caller's view scope.
+                selection was made, or ``(None, reason)`` with the :class:`OobIpReason`
+                that refuses the selection.
 
         """
         from dcim.models import Interface
         from django.core.exceptions import ValidationError
-        from utilities.permissions import get_permission_for_model
 
         iface_id = (request.POST.get("oob_interface_id") or "").strip()
         if iface_id == "__new__":
@@ -3207,9 +2970,9 @@ class AddAsOOBView(
             # Lock the candidate so a concurrent create/delete can't flip add-vs-reuse
             # between this check and the create below.
             # Scope BEFORE locking: locking first lets a caller hold a row it cannot even see and
-            # stall concurrent work on it. Lock only within the caller's view scope.
+            # stall concurrent work on it. Lock only within the caller's scope.
             existing = (
-                _usable_oob_interfaces(request.user, device)
+                usable_oob_interfaces(request.user, device)
                 # of=("self",): restrict() joins the permission tables, and a bare
                 # select_for_update() would try to lock those joined rows too.
                 .select_for_update(of=("self",))
@@ -3221,9 +2984,9 @@ class AddAsOOBView(
             # The name may still be taken by a row outside that scope; refuse rather than race the
             # create below into an IntegrityError. `.exists()` reads no row data and takes no lock.
             if Interface.objects.filter(device=device, name=name).exists():
-                return None, "unavailable"
-            if not request.user.has_perm(get_permission_for_model(Interface, "add")):
-                return None, "permission_add"
+                return None, OobIpReason.INTERFACE_UNAVAILABLE
+            if not may_add(request.user, Interface):
+                return None, OobIpReason.ADD_INTERFACE
             # Nested savepoint: catching IntegrityError without one would poison the outer
             # transaction. A concurrent create of the same (device, name) — guarded by the
             # dcim_interface_unique_device_name constraint — means we just reuse the winner.
@@ -3237,20 +3000,20 @@ class AddAsOOBView(
                     iface.save()
                     return iface, None
             except (ValidationError, DataError):
-                return None, "invalid_name"
+                return None, OobIpReason.INTERFACE_NAME
             except IntegrityError:
                 # Lock the row we hand back: the OOB-IP assignment is generic-relational,
                 # not FK-protected, so a concurrent delete before the IP save would orphan
                 # oob_ip on a missing interface. select_for_update blocks that delete.
                 existing = (
-                    _usable_oob_interfaces(request.user, device)
+                    usable_oob_interfaces(request.user, device)
                     .select_for_update(of=("self",))
                     .filter(name=name)
                     .first()
                 )
-                # The winner of the race can sit outside the caller's view scope, which is the
+                # The winner of the race can sit outside the caller's scope, which is the
                 # same refusal as the pre-create check above.
-                return (existing, None) if existing is not None else (None, "unavailable")
+                return (existing, None) if existing is not None else (None, OobIpReason.INTERFACE_UNAVAILABLE)
         if iface_id:
             # Same pk rule as every other client-supplied id: ASCII digits, positive, in range.
             iface_pk = coerce_model_pk(iface_id)
@@ -3260,12 +3023,10 @@ class AddAsOOBView(
                 # Lock the reused row too (same orphan-on-concurrent-delete reasoning).
                 # Scoped like every other client-supplied id: the device filter proves where the
                 # interface sits, not that the caller's grant covers it.
-                interface = (
-                    _usable_oob_interfaces(request.user, device).select_for_update(of=("self",)).get(pk=iface_pk)
-                )
+                interface = usable_oob_interfaces(request.user, device).select_for_update(of=("self",)).get(pk=iface_pk)
                 return interface, None
             except Interface.DoesNotExist:
-                return None, "unavailable"
+                return None, OobIpReason.INTERFACE_UNAVAILABLE
         return None, None
 
     @staticmethod
@@ -3284,72 +3045,48 @@ class AddAsOOBView(
             interface: The interface the address should be assigned to.
 
         Returns:
-            tuple: ``(ip, None)`` on success, or ``(None, reason)`` where *reason* is
-                ``"invalid"``, ``"conflict"`` (already on another device / create
-                race), or ``"permission"``.
+            tuple: ``(ip, None)`` on success, or ``(None, reason)`` with an :class:`OobIpReason`.
 
         """
         from ipam.models import IPAddress
-        from utilities.permissions import get_permission_for_model
 
         try:
             parsed = parse_host_address(ip_str)
         except ValueError:
-            return None, "invalid"
+            return None, OobIpReason.INVALID
 
         # Lock the candidate row(s) — the caller runs inside transaction.atomic() — so a
         # concurrent attach can't flip the assignment between this ownership check and
         # the save. NetBox places no unique constraint on IPAddress.address, so the
         # create path stays best-effort: this narrows the TOCTOU window, it can't close it.
-        # net_host ignores prefix length, so several rows can share the same host IP;
-        # fetch up to two and refuse rather than re-home the wrong one by DB ordering.
-        # Scope to the global table (vrf__isnull): the create path below makes a global
-        # /32, and a same-host address inside a tenant VRF is a DIFFERENT address
-        # (overlapping RFC1918 space) — re-homing it would hijack that VRF's IPAM record.
         # Scope BEFORE locking: locking first lets a caller hold a row it cannot even see and
-        # stall concurrent work on it. The ambiguity check still has to see every row, so it
-        # reads unlocked and by pk only, then the lock is taken inside the caller's change scope.
-        host_rows = list(IPAddress.objects.filter(address__net_host=str(parsed), vrf__isnull=True)[:2])
-        if len(host_rows) > 1:
-            return None, "conflict"
-        if host_rows:
-            # Ownership belongs to the data, not the caller, so judge it before taking any lock:
-            # a row owned elsewhere is refused without ever being pinned.
-            if not _oob_ip_is_reassignable(host_rows[0], interface):
-                return None, "conflict"
+        # stall concurrent work on it. So the unlocked row decides first, and then the lock is
+        # taken inside the caller's change scope.
+        existing, reason = find_oob_address(request.user, interface.device, parsed)
+        if reason is not None:
+            return None, reason
+        if existing is not None:
 
             def rehome(row):
                 # Re-verify from the locked row: a concurrent attach could have claimed it since the read above.
-                if not _oob_ip_is_reassignable(row, interface):
-                    raise _OobIpClaimed
+                if not address_is_free_for(row, interface.device):
+                    raise _OobIpRefused(OobIpReason.ADDRESS_TAKEN)
                 if row.assigned_object == interface:
                     return False
                 row.assigned_object = interface
 
-            # Re-homing an existing IP is a 'change', so the row is locked only inside the caller's
-            # change scope: the unlocked pre-flight in _missing_oob_ip_permissions can race a
-            # concurrent create and wave through an 'add'-only user, and this scope catches that.
             try:
                 return (
                     update_existing_row(
-                        IPAddress.objects.restrict(request.user, "change").filter(pk=host_rows[0].pk), rehome
+                        IPAddress.objects.restrict(request.user, "change").filter(pk=existing.pk), rehome
                     ),
                     None,
                 )
             except IPAddress.DoesNotExist:
-                # The row was there a moment ago, so the caller's change grant does not cover it,
-                # or it was deleted in the race.
-                return None, "permission_change"
-            except _OobIpClaimed:
-                return None, "conflict"
-
-        # No row exists under the lock → this is a create, which needs 'add'. Re-verify
-        # it here: the unlocked pre-flight in _missing_oob_ip_permissions may have seen an
-        # existing row (and so only checked 'change'); if a concurrent delete removed that
-        # row between pre-flight and this lock, an 'add'-lacking user must not slip through.
-        # Symmetric to the 'change' re-check on the re-home path above.
-        if not request.user.has_perm(get_permission_for_model(IPAddress, "add")):
-            return None, "permission_add"
+                # Another request deleted the row, or moved it out of the caller's change grant.
+                return None, OobIpReason.CHANGE_ADDRESS
+            except _OobIpRefused as refused:
+                return None, refused.reason
 
         mask = "/128" if parsed.version == 6 else "/32"
         # Nested savepoint: the caller runs inside transaction.atomic(), and catching
@@ -3364,7 +3101,7 @@ class AddAsOOBView(
                     None,
                 )
         except IntegrityError:
-            return None, "conflict"
+            return None, OobIpReason.ADDRESS_TAKEN
 
 
 class PromoteToHostView(

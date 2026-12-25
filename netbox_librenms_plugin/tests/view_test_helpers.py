@@ -61,7 +61,7 @@ def shown_values(user, device_id, data):
         validation, _intent = view.validate_and_apply_selections(device_id, request, row)
     except InvalidImportIntent:
         return {}
-    return {SHOWN_FIELD: shown_digest(row, validation, view.librenms_api.server_key)}
+    return {SHOWN_FIELD: shown_digest(request, row, validation, view.librenms_api.server_key)}
 
 
 def with_shown(client, device_id, data):

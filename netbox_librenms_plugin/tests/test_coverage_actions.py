@@ -5394,7 +5394,7 @@ class TestAddAsOOBViewPost:
             if superuser
             else "NetBox refuses the IP address (only a superuser sees the message)"
         )
-        assert view_message_texts(request, "warning") == [f"OOB linked, but OOB IP 198.18.9.255 not set — {detail}"]
+        assert view_message_texts(request, "warning") == [f"OOB linked, but OOB IP 198.18.9.255 not set: {detail}"]
 
     def test_aborts_when_librenms_id_owned_by_another_device(self):
         """The incoming OOB controller id must not already belong to another NetBox device."""
@@ -6587,7 +6587,7 @@ class TestResolveOOBInterface:
         assert Interface.objects.filter(device=dev, name="idrac0").exists()
 
     def test_create_new_interface_invalid_name_returns_reason(self):
-        """A name far over the length limit fails real ``full_clean`` → reason 'invalid_name' (surfaced as a warning), not a 500, and nothing is persisted."""
+        """A name far over the length limit fails real ``full_clean`` → reason 'interface_name' (surfaced as a warning), not a 500, and nothing is persisted."""
         from django.db import transaction
 
         from dcim.models import Interface
@@ -6602,7 +6602,7 @@ class TestResolveOOBInterface:
         with transaction.atomic():
             result_iface, reason = view._resolve_oob_interface(req, dev)
         assert result_iface is None
-        assert reason == "invalid_name"
+        assert reason == "interface_name"
         assert not Interface.objects.filter(device=dev, name=long_name).exists()
 
     def test_new_reuses_existing_locked_interface(self):
@@ -6650,7 +6650,7 @@ class TestResolveOOBInterface:
 
         # A dedicated reason, not the "no selection made" pair: the caller DID choose a name, and
         # the message chain would otherwise tell the operator to choose one.
-        assert result_iface is None and reason == "unavailable"
+        assert result_iface is None and reason == "interface_unavailable"
 
     def test_explicit_pk_outside_the_view_grant_reports_the_scope_reason(self):
         """An explicit PK the caller may not view must report the scope reason, not "no selection"."""
@@ -6672,9 +6672,9 @@ class TestResolveOOBInterface:
 
         # The caller DID select an interface, so the "no selection made" pair would make the
         # message chain tell the operator to choose one.
-        assert result_iface is None and reason == "unavailable"
+        assert result_iface is None and reason == "interface_unavailable"
 
-    def test_create_without_add_perm_returns_permission_add(self):
+    def test_create_without_add_perm_is_refused(self):
         """No existing row + user lacks Interface 'add' → the write-time re-check refuses the create rather than silently creating it."""
         from django.db import transaction
 
@@ -6689,7 +6689,7 @@ class TestResolveOOBInterface:
         )
         with transaction.atomic():
             result_iface, reason = view._resolve_oob_interface(req, dev)
-        assert result_iface is None and reason == "permission_add"
+        assert result_iface is None and reason == "add_interface"
         assert not Interface.objects.filter(device=dev, name="idrac0").exists()
 
     def test_new_without_name_returns_none(self):
@@ -6826,9 +6826,9 @@ class TestAttachOOBIp:
         make_ip("10.0.0.9/24", assigned_object=other_iface)
         with transaction.atomic():
             ip, reason = view._attach_oob_ip(_make_request(post={}), "10.0.0.9", iface)
-        assert ip is None and reason == "conflict"
+        assert ip is None and reason == "address_taken"
 
-    def test_ambiguous_match_returns_conflict(self):
+    def test_ambiguous_match_is_refused(self):
         """Two IPAddress rows share the host IP (net_host ignores prefix length): refuse rather than re-home the wrong one by DB ordering."""
         from django.db import transaction
 
@@ -6841,7 +6841,7 @@ class TestAttachOOBIp:
         make_ip("10.0.0.9/32")
         with transaction.atomic():
             ip, reason = view._attach_oob_ip(_make_request(post={}), "10.0.0.9", iface)
-        assert ip is None and reason == "conflict"
+        assert ip is None and reason == "ambiguous"
         # Neither was re-homed and no third row was created.
         assert IPAddress.objects.filter(address__net_host="10.0.0.9").count() == 2
 
@@ -6856,7 +6856,7 @@ class TestAttachOOBIp:
         req = _make_request(post={})
         with transaction.atomic():
             ip, reason = view._attach_oob_ip(req, "10.0.0.9", iface)
-        assert ip is None and reason == "permission_change"
+        assert ip is None and reason == "change_address"
         existing.refresh_from_db()
         assert existing.assigned_object is None  # not re-homed
 
@@ -6879,7 +6879,7 @@ class TestAttachOOBIp:
         with transaction.atomic():
             ip, reason = view._attach_oob_ip(request, "10.0.0.9", interface)
 
-        assert ip is None and reason == "permission_change"
+        assert ip is None and reason == "change_address"
         hidden.refresh_from_db()
         assert hidden.assigned_object is None
 
@@ -6895,7 +6895,7 @@ class TestAttachOOBIp:
         req = _make_request(post={})
         with transaction.atomic():
             ip, reason = view._attach_oob_ip(req, "10.0.0.9", iface)
-        assert ip is None and reason == "permission_add"
+        assert ip is None and reason == "add_address"
         assert not IPAddress.objects.filter(address__net_host="10.0.0.9").exists()
 
     def test_locks_candidate_row_with_select_for_update(self):
@@ -6926,185 +6926,77 @@ class TestAttachOOBIp:
 
 
 @pytest.mark.django_db
-class TestMissingOOBIpPermissions:
-    """AddAsOOBView._missing_oob_ip_permissions: the IP-set sub-flow must require Interface/IPAddress perms, not just the top-level ('change', Device)."""
+class TestDecideOobIp:
+    """decide_oob_ip: which rows of the address count, and which permissions the attach needs."""
 
-    def _view(self):
-        from netbox_librenms_plugin.views.imports.actions import AddAsOOBView
+    ADDRESS = "10.0.0.9"
 
-        return object.__new__(AddAsOOBView)
+    def _reason(self, device, *grants, address=ADDRESS):
+        from netbox_librenms_plugin.views.imports.oob_ip import decide_oob_ip
 
-    def test_none_when_user_has_all_perms(self):
+        request = make_view_request("post", {}, user=make_view_user("oob-decision-user", grants))
+        return decide_oob_ip(request, device, address).reason
+
+    def test_a_new_address_and_a_new_interface_need_the_add_permissions(self):
         from dcim.models import Interface
         from ipam.models import IPAddress
-        from netbox_librenms_plugin.tests.conftest import make_device
 
-        view = self._view()
-        device = make_device("oob-perm-all")  # no idrac0 interface, no IP for 10.0.0.9 yet
-        req = make_view_request(
-            "post",
-            {"oob_interface_id": "__new__", "oob_new_interface_name": "idrac0"},
-            user=make_view_user(
-                "oob-perm-all-user",
-                [("add", Interface), ("add", IPAddress), ("change", IPAddress)],
-            ),
-        )
-        assert view._missing_oob_ip_permissions(req, "10.0.0.9", device=device) is None
+        device = make_device("oob-decision")
 
-    def test_blocks_new_interface_without_add_interface(self):
-        from netbox_librenms_plugin.tests.conftest import make_device
+        assert self._reason(device, ("add", Interface), ("add", IPAddress)) is None
 
-        view = self._view()
-        # idrac0 does NOT exist on the device → _resolve_oob_interface would create it → add_interface.
-        device = make_device("oob-perm-noaddiface")
-        req = _make_request(post={"oob_interface_id": "__new__", "oob_new_interface_name": "idrac0"})
-        msg = view._missing_oob_ip_permissions(req, "10.0.0.9", device=device)
-        assert msg is not None and "add_interface" in msg
-
-    def test_invalid_ip_short_circuits_before_net_host_lookup(self):
-        """A malformed IP returns an invalid-IP warning without running the address__net_host preflight (which would raise on it)."""
-        from django.db import connection
-        from django.test.utils import CaptureQueriesContext
-
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        view = self._view()
-        device = make_device("oob-perm-badip")
-        req = _make_request(post={"oob_interface_id": "5"})
-        with CaptureQueriesContext(connection) as ctx:
-            msg = view._missing_oob_ip_permissions(req, "not-an-ip", device=device)
-        assert msg is not None and "invalid" in msg.lower()
-        # The net_host preflight must never run for a malformed IP (real-DB proof it short-circuits).
-        assert not any("ipam_ipaddress" in q["sql"].lower() for q in ctx.captured_queries)
-
-    def test_no_interface_target_skips_ip_permission_check(self):
-        """No interface selected (empty, or '__new__' without a name) → no Interface/IPAddress write runs, so no add/change perm is demanded and the net_host preflight never runs."""
-        from django.db import connection
-        from django.test.utils import CaptureQueriesContext
-
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        view = self._view()
-        device = make_device("oob-perm-notarget")
-        for post in ({}, {"oob_interface_id": ""}, {"oob_interface_id": "__new__", "oob_new_interface_name": ""}):
-            req = _make_request(post=post)
-            # AnonymousUser denies everything. If the IP check ran, it would return a warning.
-            with CaptureQueriesContext(connection) as ctx:
-                assert view._missing_oob_ip_permissions(req, "10.0.0.9", device=device) is None
-            assert not any("ipam_ipaddress" in q["sql"].lower() for q in ctx.captured_queries)
-
-    def test_new_interface_name_that_already_exists_does_not_require_add(self):
-        """__new__ + an existing interface name is reused by _resolve_oob_interface, so no Interface write happens — 'add_interface' must NOT be required for a user with change-Device + add_ipaddress."""
+    @pytest.mark.parametrize(("missing", "reason"), [("address", "add_address"), ("interface", "add_interface")])
+    def test_a_missing_add_permission_is_a_reason(self, missing, reason):
         from dcim.models import Interface
         from ipam.models import IPAddress
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface
 
-        view = self._view()
-        device = make_device("oob-perm-reuse")
-        make_interface(device, "idrac0")  # already exists on THIS device → reused, no create
-        # A same-named interface on ANOTHER device must not count (the existence check is device-scoped).
-        make_interface(make_device("oob-perm-reuse-other"), "idrac0")
-        req = make_view_request(
-            "post",
-            {"oob_interface_id": "__new__", "oob_new_interface_name": "idrac0"},
-            user=make_view_user("oob-perm-reuse-user", [("add", IPAddress), ("view", Interface)]),
-        )
-        assert view._missing_oob_ip_permissions(req, "10.0.0.9", device=device) is None
+        grant = ("add", Interface) if missing == "address" else ("add", IPAddress)
 
-        # A user who may not view that interface gets the same answer as for a name that is free.
-        req.user = make_view_user("oob-perm-hidden-user", [("add", IPAddress)])
-        hidden = view._missing_oob_ip_permissions(req, "10.0.0.9", device=device)
-        req.POST = req.POST.copy()
-        req.POST["oob_new_interface_name"] = "free-name"
-        assert hidden == view._missing_oob_ip_permissions(req, "10.0.0.9", device=device) is not None
+        assert self._reason(make_device("oob-decision"), grant) == reason
 
-    def test_requires_add_ipaddress_when_creating(self):
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface
+    @pytest.mark.parametrize("address", ["not-an-ip", "10.0.0.300"])
+    def test_an_invalid_address_is_a_reason(self, address):
+        assert self._reason(make_device("oob-decision"), address=address) == "invalid"
 
-        view = self._view()
-        device = make_device("oob-perm-addip")
-        iface = make_interface(device, "eth0")  # existing iface → no add_interface; no IP → create
-        req = _make_request(post={"oob_interface_id": str(iface.pk)})
-        msg = view._missing_oob_ip_permissions(req, "10.0.0.9", device=device)
-        assert msg is not None and "add_ipaddress" in msg
-
-    def test_requires_change_ipaddress_when_rehoming(self):
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_ip
-
-        view = self._view()
-        device = make_device("oob-perm-rehome")
-        selected = make_interface(device, "idrac0")  # the chosen interface
-        other = make_interface(device, "eth9")
-        make_ip("10.0.0.9/32", assigned_object=other)  # IP exists on a DIFFERENT interface → re-home
-        req = _make_request(post={"oob_interface_id": str(selected.pk)})
-        msg = view._missing_oob_ip_permissions(req, "10.0.0.9", device=device)
-        assert msg is not None and "change_ipaddress" in msg
-
-    def test_vrf_row_requires_add_not_change(self):
-        """A same-host IP in a VRF is invisible to the write path (it creates a global /32), so the preflight must demand 'add', not 'change' — a change-lacking user with 'add' must pass."""
+    def test_an_address_of_a_vrf_does_not_count(self):
+        """The writer creates a global address, so it needs the add permission, not the change permission."""
         from ipam.models import VRF, IPAddress
 
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface
+        device = make_device("oob-decision")
+        make_interface(device, "eth0")
+        IPAddress.objects.create(address="10.0.0.9/24", vrf=VRF.objects.create(name="tenant"), status="active")
+        from dcim.models import Interface
 
-        view = self._view()
-        device = make_device("oob-perm-vrf")
-        iface = make_interface(device, "eth0")
-        IPAddress.objects.create(address="10.0.0.9/24", vrf=VRF.objects.create(name="cust-perm"), status="active")
-        req = make_view_request(
-            "post",
-            {"oob_interface_id": str(iface.pk)},
-            user=make_view_user("oob-perm-vrf-user", [("add", IPAddress)]),
-        )
-        assert view._missing_oob_ip_permissions(req, "10.0.0.9", device=device) is None
+        assert self._reason(device, ("view", Interface), ("add", IPAddress)) is None
 
-    @pytest.mark.django_db
-    def test_no_change_ipaddress_when_already_on_selected_interface(self):
-        """IP already assigned to the chosen (real) interface → _attach_oob_ip does not save, so change_ipaddress must not be required (least privilege)."""
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_ip
+    @pytest.mark.parametrize("change", [True, False])
+    @pytest.mark.parametrize("address", ["10.0.0.9", "10.0.0.9/24", "2001:db8::9"])
+    def test_an_address_of_the_device_needs_the_change_permission(self, address, change):
+        from dcim.models import Interface
+        from ipam.models import IPAddress
 
-        device = make_device("oob-perm-host")
-        iface = make_interface(device, "idrac0")
-        make_ip("10.0.0.9/32", assigned_object=iface)
+        device = make_device("oob-decision")
+        host = address.partition("/")[0]
+        make_ip(f"{host}/{64 if ':' in host else 24}", assigned_object=make_interface(device, "eth0"))
+        grants = [("view", Interface), ("add", IPAddress), *([("change", IPAddress)] if change else [])]
 
-        view = self._view()
-        req = _make_request(post={"oob_interface_id": str(iface.pk)})
-        # AnonymousUser has no change permission, which is not needed for this no-op.
-        assert view._missing_oob_ip_permissions(req, "10.0.0.9", device=device) is None
+        assert self._reason(device, *grants, address=address) == (None if change else "change_address")
 
-    @pytest.mark.django_db
-    def test_change_ipaddress_required_when_assigned_object_not_interface(self):
-        """A non-Interface assigned_object (a VMInterface) sharing the selected pk must NOT take the already-on-selected shortcut — the GFK pk can collide across models, so a type check is required or change_ipaddress is wrongly waived."""
+    def test_an_address_of_a_vm_belongs_to_another_object(self):
+        """The interface of the VM can have the pk of an interface of the Device."""
         from virtualization.models import VMInterface
 
-        from netbox_librenms_plugin.tests.conftest import make_device, make_ip, make_vm
+        port = VMInterface.objects.create(virtual_machine=make_vm("oob-decision-vm"), name="eth0")
+        make_ip("10.0.0.9/32", assigned_object=port)
 
-        device = make_device("oob-perm-host2")
-        vm = make_vm("oob-perm-vm")
-        vmi = VMInterface.objects.create(virtual_machine=vm, name="eth0")
-        make_ip("10.0.0.9/32", assigned_object=vmi)
+        assert self._reason(make_device("oob-decision")) == "address_taken"
 
-        view = self._view()
-        # The POSTed oob_interface_id is treated as an Interface pk; here it equals the
-        # VMInterface's pk, so a pk-only compare would wrongly skip the change_ipaddress check.
-        req = _make_request(post={"oob_interface_id": str(vmi.pk)})
-        msg = view._missing_oob_ip_permissions(req, "10.0.0.9", device=device)
-        assert msg is not None and "change_ipaddress" in msg
-
-    def test_ambiguous_match_requires_change_despite_selected_interface(self):
-        """Multiple rows share the host IP: the write path refuses, so the preflight must NOT take the already-on-selected-interface shortcut — it requires change_ipaddress."""
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_ip
-
-        view = self._view()
-        device = make_device("oob-perm-ambig")
-        selected = make_interface(device, "idrac0")
-        # net_host ignores prefix length, so two rows share host 10.0.0.9 → ambiguous. One IS on the
-        # selected interface, which would otherwise short-circuit to "no perms"; the ambiguity must
-        # still force change_ipaddress because _attach_oob_ip refuses an ambiguous match.
-        make_ip("10.0.0.9/32", assigned_object=selected)
+    def test_several_rows_of_the_address_are_ambiguous(self):
+        device = make_device("oob-decision")
+        make_ip("10.0.0.9/32", assigned_object=make_interface(device, "idrac0"))
         make_ip("10.0.0.9/24")
-        req = _make_request(post={"oob_interface_id": str(selected.pk)})
-        msg = view._missing_oob_ip_permissions(req, "10.0.0.9", device=device)
-        assert msg is not None and "change_ipaddress" in msg
+
+        assert self._reason(device) == "ambiguous"
 
 
 class TestOOBInterfaceSelectTemplate:
@@ -7177,7 +7069,7 @@ class TestAttachOobIpForeignKeyConflict:
 
         # Must surface a clean conflict, NOT re-home the IP into a doomed UNIQUE-constraint save.
         assert result_ip is None
-        assert reason == "conflict"
+        assert reason == "address_taken"
         # The donor still owns it; nothing was silently re-homed.
         donor.refresh_from_db()
         ip.refresh_from_db()

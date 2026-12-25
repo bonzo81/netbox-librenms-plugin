@@ -1,6 +1,7 @@
 {% comment %}
 Add-as-OOB action form of device_validation_details.html. It posts the matched Device, and names the Device that gets
-the link. Expects: owner, sets_oob_ip, validation (existing_device), libre_device (device_id, ip) and server_key.
+the link. Expects: owner, oob_ip (the decision about the OOB IP), validation (existing_device),
+libre_device (device_id, ip) and server_key.
 {% endcomment %}
 <form hx-post="{% url 'plugins:netbox_librenms_plugin:device_add_as_oob' device_id=libre_device.device_id %}"
       hx-swap="none">
@@ -8,12 +9,13 @@ the link. Expects: owner, sets_oob_ip, validation (existing_device), libre_devic
   <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
   {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
   {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
-  {% if sets_oob_ip %}
+  {% if not oob_ip.reason %}
   {% include "netbox_librenms_plugin/htmx/_oob_interface_select.html" %}
-  {% elif owner.oob_ip %}
-  <div class="small text-muted mb-2">{{ owner.name }} keeps its OOB IP {{ owner.oob_ip }}.</div>
-  {% elif libre_device.ip %}
-  <div class="small text-muted mb-2">An IP mapping ignores {{ libre_device.ip }}, so {{ owner.name }} gets no OOB IP.</div>
+  {% else %}
+  <div class="small text-muted mb-2" data-no-oob-ip="{{ oob_ip.reason }}">
+    <i class="mdi mdi-information-outline" aria-hidden="true"></i>
+    {{ owner.name }} gets no new OOB IP: {{ oob_ip.text }}
+  </div>
   {% endif %}
   <button type="submit" class="btn btn-sm btn-primary">
     <i class="mdi mdi-chip"></i> Add as OOB to {{ owner.name }}

@@ -639,25 +639,6 @@ def test_device_import_host_match_accepts_prefixed_management_addresses(address)
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(
-    "address",
-    ["198.18.9.10/24", "2001:db8:9::10/64"],
-)
-def test_oob_permission_preflight_matches_prefixed_addresses(address):
-    """The OOB preflight and writer must resolve the same canonical host in the global table."""
-    from netbox_librenms_plugin.views.imports.actions import AddAsOOBView
-
-    family = "ipv6" if ":" in address else "ipv4"
-    device = make_device(f"prefixed-oob-{family}")
-    interface = make_interface(device, "Management1", iface_type="1000base-t")
-    IPAddress.objects.create(address=address, assigned_object=interface)
-    user = make_user_with_perms(f"prefixed-oob-user-{family}", [])
-    request = make_request("post", {"oob_interface_id": str(interface.pk)}, user=user)
-
-    assert AddAsOOBView._missing_oob_ip_permissions(request, address, device=device) is None
-
-
-@pytest.mark.django_db
 def test_add_as_oob_gives_the_created_ip_a_netaddr_address(client, live_librenms):
     """A post_save receiver that parses the address, as netbox-dns IPAM sync does, must see a netaddr value."""
     device = make_device("oob-netaddr-host", serial="OOB-NETADDR-1")

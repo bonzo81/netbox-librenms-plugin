@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 
 import pytest
 from dcim.models import Device, DeviceType, Interface, Manufacturer, Platform, Rack
+from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import connection
 from django.urls import resolve, reverse
@@ -421,6 +422,12 @@ def name_match_with_the_serial_of_another_device(server):
     serve(server, hostname="ambiguous.example.net", serial=SERIAL, os="idrac")
 
 
+def serial_match_with_its_address_on_the_matched_member(server):
+    """The member with the serial has the address, and another member has the link and gets the controller."""
+    serial_match_with_the_same_name_in_a_chassis(server)
+    ip_on(Device.objects.get(name="chassis-member"), f"{ADDRESS}/32", "idrac0")
+
+
 def legacy_vm_in_a_cluster(server):
     vm = make_vm("vm.example.net")
     seed_stored_mapping(vm, ROW_ID, save=True)
@@ -474,6 +481,7 @@ STATES = [
     merge_with_the_donor_link_on_a_sibling,
     merge_of_an_unlinked_name_match_and_its_controller,
     name_match_with_the_serial_of_another_device,
+    serial_match_with_its_address_on_the_matched_member,
     legacy_vm_in_a_cluster,
 ]
 
@@ -1267,24 +1275,246 @@ class TestTheFormsRepeatTheChoicesOfTheRow:
         assert {parse_import_row_intent(form.fields, ROW_ID) for form in forms} == {intent}
 
 
+NEW_INTERFACE = {"oob_interface_id": "__new__", "oob_new_interface_name": "new-bmc"}
+
+
+def _attach_user(*perms):
+    """Return a user who may change each Device, and has only *perms* for the OOB IP."""
+    return make_user_with_perms("import-offer-ports", [("view", Device), ("change", Device), *perms])
+
+
 @pytest.mark.django_db
-def test_the_controller_form_lists_only_interfaces_that_the_request_accepts(client, server):
-    case = AttachCase(server)
-    serve(server, **case.row)
-    hidden = Interface.objects.create(device=case.target, name="idrac0", type="other")
-    usable = Interface.objects.create(device=case.target, name="usable-port", type="other")
-    viewer = make_user_with_perms("import-offer-ports", [(action, Device) for action in ("view", "change")])
-    viewer = grant(viewer, "add", IPAddress)
-    client.force_login(grant(viewer, "view", Interface, constraints={"name": usable.name}))
+class TestTheInterfaceOfTheOobIp:
+    @pytest.mark.parametrize("by_name", [False, True])
+    def test_a_user_can_use_an_interface_that_they_may_view(self, client, server, by_name):
+        case = AttachCase(server)
+        serve(server, **case.row)
+        hidden = Interface.objects.create(device=case.target, name="idrac0", type="other")
+        usable = Interface.objects.create(device=case.target, name="usable-port", type="other")
+        client.force_login(
+            grant(_attach_user(("add", IPAddress)), "view", Interface, constraints={"name": usable.name})
+        )
+        dialog = open_dialog(client)
+        fields = dialog.form(OOB).fields
+        choice = NEW_INTERFACE | {"oob_new_interface_name": usable.name} if by_name else {"oob_interface_id": usable.pk}
 
-    dialog = open_dialog(client)
+        post(client, OOB, **fields | choice)
 
-    assert f'<option value="{usable.pk}"' in dialog.html
-    assert f'<option value="{hidden.pk}"' not in dialog.html
-    form = dialog.form(OOB)
-    text = post(client, OOB, **form.fields | {"oob_interface_id": "__new__", "oob_new_interface_name": hidden.name})
-    assert Device.objects.get(pk=case.target.pk).oob_ip is None
-    assert "already exists" not in text
+        assert f'<option value="{usable.pk}"' in dialog.html
+        assert f'<option value="{hidden.pk}"' not in dialog.html
+        assert Device.objects.get(pk=case.target.pk).oob_ip.assigned_object == usable
+
+    @pytest.mark.parametrize("by_name", [False, True])
+    def test_a_user_cannot_use_another_interface(self, client, server, by_name):
+        case = AttachCase(server)
+        serve(server, **case.row)
+        hidden = Interface.objects.create(device=case.target, name="idrac0", type="other")
+        client.force_login(_attach_user(("add", IPAddress), ("add", Interface)))
+        fields = open_dialog(client).form(OOB).fields
+        choice = NEW_INTERFACE | {"oob_new_interface_name": hidden.name} if by_name else {"oob_interface_id": hidden.pk}
+
+        post(client, OOB, **fields | choice)
+
+        assert stored(case.target) == case.linked
+        assert Device.objects.get(pk=case.target.pk).oob_ip is None
+        assert not IPAddress.objects.exists()
+
+    @pytest.mark.parametrize("may_add", [False, True])
+    def test_the_form_offers_a_new_interface_only_to_a_user_who_may_add_one(self, client, server, may_add):
+        case = AttachCase(server)
+        serve(server, **case.row)
+        Interface.objects.create(device=case.target, name="usable-port", type="other")
+        perms = [("add", IPAddress), ("view", Interface), *([("add", Interface)] if may_add else [])]
+        client.force_login(_attach_user(*perms))
+
+        form = open_dialog(client).form(OOB)
+
+        assert form.fields["oob_interface_id"] == ("__new__" if may_add else "")
+        assert ("oob_new_interface_name" in form.fields) is may_add
+
+
+def _an_ignored_address(case):
+    IPAddressMapping.objects.create(prefix="198.51.100.0/24", action="ignore")
+
+
+def _another_oob_ip(case):
+    case.target.oob_ip = ip_on(case.target, "198.51.100.99/32", "mgmt0")
+    case.target.save()
+
+
+def _the_same_oob_ip(case):
+    case.target.oob_ip = ip_on(case.target, f"{ADDRESS}/32", "mgmt0")
+    case.target.save()
+
+
+def _an_address_on_another_device(case):
+    ip_on(make_device(HIDDEN), f"{ADDRESS}/32", "eth0")
+
+
+def _an_unassigned_oob_ip_of_another_device(case):
+    holder = make_device(HIDDEN)
+    Device.objects.filter(pk=holder.pk).update(oob_ip=make_ip(f"{ADDRESS}/32"))
+
+
+def _two_rows_of_the_address(case):
+    make_ip(f"{ADDRESS}/32")
+    make_ip(f"{ADDRESS}/24")
+
+
+# What keeps the OOB IP of the Device as it is, by the reason that the decision gives.
+KEPT = {
+    "ignored": _an_ignored_address,
+    "slot_taken": _another_oob_ip,
+    "already_set": _the_same_oob_ip,
+    "address_taken": _an_address_on_another_device,
+    "ambiguous": _two_rows_of_the_address,
+}
+
+
+@pytest.mark.django_db
+class TestTheOobIpThatAnAttachSets:
+    """The dialog and the request take one decision about the OOB IP, before the request creates an interface."""
+
+    @pytest.fixture
+    def case(self, server):
+        case = AttachCase(server)
+        serve(server, **case.row)
+        return case
+
+    @staticmethod
+    def _shown_reason(dialog):
+        return next(
+            (attrs["data-no-oob-ip"] for attrs in open_tags(dialog.html, "div") if "data-no-oob-ip" in attrs), None
+        )
+
+    def _assert_kept(self, client, case, reason, fields):
+        dialog = open_dialog(client)
+        form = dialog.form(OOB)
+        before = Device.objects.get(pk=case.target.pk).oob_ip
+
+        text = post(client, OOB, **form.fields | fields)
+
+        assert not Interface.objects.filter(name="new-bmc").exists()
+        assert "oob_interface_id" not in form.fields
+        assert self._shown_reason(dialog) == reason
+        assert Device.objects.get(pk=case.target.pk).oob_ip == before
+        assert stored(case.target) == case.linked
+        assert HIDDEN not in dialog.html + text
+
+    @pytest.mark.usefixtures("user")
+    @pytest.mark.parametrize("reason", KEPT)
+    def test_a_state_that_keeps_the_oob_ip(self, client, case, reason):
+        KEPT[reason](case)
+
+        self._assert_kept(client, case, reason, NEW_INTERFACE)
+
+    @pytest.mark.usefixtures("user")
+    def test_the_unassigned_oob_ip_of_another_device(self, client, server):
+        """The identity rule decides first, because the address is the one of another controller."""
+        case = AttachCase(server)
+        _an_unassigned_oob_ip_of_another_device(case)
+        serve(server, **case.row)
+
+        dialog = open_dialog(client)
+        text = post(client, OOB, **case.data | NEW_INTERFACE)
+
+        assert dialog.form(OOB) is None
+        assert not Interface.objects.filter(name="new-bmc").exists()
+        assert HIDDEN not in dialog.html + text
+
+    @pytest.mark.usefixtures("user")
+    def test_no_address(self, client, server):
+        case = AttachCase(server)
+        serve(server, **case.row, ip="")
+        dialog = open_dialog(client, **{DECLARED: "controller"})
+
+        post(client, OOB, **dialog.form(OOB).fields | NEW_INTERFACE)
+
+        assert self._shown_reason(dialog) == "no_address"
+        assert not Interface.objects.exists()
+        assert stored(case.target) == case.linked
+
+    @pytest.mark.parametrize(
+        ("perms", "reason"),
+        [
+            ([("add", Interface)], "add_address"),
+            ([("add", IPAddress)], "add_interface"),
+        ],
+    )
+    def test_a_missing_permission(self, client, case, perms, reason):
+        client.force_login(_attach_user(*perms))
+
+        self._assert_kept(client, case, reason, NEW_INTERFACE)
+
+    def test_an_address_that_the_user_may_not_change(self, client, case):
+        make_ip(f"{ADDRESS}/32")
+        client.force_login(_attach_user(("add", Interface), ("add", IPAddress)))
+
+        self._assert_kept(client, case, "change_address", NEW_INTERFACE)
+
+    @pytest.mark.usefixtures("user")
+    def test_the_address_of_the_matched_member_does_not_go_to_the_member_with_the_link(self, client, server):
+        serial_match_with_its_address_on_the_matched_member(server)
+        holder, matched = Device.objects.get(name="chassis-holder"), Device.objects.get(name="chassis-member")
+        dialog = open_dialog(client)
+        form = dialog.form(OOB)
+
+        post(client, OOB, **form.fields | NEW_INTERFACE)
+
+        assert not Interface.objects.filter(device=holder).exists()
+        assert "oob_interface_id" not in form.fields
+        assert self._shown_reason(dialog) == "address_taken"
+        assert stored(holder)[SERVER]["oob"]["id"] == ROW_ID
+        assert Device.objects.get(pk=holder.pk).oob_ip is None
+        assert IPAddress.objects.get().assigned_object.device == matched
+
+    @pytest.mark.usefixtures("user")
+    @pytest.mark.parametrize("change", [_an_ignored_address, _an_address_on_another_device, _two_rows_of_the_address])
+    def test_a_decision_that_changed_behind_the_dialog_is_refused(self, client, case, change):
+        form = open_dialog(client).form(OOB)
+        change(case)
+
+        written, refused, text = _submitted(client, OOB, form.fields)
+
+        assert (written, refused) == (False, True), text
+        assert not Interface.objects.filter(device=case.target).exists()
+
+    @pytest.mark.usefixtures("user")
+    def test_an_address_that_netbox_refuses_leaves_no_interface(self, client, server):
+        """Only the save of the address sees that it is a broadcast address."""
+        case = AttachCase(server)
+        serve(server, **case.row, ip="198.51.100.255")
+        make_ip("198.51.100.255/24")
+
+        post(client, OOB, **open_dialog(client).form(OOB).fields | NEW_INTERFACE)
+
+        assert stored(case.target) == case.linked
+        assert Device.objects.get(pk=case.target.pk).oob_ip is None
+        assert not Interface.objects.exists()
+
+    @pytest.mark.usefixtures("user")
+    def test_an_address_that_another_request_takes_leaves_no_interface(self, client, case):
+        """The address goes to another Device after the decision, before the lock."""
+        address = make_ip(f"{ADDRESS}/32")
+        other = Interface.objects.create(device=make_device(HIDDEN), name="eth0", type="other")
+        form = open_dialog(client).form(OOB)
+        taken = []
+
+        def take(execute, sql, params, many, context):
+            if 'FOR UPDATE OF "ipam_ipaddress"' in sql and not taken:
+                taken.append(sql)
+                IPAddress.objects.filter(pk=address.pk).update(
+                    assigned_object_type=ContentType.objects.get_for_model(Interface), assigned_object_id=other.pk
+                )
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(take):
+            post(client, OOB, **form.fields | NEW_INTERFACE)
+
+        assert taken
+        assert stored(case.target) == case.linked
+        assert Device.objects.get(pk=case.target.pk).oob_ip is None
+        assert not Interface.objects.filter(device=case.target).exists()
 
 
 @pytest.mark.django_db
@@ -1373,25 +1603,6 @@ class TestThePreviewsNameWhatTheRequestWrites:
         assert Device.objects.get(pk=holder.pk).oob_ip.address.ip.format() == ADDRESS
         assert not stored(matched)
         assert Device.objects.get(pk=matched.pk).oob_ip is None
-
-    @pytest.mark.usefixtures("user")
-    @pytest.mark.parametrize("kept", ["oob_ip", "rule", "no address", None])
-    def test_the_attach_form_asks_for_an_interface_only_when_it_sets_the_oob_ip(self, client, server, kept):
-        case = AttachCase(server)
-        if kept == "oob_ip":
-            case.target.oob_ip = ip_on(case.target, "198.51.100.99/32", "mgmt0")
-            case.target.save()
-        elif kept == "rule":
-            IPAddressMapping.objects.create(prefix="198.51.100.0/24", action="ignore")
-        serve(server, **case.row, ip="" if kept == "no address" else ADDRESS)
-        before = Device.objects.get(pk=case.target.pk).oob_ip
-        form = open_dialog(client, **{DECLARED: "controller"}).form(OOB)
-
-        post(client, OOB, **form.fields)
-
-        assert ("oob_interface_id" in form.fields) == (kept is None)
-        assert (Device.objects.get(pk=case.target.pk).oob_ip == before) == (kept is not None)
-        assert stored(case.target) == case.linked
 
     @pytest.mark.usefixtures("user")
     @pytest.mark.parametrize("side", ["target", "donor"])
