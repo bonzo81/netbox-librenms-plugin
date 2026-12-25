@@ -1057,7 +1057,8 @@
      * @returns {NodeList} List of checkbox elements
      */
     function getCheckboxes() {
-        return document.querySelectorAll('input[name="select"]');
+        // A closed confirmation keeps hidden inputs with the same name.
+        return document.querySelectorAll('input[type="checkbox"][name="select"]');
     }
 
     /**
@@ -1120,7 +1121,6 @@
      */
     function initializeBulkImport() {
         const bulkImportBtn = document.getElementById('bulk-import-btn');
-        let pendingRowImport = null;
 
         // Initialize selection display
         updateSelectionDisplay();
@@ -1166,7 +1166,7 @@
                 return;
             }
 
-            if (!bulkImportBtn || pendingRowImport) {
+            if (!bulkImportBtn) {
                 return;
             }
 
@@ -1177,25 +1177,20 @@
 
             event.preventDefault();
 
-            const previousSelections = captureSelectionState();
-            pendingRowImport = { previousSelections };
-
-            const checkboxes = getCheckboxes();
-            checkboxes.forEach(cb => {
-                cb.checked = false;
-            });
-
-            const targetCheckbox = Array.from(checkboxes).find(cb => cb.value === deviceId);
-            if (!targetCheckbox) {
-                restoreSelectionState(previousSelections);
-                pendingRowImport = null;
+            const checkboxes = Array.from(getCheckboxes());
+            if (!checkboxes.some(cb => cb.value === deviceId)) {
                 return;
             }
 
-            targetCheckbox.checked = true;
+            const previousSelections = captureSelectionState();
+            checkboxes.forEach(cb => {
+                cb.checked = cb.value === deviceId;
+            });
             updateSelectionDisplay();
 
+            // htmx reads the checked rows during the click, so the selection can come back at once.
             bulkImportBtn.click();
+            restoreSelectionState(previousSelections);
         });
 
         // Restore selection after HTMX updates
@@ -1219,19 +1214,7 @@
             }
         });
 
-        document.body.addEventListener('htmx:afterRequest', function (event) {
-            if (event.target === bulkImportBtn && pendingRowImport) {
-                restoreSelectionState(pendingRowImport.previousSelections);
-                pendingRowImport = null;
-            }
-        });
-
         document.body.addEventListener('htmx:responseError', function (event) {
-            if (event.target === bulkImportBtn && pendingRowImport) {
-                restoreSelectionState(pendingRowImport.previousSelections);
-                pendingRowImport = null;
-                return;
-            }
             // Fallback for genuine 5xx / unexpected 4xx responses that bypass
             // the server-side _htmx_error_response helper (which returns 200 +
             // an OOB toast for expected validation errors).
@@ -1281,6 +1264,14 @@
         if (typeof bootstrap !== 'undefined' && bootstrap.Tooltip) {
             const tooltipTriggerList = document.querySelectorAll('[data-bs-toggle="tooltip"]');
             [...tooltipTriggerList].map(el => new bootstrap.Tooltip(el));
+        }
+
+        /**
+         * Close the dialog and end its open request, because a late answer would show it again.
+         */
+        function closeDialog() {
+            modalContent?.dispatchEvent(new CustomEvent('htmx:abort', { bubbles: true, detail: {} }));
+            hideModal(modalElement, fallbackBackdropRef);
         }
 
         /**
@@ -1338,7 +1329,7 @@
                 const nearestModal = dismissTrigger.closest('.modal');
                 if (nearestModal === modalElement) {
                     event.preventDefault();
-                    hideModal(modalElement, fallbackBackdropRef);
+                    closeDialog();
                 } else if (
                     nearestModal &&
                     !(typeof bootstrap !== 'undefined' && bootstrap.Modal) &&
@@ -1423,7 +1414,7 @@
         // Handle backdrop clicks for HTMX modal
         modalElement?.addEventListener('click', function (event) {
             if (event.target === modalElement) {
-                hideModal(modalElement, fallbackBackdropRef);
+                closeDialog();
             }
         });
 
@@ -1462,13 +1453,14 @@
                     return;
                 }
                 if (modalElement?.classList.contains('show')) {
-                    hideModal(modalElement, fallbackBackdropRef);
+                    closeDialog();
                 }
             }
         });
 
         // Listen for HTMX closeModal trigger to close the modal programmatically
         document.body.addEventListener('closeModal', function () {
+            // The user can already load another dialog, so this keeps the open request.
             hideModal(modalElement, fallbackBackdropRef);
         });
     }

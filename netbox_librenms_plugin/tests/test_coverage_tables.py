@@ -641,6 +641,8 @@ class TestDeviceImportTable:
                 in html
             )
             assert "server_key=server+with+space" in html
+            # A newer dialog request must end this one.
+            assert 'hx-sync="#htmx-modal-content:replace"' in html
 
     def test_validation_url_preserves_vm_cluster_intent_and_request_scope(self):
         """Preserve VM cluster placement and server scope in validation URLs."""

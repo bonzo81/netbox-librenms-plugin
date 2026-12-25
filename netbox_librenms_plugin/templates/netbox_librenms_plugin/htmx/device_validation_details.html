@@ -81,7 +81,7 @@
                           name="declared_{{ libre_device.device_id }}"
                           hx-get="{{ declared_url }}"
                           hx-trigger="change"
-                          hx-sync="this:replace"
+                          hx-sync="#htmx-modal-content:replace"
                           hx-target="#htmx-modal-content"
                           hx-swap="innerHTML"
                           hx-include="#use-sysname-toggle, #strip-domain-toggle">
