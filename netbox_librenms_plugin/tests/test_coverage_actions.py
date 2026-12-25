@@ -2049,7 +2049,10 @@ class TestDeviceValidationDetailsView:
         controls = [tag for tag in open_tags(form, "input") + open_tags(form, "button") if "name" in tag]
         data = {tag["name"]: tag["value"] for tag in controls if tag.get("type") in {"hidden", "submit"}}
         assert data["action"] == "link"
-        request = make_view_request("post", {**data, "force": "on"}, user=make_superuser(), HTTP_HX_REQUEST="true")
+        # The user can only post the checkbox that the form renders.
+        (checkbox,) = [tag for tag in controls if tag.get("type") == "checkbox"]
+        data[checkbox["name"]] = checkbox.get("value", "on")
+        request = make_view_request("post", data, user=make_superuser(), HTTP_HX_REQUEST="true")
         response = post_view(DeviceConflictActionView(), request, device_id=1)
 
         assert response.status_code == 200
