@@ -408,12 +408,14 @@
             sysname.addEventListener('change', function () {
                 savePref('use_sysname', this.checked);
                 updateImportNameDisplay();
+                reloadLoadingDialog();
             });
         }
         if (strip) {
             strip.addEventListener('change', function () {
                 savePref('strip_domain', this.checked);
                 updateImportNameDisplay();
+                reloadLoadingDialog();
             });
         }
         reset?.addEventListener('click', () => {
@@ -426,10 +428,45 @@
                 savePref('strip_domain', false);
             }
             updateImportNameDisplay();
+            reloadLoadingDialog();
         });
         columnToggles.forEach((toggle) => toggle.addEventListener('change', () => updateColumns(true)));
         updateColumns(false);
         updateImportNameDisplay();
+    }
+
+    // ============================================
+    // LOADING DIALOG OF AN IMPORT ROW
+    // ============================================
+
+    const DIALOG_BUTTON_SELECTOR = '[hx-target="#htmx-modal-content"]';
+    let loadingDialog = null;
+
+    const dialogPath = (button) => button.getAttribute('hx-get')?.split('?')[0];
+
+    /**
+     * Remember the dialog that loads now, until its request ends.
+     */
+    function trackDialogRequest(rowId, path, xhr) {
+        const dialog = { rowId, path };
+        loadingDialog = dialog;
+        xhr.addEventListener('loadend', function () {
+            if (loadingDialog === dialog) {
+                loadingDialog = null;
+            }
+        });
+    }
+
+    /**
+     * Load the dialog again, because a choice that it shows changed before its answer came.
+     */
+    function reloadLoadingDialog() {
+        if (!loadingDialog) return;
+        const { rowId, path } = loadingDialog;
+        // An answer can have replaced the row, so take the button that the row has now.
+        const buttons = document.getElementById(rowId)?.querySelectorAll(DIALOG_BUTTON_SELECTOR) ?? [];
+        // The hx-sync of the button ends the older request.
+        [...buttons].find((item) => dialogPath(item) === path)?.click();
     }
 
     // ============================================
@@ -1272,6 +1309,16 @@
         }
 
         document.body.addEventListener('htmx:afterSwap', ensureModalVisible);
+
+        document.body.addEventListener('htmx:beforeSend', function (event) {
+            const { elt, xhr } = event.detail;
+            const row = elt.closest('tr[id^="device-row-"]');
+            if (row && elt.matches(DIALOG_BUTTON_SELECTOR)) {
+                trackDialogRequest(row.id, dialogPath(elt), xhr);
+            } else if (row && elt.matches('select') && loadingDialog?.rowId === row.id) {
+                reloadLoadingDialog();
+            }
+        });
 
         // Handle modal dismiss buttons
         document.body.addEventListener('click', function (event) {

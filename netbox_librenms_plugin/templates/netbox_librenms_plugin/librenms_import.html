@@ -393,7 +393,7 @@
             </div>
             <button type="button" class="btn btn-success" id="bulk-import-btn" disabled
               hx-post="{% url 'plugins:netbox_librenms_plugin:bulk_import_confirm' %}"
-              hx-target="#htmx-modal-content" hx-swap="innerHTML"
+              hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace"
               hx-include="#import-selection-form">
               <span class="d-inline-flex align-items-center gap-1">
                 <i class="mdi mdi-download"></i>

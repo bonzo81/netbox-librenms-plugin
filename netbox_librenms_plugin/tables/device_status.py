@@ -1019,7 +1019,7 @@ class DeviceImportTable(tables.Table):
         if vc_data.get("detection_failed") or vc_data.get("detection_error"):
             return format_html(
                 '<button type="button" class="badge bg-yellow-lt border-0" '
-                'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+                'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace" '
                 'title="View virtual chassis error details">'
                 '<i class="mdi mdi-alert"></i> Stack Error</button>',
                 vc_url,
@@ -1029,7 +1029,7 @@ class DeviceImportTable(tables.Table):
         member_count = vc_data.get("member_count", 0)
         return format_html(
             '<button type="button" class="badge bg-cyan-lt border-0" '
-            'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+            'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace" '
             'title="View virtual chassis details">'
             '<i class="mdi mdi-server-network"></i> Stack, {}</button>',
             vc_url,
@@ -1051,6 +1051,7 @@ class DeviceImportTable(tables.Table):
                 "hx-include": import_row_hx_include(device_id),
                 "hx-target": "#htmx-modal-content",
                 "hx-swap": "innerHTML",
+                "hx-sync": "#htmx-modal-content:replace",
             }
         )
 

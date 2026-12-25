@@ -14,6 +14,7 @@ HTMX_PATH = Path(__file__).parent / "vendor" / "htmx.min.js"
 # NetBox exposes no `htmx` global, so a script that needs it must fail here too.
 HTMX_SCRIPT = f"window.htmxTest = (function () {{\n{HTMX_PATH.read_text()}\n; return htmx; }})();"
 PLUGIN_ROOT = Path(__file__).parents[2]
+IMPORT_SCRIPT = PLUGIN_ROOT / "static" / "netbox_librenms_plugin" / "js" / "librenms_import.js"
 UPDATE_URL = "https://plugin.example.com/import-choice"
 LABELS = {"host": "Host", "controller": "Controller"}
 COUNT_PENDING_REQUESTS = """() => {
@@ -204,7 +205,7 @@ def test_the_dialog_opens_with_a_choice_that_has_no_answer_yet(page):
 
     page.route(f"{UPDATE_URL}**", receive)
     page.set_content(f'<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>')
-    page.add_script_tag(path=HTMX_PATH)
+    page.add_script_tag(content=HTMX_SCRIPT)
 
     with page.expect_request(UPDATE_URL):
         page.locator('[name="role_7"]').select_option("2")
@@ -212,6 +213,109 @@ def test_the_dialog_opens_with_a_choice_that_has_no_answer_yet(page):
 
     expect(page.locator("#htmx-modal-content")).to_have_text("The dialog")
     assert opened == [{"role_7": ["2"], "declared_7": ["host"]}]
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["same row", "row that an answer replaced"])
+def test_a_loading_dialog_is_loaded_again_after_a_new_choice(page, replaced):
+    """The user opens the details and changes the role before the dialog shows."""
+    held = []
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(f'<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>')
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.add_script_tag(path=IMPORT_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+    role = page.locator('[name="role_7"]')
+
+    if replaced:
+        role.select_option("1")
+        _wait_for_pending(page, held, 1, 1)
+    page.get_by_role("button", name="Details").click()
+    if replaced:
+        _wait_for_pending(page, held, 2, 2)
+        held[0].fulfill(content_type="text/html", body=_import_row("host", "1"))
+    _wait_for_pending(page, held, 1 + replaced, 1)
+    role.select_option("2")
+    # The new dialog request and the change of the row are open, and the first dialog request is not.
+    _wait_for_pending(page, held, 3 + replaced, 2)
+
+    opened = [route for route in held if route.request.method == "GET"]
+    choices = [parse_qs(urlsplit(route.request.url).query) for route in opened]
+    assert choices == [
+        {"declared_7": ["host"], **({"role_7": ["1"]} if replaced else {})},
+        {"declared_7": ["host"], "role_7": ["2"]},
+    ]
+    opened[1].fulfill(content_type="text/html", body="The new dialog")
+    expect(page.locator("#htmx-modal-content")).to_have_text("The new dialog")
+
+
+def test_the_last_of_two_opened_dialogs_shows(page):
+    """An answer replaces the row between the two clicks, and the first dialog answers last."""
+    held = []
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(f'<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>')
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.add_script_tag(path=IMPORT_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+    details = page.get_by_role("button", name="Details")
+
+    page.locator('[name="role_7"]').select_option("1")
+    details.click()
+    _wait_for_pending(page, held, 2, 2)
+    held[0].fulfill(content_type="text/html", body=_import_row("host", "1"))
+    _wait_for_pending(page, held, 2, 1)
+    details.click()
+
+    # Only the second dialog request stays open, also when the user clicks its button twice.
+    _wait_for_pending(page, held, 3, 1)
+    details.evaluate("button => { button.click(); button.click(); }")
+    _wait_for_pending(page, held, 5, 1)
+
+
+def test_the_import_confirmation_ends_the_request_of_a_details_dialog(page):
+    """The user opens the details, does not wait, and starts the import."""
+    held = []
+    template = (PLUGIN_ROOT / "templates" / "netbox_librenms_plugin" / "librenms_import.html").read_text()
+    [button] = re.findall(r'<button [^>]*id="bulk-import-btn"[^>]*>', template)
+    button = re.sub(r"{%.*?%}", UPDATE_URL, button).replace(" disabled", "")
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(
+        f'{button}Import</button><table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>'
+    )
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    page.get_by_role("button", name="Details").click()
+    _wait_for_pending(page, held, 1, 1)
+    page.locator("#bulk-import-btn").click()
+    _wait_for_pending(page, held, 2, 1)
+
+    held[1].fulfill(content_type="text/html", body="The confirmation")
+    expect(page.locator("#htmx-modal-content")).to_have_text("The confirmation")
+
+
+def test_a_new_name_setting_loads_the_dialog_again(page):
+    """The dialog shows the name, and the user changes the name settings before the dialog shows."""
+    held = []
+    settings = "".join(
+        f'<span id="{name}"><input type="checkbox" id="{name}-cb" name="{name}"></span>'
+        for name in ("use-sysname-toggle", "strip-domain-toggle")
+    )
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(
+        f"{settings}<table><tbody>{_import_row('host')}</tbody></table>"
+        '<div id="device-import-results"></div><div id="htmx-modal-content"></div>'
+    )
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.add_script_tag(path=IMPORT_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    page.get_by_role("button", name="Details").click()
+    _wait_for_pending(page, held, 1, 1)
+    page.locator("#strip-domain-toggle-cb").check()
+    _wait_for_pending(page, held, 2, 1)
+
+    sent = [parse_qs(urlsplit(route.request.url).query).get("strip-domain-toggle") for route in held]
+    assert sent == [None, ["on"]]
 
 
 @pytest.mark.parametrize("others", [(8,), ()], ids=["one of two devices", "the only device"])
