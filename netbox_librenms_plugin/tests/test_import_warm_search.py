@@ -603,6 +603,21 @@ class TestHostSlotWrites:
         assert not Platform.objects.filter(name="a3-idrac-os").exists()
         _assert_refused_controller(response)
 
+    @pytest.mark.parametrize("controller", ["serial-role", "oob-mapping", "oob-linked"])
+    def test_the_platform_window_does_not_open_for_a_controller(self, librenms, client, controller):
+        from django.urls import reverse
+
+        self._controller_row(librenms, controller)
+        client.force_login(make_superuser(f"a3-{controller}-platform-window"))
+
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[5545]),
+            with_shown(client, 5545, {"server_key": "default"}),
+            HTTP_HX_REQUEST="true",
+        )
+
+        _assert_refused_controller(response)
+
     def test_create_platform_never_assigns_the_controller_os_to_the_vm(self, librenms, client):
         """The VM matches as its OOB link, so the row is refused; the VM pk differs from the LibreNMS ID."""
         from dcim.models import Platform

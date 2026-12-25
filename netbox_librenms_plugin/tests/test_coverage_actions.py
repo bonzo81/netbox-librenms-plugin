@@ -1858,6 +1858,21 @@ class TestDeviceValidationDetailsView:
             assert validation["existing_match_type"] == "primary_ip"
             assert validation["oob_candidate"]["device"] == host
 
+    def test_a_controller_row_offers_no_platform_control(self):
+        """Create Platform refuses the row of an OOB controller, so the dialog and the window do not offer it."""
+        host = make_device("details-controller-platform-host")
+        self.primary_server.device_info_response(
+            device_id=1, hostname=host.name, hardware="iDRAC9", os="idrac", serial="", ip="198.18.31.8"
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        assert url_for("plugins:netbox_librenms_plugin:device_add_as_oob", kwargs={"device_id": 1}) in content
+        window = url_for("plugins:netbox_librenms_plugin:create_platform_from_import", kwargs={"device_id": 1})
+        assert window not in content
+
     def test_a_controller_row_offers_no_hardware_mapping_to_the_host_type(self):
         """The controller's hardware matches another DeviceType: the dialog must not map it to the host's type."""
         from dcim.models import DeviceType
