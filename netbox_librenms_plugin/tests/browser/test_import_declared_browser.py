@@ -378,6 +378,22 @@ def test_a_dialog_after_a_collision_can_import(page):
     expect(page.locator("[data-bulk-confirm-submit]")).to_be_enabled()
 
 
+def test_a_started_import_cannot_start_again_while_the_next_page_loads(page):
+    """The answer sends the browser to the page of the background job."""
+    held = _open_dialog(page, "host")
+    next_url = f"{UPDATE_URL}/job"
+    opened = []
+    page.route(next_url, lambda route: opened.append(route))
+    submit = page.locator("[data-bulk-confirm-submit]")
+
+    submit.click()
+    _wait_for_pending(page, held, 1, 1)
+    held[0].fulfill(content_type="text/html", headers={"HX-Redirect": next_url}, body="")
+    _wait_for_pending(page, held, 1, 0)
+
+    expect(submit).to_be_disabled()
+
+
 def test_the_introduction_agrees_with_the_cards(page):
     """The only refused device becomes a host."""
     held = _open_dialog(page, "controller", withheld=(7,))
