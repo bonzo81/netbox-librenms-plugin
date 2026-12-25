@@ -278,9 +278,9 @@ def _make(kind, name):
     return make_vm(name) if kind == "vm" else make_device(name)
 
 
-def _sync_page(client, obj):
+def _sync_page(client, obj, **query):
     kind = "device" if isinstance(obj, Device) else "vm"
-    response = client.get(reverse(f"plugins:netbox_librenms_plugin:{kind}_librenms_sync", args=[obj.pk]))
+    response = client.get(reverse(f"plugins:netbox_librenms_plugin:{kind}_librenms_sync", args=[obj.pk]), query)
     assert response.status_code == 200
     return response.content.decode()
 
@@ -437,3 +437,5 @@ class TestAUserWhoMayNotLinkTheObject:
 
         assert ("data-identity-refusal" in page) is (finds == "its own controller")
         assert 'id="librenms-sync-tabs"' in page
+        cables = _sync_page(client, device, tab="cables")
+        assert f'hx-post="{reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[device.pk])}"' in cables
