@@ -4,6 +4,7 @@ The validation dialog and the import actions read one decision: what the dialog 
 Each test opens the real dialog and posts to the real views, with the database and the LibreNMS stub.
 """
 
+from copy import deepcopy
 from itertools import product
 from urllib.parse import urlencode
 
@@ -1080,6 +1081,7 @@ class TestTheOpenDialogStaysUsable:
         device = seed_mapping(make_device("old-name"), SERVER, own=ROW_ID)
         serve(server, hostname="by-hostname", sysName="by-sysname")
         form = open_dialog(client, **{"use-sysname-toggle": use_sysname}).form(LINK, action="sync_name")
+        user.config.data = deepcopy(user.config.data)
         user.config.set("plugins.netbox_librenms_plugin.use_sysname", use_sysname == "off", commit=True)
 
         written, refused, text = _submitted(client, LINK, form.fields)
