@@ -587,6 +587,11 @@ class SyncInterfacesView(
         # while a sibling holds the preferred explicit per-server mapping: the refresh
         # then caches under the sibling and this reader misses forever.
         cache_obj = get_librenms_sync_device(obj, server_key=server_key) or obj
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(cache_obj)) is not None:
+            self._cached_ports_payload = None
+            messages.error(request, refusal)
+            return None
         cached_data = cache.get(self.get_cache_key(cache_obj, "ports", server_key))
         # No cached entry at all (or a non-dict one) → ask the user to refresh before syncing.
         if not isinstance(cached_data, dict):
@@ -2815,6 +2820,9 @@ class _BaseRelationshipSyncView(
         if not port_id or not related_port_id:
             return JsonResponse({"error": f"port_id and {self.related_port_param} are required"}, status=400)
 
+        snapshot_subject = get_librenms_sync_device(obj, server_key=server_key) or obj
+        if (refusal := self.snapshot_subject_refusal(snapshot_subject)) is not None:
+            return JsonResponse({"error": refusal}, status=409)
         current_edge = self._get_current_edge(obj, server_key, request, port_id, related_port_id)
         if current_edge is None:
             return JsonResponse(

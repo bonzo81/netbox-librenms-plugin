@@ -69,6 +69,12 @@ def librenms_id_cache_key(obj, server_key):
     return f"librenms_device_id_{obj._meta.model_name}_{object_id}_{server_key}"
 
 
+def bound_librenms_id(obj, server_key):
+    """Return the stored LibreNMS ID of *obj*, else its cached value as stored, whatever the identity rule says."""
+    librenms_id = read_mapping(obj).own_id(server_key)
+    return cache.get(librenms_id_cache_key(obj, server_key)) if librenms_id is None else librenms_id
+
+
 def stored_librenms_id(obj, server_key):
     """
     Return the stored or cached LibreNMS ID of *obj* on *server_key*, without discovery.
@@ -78,13 +84,14 @@ def stored_librenms_id(obj, server_key):
         server_key (str): The LibreNMS server key.
 
     Returns:
-        object: The stored ID, the cached value as stored, or None.
+        object: The stored ID, the cached value as stored, or None. A Device or VM gets no cached ID that the
+            identity rule refuses, for example one that another object linked later.
 
     """
-    librenms_id = read_mapping(obj).own_id(server_key)
-    if librenms_id is not None:
-        return librenms_id
-    return cache.get(librenms_id_cache_key(obj, server_key))
+    from netbox_librenms_plugin.identity_rule import checked_cached_id
+
+    checked = checked_cached_id(obj, server_key)
+    return bound_librenms_id(obj, server_key) if checked is None or checked.allowed else None
 
 
 def with_location_name(row):
@@ -562,15 +569,17 @@ class LibreNMSAPI:
             int | None: LibreNMS device ID, or None when LibreNMS has no row for the object.
 
         Raises:
-            LibreNMSIDConflictError: LibreNMS has a row for the object, but the identity rule refuses it.
+            LibreNMSIDConflictError: The identity rule refuses the cached ID, or the row that LibreNMS has.
 
         """
-        from netbox_librenms_plugin.identity_rule import discover_host
+        from netbox_librenms_plugin.identity_rule import checked_cached_id, discover_host
 
-        librenms_id = self.get_stored_librenms_id(obj)
-        if librenms_id is not None:
-            return librenms_id
-        found = discover_host(self, obj, store=store, merged=merged)
+        found = checked_cached_id(obj, self.server_key)
+        if found is None:
+            librenms_id = bound_librenms_id(obj, self.server_key)
+            if librenms_id is not None:
+                return librenms_id
+            found = discover_host(self, obj, store=store, merged=merged)
         if found.message is not None:
             raise refused_row_error(obj, found)
         return found.device_id

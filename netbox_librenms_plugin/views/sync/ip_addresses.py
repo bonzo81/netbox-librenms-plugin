@@ -253,6 +253,10 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return self.redirect_to_ip_tab(request, obj)
         self._post_server_key = post_server_key
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(obj)) is not None:
+            messages.error(request, refusal)
+            return self.redirect_to_ip_tab(request, obj)
 
         cached_snapshot = self.get_cached_ip_snapshot(
             obj,

@@ -28,6 +28,10 @@ class LibreNMSAPIMixin:
         # ok: librenms-id-through-identity-rule
         return self.librenms_api.get_librenms_id(obj, store=store)
 
+    def snapshot_subject_refusal(self, obj):
+        # ok: librenms-id-through-identity-rule
+        return self.resolve_librenms_id(obj)[1]
+
 
 class BaseInterfaceTableView(View):
     def post(self, request, device):

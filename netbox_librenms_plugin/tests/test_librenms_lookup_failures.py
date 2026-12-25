@@ -161,6 +161,127 @@ def test_the_sync_page_reports_a_discovered_id_conflict(client, librenms_server,
     assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in body
 
 
+def _vm_whose_cached_id_a_device_claims(settings, librenms_server, tag, *, warm_id=True):
+    """Return a VM that cannot store a mapping, whose discovered ID a Device linked as its OOB controller later."""
+    from django.contrib.contenttypes.models import ContentType
+    from extras.models import CustomField
+    from virtualization.models import VirtualMachine
+
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+    from netbox_librenms_plugin.server_mappings import can_store_device_mapping
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    mapping_field = CustomField.objects.get(name="librenms_id")
+    mapping_field.object_types.remove(ContentType.objects.get_for_model(VirtualMachine))
+    vm = make_vm(f"{tag}.example.com")
+    assert not can_store_device_mapping(vm)
+    if warm_id:
+        cache.set(librenms_id_cache_key(vm, server_key), CONFLICTING_DEVICE_ID, timeout=300)
+    oob_link = {server_key: {"oob": {"id": CONFLICTING_DEVICE_ID, "type": "idrac"}}}
+    owner = make_device(f"{tag}-oob-owner", librenms_cf=oob_link)
+    librenms_server.register(
+        f"/api/v0/devices/{vm.name}",
+        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
+        method="GET",
+    )
+    return vm, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("warm_id", [True, False], ids=["warm-id-cache", "cold-id-cache"])
+def test_the_vm_interface_sync_refuses_the_ports_of_an_id_that_a_device_claims_later(
+    client, librenms_server, settings, warm_id
+):
+    """The VM cached its ports before a Device linked their ID as its OOB controller; the sync must write nothing."""
+    from virtualization.models import VMInterface
+
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
+
+    vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-ports", warm_id=warm_id)
+    seed_ports(vm, [sync_port(7, "mgmt0")])
+    client.force_login(make_superuser("librenms-vm-ports-user"))
+
+    response = post_interface_sync(client, vm, [7], htmx=False)
+
+    assert response.status_code == 302
+    assert not VMInterface.objects.filter(virtual_machine=vm).exists()
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+
+
+@pytest.mark.django_db
+def test_the_vm_parent_link_refuses_the_ports_of_an_id_that_a_device_claims_later(client, librenms_server, settings):
+    """The inline parent link reads the same port snapshot, so it must refuse it the same way."""
+    from virtualization.models import VMInterface
+
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, seed_ports, sync_port
+
+    vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-parent")
+    source = VMInterface(virtual_machine=vm, name="eth1.100")
+    seed_mapping(source, SERVER_KEY, own=11, save=False)
+    source.save()
+    parent = VMInterface(virtual_machine=vm, name="eth1")
+    seed_mapping(parent, SERVER_KEY, own=10, save=False)
+    parent.save()
+    seed_ports(vm, [sync_port(11, "eth1.100"), sync_port(10, "eth1")], sub_interfaces={11: 10})
+    client.force_login(make_superuser("librenms-vm-parent-user"))
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_interface_parent",
+            kwargs={"object_type": "virtualmachine", "object_id": vm.pk},
+        ),
+        {"port_id": "11", "parent_port_id": "10", "server_key": SERVER_KEY},
+    )
+    source.refresh_from_db()
+
+    assert response.status_code == 409
+    assert response.json() == {"error": conflict}
+    assert source.parent_id is None
+
+
+@pytest.mark.django_db
+def test_the_vm_ip_sync_refuses_the_addresses_of_an_id_that_a_device_claims_later(client, librenms_server, settings):
+    """The IP snapshot of the VM came from the same ID, so the IP sync must refuse it the same way."""
+    from virtualization.models import VMInterface
+
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY
+    from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
+
+    vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-ips")
+    interface = VMInterface(virtual_machine=vm, name="eth0")
+    seed_mapping(interface, SERVER_KEY, own=8351, save=False)
+    interface.save()
+    row_id = "198.18.125.10/24"
+    snapshot = {
+        "ip_addresses": [
+            {
+                "ip_address": "198.18.125.10",
+                "prefix_length": 24,
+                "ip_with_mask": row_id,
+                "port_id": 8351,
+                "interface_name": interface.name,
+            }
+        ],
+        "mgmt_ip": "",
+        "ports_by_id": {8351: {"port_id": 8351, "ifName": "eth0", "ifDescr": "eth0", "ifType": "ethernetCsmacd"}},
+        "interface_name_field": "ifName",
+    }
+    cache.set(SyncIPAddressesView().get_cache_key(vm, "ip_addresses", SERVER_KEY), snapshot, timeout=300)
+    client.force_login(make_superuser("librenms-vm-ips-user"))
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
+            kwargs={"object_type": "virtualmachine", "pk": vm.pk},
+        ),
+        {"server_key": SERVER_KEY, "select": row_id, f"vrf_{row_id}": ""},
+    )
+
+    assert response.status_code == 302
+    assert not IPAddress.objects.filter(address=row_id).exists()
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     "url_name",

@@ -9245,6 +9245,57 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
         # The raw selected member (m2) never held a link; nothing is planted on it.
         assert "id" not in self._entry(m2)
 
+    def _merged_chassis(self, name):
+        """Return the winner, the master and the member of a chassis after the merge of the member with the link."""
+        vc, m1, m2 = _two_member_vc(name, m1_cf=None, m2_cf={self.server_key: {"id": 31}})
+        m1.primary_ip4 = make_ip("198.18.61.1/32", assigned_object=make_interface(m1, "mgmt0"))
+        m1.save()
+        vc.master = m1
+        vc.save()
+        winner = make_device(f"{name}-winner", librenms_cf={self.server_key: {"id": 51}})
+        self._run_merge(winner=winner, donor=m2)
+        assert self._entry(m2).get("_migrated_to", {}).get("device_id") == winner.pk
+        assert self._entry(m1) == {}
+        return winner, m1, m2
+
+    def test_a_cached_id_does_not_relink_the_master_of_a_chassis_with_a_marked_member(self, client):
+        """A discovery ID cached before the merge: the master's Sync page must not read the retired chassis."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+        _winner, m1, _m2 = self._merged_chassis("mrg-vc-cached")
+        cache.set(librenms_id_cache_key(m1, self.server_key), 78)
+        client.force_login(make_superuser("mrg-vc-cached-user"))
+
+        response = client.get(url_for("plugins:netbox_librenms_plugin:device_librenms_sync", args=[m1.pk]))
+
+        assert response.status_code == 200
+        assert response.context["has_librenms_id"] is False
+        assert self._entry(m1) == {}
+
+    def test_a_cached_id_does_not_drive_vc_serials_on_a_chassis_with_a_marked_member(self, client):
+        """A discovery ID cached before the merge: VC Serials must not write member serials from its inventory."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+        _winner, m1, _m2 = self._merged_chassis("mrg-vc-serials")
+        cache.set(librenms_id_cache_key(m1, self.server_key), 78)
+        self.librenms_server.device_info_response(device_id=78, hostname="mrg-vc-serials-row", ip="198.18.61.1")
+        self.librenms_server.inventory_response(78, [])
+        client.force_login(make_superuser("mrg-vc-serials-user"))
+
+        response = client.post(
+            url_for("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": m1.pk}),
+            {"server_key": self.server_key, "librenms_serial_1": "RETIRED-SERIAL", "member_id_1": str(m1.pk)},
+        )
+
+        m1.refresh_from_db()
+        assert m1.serial != "RETIRED-SERIAL"
+        assert view_message_texts(response.wsgi_request, level="error") == [REFUSALS[Reason.MERGED]]
+        assert not any("/inventory/78" in request["path"] for request in self.librenms_server.requests)
+
     def test_legacy_id_on_donor_sync_sibling_gets_convert_first_message(self):
         """A legacy link on the donor's sync sibling gets the friendly convert-first message."""
         _vc, _sync_member, selected_member = _two_member_vc("mrg-vc-legacy", m1_cf=30, m2_cf=None)

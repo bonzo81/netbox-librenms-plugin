@@ -541,6 +541,7 @@ class TestLibreNMSAPIDeviceLookup:
         assert result is None
         assert [request["path"] for request in librenms_server.requests] == [path]
 
+    @pytest.mark.django_db
     def test_get_librenms_id_from_cache(self, mock_librenms_api):
         """Returns ID from Django cache when not in custom field."""
         from django.core.cache import cache
@@ -571,6 +572,22 @@ class TestLibreNMSAPIDeviceLookup:
 
         assert result is None
         assert librenms_server.requests == []
+
+    def test_the_cached_port_id_of_an_interface_gets_no_device_identity_check(self, local_librenms_api):
+        """The identity rule is for a Device or VM, so the ID of an interface is returned as cached."""
+        from dcim.models import Interface
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+        interface = Interface(pk=987654321, name="GigabitEthernet1/0/1")
+        key = librenms_id_cache_key(interface, local_librenms_api.server_key)
+        cache.set(key, 10)
+        try:
+            assert local_librenms_api.get_stored_librenms_id(interface) == 10
+            assert local_librenms_api.get_librenms_id(interface, store=False) == 10
+        finally:
+            cache.delete(key)
 
     def test_get_librenms_id_by_ip_lookup(self, local_librenms_api, librenms_server):
         """Performs IP lookup and caches result."""

@@ -2367,6 +2367,10 @@ rules:
           - pattern-inside: |
               class $READER(...):
                   ...
+          # It resolves the ID of a cached snapshot as the refresh of the tab does.
+          - pattern-not-inside: |
+              def snapshot_subject_refusal(...):
+                  ...
           - metavariable-regex:
               metavariable: $READER
               regex: "^(?!\
