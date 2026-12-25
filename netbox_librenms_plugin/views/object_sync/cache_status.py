@@ -9,6 +9,8 @@ from django.urls import reverse
 from django.views import View
 from virtualization.models import VirtualMachine
 
+from netbox_librenms_plugin.librenms_api import stored_librenms_id
+from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_mappings import mapped_device_servers
 from netbox_librenms_plugin.sync_cache import (
     SyncCacheConsistency,
@@ -17,8 +19,10 @@ from netbox_librenms_plugin.sync_cache import (
     withhold_unavailable_snapshots,
 )
 from netbox_librenms_plugin.sync_query import SyncQuery
-from netbox_librenms_plugin.utils import get_interface_name_field
+from netbox_librenms_plugin.utils import build_migrated_context, get_interface_name_field
+from netbox_librenms_plugin.views.base.librenms_sync_view import shows_controller_rows_only
 from netbox_librenms_plugin.views.mixins import LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
+from netbox_librenms_plugin.views.sync.device_fields import field_sync_device
 
 
 # The tabs whose table has a server-side filter.
@@ -177,6 +181,16 @@ class SyncTabFilterView(SyncCacheFragmentView):
     new query in the address bar.
     """
 
+    @staticmethod
+    def _shown_tabs(obj, server_key, coordinator):
+        """Return the tabs that the sync page of *obj* shows: a link to another tab would open no pane."""
+        sync_device = field_sync_device(obj, server_key=server_key)
+        librenms_id = coerce_librenms_id(stored_librenms_id(sync_device, server_key))
+        migrated = build_migrated_context(obj, server_key)["migrated_to_marker"]
+        if not migrated and shows_controller_rows_only(sync_device, server_key, librenms_id):
+            return (SyncTab.CABLES,)
+        return coordinator.applicable_tabs()
+
     def get(self, request, object_type, pk, tab):
         if tab not in FILTER_TABS:
             raise Http404("This sync tab has no filter.")
@@ -200,7 +214,7 @@ class SyncTabFilterView(SyncCacheFragmentView):
                 "active_sync_tab": tab,
                 "sync_tab_urls": {
                     sync_tab.value: page_query.tab_url(page_path, sync_tab.value)
-                    for sync_tab in coordinator.applicable_tabs()
+                    for sync_tab in self._shown_tabs(obj, server_key, coordinator)
                 },
                 "sync_cache_status": sync_cache_status,
                 "interface_name_field": get_interface_name_field(request, obj),
