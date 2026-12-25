@@ -413,7 +413,7 @@ def _short_name(name: str) -> str:
     return name.lower() if _address_text(name) else name.split(".")[0].lower()
 
 
-def _foreign_name_types(obj, names: Iterable[str]) -> set[str]:
+def foreign_name_types(obj, names: Iterable[str]) -> set[str]:
     """Return the OOB types in the row names that are not the own name of *obj*, with or without its domain."""
     own_full, own_short = (obj.name or "").lower(), _short_name(obj.name or "")
     types = {
@@ -495,7 +495,7 @@ def host_verdict(
         if own_ports and (signal is Signal.NEW or transfer is not None):
             evidence.add(Reason.OWN_CONTROLLER_ADDRESS)
 
-    name_types = _foreign_name_types(obj, facts.names) if signal is Signal.NEW else set()
+    name_types = foreign_name_types(obj, facts.names) if signal is Signal.NEW else set()
     typed = normalize_oob_type(facts.os, facts.hardware) is not None
     typed = typed or (unknown_address and declared is Declared.CONTROLLER)
     # A switch can have "oob" in its management name, so the generic word there is evidence but no refusal.
