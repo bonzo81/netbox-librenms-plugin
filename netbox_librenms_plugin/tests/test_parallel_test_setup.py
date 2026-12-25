@@ -121,6 +121,7 @@ def test_no_test_module_registers_a_session_wide_plugin():
 # Import root -> the distribution name that provides it.
 THIRD_PARTY_TEST_IMPORT_ROOTS = {
     "django": "django",
+    "lxml": "lxml",
     "packaging": "packaging",
     "playwright": "playwright",
     "pytest": "pytest",

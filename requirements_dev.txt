@@ -1,4 +1,5 @@
 Django>=5.2,<6.2
+lxml
 packaging
 playwright>=1.66.0
 PyYAML
