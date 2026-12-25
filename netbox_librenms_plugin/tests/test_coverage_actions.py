@@ -65,6 +65,7 @@ from netbox_librenms_plugin.views.imports.offers import (
     NOT_CHANGEABLE,
     NOT_OFFERED,
     VALUE_NOT_OFFERED,
+    Action,
 )
 
 
@@ -4593,7 +4594,7 @@ class TestDeviceConflictActionBranches:
         assert b'name="action" value="update"' not in details.content
         assert vm.name.encode() not in details.content
 
-    def test_a_hostname_link_refuses_a_serial_that_a_broken_master_link_cannot_compare(self, client):
+    def test_a_hostname_link_refuses_a_serial_that_a_broken_master_link_cannot_compare(self, client, caplog):
         from html import unescape
 
         from django.urls import reverse
@@ -4627,6 +4628,10 @@ class TestDeviceConflictActionBranches:
         )
 
         self._assert_htmx_error(response, f"Serial 'UNAVAILABLE-SN-1' cannot be matched. {UNAVAILABLE_MASTER_LINK}")
+        # The lookup found no owner, so the log names none.
+        logged = [record.getMessage() for record in caplog.records if "UNAVAILABLE-SN-1" in record.getMessage()]
+        assert logged
+        assert not [message for message in logged if "assigned to another device" in message]
         target.refresh_from_db()
         assert stored_mapping_for_test(target) is None
 
@@ -5007,6 +5012,72 @@ class TestDeviceConflictActionBranches:
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.device_type_id == reported_type.pk
         assert reloaded.serial == "OLD-0"
+
+    def test_a_serial_rule_that_changes_under_an_open_dialog_refuses_its_forced_type_change(self, client):
+        """The dialog showed no serial change; without the rule of the reported maker the update would write one."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
+
+        target = make_device("branches-rule-edit", serial="BEFORE123")
+        target.primary_ip4 = ip_on(target, f"{ROW_ADDRESS}/32", "mgmt0")
+        target.save()
+        new_maker = Manufacturer.objects.create(name="Rule edit maker", slug="rule-edit-maker")
+        for maker in (target.device_type.manufacturer, new_maker):
+            rule = NormalizationRule.objects.create(
+                scope="serial", match_pattern=r"^OLD-(.+)$", replacement=r"\1", manufacturer=maker
+            )
+        reported_type = DeviceType.objects.create(
+            manufacturer=new_maker, model="Rule edit", slug="rule-edit", part_number="RULE-EDIT"
+        )
+        self._register_device(42, f"{target.name}-renamed", serial="OLD-0", hardware=reported_type.part_number)
+        client.force_login(make_view_user("branches-rule-edit-user", [("change", Device)]))
+        data = {"server_key": self.server_key, "action": "update", "existing_device_id": target.pk, "force": "on"}
+        data = with_shown(client, 42, data)
+        rule.delete()
+
+        response = client.post(
+            url_for("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 42}),
+            data,
+            HTTP_HX_REQUEST="true",
+        )
+
+        self._assert_htmx_error(response, SHOWN_CHANGED)
+        reloaded = Device.objects.get(pk=target.pk)
+        assert (reloaded.serial, reloaded.device_type_id) == ("BEFORE123", target.device_type_id)
+
+    def test_a_type_update_is_withheld_when_a_broken_serial_rule_stops_its_locks(self, client):
+        """The locks of a type change read the rules of every manufacturer, so the dialog reads them too."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        target = make_device("branches-broken-retype", serial="ABC123", librenms_cf={self.server_key: 42})
+        reported_type = DeviceType.objects.create(
+            manufacturer=target.device_type.manufacturer,
+            model="Broken retype",
+            slug="broken-retype",
+            part_number="BROKEN-RETYPE",
+        )
+        other = Manufacturer.objects.create(name="Broken retype other", slug="broken-retype-other")
+        rule = NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^X-(.+)$", replacement=r"\1", manufacturer=other
+        )
+        # A QuerySet.update() skips clean(), as an upgrade from an older release can leave the rule.
+        NormalizationRule.objects.filter(pk=rule.pk).update(match_pattern="(")
+        self._register_device(42, target.name, serial="", hardware=reported_type.part_number)
+        client.force_login(make_view_user("branches-broken-retype-user", [("change", Device)]))
+
+        details = client.get(
+            url_for("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": 42}),
+            {"server_key": self.server_key},
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert details.status_code == 200
+        assert details.context["offers"][Action.UPDATE_TYPE].withheld
+        assert b'name="action" value="update_type"' not in details.content
 
     @pytest.mark.parametrize(("member_serial", "written"), [("PREFIX-ABC123", True), ("ABC123", False)])
     def test_a_forced_type_and_serial_update_checks_the_members_under_the_new_master_type(self, member_serial, written):
@@ -7700,10 +7771,7 @@ class _MergeViewHarness:
                 "server_key": self.server_key,
                 "winner_pk": str(winner.pk),
             },
-            user=make_view_user(
-                f"merge-user-{winner.pk}-{donor.pk}",
-                [("change", Device)],
-            ),
+            user=user or make_view_user(f"merge-user-{winner.pk}-{donor.pk}", [("change", Device)]),
             HTTP_HX_REQUEST="true",
         )
         view = MergeNetBoxDevicesView()

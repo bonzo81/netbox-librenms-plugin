@@ -50,6 +50,7 @@ def shown_digest(request, row, validation, server_key) -> str:
     controller answer: the request brings its own.
     """
     device_type, platform = validation["device_type"]["device_type"], validation["platform"]["platform"]
+    serial_rules = SerialRules.load()
     shown = [
         # Only None is a missing fact: LibreNMS sends an all-digit serial as a JSON number, also 0.
         ["" if (value := row.get(fact)) is None else str(value).strip() for fact in SHOWN_FACTS],
@@ -60,10 +61,9 @@ def shown_digest(request, row, validation, server_key) -> str:
         [validation["resolved_name"], validation["suggested_name"]],
         platform_version_tracking_enabled(),
         _shown_oob_ip(request, row, validation, server_key),
-        # A serial rule decides whether the two serials are the same.
-        astuple(
-            serial_state(validation["existing_device"], row.get("serial"), rules=SerialRules.load(), user=request.user)
-        ),
+        astuple(serial_state(validation["existing_device"], row.get("serial"), rules=serial_rules, user=request.user)),
+        # A forced type change stores the serial under the rules of the new type.
+        serial_rules.digest,
     ]
     # Keyed, because the match can include an object that the user may not view.
     return salted_hmac(__name__, json.dumps(shown), algorithm="sha256").hexdigest()

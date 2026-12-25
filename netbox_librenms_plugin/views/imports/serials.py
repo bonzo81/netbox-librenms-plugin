@@ -166,5 +166,7 @@ def _serial_decision(
 
 def _conflict_text(conflict, incoming, user) -> str:
     # The log names no identity: the serial alone lets an operator find the owner.
-    logger.warning("Serial assignment blocked: '%s' is already assigned to another device", message_text(incoming))
+    unavailable = conflict.kind is ResolutionKind.UNAVAILABLE
+    reason = "cannot be matched" if unavailable else "is already assigned to another device"
+    logger.warning("Serial assignment blocked: '%s' %s", message_text(incoming), reason)
     return serial_conflict_text(conflict, message_text(incoming), user)
