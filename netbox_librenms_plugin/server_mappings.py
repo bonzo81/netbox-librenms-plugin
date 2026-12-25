@@ -94,6 +94,9 @@ def require_server_key(server_key: str) -> str:
         raise ValueError("LibreNMS server key must not contain leading or trailing whitespace.")
     if "__" in server_key:
         raise ValueError("LibreNMS server key must not contain '__'.")
+    # Django splits a lookup path at "__", so "east_" + "__id" reads as the key "east" and "_id".
+    if server_key.endswith("_"):
+        raise ValueError("LibreNMS server key must not end with '_'.")
     if server_key in JSON_FIELD_LOOKUP_NAMES:
         raise ValueError(f"LibreNMS server key {server_key!r} conflicts with a Django JSON lookup.")
     if server_key in RESERVED_SERVER_KEYS:
@@ -1160,7 +1163,7 @@ def release_server(obj, server: str, *, clear_preference: bool) -> MappingChange
     Build the change that removes the mapping on *server* and a preference that names it.
 
     *clear_preference* also removes any other preference; selection policy decides it. A mapping
-    with no server entry left is removed.
+    with nothing but metadata left is removed; a key that the reader cannot read stays.
     """
     server = require_server_key(server)
     stored = _stored_value(obj)
@@ -1168,7 +1171,7 @@ def release_server(obj, server: str, *, clear_preference: bool) -> MappingChange
     value.pop(server, None)
     if clear_preference or value.get(PREFERRED_SERVER_FIELD) == server:
         value.pop(PREFERRED_SERVER_FIELD, None)
-    return _change(obj, value if _decode_stored_mapping(value).servers else None)
+    return _change(obj, value if value.keys() - RESERVED_SERVER_KEYS else None)
 
 
 def set_preference(obj, server: str) -> MappingChange:
