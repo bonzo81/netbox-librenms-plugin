@@ -33,6 +33,7 @@ from netbox_librenms_plugin.constants import (
     SERIAL_INVENTORY_SOURCE,
 )
 from netbox_librenms_plugin.interface_rules import PORT_RECORD_KEYS, interface_rules_for_request, row_rule_block
+from netbox_librenms_plugin.librenms_api import stored_librenms_id
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
@@ -1369,7 +1370,9 @@ class BaseCableTableView(
             if isinstance(lookup_device, Device)
             else set()
         )
-        if isinstance(lookup_device, Device) and not viewable_serial_port_names:
+        # Without a host link the device has no serial source, so an old serial row must not stay.
+        host_linked = stored_librenms_id(lookup_device, server_key) is not None
+        if host_linked and isinstance(lookup_device, Device) and not viewable_serial_port_names:
             self._serial_source_skipped = ConsoleServerPort.objects.filter(device=lookup_device).exists()
         if self.librenms_id is not None and viewable_serial_port_names:
             from netbox_librenms_plugin.serial_utils import map_sensors_to_serial_links
