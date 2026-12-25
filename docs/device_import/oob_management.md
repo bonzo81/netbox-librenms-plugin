@@ -82,7 +82,7 @@ Each action, and each **Link** action, reads the LibreNMS device again when you 
 
 ### When a stored link is wrong
 
-The page of a Device or a Virtual Machine shows a banner for each stored LibreNMS link that these rules refuse, for the host and for its controller. A Virtual Chassis with links on more than one member for the same server has one banner, on the page of each member. The LibreNMS Sync page shows the same banner for its server. Correct the link in the [custom field](../configuration/custom_field.md) of the object. You see the banner only when you may view the plugin and the object.
+The page of a Device or a Virtual Machine shows a banner for each stored LibreNMS link that these rules refuse, for the host and for its controller. A Virtual Chassis with links on more than one member for the same server has one banner, on the page of each member. The LibreNMS Sync page shows the same banner for its server. The banner has a link to that page when the page can show the server for this object. Correct the link in the [custom field](../configuration/custom_field.md) of the object. You see the banner only when you may view the plugin and the object.
 
 ## Migrating a donor device after a merge
 

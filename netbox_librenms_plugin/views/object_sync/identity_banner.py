@@ -14,7 +14,12 @@ from virtualization.models import VirtualMachine
 from netbox_librenms_plugin.identity_rule import CheckedRow, Discovery, checked_host_row, checked_oob_row
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI, build_librenms_api
 from netbox_librenms_plugin.server_mappings import mapped_device_servers, read_mapping
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device, installation_default_server_key
+from netbox_librenms_plugin.server_selection import (
+    ServerSelectionState,
+    get_librenms_sync_device,
+    installation_default_server_key,
+    resolve_object_server,
+)
 
 from ..mixins import LibreNMSAPIMixin, LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
 
@@ -48,11 +53,13 @@ class IdentityBannerView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObject
     def _banners(self, obj, server_key, holder) -> Iterator[dict]:
         self._librenms_api = build_librenms_api(server_key)
         sync_page = reverse(get_viewname(obj, "librenms_sync"), args=[obj.pk])
+        # The Sync page of a chassis can refuse the server of a link that another member holds.
+        accepted = resolve_object_server(obj, server_key).state is ServerSelectionState.RESOLVED
         for banner in self.identity_banners(holder, lambda: self._rows(holder)):
             yield {
                 **banner,
                 "server_name": LibreNMSAPI.get_available_servers()[server_key],
-                "sync_url": f"{sync_page}?{urlencode({'server_key': server_key})}",
+                "sync_url": f"{sync_page}?{urlencode({'server_key': server_key})}" if accepted else None,
             }
 
     def _rows(self, holder) -> Iterator[CheckedRow]:
