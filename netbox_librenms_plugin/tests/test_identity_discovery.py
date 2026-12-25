@@ -4,6 +4,8 @@ Discovery binds a LibreNMS row to a NetBox object only when the row can be that 
 Each test goes through a real view, the database and the LibreNMS stub.
 """
 
+import re
+
 import pytest
 from dcim.models import ConsoleServerPort, Device, Interface
 from django.contrib.messages import get_messages
@@ -436,6 +438,7 @@ class TestAUserWhoMayNotLinkTheObject:
         page = _sync_page(client, device)
 
         assert ("data-identity-refusal" in page) is (finds == "its own controller")
+        assert ("data-librenms-not-found" in page) is (finds == "nothing")
         assert 'id="librenms-sync-tabs"' in page
-        cables = _sync_page(client, device, tab="cables")
-        assert f'hx-post="{reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[device.pk])}"' in cables
+        assert re.findall(r'data-tab-id="(\w+)"', page) == ["cables"]
+        assert f'hx-post="{reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[device.pk])}"' in page

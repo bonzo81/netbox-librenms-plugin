@@ -60,7 +60,7 @@
     <div>
         <strong>LibreNMS has this device, but it is not linked to this object.</strong>
         You do not have permission to link it. Ask a user who may change this object to open this page.
-        {% if controller_rows_only %}Until then, the sync tabs have only the data of its out-of-band controller.{% else %}After that, the sync tabs show here.{% endif %}
+        {% if controller_rows_only %}Until then, this page shows only the cables of its out-of-band controller.{% else %}After that, the sync tabs show here.{% endif %}
     </div>
 </div>
 {% endif %}
@@ -832,14 +832,17 @@ that may well be correct.
 <!-- Tab Navigation -->
 <div class="d-flex justify-content-between align-items-center">
     <ul class="nav nav-tabs mt-3" id="librenmsSync" role="tablist">
+        {% if not controller_rows_only %}
         <li class="nav-item" role="presentation">
             {% include 'netbox_librenms_plugin/inc/_sync_tab_link.html' with current_tab=active_sync_tab tab_id='interfaces' tab_label='Interfaces' tab_url=sync_tab_urls.interfaces tab_status=sync_cache_status.interfaces interface_name_field=interface_name_field only %}
         </li>
+        {% endif %}
         {% if cable_sync %}
         <li class="nav-item" role="presentation">
             {% include 'netbox_librenms_plugin/inc/_sync_tab_link.html' with current_tab=active_sync_tab tab_id='cables' tab_label='Cables' tab_url=sync_tab_urls.cables tab_status=sync_cache_status.cables interface_name_field=interface_name_field only %}
         </li>
         {% endif %}
+        {% if not controller_rows_only %}
         <li class="nav-item" role="presentation">
             {% include 'netbox_librenms_plugin/inc/_sync_tab_link.html' with current_tab=active_sync_tab tab_id='ipaddresses' tab_label='IP Addresses' tab_url=sync_tab_urls.ipaddresses tab_status=sync_cache_status.ipaddresses interface_name_field=interface_name_field only %}
         </li>
@@ -855,11 +858,13 @@ that may well be correct.
             {% include 'netbox_librenms_plugin/inc/_sync_tab_link.html' with current_tab=active_sync_tab tab_id='modules' tab_label='Modules' tab_url=sync_tab_urls.modules tab_status=sync_cache_status.modules interface_name_field=interface_name_field only %}
         </li>
         {% endif %}
+        {% endif %}
     </ul>
     {% include 'netbox_librenms_plugin/inc/_interface_name_field_selector.html' %}
 </div>
 <!-- Tab Content -->
 <div class="tab-content mt-3" id="librenmsTabContent">
+    {% if not controller_rows_only %}
     <div class="tab-pane{% if active_sync_tab == 'interfaces' %} show active{% endif %}" id="interfaces"
         role="tabpanel" aria-labelledby="interfaces-tab"
         data-tab-id="interfaces">
@@ -870,6 +875,7 @@ that may well be correct.
         {% endif %}
         {% include 'netbox_librenms_plugin/_interface_sync.html' %}
     </div>
+    {% endif %}
 
     {% if cable_sync %}
     <div class="tab-pane{% if active_sync_tab == 'cables' %} show active{% endif %}" id="cables"
@@ -887,6 +893,7 @@ that may well be correct.
     </div>
     {% endif %}
 
+    {% if not controller_rows_only %}
     <div class="tab-pane{% if active_sync_tab == 'ipaddresses' %} show active{% endif %}" id="ipaddresses"
         role="tabpanel" aria-labelledby="ipaddresses-tab"
         data-tab-id="ipaddresses">
@@ -931,6 +938,7 @@ that may well be correct.
     </div>
     {% endif %}
     {% endwith %}
+    {% endif %}
 </div>
 </div>
 

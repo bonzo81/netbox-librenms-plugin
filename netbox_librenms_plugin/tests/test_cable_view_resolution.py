@@ -663,27 +663,38 @@ class TestPrepareContextIncompleteRefresh:
             "the previous serial row must survive a refresh that could not read the serial source"
         )
 
-    def test_the_serial_rows_of_a_removed_host_end_with_the_next_refresh(self, librenms_server, settings):
-        """Only the controller is linked now, and the user cannot read the console ports."""
+    @pytest.mark.parametrize("refresh", [False, True], ids=["the cached page", "a refresh"])
+    @pytest.mark.parametrize("cached_id", [None, True, 0])
+    def test_a_device_with_only_a_controller_shows_no_row_of_a_former_host(
+        self, librenms_server, settings, refresh, cached_id
+    ):
+        """The user cannot read the console ports, and an unusable cached ID is no host link."""
         from dcim.models import Device
         from django.core.cache import cache
 
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
         from netbox_librenms_plugin.tests.conftest import make_serial_device
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
         server_key = _point_at(settings, librenms_server.url)
         device, _, _ = make_serial_device("ctx-serialgone-device", csp_names=["ttyS0"])
         seed_stored_mapping(device, {server_key: {"oob": {"id": 8803, "type": "bmc"}}}, save=True)
-        librenms_server.register("/api/v0/devices/8803/links", {"status": "ok", "links": []})
-        librenms_server.register("/api/v0/devices/8803/ports", {"status": "ok", "ports": []})
+        port, link = {"port_id": 91, "ifName": "bmc0", "ifDescr": "bmc0"}, {"local_port_id": 91, "protocol": "lldp"}
+        link |= {"remote_hostname": "leaf-1", "remote_port": "Ethernet9", "remote_port_id": 9, "remote_device_id": 0}
+        librenms_server.register("/api/v0/devices/8803/links", {"status": "ok", "links": [link]})
+        librenms_server.register("/api/v0/devices/8803/ports", {"status": "ok", "ports": [port]})
+        cache.set(librenms_id_cache_key(device, server_key), cached_id, timeout=300)
         view = _api_view(grant(make_user_with_perms("ctx-serialgone-user", []), "view", Device), server_key)
         cache_key = view.get_cache_key(device, "links", server_key)
-        old_row = {"_source": "serial", "device_id": device.pk, "local_port": "ttyS0", "remote_device": "some-router"}
-        cache.set(cache_key, {"links": [old_row], "snapshot_token": "prior"}, timeout=300)
+        rows = [
+            {"_source": source, "local_port": f"{source}0", "local_port_id": number, "remote_port": "Ethernet1"}
+            for number, source in enumerate(("serial", "main", "oob"), start=1)
+        ]
+        cache.set(cache_key, {"links": rows, "snapshot_token": "prior"}, timeout=300)
 
-        view._prepare_context(view.request, device, fetch_fresh=True, server_key=server_key)
+        context = view._prepare_context(view.request, device, fetch_fresh=refresh, server_key=server_key)
 
-        assert cache.get(cache_key)["links"] == []
+        assert [row["local_port"] for row in context["table"].data] == ["bmc0" if refresh else "oob0"]
 
 
 @pytest.mark.django_db
