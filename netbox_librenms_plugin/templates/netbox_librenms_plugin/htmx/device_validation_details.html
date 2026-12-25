@@ -584,9 +584,6 @@
           <input type="hidden" name="server_key" value="{{ server_key }}">
           <input type="hidden" name="action" value="migrate_librenms_id">
           {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
-          {% if validation.existing_device.cluster %}
-          <input type="hidden" name="cluster_{{ libre_device.device_id }}" value="{{ validation.existing_device.cluster.pk }}">
-          {% endif %}
           {% if offer.force_required %}
             <div class="form-check mb-2">
               <input class="form-check-input" type="checkbox" name="force" id="force-migrate-{{ libre_device.device_id }}"
