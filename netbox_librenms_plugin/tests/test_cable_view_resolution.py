@@ -690,11 +690,13 @@ class TestPrepareContextIncompleteRefresh:
             {"_source": source, "local_port": f"{source}0", "local_port_id": number, "remote_port": "Ethernet1"}
             for number, source in enumerate(("serial", "main", "oob"), start=1)
         ]
-        cache.set(cache_key, {"links": rows, "snapshot_token": "prior"}, timeout=300)
+        prior = {"links": rows, "snapshot_token": "prior", "incomplete_sources": ["host", "OOB", "serial"]}
+        cache.set(cache_key, prior, timeout=300)
 
         context = view._prepare_context(view.request, device, fetch_fresh=refresh, server_key=server_key)
 
         assert [row["local_port"] for row in context["table"].data] == ["bmc0" if refresh else "oob0"]
+        assert context["incomplete_sources"] == ([] if refresh else ["OOB"])
 
 
 @pytest.mark.django_db
