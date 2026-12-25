@@ -253,8 +253,8 @@ def apply_merge_candidates(
 
     Args:
         result: Validation dict produced by validate_device_for_import()
-        host_named: Dict {pk, name, librenms_link} for the hostname-matched device
-        oob_named: Dict {pk, name, librenms_link} for the serial-matched device
+        host_named: Dict {pk, name, model_name} for the hostname-matched device
+        oob_named: Dict {pk, name, model_name} for the serial-matched device
         warning: Warning string describing the merge situation
 
     """

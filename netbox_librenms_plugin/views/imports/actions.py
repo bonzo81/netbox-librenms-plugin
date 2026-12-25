@@ -75,6 +75,7 @@ from netbox_librenms_plugin.import_utils import (
     visible_object_label,
 )
 from netbox_librenms_plugin.import_utils.device_operations import (
+    _describe_existing_librenms_link,
     attach_basis_holds,
     effective_import_device_type,
     identity_blocks_import,
@@ -91,6 +92,7 @@ from netbox_librenms_plugin.import_validation_helpers import (
     apply_host_to_validation,
     apply_rack_to_validation,
     apply_role_to_validation,
+    merge_candidate_pks,
     reset_cluster,
 )
 from netbox_librenms_plugin.ip_addressing import parse_host_address
@@ -2009,7 +2011,9 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "offers": {action.value: offers.get(action) for action in Action},
             "host_action": host_action,
             "host_offer": offers.get(host_action),
+            "host_changes": self._host_changes(validation["existing_device"], host_action, offers.get(host_action)),
             "device_id_text": str(offers.device_id),
+            "existing_link": self._shown_link(validation["existing_device"]),
             # An icon carries the text of each field, so one visible text says why the row gives no value.
             "row_refusal": offers.refused_host if any(action in offers for action in FIELD_ACTIONS) else None,
         }
@@ -2025,6 +2029,8 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
                 attach.plan.owner, {"type": attach.plan.oob_type}, interfaces=interfaces
             )
             context |= {
+                "attach_link": _describe_existing_librenms_link(attach.plan.owner, self.librenms_api.server_key),
+                "sets_oob_ip": self._sets_oob_ip(attach.plan.owner, libre_device),
                 "oob_interfaces": interfaces,
                 "oob_suggested_interface_id": suggested_pk,
                 "oob_default_new_name": new_name,
@@ -2074,10 +2080,57 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         return {"role_choice": True, "role_pane": role}
 
     @staticmethod
-    def _merge_context(validation, offers) -> dict:
+    def _host_changes(existing, action, offer) -> list[tuple]:
+        """Return the label and the new value of each field that the host action changes besides the link."""
+        from dcim.models import Device
+
+        if offer is None or offer.withheld:
+            return []
+        fields = offer.plan.fields
+        serial = normalize_serial(offer.plan.checked.row.get("serial"))
+        if action in SERIAL_WRITERS and isinstance(existing, Device) and normalize_stack_serial(serial):
+            fields["serial"] = serial
+        return [
+            (existing._meta.get_field(field).verbose_name, value)
+            for field, value in fields.items()
+            if getattr(existing, field) != value
+        ]
+
+    def _shown_link(self, obj) -> dict | None:
+        """
+        Return the link of the virtual chassis of *obj* on this server, with ``through``, the other member that holds it.
+
+        A holder that the user may not see keeps its name and its IDs: the link then only tells ``held_elsewhere``.
+        """
+        if obj is None:
+            return None
+        server_key = self.librenms_api.server_key
+        link = _describe_existing_librenms_link(obj, server_key)
+        if not link["held_elsewhere"]:
+            return link
+        holder = get_librenms_sync_device(obj, server_key=server_key)
+        held = _describe_existing_librenms_link(holder, server_key)
+        if (held["host_id"] or held["oob_id"]) and visible_object_label(holder, self.request.user):
+            return held | {"through": holder}
+        return link
+
+    def _sets_oob_ip(self, owner, libre_device) -> bool:
+        """Return whether an attach to *owner* writes its OOB IP: the row has an address that no rule ignores, and the slot is free."""
+        address = libre_device.get("ip")
+        return bool(address) and owner.oob_ip_id is None and _oob_ip_rule(self.request, address) is None
+
+    def _merge_context(self, validation, offers) -> dict:
         """Return the two directions of the merge; the first one that is possible is selected."""
+        from dcim.models import Device
+
+        candidates = Device.objects.in_bulk(merge_candidate_pks(validation))
         directions = [
-            {"candidate": candidate, "by_name": slot == "host_named", "offer": offers[Merge(candidate["pk"])]}
+            {
+                "candidate": candidate,
+                "link": self._shown_link(candidates.get(candidate["pk"])),
+                "by_name": slot == "host_named",
+                "offer": offers[Merge(candidate["pk"])],
+            }
             for slot, candidate in validation["merge_candidates"].items()
         ]
         possible = next((direction for direction in directions if not direction["offer"].withheld), None)

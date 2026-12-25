@@ -280,6 +280,10 @@ class TestLinkNotes:
             ({"host_id": None, "oob_id": 7}, "currently linked to LibreNMS as an OOB controller"),
             ({"host_id": 42, "oob_id": 7}, "currently linked to LibreNMS device #42"),
             ({"host_id": None, "oob_id": None}, "not linked to LibreNMS"),
+            (
+                {"host_id": None, "oob_id": None, "held_elsewhere": True},
+                "linked to LibreNMS through another member of its virtual chassis",
+            ),
             (None, "not linked to LibreNMS"),
         ],
     )
@@ -301,6 +305,7 @@ class TestLinkNotes:
             "host_id": 42,
             "oob_id": 7,
             "oob_type": "idrac",
+            "held_elsewhere": False,
         }
 
 

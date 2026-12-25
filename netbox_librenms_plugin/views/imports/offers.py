@@ -49,6 +49,7 @@ from netbox_librenms_plugin.platform_versions import (
 from netbox_librenms_plugin.server_mappings import (
     ContainerStatus,
     MappingRole,
+    MergeGeometry,
     SameServerIdentityConflict,
     attach_oob,
     link_import,
@@ -192,12 +193,13 @@ class PromotePlan:
 
 @dataclass(frozen=True)
 class MergePlan:
-    """The two Devices, the members that hold their links, and the checked row of each ID that moves."""
+    """The two Devices, the members that hold their links, where the links go, and the checked row of each move."""
 
     winner: Device
     donor: Device
     winner_sync: Device
     donor_sync: Device
+    geometry: MergeGeometry
     checked_moves: dict
 
 
@@ -745,7 +747,7 @@ class ImportOffers(Mapping):
             merge_links(winner_sync, donor_sync, self._server, verdicts=[row.verdict for row in checked_moves.values()])
         except ValueError as exc:
             return _withheld(str(exc))
-        return Offer(Step.WRITE, plan=MergePlan(winner, donor, winner_sync, donor_sync, checked_moves))
+        return Offer(Step.WRITE, plan=MergePlan(winner, donor, winner_sync, donor_sync, geometry, checked_moves))
 
     def _live_row(self, device_id):
         """Return the live row of a moved ID; both merge directions can move the same one."""

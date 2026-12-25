@@ -209,7 +209,6 @@ class TestExistingLinkStateText:
             "validation": {
                 "existing_device": existing,
                 "existing_match_type": match_type,
-                "existing_librenms_link": link,
                 "serial_action": None,
                 "warnings": [],
             },
@@ -227,6 +226,7 @@ class TestExistingLinkStateText:
             "server_key": "default",
             "existing_device_model_name": "device",
             "existing_device_url": existing.get_absolute_url(),
+            "existing_link": link,
             "sync_info": {},
             "existing_id_servers": [],
             "use_sysname": True,
