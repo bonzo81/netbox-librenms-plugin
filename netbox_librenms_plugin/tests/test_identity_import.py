@@ -524,11 +524,28 @@ class TestRowWithoutAnAddress:
         assert _choice(_refresh_row(client, **_declare("host"))) == "host"
 
     @pytest.mark.parametrize("declared", ["host", "controller"])
-    def test_the_confirmation_posts_the_choice_of_the_row(self, client, seed, declared):
+    def test_the_confirmation_submits_only_a_choice_that_the_rule_accepts(self, client, seed, declared):
+        """A refused card keeps its choice and its reason, so the user can change the choice."""
+        from lxml import html as lxml_html
+
         text = _confirm(client, seed["role"], **_declare(declared))
 
+        root = lxml_html.fromstring(f"<body>{text}</body>")
+        [form_id] = root.xpath("//form/@id")
+        submitted = root.xpath(f"//input[@form='{form_id}']/@name")
         assert _choice(text) == declared
         assert (CONTROLLER_TEXT in text) == (declared == "controller")
+        assert ("select" in submitted) == (declared == "host")
+        assert bool(root.xpath("//button[@type='submit']/@disabled")) == (declared == "controller")
+
+    def test_an_update_of_a_refused_card_can_accept_it(self, client, seed):
+        """The form has no selection for a refused card, so the update names the card."""
+        data = {"server_key": SERVER, f"role_{ROW_ID}": str(seed["role"].pk), "updated_card": str(ROW_ID)}
+        url = reverse("plugins:netbox_librenms_plugin:bulk_import_confirm")
+
+        response = client.post(url, {**data, **_declare("host")}, headers={"HX-Request": "true"})
+
+        assert f'name="select" value="{ROW_ID}"' in response.content.decode()
 
     @pytest.mark.parametrize("answered_id", [ROW_ID + 1, None], ids=["another device", "no answer"])
     def test_a_refreshed_card_without_a_row_says_so_and_is_not_imported(

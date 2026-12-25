@@ -6,7 +6,7 @@
   <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
 </div>
 <div class="modal-body">
-  <p class="mb-3">{% if devices %}Review the devices that will be created in NetBox.{% else %}No valid devices selected.{% endif %}</p>
+  <p class="mb-3">{% if device_count %}Review the devices that will be created in NetBox.{% else %}No valid devices selected.{% endif %}</p>
 
   {% if errors %}
     <div class="alert alert-warning" role="alert">
@@ -26,7 +26,7 @@
       <div id="bulk-entry-{{ entry.device_id }}">
       <div class="border rounded-3 p-2 mb-2">
         {# These fields are in the card, so a card that an update refuses takes its device out of the import. #}
-        <input type="hidden" form="bulk-import-confirm-form" name="select" value="{{ entry.device_id }}">
+        {% if entry.executable %}<input type="hidden" form="bulk-import-confirm-form" name="select" value="{{ entry.device_id }}">{% endif %}
         <input type="hidden" form="bulk-import-confirm-form" name="object_type_{{ entry.device_id }}" value="{{ entry.object_type }}">
         {% if entry.placement_method %}<input type="hidden" form="bulk-import-confirm-form" name="vm_placement_{{ entry.device_id }}" value="{{ entry.placement_method }}">{% endif %}
         {% if entry.role %}<input type="hidden" form="bulk-import-confirm-form" name="role_{{ entry.device_id }}" value="{{ entry.role.pk }}">{% endif %}
@@ -88,10 +88,10 @@
                     form="bulk-import-confirm-form"
                     hx-post="{% url 'plugins:netbox_librenms_plugin:bulk_import_confirm' %}"
                     hx-trigger="change"
+                    hx-vals='{"updated_card": "{{ entry.device_id }}"}'
                     hx-sync="this:replace"
                     hx-target="#bulk-entry-{{ entry.device_id }}"
                     hx-select="#bulk-entry-{{ entry.device_id }} > div"
-                    hx-select-oob="#bulk-import-confirm-submit"
                     hx-swap="innerHTML">
               {% if not entry.declared %}<option value="" selected>Select</option>{% endif %}
               {% for declared, label in declared_choices %}
@@ -185,10 +185,10 @@
     <input type="hidden" name="strip_domain" value="{{ strip_domain|yesno:'true,false' }}">
     <input type="hidden" name="enable_vc_detection" value="{{ vc_detection_enabled|yesno:'true,false' }}">
     <input type="hidden" name="use_background_job" id="use-background-job-hidden" value="on">
-    <button type="submit" id="bulk-import-confirm-submit" class="btn btn-success d-inline-flex align-items-center gap-1" data-bulk-confirm-submit{% if not devices %} disabled{% endif %}>
+    <button type="submit" id="bulk-import-confirm-submit" class="btn btn-success d-inline-flex align-items-center gap-1" data-bulk-confirm-submit{% if not device_count %} disabled{% endif %}>
       <span data-state="idle" class="d-inline-flex align-items-center gap-1">
         <i class="mdi mdi-download"></i>
-        Import {{ device_count }} device{{ device_count|pluralize }}
+        <span data-bulk-confirm-count>Import {{ device_count }} device{{ device_count|pluralize }}</span>
       </span>
       <span data-state="loading" class="d-none align-items-center gap-1">
         <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
@@ -209,7 +209,10 @@
     const checkboxId = 'use-background-job-checkbox';
     const hiddenId = 'use-background-job-hidden';
 
+    let importing = false;
+
     function toggleButtonState(isLoading) {
+      importing = isLoading;
       const form = document.getElementById(formId);
       if (!form) {
         return;
@@ -228,6 +231,23 @@
         loading.classList.toggle('d-none', !isLoading);
       }
     }
+
+    // Two cards can update at the same time, so the button counts the cards that the dialog has now.
+    function countSelectedDevices() {
+      const form = document.getElementById(formId);
+      if (!form) {
+        return;
+      }
+      const count = new FormData(form).getAll('select').length;
+      form.querySelector('[data-bulk-confirm-count]').textContent = `Import ${count} device${count === 1 ? '' : 's'}`;
+      form.querySelector('[data-bulk-confirm-submit]').disabled = importing || count === 0;
+    }
+
+    document.addEventListener('htmx:afterSwap', function(event) {
+      if (event.detail.target.id.startsWith('bulk-entry-')) {
+        countSelectedDevices();
+      }
+    });
 
     // Delegated so it survives HTMX re-renders of the modal fragment.
     document.addEventListener('change', function(event) {

@@ -26,8 +26,8 @@ CHOOSE = """(select, value) => {
 }"""
 
 
-def _confirmation(declared, device_ids=(7,), refused=()):
-    """Render the production confirmation with the devices, their choice and the refused devices."""
+def _confirmation(declared, device_ids=(7,), refused=(), withheld=()):
+    """Render the production confirmation with the devices, their choice, the refused rows and the withheld devices."""
     from django.conf import settings
     from django.template import Context, Engine, Library
 
@@ -40,6 +40,7 @@ def _confirmation(declared, device_ids=(7,), refused=()):
     entries = [
         {
             "device_id": device_id,
+            "executable": device_id not in withheld,
             "device_name": "no-address",
             "object_type": "device",
             "needs_declared": True,
@@ -49,9 +50,9 @@ def _confirmation(declared, device_ids=(7,), refused=()):
         for device_id in device_ids
     ]
     choices = [(SimpleNamespace(value=value), label) for value, label in LABELS.items()]
-    html = engine.get_template("netbox_librenms_plugin/htmx/bulk_import_confirm.html").render(
-        Context({"devices": entries, "device_count": len(entries), "refused": refused, "declared_choices": choices})
-    )
+    context = {"devices": entries, "refused": refused, "declared_choices": choices}
+    context["device_count"] = sum(entry["executable"] for entry in entries)
+    html = engine.get_template("netbox_librenms_plugin/htmx/bulk_import_confirm.html").render(Context(context))
     # The template compares the enum member with the declared value of the entry.
     return html.replace(f'<option value="{declared}">', f'<option value="{declared}" selected>')
 
@@ -213,3 +214,81 @@ def test_a_refused_card_shows_the_error_and_leaves_the_import(page, others):
     assert posted[0]["select"] == ["7", "8"]
     assert posted[1]["select"] == ["8"]
     assert not [name for name in posted[1] if name.endswith("_7")]
+
+
+def _answer_from_the_choices(posted):
+    """Answer like the confirmation view: only the posted rows get a card, and a controller is withheld."""
+
+    def answer(route):
+        fields = parse_qs(route.request.post_data)
+        posted.append(fields)
+        rows = sorted({int(row) for row in [*fields.get("select", []), *fields["updated_card"]]})
+        withheld = [row for row in rows if fields[f"declared_{row}"] == ["controller"]]
+        route.fulfill(content_type="text/html", body=_confirmation("", rows, withheld=withheld))
+
+    return answer
+
+
+def test_a_withheld_card_can_come_back_into_the_import(page):
+    """The identity rule refuses a controller, and the host choice of the same card is accepted."""
+    posted = []
+    page.route(UPDATE_URL, _answer_from_the_choices(posted))
+    page.set_content(_confirmation("", (7, 8)))
+    page.add_script_tag(path=HTMX_PATH)
+    selected = page.locator('[name="select"][form="bulk-import-confirm-form"]')
+    choice = page.locator('[name="declared_7"]')
+    page.locator('[name="declared_8"]').evaluate("select => { select.value = 'host'; }")
+    page.evaluate("document.body.addEventListener('htmx:afterSettle', () => { window.settled = true; })")
+
+    choice.select_option("controller")
+    page.wait_for_function("window.settled")
+    expect(selected).to_have_count(1)
+    choice.select_option("host")
+    expect(selected).to_have_count(2)
+
+    # A repeated field makes the plugin refuse the row.
+    assert [{name: values for name, values in fields.items() if name.endswith("_7")} for fields in posted] == [
+        {"object_type_7": ["device"], "declared_7": ["controller"]},
+        {"object_type_7": ["device"], "declared_7": ["host"]},
+    ]
+    assert [fields["select"] for fields in posted] == [["7", "8"], ["8"]]
+
+
+def test_the_submit_button_agrees_with_the_cards_after_two_answers_in_the_wrong_order(page):
+    """Both devices become controllers, and the answer for the first one comes last."""
+    held = []
+    page.route(UPDATE_URL, lambda route: held.append(route))
+    page.set_content(_confirmation("host", (7, 8)))
+    page.add_script_tag(path=HTMX_PATH)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    for device_id in (7, 8):
+        with page.expect_request(UPDATE_URL):
+            page.locator(f'[name="declared_{device_id}"]').select_option("controller")
+    while len(held) < 2:
+        page.wait_for_timeout(10)
+    held[1].fulfill(content_type="text/html", body=_confirmation("controller", (7, 8), withheld=(7, 8)))
+    page.wait_for_function("window.pendingRequests === 1")
+    held[0].fulfill(content_type="text/html", body=_confirmation("controller", (7, 8), withheld=(7,)))
+    page.wait_for_function("window.pendingRequests === 0")
+
+    expect(page.locator('[name="select"][form="bulk-import-confirm-form"]')).to_have_count(0)
+    expect(page.locator("[data-bulk-confirm-submit]")).to_be_disabled()
+
+
+def test_an_update_during_the_import_keeps_the_submit_button_disabled(page):
+    """A second click during the import would start it again."""
+    held = []
+    page.route(UPDATE_URL, lambda route: held.append(route))
+    page.set_content(_confirmation("host", (7, 8)))
+    page.add_script_tag(path=HTMX_PATH)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    with page.expect_request(UPDATE_URL):
+        page.locator('[name="declared_7"]').select_option("controller")
+    with page.expect_request(UPDATE_URL):
+        page.locator("[data-bulk-confirm-submit]").click()
+    held[0].fulfill(content_type="text/html", body=_confirmation("host", (7, 8)))
+    page.wait_for_function("window.pendingRequests === 1")
+
+    expect(page.locator("[data-bulk-confirm-submit]")).to_be_disabled()
