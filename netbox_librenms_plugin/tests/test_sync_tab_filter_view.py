@@ -16,6 +16,7 @@ from django.core.cache import cache
 from django.urls import reverse
 
 from netbox_librenms_plugin.tests.conftest import make_device
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
 from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     SERVER_KEY,
     _mixed_device,
@@ -93,6 +94,20 @@ def test_a_filter_of_a_controller_only_device_links_only_the_cables_tab(client, 
     assert response.status_code == 200
     links = re.findall(r'hx-get="([^"]+)"', _out_of_band(response.content.decode(), "librenmsSync"))
     assert [_query(link)["tab"][0] for link in links] == ["cables"]
+
+
+def test_a_filter_keeps_the_link_of_its_tab_after_the_host_link_is_removed(client, settings):
+    """The interfaces tab is still open, so its link stays beside the visible pane."""
+    client = _superuser_client(client, settings, "tab-filter-host-removed")
+    device = _mixed_device("tab-filter-host-removed")
+    seed_stored_mapping(device, {SERVER_KEY: {"oob": {"id": 4712, "type": "bmc"}}}, save=True)
+
+    response = _filter(client, device)
+
+    assert response.status_code == 200
+    navigation = _out_of_band(response.content.decode(), "librenmsSync")
+    (active,) = re.findall(r'<a class="nav-link active[^>]*data-tab="([^"]+)"', navigation)
+    assert active == "interfaces"
 
 
 def test_a_tab_with_no_snapshot_answers_with_its_empty_state(client, settings):
