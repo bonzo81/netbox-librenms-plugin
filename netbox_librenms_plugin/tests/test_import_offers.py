@@ -14,7 +14,8 @@ from django.urls import reverse
 from virtualization.models import VirtualMachine, VMInterface
 
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
-from netbox_librenms_plugin.identity_rule import Reason
+from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
+from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     ip_on,
@@ -269,6 +270,52 @@ def promotion_of_a_foreign_controller(server):
     hold_oob_ip()
 
 
+def _modelled_as_a_controller(obj, *, by_platform=False):
+    if by_platform:
+        obj.platform = Platform.objects.create(name="Dell iDRAC", slug="dell-idrac")
+    else:
+        obj.device_type = _device_type("iDRAC9", "Dell")
+    obj.save()
+    return obj
+
+
+def linked_controller_with_another_type(server):
+    """Only the device type of the matched object lets it have the link of this controller."""
+    device = _modelled_as_a_controller(seed_mapping(make_device("own-bmc"), SERVER, own=ROW_ID))
+    _device_type("Row type")
+    serve(server, hostname=device.name, os="idrac", hardware="Row type")
+    return device
+
+
+def _controller_with_another_platform(obj, server):
+    _modelled_as_a_controller(seed_mapping(obj, SERVER, own=ROW_ID), by_platform=True)
+    Platform.objects.create(name="linux", slug="linux")
+    serve(server, hostname=obj.name, os="linux", hardware="iDRAC 9")
+    return obj
+
+
+def linked_controller_with_another_platform(server):
+    return _controller_with_another_platform(make_device("own-bmc"), server)
+
+
+def linked_vm_controller_with_another_platform(server):
+    return _controller_with_another_platform(make_vm("own-bmc"), server)
+
+
+def name_match_of_a_modelled_controller(server):
+    device = _modelled_as_a_controller(LinkCase(server).target)
+    _device_type("Row type")
+    serve(server, hostname=device.name, os="idrac", hardware="Row type")
+    return device
+
+
+def promotion_that_takes_the_controller_type(server):
+    device = _modelled_as_a_controller(PromoteCase(server).target)
+    _device_type("Row type")
+    serve(server, hostname="other-idrac.example.net", serial=SERIAL, hardware="Row type")
+    return device
+
+
 def merge_of_a_foreign_controller(server):
     serve(server, **MergeCase(server).row)
     hold_oob_ip()
@@ -325,6 +372,11 @@ STATES = [
     linked_vm_with_drift,
     promotion_with_every_value,
     promotion_of_a_foreign_controller,
+    linked_controller_with_another_type,
+    linked_controller_with_another_platform,
+    linked_vm_controller_with_another_platform,
+    name_match_of_a_modelled_controller,
+    promotion_that_takes_the_controller_type,
     merge_of_a_foreign_controller,
     merge_with_an_empty_controller_slot,
     merge_with_full_slots,
@@ -562,6 +614,66 @@ class TestLimitedViewer:
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+class TestTheStateThatTheWriteLeaves:
+    """A new device type or platform must not end the only reason why the row may be the host."""
+
+    @pytest.mark.parametrize(
+        ("build", "action"),
+        [
+            (linked_controller_with_another_type, "update_type"),
+            (linked_controller_with_another_platform, "sync_platform"),
+            (linked_vm_controller_with_another_platform, "sync_platform"),
+            (name_match_of_a_modelled_controller, "link"),
+        ],
+    )
+    def test_a_write_that_the_rule_refuses_afterwards_is_not_offered(self, client, server, build, action):
+        target = build(server)
+        dialog = open_dialog(client)
+        cache.clear()
+
+        data = {"existing_device_id": str(target.pk), "existing_device_type": target._meta.model_name}
+        changed, _confirmed, text = _written(client, LINK, {**data, "action": action, "force": "on"})
+
+        assert (changed, REFUSALS[Reason.CONTROLLER_TYPE] in text) == (False, True)
+        assert dialog.form(LINK, action=action) is None
+        assert dialog.reasons == {Reason.CONTROLLER_TYPE}
+
+    def test_a_promotion_keeps_only_the_values_that_the_rule_accepts(self, client, server):
+        target = promotion_that_takes_the_controller_type(server)
+        dialog = open_dialog(client)
+        cache.clear()
+        data = {"existing_device_id": str(target.pk)}
+
+        assert _written(client, PROMOTE, data)[0]
+        changed, _confirmed, text = _written(
+            client, PROMOTE, {**data, "override_device_type_id": str(_device_type("Row type").pk)}
+        )
+
+        assert (changed, REFUSALS[Reason.CONTROLLER_TYPE] in text) == (False, True)
+        assert dialog.promote_refusals["010"] == REFUSALS[Reason.CONTROLLER_TYPE]
+
+    def test_the_locked_row_decides_it_again(self, client, server):
+        """The offer sees a controller platform, and the row that the save locks has none."""
+        target = _modelled_as_a_controller(linked_controller_with_another_type(server), by_platform=True)
+        data = {"existing_device_id": str(target.pk), "existing_device_type": "device", "action": "update_type"}
+        removed = []
+
+        def lose_the_platform(execute, sql, params, many, context):
+            if "FOR UPDATE" in sql and not removed:
+                removed.append(True)
+                Device.objects.filter(pk=target.pk).update(platform=None)
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(lose_the_platform):
+            text = post(client, LINK, **data, force="on")
+
+        assert removed
+        assert REFUSALS[Reason.CONTROLLER_TYPE] in text
+        assert Device.objects.get(pk=target.pk).device_type_id == target.device_type_id
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 class TestTheRequestWritesWhatTheFormShowed:
     def test_a_merge_of_another_pair_is_refused(self, client, server):
         case = MergeCase(server)
@@ -582,3 +694,15 @@ class TestTheRequestWritesWhatTheFormShowed:
 
         assert not _written(client, MERGE, {"winner_pk": str(case.target.pk)})[0]
         assert _written(client, MERGE, case.data)[0]
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_modelled_controller_takes_the_controller_row_as_its_own_link(client, server):
+    target = _modelled_as_a_controller(LinkCase(server).target, by_platform=True)
+    serve(server, hostname=target.name, os="idrac", ip="")
+
+    form = open_dialog(client, **{DECLARED: "controller"}).form(LINK, action="link")
+    post(client, LINK, **form.fields)
+
+    assert read_mapping(Device.objects.get(pk=target.pk)).own_id(SERVER) == ROW_ID

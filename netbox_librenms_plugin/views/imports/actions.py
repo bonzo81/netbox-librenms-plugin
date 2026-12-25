@@ -716,7 +716,7 @@ def _save_fields(device, update_fields, *, checked: CheckedRow | None, request, 
     except ObjectDoesNotExist:
         return _err("Could not save: the record may have been changed or deleted; refresh and retry.", 409)
     if checked is not None:
-        verdict = recheck(checked, stored)
+        verdict = recheck(checked, stored, values={name: getattr(device, name) for name in update_fields})
         if not verdict.allowed:
             log_refusal(verdict)
             return _err(verdict.refusal, 409)
@@ -1987,9 +1987,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "host_offer": offers.get(host_action),
             "device_id_text": str(offers.device_id),
             # An icon carries the text of each field, so one visible text says why the row gives no value.
-            "row_refusal": next(
-                (offers[action] for action in FIELD_ACTIONS if action in offers and offers[action].reason), None
-            ),
+            "row_refusal": offers.refused_host if any(action in offers for action in FIELD_ACTIONS) else None,
         }
         if needs_declared(libre_device, validation):
             context |= {

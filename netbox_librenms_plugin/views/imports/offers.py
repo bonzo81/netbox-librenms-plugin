@@ -12,6 +12,7 @@ from dcim.models import Device, DeviceType
 from django.core.exceptions import ValidationError
 
 from netbox_librenms_plugin.identity_rule import (
+    MODEL_FIELDS,
     CheckedRow,
     Declared,
     Kind,
@@ -22,6 +23,7 @@ from netbox_librenms_plugin.identity_rule import (
     check_row,
     lacks_address,
     merge_trigger_verdict,
+    recheck,
     slots_of,
     storable_pks,
 )
@@ -492,7 +494,7 @@ class ImportOffers(Mapping):
             return self._merge_offer(operation)
         if operation == Action.ATTACH_OOB:
             return self._attach_offer()
-        if refused := self._refused_host:
+        if refused := self.refused_host:
             return refused
         plan = HostPlan(self._host_check)
         if operation in HOST_ACTIONS:
@@ -505,12 +507,19 @@ class ImportOffers(Mapping):
         pks = {obj.pk for obj in objects}
         return storable_pks(self._user, type(objects[0]), pks) == pks
 
+    def _refused_after(self, checked, values) -> Offer | None:
+        """Return the refusal when the row is not the host of the matched object with the new type or platform in *values*."""
+        if MODEL_FIELDS.isdisjoint(values):
+            return None
+        verdict = recheck(checked, self._existing, values=values)
+        return None if verdict.allowed else _withheld(verdict.refusal, verdict.reason)
+
     @cached_property
     def _host_check(self) -> CheckedRow:
         return checked_import_row(self._view, self._existing, self._row, self.device_id, declared=self._declared)
 
     @cached_property
-    def _refused_host(self) -> Offer | None:
+    def refused_host(self) -> Offer | None:
         """The offer of each operation that uses the row as the host of the matched object, when it cannot be."""
         if not self._is_changeable(self._existing):
             return _withheld(NOT_CHANGEABLE)
@@ -535,6 +544,8 @@ class ImportOffers(Mapping):
             name=self.resolved_name if action in _NAME_WRITERS else None,
             device_type=validation["device_type"]["device_type"] if forced else None,
         )
+        if refused := self._refused_after(plan.checked, plan.fields):
+            return refused
         refusal = _refusal_of_values(existing, plan.fields, self._user)
         if refusal is None and action in SERIAL_WRITERS and isinstance(existing, Device):
             refusal = self._serial_refusal()
@@ -575,8 +586,13 @@ class ImportOffers(Mapping):
             refusal = self._serial_refusal()
         elif action == Action.UPDATE_TYPE:
             plan = replace(plan, device_type=validation["device_type"]["device_type"])
+            if refused := self._refused_after(plan.checked, plan.fields):
+                return refused
             refusal = _refusal_of_values(existing, plan.fields, self._user)
         else:
+            platform = self.platform_assessment.target or self.platform_assessment.os_platform
+            if platform and (refused := self._refused_after(plan.checked, {"platform": platform})):
+                return refused
             refusal = self._platform_refusal()
         if refusal:
             return _withheld(refusal)
@@ -675,6 +691,8 @@ class ImportOffers(Mapping):
             device_type=self._validation["device_type"]["device_type"] if promote.device_type_pk else None,
             platform=self._validation["platform"]["platform"] if promote.platform_pk else None,
         )
+        if refused := self._refused_after(plan.checked, plan.fields):
+            return refused
         if refusal := _refusal_of_values(self._existing, plan.fields, self._user):
             return _withheld(refusal)
         return replace(offer, plan=plan)

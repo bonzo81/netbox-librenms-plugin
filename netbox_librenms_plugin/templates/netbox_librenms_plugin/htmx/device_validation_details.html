@@ -569,7 +569,7 @@
           <span class="badge bg-warning-lt me-1"><i class="mdi mdi-database-alert"></i> Legacy ID format</span>
         {% endif %}
       </div>
-      {% if row_refusal %}
+      {% if row_refusal.reason %}
       {% include "netbox_librenms_plugin/htmx/_offer_refusal.html" with offer=row_refusal %}
       {% endif %}
       {% with offer=offers.migrate_librenms_id %}
