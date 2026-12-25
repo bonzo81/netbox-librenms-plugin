@@ -1,5 +1,6 @@
 # No version: NetBox pins Django, and each supported NetBox release pins another one.
 Django
+lxml
 packaging
 playwright>=1.66.1
 PyYAML
