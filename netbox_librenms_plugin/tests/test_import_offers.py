@@ -1285,14 +1285,15 @@ def _attach_user(*perms):
 
 @pytest.mark.django_db
 class TestTheInterfaceOfTheOobIp:
+    @pytest.mark.parametrize("action", ["view", "change"])
     @pytest.mark.parametrize("by_name", [False, True])
-    def test_a_user_can_use_an_interface_that_they_may_view(self, client, server, by_name):
+    def test_a_user_can_use_an_interface_that_they_may_view_or_change(self, client, server, action, by_name):
         case = AttachCase(server)
         serve(server, **case.row)
         hidden = Interface.objects.create(device=case.target, name="idrac0", type="other")
         usable = Interface.objects.create(device=case.target, name="usable-port", type="other")
         client.force_login(
-            grant(_attach_user(("add", IPAddress)), "view", Interface, constraints={"name": usable.name})
+            grant(_attach_user(("add", IPAddress)), action, Interface, constraints={"name": usable.name})
         )
         dialog = open_dialog(client)
         fields = dialog.form(OOB).fields

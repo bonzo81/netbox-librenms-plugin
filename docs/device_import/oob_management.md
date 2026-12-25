@@ -41,7 +41,7 @@ Use when the existing NetBox device is the **host** and the incoming LibreNMS de
 The **Add as OOB to *device*** action links the controller's LibreNMS ID into the host's `oob.id` slot. NetBox requires `oob_ip` to be assigned to one of the device's interfaces, so the form includes an **OOB IP interface** picker:
 
 - A sensible interface is **pre-selected** (matched by name — `idrac`/`ilo`/`bmc`-style). Because the OOB IP is frequently *not* physically on that interface, the selection is **overridable**.
-- The list has only the interfaces that you may view.
+- The list has only the interfaces that you may view or change.
 - Choose **+ Create new interface…** to create one (default name suggested) to hang the OOB IP on. The form offers this only when you have permission to add an interface.
 
 ![OOB IP interface picker with "+ Create new interface" selected and a suggested name](../img/oob/oob-create-new-interface.png)

@@ -54,8 +54,10 @@ class OobIpDecision:
 
 
 def usable_oob_interfaces(user, device):
-    """Return the interfaces of *device* that *user* may view, and so may choose for the OOB IP."""
-    return Interface.objects.restrict(user, "view").filter(device=device)
+    """Return the interfaces of *device* that *user* may view or change, and so may choose for the OOB IP."""
+    # Two subqueries, because a union takes no row lock.
+    scopes = [Interface.objects.restrict(user, action).values("pk") for action in ("view", "change")]
+    return Interface.objects.filter(Q(pk__in=scopes[0]) | Q(pk__in=scopes[1]), device=device)
 
 
 def may_add(user, model) -> bool:
