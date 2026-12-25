@@ -707,25 +707,24 @@ class TestDeviceImportTable:
             "vm_placement_11": ["host"],
         }
 
-    def test_validation_details_button_does_not_duplicate_url_intent_fields(self):
-        """Keep validation intent in the details URL without duplicate controls."""
-        cluster = make_cluster("Validation details button cluster")
-        html = str(
-            self._table().render_actions(
-                None,
-                _import_record(
-                    import_as_vm=True,
-                    can_import=True,
-                    is_ready=True,
-                    vm_placement={"method": "cluster", "found": True, "host_device": None},
-                    cluster={"found": True, "cluster": cluster},
-                ),
-            )
-        )
+    @pytest.mark.parametrize("state", [{"is_ready": True}, {"can_import": True}, {}])
+    def test_the_details_button_takes_each_choice_from_the_controls_of_the_row(self, state):
+        """A choice in the URL too reaches the parser twice."""
+        from netbox_librenms_plugin.import_plan import import_row_hx_include
+        from netbox_librenms_plugin.tests._html_helpers import open_tags
 
-        assert 'hx-include="#use-sysname-toggle, #strip-domain-toggle"' in html
-        assert f"object_type_{4101}=virtualmachine" in html
-        assert f"cluster_{4101}={cluster.pk}" in html
+        cluster = make_cluster("Validation details button cluster")
+        validation = {
+            "import_as_vm": True,
+            "vm_placement": {"method": "cluster", "found": True, "host_device": None},
+            "cluster": {"found": True, "cluster": cluster},
+        }
+
+        html = str(self._table(server_key="secondary").render_actions(None, _import_record(**validation, **state)))
+
+        (button,) = [tag for tag in open_tags(html, "button") if "hx-get" in tag]
+        assert button["hx-include"] == import_row_hx_include(4101)
+        assert parse_qs(urlparse(button["hx-get"]).query) == {"server_key": ["secondary"]}
 
     def test_actions_render_real_object_routes(self):
         device = make_device("actions-existing-device")

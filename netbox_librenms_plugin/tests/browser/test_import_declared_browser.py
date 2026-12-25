@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from playwright.sync_api import expect
@@ -76,7 +76,7 @@ def _definitions(path, names, namespace):
 
 
 def _import_row(declared, role=""):
-    """Render the production role and choice of the import table in a row that a response swaps out of band."""
+    """Render the production role, choice and details button of an import row that a response swaps out of band."""
     from django.forms.utils import flatatt
     from django.utils.html import format_html, format_html_join
     from django.utils.safestring import mark_safe
@@ -92,13 +92,15 @@ def _import_row(declared, role=""):
         "lacks_address": lambda record: True,
         "mark_safe": mark_safe,
         "reverse": lambda *args, **kwargs: UPDATE_URL,
+        "urlencode": urlencode,
     }
     selectors = {"_IMPORT_ROW_CONTROL_PREFIXES", "_IMPORT_NAMING_CONTROL_SELECTORS"}
     _definitions("import_plan.py", selectors | {"import_row_hx_include"}, namespace)
-    controls = {"render_netbox_role", "render_declared", "_row_update_attrs"}
-    _definitions("tables/device_status.py", controls, namespace)
+    controls = {"render_netbox_role", "render_declared", "_row_update_attrs", "_has_declared_control"}
+    _definitions("tables/device_status.py", controls | {"_details_button_attrs", "_details_url"}, namespace)
     roles = [SimpleNamespace(pk=pk, name=f"Role {pk}") for pk in (1, 2)]
     table = SimpleNamespace(server_key=None, _cached_roles=roles)
+    table._details_url = lambda *args: namespace["_details_url"](table, *args)
     table._row_update_attrs = lambda *args: namespace["_row_update_attrs"](table, *args)
     selected = next((item for item in roles if str(item.pk) == role), None)
     validation = {
@@ -107,7 +109,8 @@ def _import_row(declared, role=""):
     }
     record = {"device_id": 7, "_validation": validation}
     cells = [namespace[name](table, None, record) for name in ("render_netbox_role", "render_declared")]
-    return f'<tr id="device-row-7" hx-swap-oob="true"><td>{cells[0]}{cells[1]}</td></tr>'
+    details = f"<button{namespace['_details_button_attrs'](table, record)}>Details</button>"
+    return f'<tr id="device-row-7" hx-swap-oob="true"><td>{cells[0]}{cells[1]}{details}</td></tr>'
 
 
 @pytest.mark.parametrize(
@@ -188,6 +191,27 @@ def test_a_quick_second_change_of_an_import_row_keeps_every_choice(page, changes
     shown = {name: page.locator(f'[name="{name}"]').input_value() for name in expected}
     assert shown == expected
     assert posted[-1] == expected
+
+
+def test_the_dialog_opens_with_a_choice_that_has_no_answer_yet(page):
+    """The user opens the details before the plugin answered the change of the role."""
+    opened = []
+
+    def receive(route):
+        if route.request.method == "GET":
+            opened.append(parse_qs(urlsplit(route.request.url).query))
+            route.fulfill(content_type="text/html", body="The dialog")
+
+    page.route(f"{UPDATE_URL}**", receive)
+    page.set_content(f'<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>')
+    page.add_script_tag(path=HTMX_PATH)
+
+    with page.expect_request(UPDATE_URL):
+        page.locator('[name="role_7"]').select_option("2")
+    page.get_by_role("button", name="Details").click()
+
+    expect(page.locator("#htmx-modal-content")).to_have_text("The dialog")
+    assert opened == [{"role_7": ["2"], "declared_7": ["host"]}]
 
 
 @pytest.mark.parametrize("others", [(8,), ()], ids=["one of two devices", "the only device"])

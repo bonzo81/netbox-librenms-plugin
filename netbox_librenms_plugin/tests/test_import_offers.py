@@ -4,6 +4,7 @@ The validation dialog and the import actions read one decision: what the dialog 
 Each test opens the real dialog and posts to the real views, with the database and the LibreNMS stub.
 """
 
+import re
 from copy import deepcopy
 from html import unescape
 from itertools import product
@@ -16,6 +17,7 @@ from django.core.cache import cache
 from django.db import connection
 from django.urls import resolve, reverse
 from ipam.models import IPAddress
+from lxml import html as lxml_html
 from virtualization.models import VirtualMachine, VMInterface
 
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
@@ -55,6 +57,7 @@ from netbox_librenms_plugin.tests.import_action_cases import (
     open_dialog,
     post,
     read_dialog,
+    respond,
     serve,
     stored,
 )
@@ -608,15 +611,25 @@ def _drop_the_address(server):
     row["ip"] = ""
 
 
-def _import_row(client, **data):
-    """Change a control of the import row, and return the new row."""
+def _row_html(client, **data):
+    """Change a control of the import row, and return the HTML of the new row."""
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_import_plan_update", args=[ROW_ID]),
         {"server_key": SERVER, **data},
         headers={"HX-Request": "true"},
     )
     assert response.status_code == 200
-    return read_dialog(f"<table>{response.content.decode()}</table>", url_attribute="hx-post")
+    return f"<table>{response.content.decode()}</table>"
+
+
+def _import_row(client, **data):
+    """Change a control of the import row, and return what the new row lets the user choose."""
+    return read_dialog(_row_html(client, **data), url_attribute="hx-post")
+
+
+def _row_hostname(client):
+    """Return the LibreNMS hostname that the import row shows."""
+    return element_text(_row_html(client), "data-import-column", "hostname")
 
 
 @pytest.mark.django_db
@@ -675,15 +688,13 @@ def test_the_dialog_reads_the_row_live(client, server):
     """The search row can be older than the dialog; the import row stays on it."""
     linked_with_drift(server)
     _import_row(client)
+    assert open_dialog(client).form(LINK, action="sync_name") is not None
     serve(server, hostname="drift")
     before = len(server.requests)
 
-    assert "renamed.example.net" in _import_row(client).html
+    assert _row_hostname(client) == "renamed.example.net"
     assert len(server.requests) == before
-    dialog = open_dialog(client)
-
-    assert "renamed.example.net" not in dialog.html
-    assert dialog.form(LINK, action="sync_name") is None
+    assert open_dialog(client).form(LINK, action="sync_name") is None
 
 
 @pytest.mark.django_db
@@ -695,10 +706,10 @@ def test_only_a_write_drops_the_cached_search_row(client, server):
 
     dialog = open_dialog(client)
     _window(client, dialog)
-    assert "renamed.example.net" in _import_row(client).html
+    assert _row_hostname(client) == "renamed.example.net"
 
     post(client, LINK, **dialog.form(LINK, action="update_type").fields)
-    assert "renamed.example.net" not in _import_row(client).html
+    assert _row_hostname(client) == "drift"
 
 
 @pytest.mark.django_db
@@ -1293,6 +1304,149 @@ class TestTheFormsRepeatTheChoicesOfTheRow:
         assert {parse_import_row_intent(form.fields, ROW_ID) for form in forms} == {intent}
 
 
+class _ImportPage:
+    """The import row in the browser: a control that the user changes answers at once, the server later."""
+
+    def __init__(self, client, html):
+        self._client = client
+        (self._row,) = lxml_html.fromstring(f"<body>{html}</body>").xpath("//tr[@id=$row]", row=f"device-row-{ROW_ID}")
+
+    def _control(self, name):
+        (control,) = self._row.xpath(".//select[@name=$name]", name=f"{name}_{ROW_ID}")
+        return control
+
+    def choose(self, **choices):
+        """Select the values, before the server answers the change with a new row."""
+        for name, value in choices.items():
+            self._control(name).value = str(value)
+
+    def chosen(self, *names):
+        return {name: self._control(name).value for name in names}
+
+    @property
+    def can_import(self):
+        """Return whether the Import button of the row is enabled."""
+        (button,) = self._row.xpath(".//button[@data-import-mode='single']") or [None]
+        return button is not None and button.get("disabled") is None
+
+    def open_details(self):
+        """Click the button that opens the dialog, with the controls that its hx-include names, as htmx does."""
+        (button,) = self._row.xpath(".//button[contains(@hx-get, '/validation/')]")
+        included = []
+        for selector in button.get("hx-include").split(", "):
+            element_id, name = re.fullmatch(r"#(\S+)(?: \[name=(\S+)\])?", selector).groups()
+            scope = self._row.xpath("self::*[@id=$id]", id=element_id)
+            included += [control for row in scope for control in row.xpath(".//select[@name=$name]", name=name)]
+        query = urlencode([(control.name, control.value) for control in included])
+        response = self._client.get(f"{button.get('hx-get')}&{query}", headers={"HX-Request": "true"})
+        assert response.status_code == 200, response.content
+        return read_dialog(response.content.decode())
+
+    def submit(self, view, fields):
+        """Post *fields* from the dialog, and return the import page with the new row."""
+        return _ImportPage(self._client, respond(self._client, view, **fields).content.decode())
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+class TestTheDialogHasTheChoicesOfTheRow:
+    """The user opens the dialog immediately after a choice, before the server answers the choice."""
+
+    @pytest.fixture
+    def known(self, server):
+        """Serve a row that needs only a role, and return the NetBox objects that it can use."""
+        device = make_device("known")
+        serve(server, hostname="new.example.net", os="new-os", hardware="Test chassis", location=device.site.name)
+        _device_type("Test chassis")
+        return device
+
+    @staticmethod
+    def _page(client, **row):
+        return _ImportPage(client, _row_html(client, **{f"{name}_{ROW_ID}": str(value) for name, value in row.items()}))
+
+    @staticmethod
+    def _mapping(client, dialog, view):
+        """Return the fields that the user submits with one of the three mapping forms of *dialog*."""
+        if view == MAP_TYPE:
+            return dialog.form(view).fields | {"device_type_id": str(_device_type("Chosen type").pk)}
+        form = _window(client, dialog).form(view)
+        if view == MAP_PLATFORM:
+            return form.fields | {"platform_id": str(Platform.objects.create(name="Chosen", slug="chosen").pk)}
+        return form.fields | {"platform_name": "Chosen"}
+
+    @pytest.mark.parametrize("answered", [False, True], ids=["before the answer", "after the answer"])
+    @pytest.mark.parametrize("view", [MAP_TYPE, MAP_PLATFORM, "create_platform_from_import"])
+    def test_a_mapping_keeps_the_role_and_the_rack(self, client, server, known, view, answered):
+        if view == MAP_TYPE:
+            serve(server, hostname="new.example.net", hardware="Unmapped", location=known.site.name)
+        choices = {"role": str(known.role_id), "rack": str(Rack.objects.create(name="offer", site=known.site).pk)}
+        page = self._page(client, **(choices if answered else {}))
+        page.choose(**choices)
+
+        page = page.submit(view, self._mapping(client, page.open_details(), view))
+
+        assert page.chosen("role", "rack") == choices
+        assert page.can_import
+
+    @pytest.mark.parametrize("answered", [False, True], ids=["before the answer", "after the answer"])
+    def test_a_mapping_keeps_the_cluster_of_a_vm(self, client, known, answered):
+        vm = {"object_type": "virtualmachine", "vm_placement": "cluster"}
+        choices = {**vm, "cluster": str(make_cluster("offer").pk), "role": str(known.role_id)}
+        page = self._page(client, **(choices if answered else vm))
+        page.choose(**choices)
+
+        page = page.submit(MAP_PLATFORM, self._mapping(client, page.open_details(), MAP_PLATFORM))
+
+        assert page.chosen(*choices) == choices
+        assert page.can_import
+
+    @pytest.mark.parametrize(
+        ("answered", "changed"),
+        [
+            ({}, {}),
+            ({}, {"object_type": "virtualmachine"}),
+            ({"object_type": "virtualmachine"}, {"vm_placement": "cluster"}),
+            ({"object_type": "virtualmachine", "vm_placement": "cluster"}, {}),
+            ({"object_type": "virtualmachine", "vm_placement": "host"}, {}),
+            ({"object_type": "virtualmachine", "vm_placement": "host"}, {"object_type": "device"}),
+        ],
+    )
+    @pytest.mark.usefixtures("known")
+    def test_an_incomplete_row_opens_the_dialog(self, client, answered, changed):
+        page = self._page(client, **answered)
+        page.choose(**changed)
+
+        form = _window(client, page.open_details()).form(MAP_PLATFORM)
+
+        shown = parse_import_row_intent(form.fields, ROW_ID)
+        chosen = {"object_type": "device"} | answered | changed
+        assert shown == parse_import_row_intent({f"{name}_{ROW_ID}": value for name, value in chosen.items()}, ROW_ID)
+
+    @pytest.mark.parametrize(("first", "then"), [("host", "controller"), ("controller", "host")])
+    def test_an_identity_action_has_the_answer_of_the_row(self, client, server, first, then):
+        """The row of a matched Device has a control for the answer and none for the other choices."""
+        device = LinkCase(server).target
+        serve(server, hostname=device.name, ip="")
+        page = self._page(client, declared=first)
+        page.choose(declared=then)
+        dialog = page.open_details()
+        view, fields = (LINK, {"action": "link"}) if then == "host" else (OOB, {})
+
+        written, refused, text = _submitted(client, view, dialog.form(view, **fields).fields)
+
+        assert (dialog.declared, written, refused) == (then, True, False), text
+
+    def test_an_identity_action_of_a_matched_vm(self, client, server):
+        """Only the VM mode finds the VM, and its row has no control for the mode."""
+        vm_by_address(server)
+        page = self._page(client, object_type="virtualmachine")
+
+        written, refused, text = _submitted(client, LINK, page.open_details().form(LINK, action="update").fields)
+
+        assert (written, refused) == (True, False), text
+        assert stored(VirtualMachine.objects.get()) == {SERVER: ROW_ID}
+
+
 NEW_INTERFACE = {"oob_interface_id": "__new__", "oob_new_interface_name": "new-bmc"}
 
 
@@ -1544,7 +1698,7 @@ def test_a_failed_read_of_the_dialog_keeps_the_search_row(client, server):
     server.register(f"/api/v0/devices/{ROW_ID}", {"status": "error"}, status=500, method="GET")
 
     assert open_dialog(client).forms == []
-    assert "renamed.example.net" in _import_row(client).html
+    assert _row_hostname(client) == "renamed.example.net"
 
 
 @pytest.mark.django_db

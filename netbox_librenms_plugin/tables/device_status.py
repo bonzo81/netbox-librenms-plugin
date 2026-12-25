@@ -29,7 +29,11 @@ from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
 
-_IMPORT_NAMING_INCLUDE = "#use-sysname-toggle, #strip-domain-toggle"
+
+def _has_declared_control(record: dict) -> bool:
+    """Return whether the import row has the choice between a host and a controller."""
+    match_type = record.get("_validation", {}).get("existing_match_type")
+    return lacks_address(record) and match_type not in ("librenms_id", "librenms_oob")
 
 
 class DeviceStatusTable(DeviceTable):
@@ -474,7 +478,7 @@ class DeviceImportTable(tables.Table):
     def render_declared(self, value, record):
         """Render the choice between a host and a controller for a row without an address and without a stored link."""
         validation = record.get("_validation", {})
-        if not lacks_address(record) or validation.get("existing_match_type") in ("librenms_id", "librenms_oob"):
+        if not _has_declared_control(record):
             return ""
         device_id = record.get("device_id")
         selected = getattr(validation.get("_import_intent"), "declared", None) or PRESELECTED_DECLARED
@@ -814,6 +818,7 @@ class DeviceImportTable(tables.Table):
         is_vm = intent.is_vm if intent is not None else validation.get("import_as_vm", False)
 
         vc_attributes = self._build_vc_attributes(validation, record)
+        details_attrs = self._details_button_attrs(record)
 
         buttons = []
 
@@ -833,7 +838,6 @@ class DeviceImportTable(tables.Table):
             )
 
             # Add details/conflict button for conflict resolution actions
-            details_url = self.validation_details_url(device_id, validation)
             match_type = validation.get("existing_match_type", "")
             serial_action = validation.get("serial_action")
             has_mismatch = validation.get("device_type_mismatch", False)
@@ -942,17 +946,11 @@ class DeviceImportTable(tables.Table):
                 f'<button type="button" '
                 f'class="btn btn-sm {btn_class}" '
                 f"{aria_attr}"
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="{btn_title}">'
+                f'title="{btn_title}"{details_attrs}>'
                 f'<i class="mdi {btn_icon}"></i><span class="device-import-action-label">{btn_label}</span></button>'
             )
         elif is_ready:
             # Ready to import - show Import and Details buttons
-            details_url = self.validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-success device-import-btn device-ready" '
@@ -965,31 +963,19 @@ class DeviceImportTable(tables.Table):
                 f'<button type="button" '
                 f'class="btn btn-sm btn-outline-primary" '
                 f'aria-label="View details" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="View details">'
+                f'title="View details"{details_attrs}>'
                 f'<i class="mdi mdi-information-outline"></i><span class="device-import-action-label visually-hidden"> Details</span></button>'
             )
         elif can_import:
             # Has warnings - show Review button with Details
-            details_url = self.validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-warning" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="Review and import">'
+                f'title="Review and import"{details_attrs}>'
                 f'<i class="mdi mdi-alert"></i><span class="device-import-action-label"> Review</span></button>'
             )
         else:
             # Cannot import (usually missing role) - show Import button (disabled until role selected) and Details
-            details_url = self.validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-success device-import-btn" '
@@ -1001,11 +987,7 @@ class DeviceImportTable(tables.Table):
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-outline-danger" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="View validation details">'
+                f'title="View validation details"{details_attrs}>'
                 f'<i class="mdi mdi-alert-circle"></i><span class="device-import-action-label"> Details</span></button>'
             )
 
@@ -1054,13 +1036,30 @@ class DeviceImportTable(tables.Table):
             member_count,
         )
 
+    def _details_button_attrs(self, record) -> str:
+        """Return the HTMX attributes of a button that opens the dialog with the present choices of its row."""
+        device_id = record.get("device_id")
+        validation = record.get("_validation", {})
+        # The parser refuses a field that it gets twice, so the URL has only the fields without a control in the row.
+        fields = {}
+        if validation.get("existing_device"):
+            intent = self._details_intent(device_id, validation)
+            fields = import_row_fields(replace(intent, declared=None) if _has_declared_control(record) else intent)
+        return flatatt(
+            {
+                "hx-get": self._details_url(device_id, validation, fields),
+                "hx-include": import_row_hx_include(device_id),
+                "hx-target": "#htmx-modal-content",
+                "hx-swap": "innerHTML",
+            }
+        )
+
     def validation_details_url(self, device_id: int, validation: dict) -> str:
         """
         Build a validation-details URL that preserves the complete import intent.
 
-        The modal can open without access to the row's live controls, such as for an
-        existing match whose setup controls are hidden. Carry the same field names as
-        the import form so the details request cannot lose its model or placement.
+        A control of the open dialog asks for the dialog again without access to the import row. The URL
+        has the same field names as the import form, so the request cannot lose its model or placement.
 
         Args:
             device_id: LibreNMS device ID.
@@ -1070,6 +1069,10 @@ class DeviceImportTable(tables.Table):
             str: Complete URL with query parameters.
 
         """
+        return self._details_url(device_id, validation, import_row_fields(self._details_intent(device_id, validation)))
+
+    def _details_url(self, device_id: int, validation: dict, fields: dict[str, str]) -> str:
+        """Return the URL of the validation dialog with *fields* of the import row."""
         details_url = reverse(
             "plugins:netbox_librenms_plugin:device_validation_details",
             kwargs={"device_id": device_id},
@@ -1085,7 +1088,7 @@ class DeviceImportTable(tables.Table):
         if server_key:
             params["server_key"] = server_key
 
-        params |= import_row_fields(self._details_intent(device_id, validation))
+        params |= fields
 
         # Add VC detection flag if it was enabled during initial load
         if validation.get("_vc_detection_enabled"):
