@@ -36,6 +36,7 @@ from ..import_validation_helpers import (
     apply_merge_candidates,
     apply_oob_detection_result,
     clear_match_derived_action_fields,
+    is_controller_by_serial,
 )
 from ..ip_addressing import parse_host_address
 from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
@@ -2001,12 +2002,10 @@ def validate_device_for_import(  # noqa: C901
                 result["device_role"]["found"] = True
                 result["device_role"]["role"] = existing.role
 
-            # Check for device type mismatch between existing device and LibreNMS. Skip for an
-            # OOB-sub-key match (existing_match_type == "librenms_oob"): the LibreNMS payload is
-            # the OOB controller's, so a host-vs-OOB device-type compare is a bogus "wrong device"
-            # warning on a correctly-linked row.
+            # The hardware of a controller row says nothing about the type of its host.
             if (
-                result.get("existing_match_type") != "librenms_oob"
+                result["existing_match_type"] != "librenms_oob"
+                and not is_controller_by_serial(result)
                 and hasattr(existing, "device_type")
                 and existing.device_type
             ):
