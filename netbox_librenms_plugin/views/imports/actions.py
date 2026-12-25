@@ -160,6 +160,7 @@ from netbox_librenms_plugin.utils import (
 from netbox_librenms_plugin.views.imports.offers import (
     ATTACH_BASIS_LOST,
     CONVERT_FIRST,
+    DEVICE_GONE,
     FIELD_ACTIONS,
     HOST_ACTIONS,
     NOT_CHANGEABLE,
@@ -3577,9 +3578,7 @@ class MergeNetBoxDevicesView(
                     raise
                 return _database_failure_response()
             if len(locked) != len(lock_pks):
-                return _htmx_error_response(
-                    "One of the devices no longer exists; it may have been deleted concurrently."
-                )
+                return _htmx_error_response(DEVICE_GONE)
             locked_by_pk = {d.pk: d for d in locked}
             winner = locked_by_pk[winner.pk]
             donor = locked_by_pk[donor.pk]

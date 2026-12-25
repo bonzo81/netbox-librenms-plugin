@@ -76,6 +76,7 @@ INVALID_MAPPING = "The existing LibreNMS mapping has an invalid format."
 ATTACH_BASIS_LOST = (
     "This LibreNMS device does not match the NetBox device as its out-of-band controller. Refresh and try again."
 )
+DEVICE_GONE = "One of the devices no longer exists; it may have been deleted concurrently."
 PAIR_CHANGED = "The two NetBox devices of this merge changed since the details were opened. Open them again."
 SAME_SYNC_DEVICE = (
     "Winner and donor resolve to the same LibreNMS sync device (they are members of the same virtual chassis); "
@@ -699,9 +700,11 @@ class ImportOffers(Mapping):
 
     def _merge_offer(self, merge: Merge) -> Offer:
         pks = merge_candidate_pks(self._validation)
-        if storable_pks(self._user, Device, pks) != pks:
-            return _withheld(NOT_CHANGEABLE)
         devices = Device.objects.in_bulk(pks)
+        if devices.keys() != pks:
+            return _withheld(DEVICE_GONE)
+        if not self._is_changeable(*devices.values()):
+            return _withheld(NOT_CHANGEABLE)
         winner = devices.pop(merge.winner_pk)
         [donor] = devices.values()
         # A chassis is one LibreNMS device, so its links move between the members that hold them.
