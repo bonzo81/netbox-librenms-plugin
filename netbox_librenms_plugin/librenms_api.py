@@ -552,10 +552,22 @@ class LibreNMSAPI:
         return stored_librenms_id(obj, server_key or self.server_key)
 
     def get_cached_librenms_ids(self, objs, server_key=None):
-        """Return the LibreNMS ID cached for each of *objs* on the server, or None, in one cache read."""
-        keys = [librenms_id_cache_key(obj, server_key or self.server_key) for obj in objs]
+        """
+        Return the LibreNMS ID cached for each of *objs* on the server, or None, in one cache read.
+
+        A Device or VM gets no cached ID that the identity rule refuses, as in :func:`stored_librenms_id`.
+        """
+        from netbox_librenms_plugin.identity_rule import checked_cached_id
+
+        server_key = server_key or self.server_key
+        objs = list(objs)
+        keys = [librenms_id_cache_key(obj, server_key) for obj in objs]
         cached = cache.get_many(keys)
-        return [cached.get(key) for key in keys]
+        ids = []
+        for obj, key in zip(objs, keys, strict=True):
+            checked = checked_cached_id(obj, server_key) if key in cached else None
+            ids.append(cached.get(key) if checked is None or checked.allowed else None)
+        return ids
 
     def get_librenms_id(self, obj, *, store, merged=None):
         """
