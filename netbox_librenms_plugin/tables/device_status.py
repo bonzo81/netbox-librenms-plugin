@@ -848,9 +848,7 @@ class DeviceImportTable(tables.Table):
             serial_action = validation.get("serial_action")
             has_mismatch = validation.get("device_type_mismatch", False)
             is_oob_candidate = serial_action == "oob_candidate"
-            # 'oob_already_linked' is informational (re-import just updates the existing OOB
-            # entry), not an actionable conflict — exclude it like 'oob_candidate' so a correctly
-            # OOB-linked row doesn't render the warning "Conflict" button.
+            # The row offers no action for 'oob_already_linked', so it renders no "Conflict" button.
             is_oob_already_linked = serial_action == "oob_already_linked"
             is_oob_linked = match_type == "librenms_oob"
             has_actions = match_type == "hostname" or (
