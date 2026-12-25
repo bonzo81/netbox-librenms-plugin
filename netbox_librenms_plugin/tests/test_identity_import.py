@@ -8,7 +8,7 @@ the database and the LibreNMS stub.
 from html import unescape
 
 import pytest
-from dcim.models import Device, DeviceType, Platform
+from dcim.models import Device, DeviceType, Platform, Site
 from django.core.cache import cache
 from django.urls import reverse
 from virtualization.models import VirtualMachine
@@ -541,6 +541,16 @@ class TestRowWithoutAnAddress:
     def test_the_confirmation_submits_no_row_whose_id_two_devices_hold(self, client, seed):
         for name in ("identity-import-first", "identity-import-second"):
             make_device(name, librenms_cf={SERVER: ROW_ID})
+
+        text = _confirm(client, seed["role"], **_declare("host"))
+
+        assert f'id="bulk-entry-{ROW_ID}"' in text
+        assert 'name="select"' not in text
+
+    def test_the_confirmation_submits_no_row_whose_name_two_devices_have(self, client, seed):
+        for number in (1, 2):
+            site = Site.objects.create(name=f"identity-import-{number}", slug=f"identity-import-{number}")
+            Device.objects.create(name=NAME, site=site, device_type=seed["device_type"], role=seed["role"])
 
         text = _confirm(client, seed["role"], **_declare("host"))
 

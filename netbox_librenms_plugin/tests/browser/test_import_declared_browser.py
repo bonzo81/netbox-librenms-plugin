@@ -2,6 +2,7 @@
 
 import ast
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -10,6 +11,8 @@ import pytest
 from playwright.sync_api import expect
 
 HTMX_PATH = Path(__file__).parent / "vendor" / "htmx.min.js"
+# NetBox exposes no `htmx` global, so a script that needs it must fail here too.
+HTMX_SCRIPT = f"window.htmxTest = (function () {{\n{HTMX_PATH.read_text()}\n; return htmx; }})();"
 PLUGIN_ROOT = Path(__file__).parents[2]
 UPDATE_URL = "https://plugin.example.com/import-choice"
 LABELS = {"host": "Host", "controller": "Controller"}
@@ -126,7 +129,7 @@ def test_the_last_of_two_quick_choices_stays(page, render, page_html):
 
     page.route(UPDATE_URL, answer)
     page.set_content(page_html.format(render("controller")))
-    page.add_script_tag(path=HTMX_PATH)
+    page.add_script_tag(content=HTMX_SCRIPT)
     page.evaluate(COUNT_PENDING_REQUESTS)
     choice = page.locator('[name="declared_7"]')
 
@@ -168,7 +171,7 @@ def test_a_quick_second_change_of_an_import_row_keeps_every_choice(page, changes
 
     page.route(UPDATE_URL, receive)
     page.set_content(f"<table><tbody>{_import_row('host')}</tbody></table>")
-    page.add_script_tag(path=HTMX_PATH)
+    page.add_script_tag(content=HTMX_SCRIPT)
     page.evaluate(COUNT_PENDING_REQUESTS)
 
     (first, first_value), (second, second_value) = changes
@@ -199,7 +202,7 @@ def test_a_refused_card_shows_the_error_and_leaves_the_import(page, others):
 
     page.route(UPDATE_URL, answer)
     page.set_content(_confirmation("host", (7, *others)))
-    page.add_script_tag(path=HTMX_PATH)
+    page.add_script_tag(content=HTMX_SCRIPT)
     submit = page.locator("[data-bulk-confirm-submit]")
 
     page.locator('[name="declared_7"]').select_option("controller")
@@ -235,7 +238,7 @@ def test_a_withheld_card_can_come_back_into_the_import(page):
     posted = []
     page.route(UPDATE_URL, _answer_from_the_choices(posted))
     page.set_content(_confirmation("", (7, 8)))
-    page.add_script_tag(path=HTMX_PATH)
+    page.add_script_tag(content=HTMX_SCRIPT)
     selected = page.locator('[name="select"][form="bulk-import-confirm-form"]')
     choice = page.locator('[name="declared_7"]')
     page.locator('[name="declared_8"]').evaluate("select => { select.value = 'host'; }")
@@ -260,7 +263,7 @@ def test_the_submit_button_agrees_with_the_cards_after_two_answers_in_the_wrong_
     held = []
     page.route(UPDATE_URL, lambda route: held.append(route))
     page.set_content(_confirmation("host", (7, 8)))
-    page.add_script_tag(path=HTMX_PATH)
+    page.add_script_tag(content=HTMX_SCRIPT)
     page.evaluate(COUNT_PENDING_REQUESTS)
 
     for device_id in (7, 8):
@@ -281,15 +284,18 @@ def _open_dialog(page, *args, **kwargs):
     held = []
     page.route(UPDATE_URL, lambda route: held.append(route))
     page.set_content(f'<div id="htmx-modal-content">{_confirmation(*args, **kwargs)}</div>')
-    page.add_script_tag(path=HTMX_PATH)
+    page.add_script_tag(content=HTMX_SCRIPT)
     page.evaluate(COUNT_PENDING_REQUESTS)
     return held
 
 
 def _wait_for_pending(page, held, received, pending):
+    deadline = time.monotonic() + 10
     while len(held) < received:
+        assert time.monotonic() < deadline, f"{len(held)} of {received} requests came"
         page.wait_for_timeout(10)
-    page.wait_for_function(f"window.pendingRequests === {pending}")
+    # htmx connects the controls of an answer when it removes this class.
+    page.wait_for_function(f"window.pendingRequests === {pending} && !document.querySelector('.htmx-added')")
 
 
 def test_the_import_waits_for_the_answer_of_a_card(page):
@@ -332,6 +338,24 @@ def test_a_card_update_during_the_import_keeps_the_submit_button_disabled(page):
     expect(page.locator("[data-state='loading']")).to_have_class(re.compile("d-none"))
 
 
+@pytest.mark.parametrize("failure", ["server error", "no connection"])
+def test_a_failed_card_update_shows_the_choice_that_the_import_has(page, failure):
+    """The import leaves device 7 out, so its card must not say that it is a host."""
+    held = _open_dialog(page, "controller", (7, 8), withheld=(7,))
+    choice = page.locator('[name="declared_7"]')
+
+    choice.select_option("host")
+    _wait_for_pending(page, held, 1, 1)
+    if failure == "server error":
+        held[0].fulfill(status=500, body="The update failed")
+    else:
+        held[0].abort()
+    _wait_for_pending(page, held, 1, 0)
+
+    expect(choice).to_have_value("controller")
+    expect(page.locator("[data-bulk-confirm-submit]")).to_contain_text("Import 1 device")
+
+
 def test_a_dialog_after_a_collision_can_import(page):
     """The answer of the import replaces the dialog that sent it."""
     held = _open_dialog(page, "host")
@@ -342,7 +366,7 @@ def test_a_dialog_after_a_collision_can_import(page):
     expect(page.locator("#htmx-modal-content")).to_have_text("Two rows are one device")
 
     page.evaluate(
-        "html => htmx.swap('#htmx-modal-content', html, { swapStyle: 'innerHTML' })", _confirmation("host", (7, 8))
+        "html => htmxTest.swap('#htmx-modal-content', html, { swapStyle: 'innerHTML' })", _confirmation("host", (7, 8))
     )
     page.locator('[name="declared_7"]').select_option("controller")
     _wait_for_pending(page, held, 2, 1)
