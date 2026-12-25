@@ -262,13 +262,18 @@ def checked_import_row(
     )
 
 
-def host_match_refusal(validation) -> str:
+def _match_role_refusal(validation) -> str:
     """Return why the match of a row makes it the host of no object, else ""; the identity rule can still refuse it."""
-    if validation["serial_action"] == MERGE_WITHHELD:
-        return OUT_OF_SCOPE_MERGE_MESSAGE
     if validation["match_refusal"]:
         return validation["match_refusal"]
     return REFUSALS[Reason.OWN_CONTROLLER_ID] if is_controller_by_serial(validation) else ""
+
+
+def host_match_refusal(validation) -> str:
+    """Return why no write may bind a row as the host of its match, else ""; a withheld merge also refuses that."""
+    if validation["serial_action"] == MERGE_WITHHELD:
+        return OUT_OF_SCOPE_MERGE_MESSAGE
+    return _match_role_refusal(validation)
 
 
 def needs_declared(row, validation) -> bool:
@@ -548,7 +553,7 @@ class ImportOffers(Mapping):
     def row_is_host(self) -> bool:
         """Whether the hardware of the row can say something about the device type of the matched object."""
         matched_as_host = self._validation["existing_match_type"] != "librenms_oob"
-        return matched_as_host and not host_match_refusal(self._validation) and self._host_check.allowed
+        return matched_as_host and not _match_role_refusal(self._validation) and self._host_check.allowed
 
     @cached_property
     def refused_host(self) -> Offer | None:

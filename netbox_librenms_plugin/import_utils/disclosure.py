@@ -289,6 +289,8 @@ def _scope_existing_match(validation: dict, scope: ViewerScope) -> bool:
     clear_match_derived_action_fields(validation)
     # The shared helper leaves match-type demotion and linkage to its callers; this terminal teardown demotes them.
     validation["existing_match_type"] = None
+    # Without the match the row reads as a new device, which could create a platform.
+    validation["match_refusal"] = OUT_OF_SCOPE_MATCH_MESSAGE
     validation["existing_librenms_link"] = None
     validation["librenms_id_needs_migration"] = False
     validation["device_type_mismatch"] = False
