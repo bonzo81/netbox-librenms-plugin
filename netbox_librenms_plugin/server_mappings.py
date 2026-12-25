@@ -1397,7 +1397,7 @@ def _merge_entry(owner_label, owner, server_key) -> tuple[int | None, dict | Non
     return host_id, oob, oob_id
 
 
-def _merge_refusal(winner, donor, stuck, winner_oob) -> str:
+def _merge_refusal(winner, donor, stuck, winner_oob, donor_ids) -> str:
     """Return why the *stuck* links of *donor*, each an ID and its role, have no place in *winner*."""
     links = " and ".join(
         f"the {'host' if role is MappingRole.OWN else 'OOB'} link #{device_id}" for device_id, role in stuck
@@ -1406,7 +1406,9 @@ def _merge_refusal(winner, donor, stuck, winner_oob) -> str:
         f"Cannot merge: '{winner.name}' has no free slot for {links} of '{donor.name}'. "
         f"Remove {'this link' if len(stuck) == 1 else 'these links'} from '{donor.name}' first"
     )
-    return f"{text}, or remove the OOB link from '{winner.name}'." if winner_oob and len(stuck) == 1 else f"{text}."
+    # An ID that both sides hold would take the free slot again.
+    helps = winner_oob and len(stuck) == 1 and winner_oob.get("id") not in donor_ids
+    return f"{text}, or remove the OOB link from '{winner.name}'." if helps else f"{text}."
 
 
 def merge_geometry(winner, donor, server: str) -> MergeGeometry:
@@ -1438,7 +1440,7 @@ def merge_geometry(winner, donor, server: str) -> MergeGeometry:
         else:
             stuck.append((device_id, role))
     if stuck:
-        raise ValueError(_merge_refusal(winner, donor, stuck, winner_oob))
+        raise ValueError(_merge_refusal(winner, donor, stuck, winner_oob, {donor_id, donor_oob_id} - {None}))
 
     metadata = {key: value for key, value in (donor_oob or {}).items() if key != "id"}
     oob_entry = {}
