@@ -1620,10 +1620,8 @@ def validate_device_for_import(  # noqa: C901
                     # Conservative guard: at least one side must already be linked,
                     # otherwise this is more likely two unrelated devices that share
                     # serial data by coincidence (test fixtures, mis-keyed assets).
-                    # A LibreNMS link counts whether it's a host link or an OOB link, also on another chassis member.
-                    if any(
-                        link["host_id"] or link["oob_id"] or link["held_elsewhere"] for link in (host_link, oob_link)
-                    ):
+                    # A LibreNMS link of the matched device itself counts, whether it's a host link or an OOB link.
+                    if any(link["host_id"] or link["oob_id"] for link in (host_link, oob_link)):
                         apply_merge_candidates(
                             result,
                             host_named={
