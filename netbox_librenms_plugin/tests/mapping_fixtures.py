@@ -21,6 +21,7 @@ from netbox_librenms_plugin.identity_rule import (
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_mappings import (
+    MIGRATED_TO_FIELD,
     ChangeOutcome,
     IdentitySpace,
     MappingRole,
@@ -197,6 +198,17 @@ def seed_stored_mapping(obj, value, *, save=False):
     if save:
         _save(obj, fields)
     return obj
+
+
+def migration_marker(winner, server):
+    """Return the marker that a merge into *winner* on *server* writes to its donor."""
+    return {"device_id": winner.pk, "server_key": server, "at": "2026-01-01T00:00:00Z"}
+
+
+def retire_into(donor, winner, server, **entry):
+    """Save *donor* as the donor of an earlier merge into *winner* on *server*, beside *entry*; return *donor*."""
+    marked = {MIGRATED_TO_FIELD: migration_marker(winner, server), **entry}
+    return seed_stored_mapping(donor, {server: marked}, save=True)
 
 
 def seed_stored_mapping_row(obj, value):

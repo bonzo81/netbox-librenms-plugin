@@ -168,6 +168,7 @@ def lacks_address(row: dict) -> bool:
 class Reason(StrEnum):
     """Why a row is not the host, or not the OOB controller, of an object."""
 
+    MERGED = "merged"
     CHASSIS_SPLIT = "chassis_split"
     LINK_HELD_ELSEWHERE = "link_held_elsewhere"
     IDENTITY_OWNED = "identity_owned"
@@ -184,6 +185,7 @@ class Reason(StrEnum):
 # The first reason in this order is the one a user sees.
 PRECEDENCE = (
     Reason.IDENTITY_CHANGED,
+    Reason.MERGED,
     Reason.CHASSIS_SPLIT,
     Reason.LINK_HELD_ELSEWHERE,
     Reason.IDENTITY_OWNED,
@@ -199,6 +201,10 @@ PRECEDENCE = (
 # No text names an object, a pk or a LibreNMS ID: the viewer may not see what the rule found.
 REFUSALS: Mapping[Reason, str] = MappingProxyType(
     {
+        Reason.MERGED: (
+            "This device, or a member of its virtual chassis, was merged into another NetBox device on this LibreNMS "
+            "server, so it gets no LibreNMS link."
+        ),
         Reason.CHASSIS_SPLIT: (
             "More than one member of this virtual chassis holds a LibreNMS link. An administrator must remove the "
             "extra link in the LibreNMS custom field of that member."
@@ -461,6 +467,8 @@ def host_verdict(
     owner = get_librenms_sync_device(obj, server) or obj
 
     reasons, evidence = set(), set()
+    if links.is_merged:
+        reasons.add(Reason.MERGED)
     if links.is_split:
         reasons.add(Reason.CHASSIS_SPLIT)
     if chassis_holder_refusal(links, obj.pk) and mapping.own_id(server) != facts.device_id:
@@ -535,6 +543,8 @@ def oob_verdict(
     links = chassis_links(owner, server)
 
     reasons = set()
+    if links.is_merged:
+        reasons.add(Reason.MERGED)
     if links.is_split:
         reasons.add(Reason.CHASSIS_SPLIT)
     if chassis_holder_refusal(links, owner.pk) and mapping.oob_id(server) != facts.device_id:
@@ -581,10 +591,14 @@ def merge_trigger_verdict(
 
     The merge does not bind this row, so no builder accepts the result. The controller of another Device proves
     nothing about the pair, and neither does a row without an address, unless the user *declared* what it is. No
-    link of a split chassis is the one of the chassis, so such a chassis takes and gives none.
+    link of a split chassis is the one of the chassis, so such a chassis takes and gives none. The donor of an
+    earlier merge takes part in no other one.
     """
     candidates, reasons = tuple(candidates), set()
-    if any(chassis_links(candidate, server).is_split for candidate in candidates):
+    links = [chassis_links(candidate, server) for candidate in candidates]
+    if any(side.is_merged for side in links):
+        reasons.add(Reason.MERGED)
+    if any(side.is_split for side in links):
         reasons.add(Reason.CHASSIS_SPLIT)
     if not facts.addresses and declared is None:
         reasons.add(Reason.ADDRESS_UNKNOWN)
@@ -781,14 +795,18 @@ def _lookup_values(obj) -> list[str]:
     return list(dict.fromkeys(([str(address)] if address else []) + names))
 
 
-def discover_host(api, obj, *, store: bool) -> CheckedRow:
+def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> CheckedRow:
     """
     Find the LibreNMS row of an object that holds no ID, and store its ID when *store* and the rule allow it.
 
     The evidence for one device ID adds up over the lookups, and a refused ID stays refused. When LibreNMS
-    has only refused rows, the result has no ID and carries the first refusal.
+    has only refused rows, the result has no ID and carries the first refusal. An object that a merge retired
+    has no row, so LibreNMS gets no request for it. *merged* is that fact from a caller that read it for a list
+    (``merged_pks``).
     """
     server = api.server_key
+    if chassis_links(obj, server).is_merged if merged is None else merged:
+        return _not_found(obj, server, Signal.NEW)
     evidence: dict[int, RowFacts] = {}
     first_refusal, refused = None, set()
     for value in _lookup_values(obj):

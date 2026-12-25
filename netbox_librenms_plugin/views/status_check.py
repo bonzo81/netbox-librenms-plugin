@@ -12,6 +12,7 @@ from netbox_librenms_plugin.forms import (
     VirtualMachineStatusFilterForm,
 )
 from netbox_librenms_plugin.identity_rule import storable_pks
+from netbox_librenms_plugin.server_mappings import merged_pks
 from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
 from netbox_librenms_plugin.tables.VM_status import VMStatusTable
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, TransactionConflict, classify_conflict
@@ -68,10 +69,15 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             queryset = self.filterset(self.request.GET, queryset=queryset).qs
 
             # Check LibreNMS status for each device
-            storable = storable_pks(request.user, Device, [device.pk for device in queryset])
+            storable, merged = storable_pks(request.user, Device, [device.pk for device in queryset]), None
             for device in queryset:
                 try:
-                    librenms_id, lookup_error = self.resolve_librenms_id(device, store=device.pk in storable)
+                    # The client is built here, so a configuration error gets the answer of a failed lookup.
+                    if merged is None:
+                        merged = merged_pks(queryset, self.librenms_api.server_key)
+                    librenms_id, lookup_error = self.resolve_librenms_id(
+                        device, store=device.pk in storable, merged=device.pk in merged
+                    )
                     if lookup_error is not None:
                         # A row that is not this object was found, so the status stays unknown.
                         lookup_errors.add(lookup_error.message)
