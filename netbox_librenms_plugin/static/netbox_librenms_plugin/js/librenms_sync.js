@@ -879,9 +879,7 @@ function reconcileSyncCacheStatus(nextStatus, statusGeneration = null, signal = 
 function isValidSyncCacheStatusPayload(payload, expectedTabs, validStates) {
     const tabs = payload?.tabs;
     if (!tabs || typeof tabs !== 'object' || Array.isArray(tabs)) return false;
-    const tabNames = Object.keys(tabs);
-    if (tabNames.length !== expectedTabs.length || !expectedTabs.every(tab => tabNames.includes(tab))) return false;
-    return tabNames.every(tab => {
+    return expectedTabs.every(tab => {
         const state = tabs[tab];
         return Boolean(
             state &&
@@ -968,8 +966,9 @@ function checkSyncCacheStatus() {
             ) {
                 throw new Error('Invalid cache status response');
             }
-            return reconcileSyncCacheStatus(payload.tabs, requestGeneration, abortController.signal)
-                .then(() => payload.tabs);
+            // The answer has every tab of the object, and a page can show fewer.
+            const tabs = Object.fromEntries(expectedTabs.map(tab => [tab, payload.tabs[tab]]));
+            return reconcileSyncCacheStatus(tabs, requestGeneration, abortController.signal).then(() => tabs);
         })
         .then(status => {
             if (controller.statusGeneration !== requestGeneration) return;

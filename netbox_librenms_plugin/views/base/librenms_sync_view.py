@@ -311,11 +311,10 @@ class BaseLibreNMSSyncView(
         # Get context from parent classes (including LibreNMSAPIMixin)
         context = super().get_context_data()
         coordinator = SyncCacheConsistency(obj)
-        applicable_tabs = coordinator.applicable_tabs()
         # Only the cable tab can work without a host link.
-        controller_only = self._controller_rows_only
-        applicable_tab_names = {tab.value for tab in ((SyncTab.CABLES,) if controller_only else applicable_tabs)}
-        default_sync_tab = SyncTab.CABLES.value if controller_only else SyncTab.INTERFACES.value
+        applicable_tabs = (SyncTab.CABLES,) if self._controller_rows_only else coordinator.applicable_tabs()
+        applicable_tab_names = {tab.value for tab in applicable_tabs}
+        default_sync_tab = applicable_tabs[0].value
         posted_sync_tab = request.GET.get("tab")
         remembered_sync_tab = get_user_pref(request, SYNC_TAB_PREFERENCE)
         requested_sync_tab = posted_sync_tab or remembered_sync_tab or default_sync_tab
