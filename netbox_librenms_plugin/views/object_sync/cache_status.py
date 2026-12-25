@@ -182,8 +182,11 @@ class SyncTabFilterView(SyncCacheFragmentView):
     """
 
     @staticmethod
-    def _shown_tabs(obj, server_key, coordinator):
-        """Return the tabs that the sync page of *obj* shows: a link to another tab would open no pane."""
+    def _shown_tabs(obj, server_key, coordinator, filtered_tab):
+        """Return the tabs that the open sync page of *obj* links."""
+        # Only the cables tab shows without a host link. A page that filters another tab opened with every tab.
+        if filtered_tab != SyncTab.CABLES:
+            return coordinator.applicable_tabs()
         sync_device = field_sync_device(obj, server_key=server_key)
         librenms_id = coerce_librenms_id(stored_librenms_id(sync_device, server_key))
         migrated = build_migrated_context(obj, server_key)["migrated_to_marker"]
@@ -214,7 +217,7 @@ class SyncTabFilterView(SyncCacheFragmentView):
                 "active_sync_tab": tab,
                 "sync_tab_urls": {
                     sync_tab.value: page_query.tab_url(page_path, sync_tab.value)
-                    for sync_tab in self._shown_tabs(obj, server_key, coordinator)
+                    for sync_tab in self._shown_tabs(obj, server_key, coordinator, SyncTab(tab))
                 },
                 "sync_cache_status": sync_cache_status,
                 "interface_name_field": get_interface_name_field(request, obj),
