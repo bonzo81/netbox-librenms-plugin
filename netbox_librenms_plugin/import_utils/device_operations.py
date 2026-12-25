@@ -884,11 +884,23 @@ def attach_basis_holds(
     return role["oob_candidate"] is not None
 
 
-def _has_controller_evidence(device: Device, libre_device: dict, server_key: str) -> bool:
-    """Return whether the identity rule reads the row, matched by a name or an address, as a controller of *device*."""
+def _new_host_verdict(device: Device, libre_device: dict, server_key: str) -> Verdict | None:
+    """Return what the identity rule says of the row as a new host of *device*, or None for a row without an ID."""
     if coerce_librenms_id(libre_device.get("device_id")) is None:
-        return False
-    return host_verdict(device, server_key, RowFacts.from_row(libre_device), signal=Signal.NEW).controller_evidence
+        return None
+    return host_verdict(device, server_key, RowFacts.from_row(libre_device), signal=Signal.NEW)
+
+
+def _has_controller_evidence(device: Device, libre_device: dict, server_key: str) -> bool:
+    """Return whether the row, matched by an address, looks like a controller of *device*."""
+    verdict = _new_host_verdict(device, libre_device, server_key)
+    return verdict is not None and verdict.controller_evidence
+
+
+def _is_refused_as_controller(device: Device, libre_device: dict, server_key: str) -> bool:
+    """Return whether the row, matched by a name or an address, cannot be the host because it is a controller."""
+    verdict = _new_host_verdict(device, libre_device, server_key)
+    return verdict is not None and verdict.refused_as_controller
 
 
 def _stack_import(validation, incoming_serial, serial_rules, device_type) -> tuple[bool, str]:
@@ -2020,7 +2032,7 @@ def validate_device_for_import(  # noqa: C901
                     and existing.device_type.pk != librenms_dt.pk
                     and not (
                         result["existing_match_type"] in ("hostname", "primary_ip")
-                        and _has_controller_evidence(existing, libre_device, server_key)
+                        and _is_refused_as_controller(existing, libre_device, server_key)
                     )
                 ):
                     result["device_type_mismatch"] = True
