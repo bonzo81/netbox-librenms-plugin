@@ -63,6 +63,8 @@ Use when **two different NetBox devices** turn out to represent one physical box
 
 The validation modal lists both candidates (hostname-matched and serial-matched) with their current linkage, and you pick which one to **keep** (the *winner*) and which to absorb (the *donor*). Merging consolidates the donor's LibreNMS link state under the active server key into the winner, clears the donor's active link, and writes a `_migrated_to` marker on the donor pointing at the winner. Interfaces, cables, and primary/OOB IPs are **not** moved automatically — you re-home those incrementally (see below).
 
+A merge loses no LibreNMS ID of the donor. The host ID goes to the free host slot of the winner, or to its free OOB slot. The OOB ID goes to the free OOB slot. An ID that the winner already has stays there. When an ID has no free slot, the merge is refused and the reason names the link to remove first. An OOB entry without an ID is not a free slot.
+
 ### When an action is refused
 
 The validation details read the LibreNMS device when you open them. The search table keeps its cached data. The validation details show only the actions that can write. An action that LibreNMS or NetBox data does not allow shows its reason in place of its button. In a promotion, the modal shows the reason for a combination of values that cannot be saved together. In a merge, a device that you cannot keep is disabled and shows its reason.

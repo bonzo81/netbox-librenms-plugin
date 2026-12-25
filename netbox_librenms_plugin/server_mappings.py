@@ -1397,56 +1397,66 @@ def _merge_entry(owner_label, owner, server_key) -> tuple[int | None, dict | Non
     return host_id, oob, oob_id
 
 
+def _merge_refusal(winner, donor, stuck, winner_oob) -> str:
+    """Return why the *stuck* links of *donor*, each an ID and its role, have no place in *winner*."""
+    links = " and ".join(
+        f"the {'host' if role is MappingRole.OWN else 'OOB'} link #{device_id}" for device_id, role in stuck
+    )
+    text = (
+        f"Cannot merge: '{winner.name}' has no free slot for {links} of '{donor.name}'. "
+        f"Remove {'this link' if len(stuck) == 1 else 'these links'} from '{donor.name}' first"
+    )
+    return f"{text}, or remove the OOB link from '{winner.name}'." if winner_oob and len(stuck) == 1 else f"{text}."
+
+
 def merge_geometry(winner, donor, server: str) -> MergeGeometry:
     """
     Decide where the links of *donor* on *server* go when it merges into *winner*.
 
-    The winner wins on a filled slot. A winner without a host ID takes the donor's. A winner with a host
-    ID takes a different donor host ID into its free OOB slot. A winner without an OOB takes the donor's.
+    Each ID of the donor moves to the winner, or the winner holds the same ID already. The host ID goes to the
+    free host slot, else to the free OOB slot. The OOB ID goes to the free OOB slot. A winner's OOB entry
+    without an ID is not a free slot.
 
     Raises:
-        ValueError: A side holds a legacy or corrupt value, or the merge would lose a donor link.
+        ValueError: A side holds a legacy or corrupt value, or a donor link has no place in the winner.
 
     """
     server = require_server_key(server)
     winner_id, winner_oob, winner_oob_id = _merge_entry("winner", winner, server)
     donor_id, donor_oob, donor_oob_id = _merge_entry("donor", donor, server)
     own, oob = MappingRole.OWN, MappingRole.OOB
-    moves, oob_entry = [], None
+    held, moves, controller, stuck = {winner_id, winner_oob_id}, [], None, []
+    for device_id, role in ((donor_id, own), (donor_oob_id, oob)):
+        if device_id is None or device_id in held:
+            continue
+        held.add(device_id)
+        if role is own and winner_id is None:
+            moves.append(MergeMove(device_id, own, own))
+        elif winner_oob is None and controller is None:
+            controller = MergeMove(device_id, role, oob)
+            moves.append(controller)
+        else:
+            stuck.append((device_id, role))
+    if stuck:
+        raise ValueError(_merge_refusal(winner, donor, stuck, winner_oob))
 
-    if winner_id is not None and donor_id not in (None, winner_id):
-        # The winner has one free slot and the donor two distinct links: either choice orphans one.
-        if winner_oob is None and donor_oob_id is not None:
-            raise ValueError(
-                f"Cannot merge: donor '{donor.name}' has two distinct LibreNMS links but winner "
-                f"'{winner.name}' has only one free link slot. Unlink one donor link first."
-            )
-        # Both winner slots are full, so a distinct donor host ID has nowhere to go.
-        if winner_oob is not None:
-            raise ValueError(
-                f"Cannot merge: winner '{winner.name}' already holds both a LibreNMS host id and an "
-                f"OOB link, so donor '{donor.name}' host id {donor_id} has nowhere to move. "
-                "Unlink one side first."
-            )
+    metadata = {key: value for key, value in (donor_oob or {}).items() if key != "id"}
+    oob_entry = {}
+    if controller is None:
+        if winner_oob is None and donor_oob_id is None:
+            oob_entry = metadata
+    elif controller.from_role is oob:
+        oob_entry = metadata | {"id": controller.device_id}
+    else:
         # The demoted ID keeps the type of a metadata-only donor OOB; a vendor token wins over the generic 'oob'.
-        oob_entry = {"type": normalize_oob_type(donor.name or "", "") or "oob"}
-        oob_entry |= {
-            key: value for key, value in (donor_oob or {}).items() if key != "id" and (key != "type" or value)
-        }
-        oob_entry["id"] = donor_id
-        moves.append(MergeMove(donor_id, own, oob))
-    elif winner_id is None and donor_id is not None:
-        moves.append(MergeMove(donor_id, own, own))
-
-    if winner_oob is None and oob_entry is None and donor_oob is not None:
-        oob_entry = {key: value for key, value in donor_oob.items() if key != "id"}
-        if donor_oob_id is not None:
-            oob_entry["id"] = donor_oob_id
-            moves.append(MergeMove(donor_oob_id, oob, oob))
+        kept = {} if donor_oob_id is not None else {k: v for k, v in metadata.items() if k != "type" or v}
+        oob_type = normalize_oob_type(donor.name or "", "") or "oob"
+        oob_entry = {"type": oob_type} | kept | {"id": controller.device_id}
+    host_moves = any(move.to_role is own for move in moves)
     return MergeGeometry(
         moves=tuple(moves),
-        host_after=winner_id if winner_id is not None else donor_id,
-        oob_after=winner_oob_id if winner_oob is not None else (oob_entry or {}).get("id"),
+        host_after=donor_id if host_moves else winner_id,
+        oob_after=winner_oob_id if winner_oob is not None else oob_entry.get("id"),
         # An empty OOB would read as an occupied slot and block a later demote.
         oob_entry=oob_entry or None,
     )
@@ -1480,7 +1490,7 @@ def merge_links(winner, donor, server: str, *, verdicts: Iterable, at: str | Non
     each move of :func:`merge_geometry`, with its transfer out of *donor*.
 
     Raises:
-        ValueError: A side holds a legacy or corrupt value, the merge would lose a donor link, or *verdicts*
+        ValueError: A side holds a legacy or corrupt value, a donor link has no place in the winner, or *verdicts*
             does not allow each move.
 
     """
