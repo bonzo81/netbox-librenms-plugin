@@ -24,6 +24,7 @@ from ..identity_rule import (
     Verdict,
     check_row,
     host_verdict,
+    modelled_as_controller,
 )
 from ..import_validation_helpers import (
     OOB_CONTROLLER_ROLES,
@@ -699,6 +700,10 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
         and normalized_device_id is not None
         and existing_link["host_id"] != normalized_device_id
     )
+    # A Device that is modelled as a controller takes its own row, as the identity rule also decides.
+    is_own_row = bool(oob_type_from_libre) and not linked_to_other_id and modelled_as_controller(existing_by_serial)
+    if is_own_row:
+        oob_type_from_libre = None
     already_linked_elsewhere = linked_to_other_id
     # A bare hostname mismatch is NOT enough to treat this as a host/OOB chassis pair: a device
     # reinstalled with a new hostname keeps its chassis serial, so "same serial, new hostname, no
@@ -719,7 +724,7 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     # controller's LibreNMS id as the HOST id. A definitive incoming OOB type is enough on its own to
     # treat this as a chassis pair, regardless of name; the reinstall guard above stays intact
     # because a reinstalled host has no incoming OOB type.
-    chassis_pair_likely = (
+    chassis_pair_likely = not is_own_row and (
         already_linked_elsewhere or bool(oob_type_from_libre) or ((not names_match) and has_oob_signal)
     )
 
