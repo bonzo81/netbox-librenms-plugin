@@ -18,7 +18,7 @@ from virtualization.models import VirtualMachine, VMInterface
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_plan import parse_import_row_intent
-from netbox_librenms_plugin.models import DeviceTypeMapping, PlatformMapping
+from netbox_librenms_plugin.models import DeviceTypeMapping, LibreNMSSettings, PlatformMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import (
@@ -927,6 +927,49 @@ def test_a_chassis_position_that_the_netbox_form_changed_is_refused(client, serv
     assert [Device.objects.get(pk=member.pk).vc_position for member in members] == [3, 4]
     written, refused, text = _submitted(client, *submission)
     assert (written, refused) == (False, True), text
+
+
+def _member_name_pattern(pattern):
+    LibreNMSSettings.objects.update_or_create(pk=1, defaults={"vc_member_name_pattern": pattern})
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize(("pattern", "current"), [("-M{position}", True), ("-F{position}", False)])
+def test_the_name_of_a_chassis_member_is_the_shown_one(client, server, pattern, current):
+    _member_name_pattern("-M{position}")
+    chassis_member_with_another_name(server)
+    submission = _submission(client, "sync_name")
+    _member_name_pattern(pattern)
+
+    written, refused, text = _submitted(client, *submission)
+
+    assert (written, refused) == (current, not current), text
+    names = set(Device.objects.values_list("name", flat=True))
+    assert names == {"second-member", "stack.example.net-M1" if current else "old-name"}
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("tracking", [True, False])
+@pytest.mark.parametrize("name", ["Shown OS", "Renamed OS"])
+def test_the_name_of_a_platform_is_the_shown_one(client, server, tracking, name):
+    """With tracking, the name of the OS platform is a part of the name of the version platform that is created."""
+    LibreNMSSettings.objects.update_or_create(pk=1, defaults={"platform_version_tracking": tracking})
+    device = seed_mapping(make_device("tracked"), SERVER, own=ROW_ID)
+    platform = Platform.objects.create(name="Shown OS", slug="shown-os")
+    PlatformMapping.objects.create(librenms_os="ios", netbox_platform=platform)
+    serve(server, hostname=device.name, version="1.0")
+    submission = _submission(client, "sync_platform")
+    platform.name = name
+    platform.save()
+
+    written, refused, text = _submitted(client, *submission)
+
+    current = name == "Shown OS"
+    assert (written, refused) == (current, not current), text
+    device.refresh_from_db()
+    assert str(device.platform) == (("Shown OS 1.0" if tracking else "Shown OS") if current else "None")
 
 
 def _another_match():

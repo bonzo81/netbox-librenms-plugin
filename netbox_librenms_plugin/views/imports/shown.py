@@ -32,13 +32,17 @@ def shown_digest(row, validation, server_key) -> str:
     """
     Return the digest of the facts of the LibreNMS *row*, and of the NetBox objects that *validation* found for it.
 
-    It has no naming preference and no host or controller answer: a request repeats both from its form.
+    The names depend on the naming preferences, which a request repeats from its form. The digest has no host or
+    controller answer: the request brings its own.
     """
     device_type, platform = validation["device_type"]["device_type"], validation["platform"]["platform"]
     shown = [
         [str(row.get(fact) or "").strip() for fact in SHOWN_FACTS],
         _shown_states(validation, server_key),
-        [obj and obj.pk for obj in (device_type, platform)],
+        # The name also names a version platform that a request creates.
+        [obj and [obj.pk, str(obj)] for obj in (device_type, platform)],
+        # The naming pattern of a virtual chassis is a part of these names.
+        [validation["resolved_name"], validation["suggested_name"]],
         platform_version_tracking_enabled(),
     ]
     # Keyed, because the match can include an object that the user may not view.
