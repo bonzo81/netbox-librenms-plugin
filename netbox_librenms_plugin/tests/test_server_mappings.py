@@ -1460,6 +1460,23 @@ class TestMergeLinks:
         assert stored_mapping_for_test(winner)["default"] == winner_entry
         assert stored_mapping_for_test(donor)["default"] == donor_entry
 
+    @pytest.mark.parametrize(("donor_host", "helps"), [(99, False), (42, True)])
+    def test_a_refused_merge_names_the_winner_link_only_when_its_removal_helps(self, donor_host, helps):
+        """The donor holds the winner's OOB ID too, so that ID would take the free slot again."""
+        winner = self._make_dev("eve-ng-02", {"default": {"id": 42, "oob": {"id": 99, "type": "idrac"}}})
+        donor = self._make_dev("router-spare", {"default": {"id": donor_host, "oob": {"id": 77, "type": "ilo"}}})
+
+        with pytest.raises(ValueError, match="Cannot merge") as refused:
+            merge_geometry(winner, donor, "default")
+
+        assert (str(refused.value).count(winner.name) == 2) is helps
+        seed_stored_mapping(winner, {"default": {"id": 42}}, save=True)
+        if helps:
+            assert merge_geometry(winner, donor, "default").oob_after == 77
+        else:
+            with pytest.raises(ValueError, match="Cannot merge"):
+                merge_geometry(winner, donor, "default")
+
     def test_a_merge_keeps_each_link_of_both_sides(self):
         """Every combination: the winner keeps its slots, and it has each ID of the donor afterwards."""
         winner, donor = self._make_dev("host-win", {}), self._make_dev("host-don", {})
