@@ -4417,12 +4417,12 @@ class TestAddDeviceTypeMappingIntegration:
         self.librenms_server.vc_inventory_callable(device_id, [], {})
         return cache_key
 
-    def _post(self, device_id, device_type):
+    def _post(self, device_id, device_type, hardware):
         from netbox_librenms_plugin.views.imports.actions import AddDeviceTypeMappingView
 
         request = make_view_request(
             "post",
-            {"device_type_id": str(device_type.pk), "server_key": self.server_key},
+            {"device_type_id": str(device_type.pk), "server_key": self.server_key, "librenms_hardware": hardware},
             user=make_superuser(),
             HTTP_HX_REQUEST="true",
         )
@@ -4438,7 +4438,7 @@ class TestAddDeviceTypeMappingIntegration:
         cache_key = self._seed_device(4242, "WS-C9300-66")
         cache.set(cache_key, {**cache.get(cache_key), "hardware": "OLD-HARDWARE"}, 300)
 
-        response = self._post(4242, device_type)
+        response = self._post(4242, device_type, "WS-C9300-66")
 
         assert response.status_code == 200
         assert list(DeviceTypeMapping.objects.values_list("librenms_hardware", flat=True)) == ["ws-c9300-66"]
@@ -4455,7 +4455,7 @@ class TestAddDeviceTypeMappingIntegration:
         )
         self._seed_device(device_id, "WS-C9300-66")
 
-        self._post(device_id, device_type)
+        self._post(device_id, device_type, "WS-C9300-66")
 
         assert DeviceTypeMapping.objects.filter(librenms_hardware="c9300-66").exists()
         assert not DeviceTypeMapping.objects.filter(librenms_hardware="ws-c9300-66").exists()
@@ -4476,7 +4476,7 @@ class TestAddDeviceTypeMappingIntegration:
         )
         self._seed_device(device_id, "WS-C9300-44")
 
-        self._post(device_id, dt_new)
+        self._post(device_id, dt_new, "WS-C9300-44")
 
         assert DeviceTypeMapping.objects.filter(librenms_hardware="c9300-44").count() == 1
         existing.refresh_from_db()
@@ -7409,6 +7409,7 @@ class TestMappingChangeScope:
             user,
             device_id,
             device_type_id=str(new_type.pk),
+            librenms_hardware=raw_hardware,
         )
 
         # The refusal text, not just the unchanged row: a failed permission gate, a rebind
@@ -7437,6 +7438,7 @@ class TestMappingChangeScope:
             user,
             device_id,
             platform_id=str(new_platform.pk),
+            librenms_os=hidden.librenms_os,
         )
 
         assert b"Existing mapping is no longer available." in response.content
@@ -7470,6 +7472,7 @@ class TestMappingChangeScope:
             user,
             device_id,
             device_type_id=str(new_type.pk),
+            librenms_hardware=raw_hardware,
         )
 
         assert b"Existing mapping is no longer available." not in response.content
@@ -7498,6 +7501,7 @@ class TestMappingChangeScope:
             user,
             device_id,
             platform_id=str(new_platform.pk),
+            librenms_os=allowed.librenms_os,
         )
 
         assert b"Existing mapping is no longer available." not in response.content
@@ -7527,7 +7531,7 @@ class TestMappingChangeScope:
                 model=DeviceTypeMapping,
                 field="netbox_device_type",
                 key={"librenms_hardware": key},
-                data={"device_type_id": str(target.pk)},
+                data={"device_type_id": str(target.pk), "librenms_hardware": raw_hardware},
                 target_model=DeviceType,
             )
         else:
@@ -7539,7 +7543,7 @@ class TestMappingChangeScope:
                 model=PlatformMapping,
                 field="netbox_platform",
                 key={"librenms_os": f"{username}-os"},
-                data={"platform_id": str(target.pk)},
+                data={"platform_id": str(target.pk), "librenms_os": f"{username}-os"},
                 target_model=Platform,
             )
         case.other, case.target, case.device_id = other, target, device_id

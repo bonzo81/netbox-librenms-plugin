@@ -15,6 +15,7 @@ from virtualization.models import VirtualMachine, VMInterface
 
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
+from netbox_librenms_plugin.models import DeviceTypeMapping, PlatformMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
@@ -49,6 +50,7 @@ from netbox_librenms_plugin.tests.import_action_cases import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+from netbox_librenms_plugin.views.imports.actions import SHOWN_VALUE_CHANGED
 from netbox_librenms_plugin.views.imports.offers import PAIR_CHANGED
 
 ACTIONS = (
@@ -694,6 +696,41 @@ class TestTheRequestWritesWhatTheFormShowed:
 
         assert not _written(client, MERGE, {"winner_pk": str(case.target.pk)})[0]
         assert _written(client, MERGE, case.data)[0]
+
+    def test_a_device_type_mapping_of_another_hardware_is_refused(self, client, server):
+        case = LinkCase(server)
+        serve(server, **case.row, hardware="Shown hardware")
+        form = open_dialog(client).form("add_device_type_mapping")
+        serve(server, **case.row, hardware="Other hardware")
+
+        assert SHOWN_VALUE_CHANGED in post(client, "add_device_type_mapping", **form.fields)
+        assert not DeviceTypeMapping.objects.exists()
+
+        serve(server, **case.row, hardware="Shown hardware")
+        post(client, "add_device_type_mapping", **form.fields)
+        assert DeviceTypeMapping.objects.get().librenms_hardware == "shown hardware"
+
+    def test_a_platform_mapping_or_a_new_platform_for_another_os_is_refused(self, client, server):
+        case = LinkCase(server)
+        serve(server, **case.row, os="shown-os")
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[ROW_ID]), {"server_key": SERVER}
+        )
+        modal = read_dialog(response.content.decode())
+        platform = Platform.objects.create(name="Chosen", slug="chosen")
+        serve(server, **case.row, os="other-os")
+
+        mapping = modal.form("add_platform_mapping").fields | {"platform_id": str(platform.pk)}
+        assert SHOWN_VALUE_CHANGED in post(client, "add_platform_mapping", **mapping)
+        created = modal.form("create_platform_from_import").fields
+        post(client, "create_platform_from_import", **created, create_mapping="1")
+        assert not PlatformMapping.objects.exists()
+        assert list(Platform.objects.all()) == [platform]
+        assert Device.objects.get(pk=case.target.pk).platform is None
+
+        serve(server, **case.row, os="shown-os")
+        post(client, "add_platform_mapping", **mapping)
+        assert PlatformMapping.objects.get().librenms_os == "shown-os"
 
 
 @pytest.mark.django_db
