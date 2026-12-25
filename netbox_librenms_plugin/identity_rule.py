@@ -9,6 +9,7 @@ A caller gets a :class:`Verdict` that names every reason, or a :class:`CheckedRo
 object and server it was read for. Both values are built only here.
 """
 
+import copy
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -532,12 +533,20 @@ def _in_scope_of(source, destination, server: str) -> bool:
     return owner is not None and owner.pk == source.pk
 
 
-def recheck(checked: CheckedRow, locked_source, *, destinations: Iterable = ()) -> Verdict:
+# The fields that decide modelled_as_controller().
+MODEL_FIELDS = frozenset({"device_type", "platform"})
+
+
+def recheck(
+    checked: CheckedRow, locked_source, *, destinations: Iterable = (), values: Mapping[str, object] | None = None
+) -> Verdict:
     """
     Decide again, on the locked source and without a LibreNMS request, that *checked* still holds.
 
     *destinations* are the locked rows that the caller writes. The verdict gets IDENTITY_CHANGED when the source
-    no longer holds the ID (or the slots) that the check saw, or when a destination left its scope.
+    no longer holds the ID (or the slots) that the check saw, or when a destination left its scope. *values* are
+    what the write gives the source, by field name. A new device type or platform can end what the rule allows, so
+    the verdict has the reasons of the state before the write and of the state after it.
     """
     if checked.facts is None:
         raise ValueError("Only a checked row with a LibreNMS device can be checked again.")
@@ -548,7 +557,16 @@ def recheck(checked: CheckedRow, locked_source, *, destinations: Iterable = ()) 
     else:
         unchanged = _bound_id(locked_source, checked.server) == checked.expected_binding
     declared = checked.verdict.declared if checked.verdict is not None else None
-    verdict = host_verdict(locked_source, checked.server, checked.facts, signal=checked.signal, declared=declared)
+
+    def decide(obj) -> Verdict:
+        return host_verdict(obj, checked.server, checked.facts, signal=checked.signal, declared=declared)
+
+    verdict = decide(locked_source)
+    if modelled := {field: value for field, value in (values or {}).items() if field in MODEL_FIELDS}:
+        after = copy.copy(locked_source)
+        for field, value in modelled.items():
+            setattr(after, field, value)
+        verdict = replace(verdict, reasons=verdict.reasons | decide(after).reasons)
     if unchanged and all(_in_scope_of(locked_source, row, checked.server) for row in destinations):
         return verdict
     return replace(verdict, reasons=verdict.reasons | {Reason.IDENTITY_CHANGED})
