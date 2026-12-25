@@ -42,13 +42,23 @@ The **Add as OOB to *device*** action links the controller's LibreNMS ID into th
 
 - A sensible interface is **pre-selected** (matched by name — `idrac`/`ilo`/`bmc`-style). Because the OOB IP is frequently *not* physically on that interface, the selection is **overridable**.
 - The list has only the interfaces that you may view.
-- Choose **+ Create new interface…** to create one (default name suggested) to hang the OOB IP on.
+- Choose **+ Create new interface…** to create one (default name suggested) to hang the OOB IP on. The form offers this only when you have permission to add an interface.
 
 ![OOB IP interface picker with "+ Create new interface" selected and a suggested name](../img/oob/oob-create-new-interface.png)
 
 The OOB IP is then created (or re-homed) assigned to the chosen interface and set as the device's `oob_ip`. If you make no interface selection, the link is still recorded and the OOB IP is left for you to set later.
 
-In a Virtual Chassis, the link and the OOB IP go to the member that has the LibreNMS link of the chassis. The panel and the button name that member. The form has no interface picker when the action sets no OOB IP: LibreNMS reports no address, an IP mapping ignores it, or the device already has an OOB IP, which stays.
+In a Virtual Chassis, the link and the OOB IP go to the member that has the LibreNMS link of the chassis. The panel and the button name that member.
+
+The form has no interface picker when the action sets no OOB IP. It shows the reason instead, and the link is still recorded:
+
+- LibreNMS reports no valid IP address, or an IP mapping ignores the address.
+- The device already has an OOB IP, which stays.
+- The address belongs to an interface of another device, also of another member of the same Virtual Chassis. The primary or OOB IP of another device also counts.
+- NetBox has more than one IP address in the global table for the host address.
+- You do not have the permissions for the IP address or for an interface.
+
+The action creates no interface when it cannot set the OOB IP.
 
 !!! note "Permissions"
     Setting the OOB IP can create an Interface, create an IPAddress, or re-home an existing one. The action requires the matching NetBox `add`/`change` permissions for those models; if you lack them the link is still recorded and the IP step is skipped with a warning. See [Permissions & Access](../configuration/permissions.md).
@@ -82,7 +92,7 @@ Each action, and each **Link** action, reads the LibreNMS device again when you 
 - Another member of the same Virtual Chassis already has a link to that server. **Add as OOB** stores the controller on the member that has the link.
 - A Virtual Chassis of the action has LibreNMS links on more than one member for that server. In a merge, this applies to the chassis of both devices.
 - LibreNMS reports no IP address for a device that has no link yet, and your selection of [host or controller](validation_and_configuration.md#import-a-device-without-an-ip-address) does not fit the action. A link that an action moves needs no address.
-- The data changed since you opened the validation details: the hostname, sysName, hardware, OS, version, serial number, IP address or location in LibreNMS, or the NetBox objects that match the device. A new name that the action would write is also a change: the name of the device, or of the platform. An edit of the matched object, of a device of a merge, or of the Virtual Chassis member that has the LibreNMS link is a change. This rule applies to each form of the validation details, and to the platform window. Open the validation details again.
+- The data changed since you opened the validation details: the hostname, sysName, hardware, OS, version, serial number, IP address or location in LibreNMS, or the NetBox objects that match the device. For **Add as OOB**, a change of what the action does with the OOB IP is also a change, for example a new IP mapping that ignores the address. A new name that the action would write is also a change: the name of the device, or of the platform. An edit of the matched object, of a device of a merge, or of the Virtual Chassis member that has the LibreNMS link is a change. This rule applies to each form of the validation details, and to the platform window. Open the validation details again.
 - The NetBox device has a legacy LibreNMS ID. Convert it first, as described in [Custom Field Setup](../configuration/custom_field.md).
 
 **Promote to host** and **Merge** also read each LibreNMS device whose link they move, and apply the same rules to it.

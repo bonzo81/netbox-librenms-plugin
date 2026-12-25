@@ -6,9 +6,10 @@ from dcim.models import Device
 from django.utils.crypto import constant_time_compare, salted_hmac
 
 from netbox_librenms_plugin.import_plan import ImportRowIntent, import_row_fields
-from netbox_librenms_plugin.import_validation_helpers import merge_candidate_pks
+from netbox_librenms_plugin.import_validation_helpers import LINKED_MATCHES, merge_candidate_pks
 from netbox_librenms_plugin.platform_versions import platform_version_tracking_enabled
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+from netbox_librenms_plugin.views.imports.oob_ip import decide_oob_ip
 
 SHOWN_FIELD = "shown_digest"
 SHOWN_CHANGED = "The LibreNMS or NetBox data changed since the details were opened. Open the details again."
@@ -28,7 +29,17 @@ def _shown_states(validation, server_key) -> list:
     ]
 
 
-def shown_digest(row, validation, server_key) -> str:
+def _shown_oob_ip(request, row, validation, server_key) -> list | None:
+    """Return what an attach does with the OOB IP of the matched Device, or None for a match that has no attach."""
+    device = validation["existing_device"]
+    if not isinstance(device, Device) or validation["existing_match_type"] in LINKED_MATCHES:
+        return None
+    owner = get_librenms_sync_device(device, server_key) or device
+    decision = decide_oob_ip(request, owner, row.get("ip"))
+    return [decision.reason, decision.text]
+
+
+def shown_digest(request, row, validation, server_key) -> str:
     """
     Return the digest of the facts of the LibreNMS *row*, and of the NetBox objects that *validation* found for it.
 
@@ -44,6 +55,7 @@ def shown_digest(row, validation, server_key) -> str:
         # The naming pattern of a virtual chassis is a part of these names.
         [validation["resolved_name"], validation["suggested_name"]],
         platform_version_tracking_enabled(),
+        _shown_oob_ip(request, row, validation, server_key),
     ]
     # Keyed, because the match can include an object that the user may not view.
     return salted_hmac(__name__, json.dumps(shown), algorithm="sha256").hexdigest()

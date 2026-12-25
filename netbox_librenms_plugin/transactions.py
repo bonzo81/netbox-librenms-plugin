@@ -23,6 +23,7 @@ and roll it back.
 """
 
 import logging
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
 
@@ -248,8 +249,24 @@ def _run_attempt(work, connection):
             _keep_events(attempt_events)
 
 
+@contextmanager
+def savepoint_with_events():
+    """Run the block in a savepoint; a rollback also drops the NetBox events that the block queued."""
+    queue_token = events_queue.set({})
+    kept = False
+    try:
+        with transaction.atomic():
+            yield
+        kept = True
+    finally:
+        block_events = events_queue.get()
+        events_queue.reset(queue_token)
+        if kept:
+            _keep_events(block_events)
+
+
 def _keep_events(attempt_events):
-    """Add a committed attempt's events to the enclosing queue; an event for the same object gets its own key."""
+    """Add a kept block's events to the enclosing queue; an event for the same object gets its own key."""
     if not attempt_events:
         return
     queue = events_queue.get()
