@@ -824,7 +824,7 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
         serial_action_value = "oob_already_linked"
         block_warnings.append(
             "The matched NetBox device already has an OOB controller linked. "
-            "Re-import will update the existing OOB entry."
+            "To link this controller, first remove the LibreNMS link of the other one."
         )
     elif not oob_possible and not host_possible:
         # Neither role is feasible -- fall back to legacy hostname/serial
