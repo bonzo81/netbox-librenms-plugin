@@ -1920,9 +1920,11 @@ class TestThePreviewsNameWhatTheRequestWrites:
         assert not dialog.form(MERGE).enabled
         assert NOT_CHANGEABLE in {text for _reason, text in dialog.refusals}
         assert "#" not in _link_text(dialog, getattr(case, side))
-        for hidden in (holder.name, holder.get_absolute_url(), str(HOST_ID if side == "target" else DONOR_ID)):
-            # A random token in the page can contain the digits of the ID.
-            assert not re.search(rf"(?<![0-9A-Za-z]){re.escape(hidden)}(?![0-9A-Za-z])", dialog.html)
+        for hidden in (holder.name, holder.get_absolute_url()):
+            assert hidden not in dialog.html
+        # A random token in the page can contain the digits of the ID.
+        hidden_id = HOST_ID if side == "target" else DONOR_ID
+        assert not re.search(rf"(?<![0-9A-Za-z]){hidden_id}(?![0-9A-Za-z])", dialog.html)
 
     @pytest.mark.usefixtures("user")
     @pytest.mark.parametrize(
