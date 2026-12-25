@@ -11,7 +11,6 @@ Optional context:
 {% endcomment %}
 <form hx-post="{% url 'plugins:netbox_librenms_plugin:add_device_type_mapping' device_id=libre_device.device_id %}"
       hx-swap="none"
-      hx-include="{{ import_row_controls }}"
       class="mt-1"
       id="dt-mapping-form-{{ libre_device.device_id }}">
   {% csrf_token %}

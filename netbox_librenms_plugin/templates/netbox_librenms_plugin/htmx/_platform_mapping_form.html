@@ -6,12 +6,9 @@ Required context:
 Optional:
   - preselect_platform: a Platform instance to pre-fill the typeahead.
   - submit_label
-  - declared_vals: JSON for hx-vals, the answer for a row without an address
 {% endcomment %}
 <form hx-post="{% url 'plugins:netbox_librenms_plugin:add_platform_mapping' device_id=libre_device.device_id %}"
       hx-swap="none"
-      hx-include="{{ htmx_include }}"
-      {% if declared_vals %}hx-vals="{{ declared_vals }}"{% endif %}
       class="mt-1"
       id="plat-mapping-form-{{ libre_device.device_id }}">
   {% csrf_token %}

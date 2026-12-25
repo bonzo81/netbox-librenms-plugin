@@ -151,6 +151,8 @@ class Dialog:
     declared: str | None = None
     declared_url: str | None = None
     promote_refusals: dict = field(default_factory=dict)
+    # The answer that each request of the dialog takes from the control at the time of the request.
+    answer: dict = field(default_factory=dict)
 
     def form(self, view_name, **fields) -> Form | None:
         """Return the form that posts to *view_name* with *fields*, or None."""
@@ -184,6 +186,9 @@ class _DialogParser(HTMLParser):
             self._form = Form(attrs.get("hx-post"), {})
             for _tag, opened in self._open:
                 self._form.fields |= json.loads(opened.get("hx-vals") or "{}")
+                if opened.get("hx-include") == f"#dialog-declared-{ROW_ID}":
+                    self.dialog.answer = {f"declared_{ROW_ID}": self.dialog.declared}
+                    self._form.fields |= self.dialog.answer
             self.dialog.forms.append(self._form)
         elif tag == "input" and self._form is not None and "disabled" not in attrs:
             self._read_input(attrs)

@@ -48,7 +48,6 @@
     {% csrf_token %}
     <input type="hidden" name="{{ intent_field }}" value="{{ intent_token }}">
     {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
-    {% if declared %}<input type="hidden" name="declared_{{ proposed_host_id }}" value="{{ declared }}">{% endif %}
     <button type="submit" class="btn btn-danger">
       <i class="mdi mdi-swap-horizontal-bold"></i> Replace host ID {{ current_host_id }} with {{ proposed_host_id }}
     </button>

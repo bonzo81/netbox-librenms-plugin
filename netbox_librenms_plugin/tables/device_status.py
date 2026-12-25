@@ -1,5 +1,6 @@
 import json
-from urllib.parse import quote_plus
+from dataclasses import replace
+from urllib.parse import quote_plus, urlencode
 
 import django_tables2 as tables
 from dcim.models import Device
@@ -17,7 +18,9 @@ from netbox_librenms_plugin.import_plan import (
     DECLARED_LABELS,
     PRESELECTED_DECLARED,
     ImportObjectType,
+    ImportRowIntent,
     VMPlacementMethod,
+    import_row_fields,
     import_row_hx_include,
 )
 from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures, visible_pks
@@ -1072,7 +1075,7 @@ class DeviceImportTable(tables.Table):
             kwargs={"device_id": device_id},
         )
 
-        params = []
+        params = {}
 
         # Scope the modal to the server the import page was rendered for, so the modal-open GET
         # (which reaches DeviceValidationDetailsView via its own URL, with no parent handler to
@@ -1080,63 +1083,53 @@ class DeviceImportTable(tables.Table):
         # LibreNMSSettings.selected_server (which may have drifted).
         server_key = getattr(self, "server_key", None)
         if server_key:
-            params.append(f"server_key={quote_plus(str(server_key))}")
+            params["server_key"] = server_key
 
-        intent = validation.get("_import_intent")
-        existing = validation.get("existing_device")
-        is_vm = (
-            intent.is_vm
-            if intent is not None
-            else validation.get("import_as_vm", False) or isinstance(existing, VirtualMachine)
-        )
-        object_type = ImportObjectType.VIRTUAL_MACHINE if is_vm else ImportObjectType.DEVICE
-        params.append(f"object_type_{device_id}={object_type.value}")
-
-        if intent is not None and intent.declared is not None:
-            params.append(f"declared_{device_id}={intent.declared.value}")
-
-        role = validation.get("device_role", {}).get("role")
-        role_id = intent.role_id if intent is not None else getattr(role, "pk", None)
-        if role_id is not None:
-            params.append(f"role_{device_id}={role_id}")
-
-        if is_vm:
-            placement = validation.get("vm_placement", {})
-            placement_method = intent.vm_placement_method if intent is not None else placement.get("method")
-            if placement_method is None:
-                if getattr(existing, "device_id", None) or placement.get("host_device") is not None:
-                    placement_method = VMPlacementMethod.HOST
-                elif getattr(existing, "cluster_id", None) or validation.get("cluster", {}).get("cluster") is not None:
-                    placement_method = VMPlacementMethod.CLUSTER
-                else:
-                    placement_method = VMPlacementMethod.SITE
-            placement_method = VMPlacementMethod(placement_method)
-            params.append(f"vm_placement_{device_id}={placement_method.value}")
-
-            if placement_method is VMPlacementMethod.CLUSTER:
-                cluster = validation.get("cluster", {}).get("cluster")
-                cluster_id = intent.cluster_id if intent is not None else getattr(cluster, "pk", None)
-                if cluster_id is not None:
-                    params.append(f"cluster_{device_id}={cluster_id}")
-            elif placement_method is VMPlacementMethod.HOST:
-                host_device = placement.get("host_device") or getattr(existing, "device", None)
-                host_device_id = intent.host_device_id if intent is not None else getattr(host_device, "pk", None)
-                if host_device_id is not None:
-                    params.append(f"host_device_{device_id}={host_device_id}")
-        else:
-            rack = validation.get("rack", {}).get("rack")
-            rack_id = intent.rack_id if intent is not None else getattr(rack, "pk", None)
-            if rack_id is not None:
-                params.append(f"rack_{device_id}={rack_id}")
+        params |= import_row_fields(self._details_intent(device_id, validation))
 
         # Add VC detection flag if it was enabled during initial load
         if validation.get("_vc_detection_enabled"):
-            params.append("enable_vc_detection=true")
+            params["enable_vc_detection"] = "true"
 
-        if params:
-            details_url += "?" + "&".join(params)
+        return f"{details_url}?{urlencode(params)}"
 
-        return details_url
+    @staticmethod
+    def _details_intent(device_id: int, validation: dict) -> ImportRowIntent:
+        """Return the row intent of *validation*, or the one that its match and its placement give."""
+        intent = validation.get("_import_intent")
+        existing = validation.get("existing_device")
+        placement = validation.get("vm_placement", {})
+        host_device = placement.get("host_device") or getattr(existing, "device", None)
+        cluster = validation.get("cluster", {}).get("cluster")
+        if intent is None:
+            is_vm = validation.get("import_as_vm", False) or isinstance(existing, VirtualMachine)
+            intent = ImportRowIntent(
+                source_device_id=device_id,
+                object_type=ImportObjectType.VIRTUAL_MACHINE if is_vm else ImportObjectType.DEVICE,
+                role_id=getattr(validation.get("device_role", {}).get("role"), "pk", None),
+                rack_id=getattr(validation.get("rack", {}).get("rack"), "pk", None),
+                vm_placement_method=VMPlacementMethod(placement["method"]) if placement.get("method") else None,
+                cluster_id=getattr(cluster, "pk", None),
+                host_device_id=getattr(host_device, "pk", None),
+            )
+        if not intent.is_vm:
+            return replace(intent, vm_placement_method=None, cluster_id=None, host_device_id=None)
+
+        method = intent.vm_placement_method
+        if method is None:
+            if getattr(existing, "device_id", None) or placement.get("host_device") is not None:
+                method = VMPlacementMethod.HOST
+            elif getattr(existing, "cluster_id", None) or cluster is not None:
+                method = VMPlacementMethod.CLUSTER
+            else:
+                method = VMPlacementMethod.SITE
+        return replace(
+            intent,
+            vm_placement_method=method,
+            rack_id=None,
+            cluster_id=intent.cluster_id if method is VMPlacementMethod.CLUSTER else None,
+            host_device_id=intent.host_device_id if method is VMPlacementMethod.HOST else None,
+        )
 
     @staticmethod
     def _build_vc_attributes(validation: dict, record: dict) -> str:

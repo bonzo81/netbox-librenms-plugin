@@ -1,10 +1,11 @@
-"""The digest of what an import dialog shows, so that a request writes only what its user saw."""
+"""What an import dialog shows, so that a request writes only what its user saw."""
 
 import json
 
 from dcim.models import Device
 from django.utils.crypto import constant_time_compare, salted_hmac
 
+from netbox_librenms_plugin.import_plan import ImportRowIntent, import_row_fields
 from netbox_librenms_plugin.import_validation_helpers import merge_candidate_pks
 from netbox_librenms_plugin.platform_versions import platform_version_tracking_enabled
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
@@ -44,6 +45,16 @@ def shown_digest(row, validation, server_key) -> str:
     return salted_hmac(__name__, json.dumps(shown), algorithm="sha256").hexdigest()
 
 
-def shown_is_current(data, row, validation, server_key) -> bool:
-    """Return whether the submitted *data* carries the digest of the live *row* and its *validation*."""
-    return constant_time_compare(data.get(SHOWN_FIELD, ""), shown_digest(row, validation, server_key))
+def shown_is_current(data, digest) -> bool:
+    """Return whether the submitted *data* carries *digest*."""
+    return constant_time_compare(data.get(SHOWN_FIELD, ""), digest)
+
+
+def shown_fields(digest, intent: ImportRowIntent, *, use_sysname, strip_domain) -> dict[str, str]:
+    """Return what each form of a dialog posts: its digest, and the choices that the dialog was validated with."""
+    return {
+        SHOWN_FIELD: digest,
+        "use-sysname-toggle": "on" if use_sysname else "off",
+        "strip-domain-toggle": "on" if strip_domain else "off",
+        **import_row_fields(intent),
+    }

@@ -51,7 +51,6 @@ from netbox_librenms_plugin.import_plan import (
     InvalidImportIntent,
     MatchedSitePlacement,
     VMPlacementMethod,
-    import_row_controls,
     parse_import_row_intent,
     parse_import_row_plan,
     partition_import_plans,
@@ -178,7 +177,13 @@ from netbox_librenms_plugin.views.imports.offers import (
     serial_conflict,
     serial_differs,
 )
-from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED, SHOWN_FIELD, shown_digest, shown_is_current
+from netbox_librenms_plugin.views.imports.shown import (
+    SHOWN_CHANGED,
+    SHOWN_FIELD,
+    shown_digest,
+    shown_fields,
+    shown_is_current,
+)
 from netbox_librenms_plugin.views.mixins import (
     LibreNMSAPIMixin,
     LibreNMSPermissionMixin,
@@ -346,12 +351,7 @@ def _invalid_import_intent_response(request, device_id: int) -> HttpResponse | N
     return None
 
 
-def _declared_vals(device_id, declared) -> str:
-    """Return the ``hx-vals`` that repeat what the user said about a row without an address, or an empty text."""
-    return json.dumps({f"declared_{device_id}": declared}) if declared is not None else ""
-
-
-def _render_identity_replacement_confirmation(request, obj, action, force, conflict, declared) -> HttpResponse:
+def _render_identity_replacement_confirmation(request, obj, action, force, conflict, selections) -> HttpResponse:
     """
     Offer the signed confirmation for one blocked same-server identity replacement.
 
@@ -361,7 +361,7 @@ def _render_identity_replacement_confirmation(request, obj, action, force, confl
         action: The mapping action that was blocked.
         force: Whether the blocked action carried the device-type force flag.
         conflict: The :class:`SameServerIdentityConflict` of the offer.
-        declared (Declared | None): What the user said that a row without an address is.
+        selections (ImportRowIntent): The choices that the open dialog was validated with.
 
     Returns:
         HttpResponse: The confirmation dialog, swapped over the open modal.
@@ -393,10 +393,9 @@ def _render_identity_replacement_confirmation(request, obj, action, force, confl
             "current_host_id": conflict.current_host_id,
             "proposed_host_id": conflict.proposed_host_id,
             "action_label": _MAPPING_ACTION_LABELS[action],
-            "use_sysname": use_sysname,
-            "strip_domain": strip_domain,
-            "declared": declared,
-            SHOWN_FIELD: request.POST[SHOWN_FIELD],
+            "shown_fields": shown_fields(
+                request.POST[SHOWN_FIELD], selections, use_sysname=use_sysname, strip_domain=strip_domain
+            ),
         },
     )
     # OOB-only payload: leave the row the action was posted from untouched.
@@ -846,8 +845,8 @@ class DeviceImportHelperMixin:
         if refusal is not None:
             return None, None, None, _htmx_error_response(refusal)
         row, validation, selections = self.get_validated_device_with_selections(device_id, request, libre_device=row)
-        data = request.POST if request.method == "POST" else request.GET
-        if not shown_is_current(data, row, validation, self.librenms_api.server_key):
+        digest = shown_digest(row, validation, self.librenms_api.server_key)
+        if not shown_is_current(request.POST if request.method == "POST" else request.GET, digest):
             return None, None, None, _htmx_error_response(SHOWN_CHANGED)
         return row, validation, selections, None
 
@@ -1956,7 +1955,15 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         )
 
         use_sysname, strip_domain = resolve_naming_preferences(request)
-        shown = shown_digest(libre_device, validation, self.librenms_api.server_key)
+        # The control of the dialog answers for itself, so its forms do not repeat the answer.
+        choices = replace(selections, declared=None) if needs_declared(libre_device, validation) else selections
+        shown = shown_fields(
+            shown_digest(libre_device, validation, self.librenms_api.server_key),
+            choices,
+            use_sysname=use_sysname,
+            strip_domain=strip_domain,
+        )
+        platform_window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[device_id])
 
         context = {
             "libre_device": libre_device,
@@ -1964,9 +1971,8 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
-            "import_row_controls": import_row_controls(device_id),
-            "platform_window_url": self._platform_window_url(device_id, shown, use_sysname, strip_domain),
-            SHOWN_FIELD: shown,
+            "shown_fields": shown,
+            "platform_window_url": f"{platform_window}?{urlencode({'server_key': self.librenms_api.server_key, **shown})}",
             "declared_label": (
                 DECLARED_LABELS[selections.declared or PRESELECTED_DECLARED]
                 if lacks_address(libre_device) and not validation.get("existing_device")
@@ -2012,7 +2018,6 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
                 "declared": declared,
                 "declared_choices": tuple(DECLARED_LABELS.items()),
                 "declared_url": self._declared_url(offers.device_id, validation, selections),
-                "declared_vals": _declared_vals(offers.device_id, declared),
             }
         if attach is not None and not attach.withheld:
             interfaces = list(_usable_oob_interfaces(self.request.user, attach.plan.owner))
@@ -2032,17 +2037,6 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         if directions:
             context |= self._merge_context(validation, offers)
         return context
-
-    def _platform_window_url(self, device_id, shown, use_sysname, strip_domain) -> str:
-        """Return the URL of the platform window, which opens only for the data that this dialog shows."""
-        url = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[device_id])
-        query = {
-            "server_key": self.librenms_api.server_key,
-            SHOWN_FIELD: shown,
-            "use-sysname-toggle": "on" if use_sysname else "off",
-            "strip-domain-toggle": "on" if strip_domain else "off",
-        }
-        return f"{url}?{urlencode(query)}"
 
     def _declared_url(self, device_id, validation, selections) -> str:
         """Return the URL of this dialog without the answer for a missing address: the control adds its value."""
@@ -2314,7 +2308,7 @@ class DeviceConflictActionView(
             return _htmx_error_response(offer.text)
         if offer.step is Step.CONFIRM:
             return _render_identity_replacement_confirmation(
-                request, existing_device, action, force, offer.conflict, selections.declared
+                request, existing_device, action, force, offer.conflict, selections
             )
         if error := self._writers[action](self, existing_device, action, offer.plan, intent):
             return error
@@ -2595,11 +2589,9 @@ class CreatePlatformFromImportView(
                 "selected_manufacturer_pk": device_type.manufacturer_id if device_type is not None else None,
                 "server_key": self.librenms_api.server_key,
                 "use_htmx": True,
-                "htmx_include": import_row_controls(device_id),
-                "declared_vals": _declared_vals(device_id, selections.declared),
-                SHOWN_FIELD: request.GET[SHOWN_FIELD],
-                "use_sysname": use_sysname,
-                "strip_domain": strip_domain,
+                "shown_fields": shown_fields(
+                    request.GET[SHOWN_FIELD], selections, use_sysname=use_sysname, strip_domain=strip_domain
+                ),
                 # Enable the "map to existing platform" section of the combined modal.
                 "libre_device": libre_device,
                 "current_platform": existing.platform if existing is not None else None,
