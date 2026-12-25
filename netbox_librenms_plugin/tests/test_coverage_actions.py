@@ -1446,6 +1446,35 @@ class TestBulkImportConfirmViewIntegration:
         assert b"Confirm Import" not in response.content
         assert (b'id="htmx-modal-content" hx-swap-oob="innerHTML"' in response.content) is out_of_band
 
+    def test_a_row_with_a_refused_match_blocks_no_other_row(self, settings, librenms_server):
+        """The serial of row 71 names two other Devices, so nothing may trust that row's name match."""
+        server_key = "confirm-integration-refused"
+        target = make_device("confirm-integration-refused-target")
+        for name in ("a", "b"):
+            make_device(f"confirm-integration-refused-{name}", serial="CONFIRM-SHARED-SN")
+        for device_id, serial in ((71, "CONFIRM-SHARED-SN"), (72, "")):
+            librenms_server.device_info_response(
+                device_id=device_id,
+                hostname=target.name,
+                hardware="Test collision hardware",
+                os="test-collision-os",
+                serial=serial,
+                ip=f"198.18.0.{device_id}",
+            )
+            librenms_server.vc_inventory_callable(device_id, [], {})
+        view = self._make_view(settings, librenms_server, server_key)
+        request = make_view_request(
+            "post",
+            {"server_key": server_key, "select": ["71", "72"], "use_sysname": "true", "strip_domain": "false"},
+            user=make_view_user("confirm-integration-refused-user", []),
+            HTTP_HX_REQUEST="true",
+        )
+
+        response = post_view(view, request)
+
+        assert response.status_code == 200
+        assert b"Bulk import blocked" not in response.content
+
 
 @pytest.mark.django_db
 class TestBulkImportDevicesViewPost:

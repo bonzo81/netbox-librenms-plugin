@@ -151,15 +151,13 @@ def test_same_libre_row_under_multiple_roles_does_not_collide_with_itself():
 
 def test_terminal_ambiguous_row_does_not_block_legit_sibling():
     """A terminally-blocked ambiguous row must not count as a collision participant."""
-    # existing_device on an ambiguous_hostname_or_serial row is an ARBITRARY duplicate match the
-    # validator already failed-closed (can_import=False, actions cleared); it will never write, so
-    # it must not block an otherwise-valid sibling that genuinely targets the same pk.
+    # No write trusts a refused match, so it must not block a sibling that genuinely targets the same pk.
     nb_device = Device(pk=70, name="dup")
     devices = [
         _row(
             1100,
             "ambiguous",
-            {"existing_device": nb_device, "existing_match_type": "ambiguous_hostname_or_serial"},
+            {"existing_device": nb_device, "match_refusal": "Several Devices match."},
         ),
         _row(1101, "legit-oob", {"oob_candidate": {"device": nb_device}}),
     ]
@@ -170,8 +168,8 @@ def test_two_ambiguous_rows_on_same_pk_do_not_collide():
     """Two terminal-ambiguous rows sharing an arbitrary pk must not fabricate a collision."""
     nb_device = Device(pk=71, name="dup2")
     devices = [
-        _row(1200, "amb-a", {"existing_device": nb_device, "existing_match_type": "ambiguous_hostname_or_serial"}),
-        _row(1201, "amb-b", {"existing_device": nb_device, "existing_match_type": "ambiguous_hostname_or_serial"}),
+        _row(1200, "amb-a", {"existing_device": nb_device, "match_refusal": "Several Devices match."}),
+        _row(1201, "amb-b", {"existing_device": nb_device, "match_refusal": "Several Devices match."}),
     ]
     assert detect_bulk_collisions(devices) == []
 

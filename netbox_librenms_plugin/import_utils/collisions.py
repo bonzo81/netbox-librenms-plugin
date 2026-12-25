@@ -19,11 +19,6 @@ from netbox_librenms_plugin.import_validation_helpers import MERGE_CANDIDATE_SLO
 
 from .disclosure import RESTRICTED_OBJECT_LABEL, models_by_name, visible_pks
 
-# Terminal match types where ``existing_device`` is an ARBITRARY duplicate the validator already
-# failed closed (can_import=False, actions cleared). Such a row will never write, so it must not
-# contend for a NetBox pk and block an otherwise-valid sibling import on that same pk.
-_TERMINAL_AMBIGUOUS_MATCH_TYPES = frozenset({"ambiguous_hostname_or_serial", "ambiguous_librenms_id"})
-
 # Maps each merge_candidates slot to the role label used in collision groups.
 _MERGE_SLOT_ROLES = {"host_named": "merge_host_named", "oob_named": "merge_oob_named"}
 
@@ -116,6 +111,9 @@ def _candidate_pks_for_row(validation: dict) -> list[tuple[int, str | None, str,
     """
     from netbox_librenms_plugin.utils import coerce_positive_int
 
+    # No write trusts a refused match, so the row must not block a sibling on the same pk.
+    if validation.get("match_refusal"):
+        return []
     candidates: list[tuple[int, str | None, str, str]] = []
 
     def _add(pk, name, role, model_name="device"):
@@ -132,12 +130,7 @@ def _candidate_pks_for_row(validation: dict) -> list[tuple[int, str | None, str,
         candidates.append((pk_int, name, role, normalized_model))
 
     existing = validation.get("existing_device")
-    existing_match_type = validation.get("existing_match_type")
-    if (
-        existing is not None
-        and getattr(existing, "pk", None) is not None
-        and not (isinstance(existing_match_type, str) and existing_match_type in _TERMINAL_AMBIGUOUS_MATCH_TYPES)
-    ):
+    if existing is not None and getattr(existing, "pk", None) is not None:
         _add(existing.pk, getattr(existing, "name", None), "host", _model_name_of(existing))
 
     oob_candidate = validation.get("oob_candidate") or {}
