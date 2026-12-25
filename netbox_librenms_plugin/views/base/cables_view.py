@@ -1266,6 +1266,12 @@ class BaseCableTableView(
         links_data.extend(self._collect_cable_links(oob_links, oob_map, oob_alt_map, OOB_INVENTORY_SOURCE))
         return True
 
+    @staticmethod
+    def _links_only_controller(device, server_key):
+        """Whether *device* has a stored controller and no host ID, so each row of another source is of a former host."""
+        host_id = coerce_librenms_id(stored_librenms_id(device, server_key))
+        return host_id is None and read_mapping(device).oob_id(server_key) is not None
+
     # The refusal of the host discovery in the last fetch, for post() to show.
     _host_refusal = None
 
@@ -1370,10 +1376,11 @@ class BaseCableTableView(
             if isinstance(lookup_device, Device)
             else set()
         )
-        # Without a host link the device has no serial source, so an old serial row must not stay.
-        host_linked = stored_librenms_id(lookup_device, server_key) is not None
-        if host_linked and isinstance(lookup_device, Device) and not viewable_serial_port_names:
-            self._serial_source_skipped = ConsoleServerPort.objects.filter(device=lookup_device).exists()
+        if isinstance(lookup_device, Device) and not viewable_serial_port_names:
+            self._serial_source_skipped = (
+                not self._links_only_controller(lookup_device, server_key)
+                and ConsoleServerPort.objects.filter(device=lookup_device).exists()
+            )
         if self.librenms_id is not None and viewable_serial_port_names:
             from netbox_librenms_plugin.serial_utils import map_sensors_to_serial_links
 
@@ -2936,6 +2943,8 @@ class BaseCableTableView(
             snapshot = self._read_cached_cable_snapshot(cache_key)
         if snapshot is None:
             return None
+        if self._links_only_controller(cache_device, server_key):
+            snapshot["links"] = [link for link in snapshot["links"] if link.get("_source") == OOB_INVENTORY_SOURCE]
 
         raw_links = self._store_raw_cable_links(snapshot, cache_key, fetch_fresh)
         if raw_links is None:

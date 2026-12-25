@@ -220,15 +220,20 @@ class BaseLibreNMSSyncView(
         """Whether LibreNMS has the device of an object that this user may not link."""
         return self.librenms_id is None and self._host_row is not None and self._host_row.host_id is not None
 
+    @property
+    def _controller_rows_only(self):
+        """Whether only a stored controller supplies rows, which it does for every user."""
+        device = getattr(self, "_librenms_lookup_device", None)
+        if self._host_row is None or self.librenms_id is not None or device._meta.model_name != "device":
+            return False
+        return read_mapping(device).oob_id(self.librenms_api.server_key) is not None
+
     def _identity_banner(self, lookup_device):
         """Return the banner context: the reason and the text of a refused host row, or that nobody linked it."""
         verdict = self._refused_verdict
         return {
             "found_but_not_linked": self._found_but_not_linked,
-            # A stored controller supplies rows without a host link, for every user.
-            "controller_rows_only": self._host_row is not None
-            and self.librenms_id is None
-            and read_mapping(lookup_device).oob_id(self.librenms_api.server_key) is not None,
+            "controller_rows_only": self._controller_rows_only,
             "identity_refusal_reason": verdict and verdict.reason.value,
             "identity_refusal": verdict and self.host_row_refusal(lookup_device, self._host_row),
         }
@@ -307,11 +312,14 @@ class BaseLibreNMSSyncView(
         context = super().get_context_data()
         coordinator = SyncCacheConsistency(obj)
         applicable_tabs = coordinator.applicable_tabs()
-        applicable_tab_names = {tab.value for tab in applicable_tabs}
+        # Only the cable tab can work without a host link.
+        controller_only = self._controller_rows_only
+        applicable_tab_names = {tab.value for tab in ((SyncTab.CABLES,) if controller_only else applicable_tabs)}
+        default_sync_tab = SyncTab.CABLES.value if controller_only else SyncTab.INTERFACES.value
         posted_sync_tab = request.GET.get("tab")
         remembered_sync_tab = get_user_pref(request, SYNC_TAB_PREFERENCE)
-        requested_sync_tab = posted_sync_tab or remembered_sync_tab or SyncTab.INTERFACES.value
-        active_sync_tab = requested_sync_tab if requested_sync_tab in applicable_tab_names else SyncTab.INTERFACES.value
+        requested_sync_tab = posted_sync_tab or remembered_sync_tab or default_sync_tab
+        active_sync_tab = requested_sync_tab if requested_sync_tab in applicable_tab_names else default_sync_tab
         # Remember only a tab the operator actually asked for. A fallback render must not
         # overwrite the choice, and an unchanged choice must not cost a write per page view.
         if posted_sync_tab in applicable_tab_names and active_sync_tab != remembered_sync_tab:
