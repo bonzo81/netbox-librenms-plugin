@@ -245,6 +245,9 @@
       xhr.addEventListener('abort', function() { replaced = true; });
       // The browser reports the end also when the answer removed the control or the dialog.
       xhr.addEventListener('loadend', function() {
+        if (isImport && xhr.getResponseHeader('HX-Redirect')) {
+          return;  // The next page loads, and a second click would start the import again.
+        }
         requests.delete(request);
         if (!isImport && !replaced && source.isConnected) {
           // No answer replaced the card, so its control must show the values that the import has.
