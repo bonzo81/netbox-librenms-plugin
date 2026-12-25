@@ -91,6 +91,7 @@ from netbox_librenms_plugin.import_validation_helpers import (
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
+    merge_candidate_pks,
     apply_role_to_validation,
     reset_cluster,
 )
@@ -162,6 +163,7 @@ from netbox_librenms_plugin.views.imports.offers import (
     FIELD_ACTIONS,
     HOST_ACTIONS,
     NOT_CHANGEABLE,
+    PAIR_CHANGED,
     SAME_SYNC_DEVICE,
     SERIAL_WRITERS,
     VALUE_NOT_OFFERED,
@@ -3498,7 +3500,9 @@ class MergeNetBoxDevicesView(
         offer = import_offers(self, validation, libre_device, declared=selections.declared).requested(Merge(winner_pk))
         if offer.withheld:
             return _htmx_error_response(offer.text)
-        # The other candidate is the donor, so no request names it.
+        # The live row can match another pair than the one that the user saw, so the request names both devices.
+        if {coerce_model_pk(pk) for pk in request.POST.getlist("candidate_pk")} != merge_candidate_pks(validation):
+            return _htmx_error_response(PAIR_CHANGED)
         winner, donor, checked_moves = offer.plan.winner, offer.plan.donor, offer.plan.checked_moves
         checked_pair = (offer.plan.winner_sync.pk, offer.plan.donor_sync.pk)
         changeable = self.restricted_queryset(Device, "change")

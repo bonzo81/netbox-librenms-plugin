@@ -102,7 +102,7 @@ class MergeCase:
         self.target = seed_mapping(make_device("merge.example.net"), SERVER, own=HOST_ID)
         self.donor = seed_mapping(make_device("merge-donor", serial=SERIAL), SERVER, own=DONOR_ID)
         self.row = {"hostname": self.target.name, "serial": SERIAL}
-        self.data = {"winner_pk": str(self.target.pk)}
+        self.data = {"winner_pk": str(self.target.pk), "candidate_pk": [str(self.target.pk), str(self.donor.pk)]}
         self.objects = [self.target, self.donor]
         self.linked = {SERVER: {"id": HOST_ID, "oob": {"id": DONOR_ID, "type": "oob"}}}
         self.moved = {DONOR_ID: {"hostname": self.donor.name, "ip": "198.51.100.73"}}
@@ -205,7 +205,9 @@ class _DialogParser(HTMLParser):
 
     def _read_input(self, attrs):
         name, kind = attrs.get("name"), attrs.get("type")
-        if kind == "hidden":
+        if name == "candidate_pk":
+            self._form.fields.setdefault(name, []).append(attrs["value"])
+        elif kind == "hidden":
             self._form.fields[name] = attrs.get("value", "")
         elif kind == "radio":
             self._form.options.setdefault(name, []).append(attrs.get("data-override-value", attrs.get("value")))
