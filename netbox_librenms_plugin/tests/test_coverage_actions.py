@@ -5408,7 +5408,7 @@ class TestDeviceConflictActionBranches:
         response = post_view(view, self._request("link", target, f"{target.name}-user"), device_id=42)
 
         assert response.headers.get("HX-Reswap") == "none"
-        assert "LibreNMS device not found" not in unescape(response.content.decode())
+        assert "not found" not in unescape(response.content.decode()).lower()
         assert self.server_key not in (stored_mapping_for_test(Device.objects.get(pk=target.pk)) or {})
 
     @pytest.mark.parametrize("answer", ["html-page", "json-error", "error-empty-list"])
@@ -5988,6 +5988,36 @@ class TestDeviceConflictActionBranches:
         assert details.status_code == 200
         assert details.context["offers"][Action.UPDATE_TYPE].withheld
         assert b'name="action" value="update_type"' not in details.content
+
+    def test_a_forced_link_reads_a_sibling_under_the_new_master_type(self):
+        """Only the old rule gives the sibling "XABC123" the reported serial; the link saves the new master type."""
+        from dcim.models import Device, DeviceType, Manufacturer, VirtualChassis
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+        view = self._make_view()
+        target = make_device("branches-sibling-rules", serial="YABC123")
+        sibling = make_device("branches-sibling-rules-member", serial="XABC123")
+        chassis = make_virtual_chassis("branches-sibling-rules-chassis", target, sibling)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=target)
+        new_maker = Manufacturer.objects.create(name="Sibling rules maker", slug="sibling-rules-maker")
+        reported_type = DeviceType.objects.create(
+            manufacturer=new_maker, model="Sibling rules", slug="sibling-rules", part_number="SIBLING-RULES"
+        )
+        for maker, prefix in ((target.device_type.manufacturer, "X"), (new_maker, "Y")):
+            NormalizationRule.objects.create(
+                scope="serial", match_pattern=rf"^{prefix}(.+)$", replacement=r"\1", manufacturer=maker
+            )
+        self._register_device(42, target.name, serial="ABC123", hardware=reported_type.part_number)
+        request = self._request("link", target, "branches-sibling-rules-user", force="on")
+
+        response = post_view(view, request, device_id=42)
+
+        self._assert_success(response)
+        reloaded = Device.objects.get(pk=target.pk)
+        assert (reloaded.serial, reloaded.device_type_id) == ("YABC123", reported_type.pk)
+        assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
 
     @pytest.mark.parametrize(("member_serial", "linked"), [("PREFIX-OTHER123", True), ("PREFIX-ABC123", False)])
     def test_a_forced_link_checks_member_serials_under_the_new_master_type(self, member_serial, linked):
