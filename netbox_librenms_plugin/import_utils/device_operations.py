@@ -884,6 +884,13 @@ def attach_basis_holds(
     return role["oob_candidate"] is not None
 
 
+def _has_controller_evidence(device: Device, libre_device: dict, server_key: str) -> bool:
+    """Return whether the identity rule reads the row, matched by a name or an address, as a controller of *device*."""
+    if coerce_librenms_id(libre_device.get("device_id")) is None:
+        return False
+    return host_verdict(device, server_key, RowFacts.from_row(libre_device), signal=Signal.NEW).controller_evidence
+
+
 def _stack_import(validation, incoming_serial, serial_rules, device_type) -> tuple[bool, str]:
     """
     Return whether the import creates a chassis for the stack of *validation*, and the :func:`stack_refusal` of it.
@@ -1695,9 +1702,9 @@ def validate_device_for_import(  # noqa: C901
                         is_oob_ip = device.oob_ip_id is not None and matching_ips.filter(pk=device.oob_ip_id).exists()
                         has_primary_ip = bool(device.primary_ip4_id or device.primary_ip6_id)
                         # The attach action accepts only a row that the identity rule reads as a controller.
-                        if (is_oob_ip or (oob_type and not has_primary_ip)) and host_verdict(
-                            device, server_key, RowFacts.from_row(libre_device), signal=Signal.NEW
-                        ).controller_evidence:
+                        if (is_oob_ip or (oob_type and not has_primary_ip)) and _has_controller_evidence(
+                            device, libre_device, server_key
+                        ):
                             link_owner = get_librenms_sync_device(device, server_key) or device
                             if not read_mapping(link_owner).has_oob(server_key):
                                 result["existing_device"] = device
@@ -2008,7 +2015,14 @@ def validate_device_for_import(  # noqa: C901
                 and existing.device_type
             ):
                 librenms_dt = result["device_type"].get("device_type")
-                if librenms_dt and existing.device_type.pk != librenms_dt.pk:
+                if (
+                    librenms_dt
+                    and existing.device_type.pk != librenms_dt.pk
+                    and not (
+                        result["existing_match_type"] in ("hostname", "primary_ip")
+                        and _has_controller_evidence(existing, libre_device, server_key)
+                    )
+                ):
                     result["device_type_mismatch"] = True
                     result["warnings"].append(
                         f"Device type mismatch: LibreNMS reports '{librenms_dt}', which differs from the "
