@@ -488,8 +488,8 @@ class ImportOffers(Mapping):
         if not isinstance(self._existing, Device):
             return False
         verdict = self._host_check.verdict
-        refused = verdict is not None and verdict.controller_evidence and not verdict.allowed
-        return refused or bool(self._validation.get("oob_candidate"))
+        evidence = verdict is not None and verdict.controller_evidence
+        return evidence or bool(self._validation.get("oob_candidate"))
 
     def _decide(self, operation) -> Offer:
         if isinstance(operation, Promote):

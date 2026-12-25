@@ -209,6 +209,11 @@ def name_match_of_the_controller_with_a_taken_slot(server):
     serve(server, hostname="same-name.example.net", os="idrac")
 
 
+def name_match_with_a_generic_controller_name(server):
+    make_device("same-name.example.net")
+    serve(server, hostname="same-name-oob.example.net", sysName="same-name.example.net")
+
+
 def serial_match_with_another_name(server):
     make_device("old-name", serial=SERIAL)
     serve(server, hostname="new-name.example.net", serial=SERIAL)
@@ -452,6 +457,7 @@ STATES = [
     name_match_with_a_legacy_id,
     name_match_of_the_controller,
     name_match_of_the_controller_with_a_taken_slot,
+    name_match_with_a_generic_controller_name,
     serial_match_with_another_name,
     serial_match_with_the_same_name_in_a_chassis,
     address_match,
@@ -582,6 +588,18 @@ def test_the_dialog_offers_exactly_what_a_request_writes(client, server, build, 
         assert confirmed is not False, label
         if form is None:
             assert _written(client, view, {**data, "force": "on"})[:2] == (False, None), label
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_generic_controller_name_offers_both_roles(client, server):
+    """The word "oob" can name a switch or its controller, so the user decides."""
+    name_match_with_a_generic_controller_name(server)
+
+    dialog = open_dialog(client)
+
+    assert dialog.form(LINK, action="link") is not None
+    assert dialog.form(OOB) is not None
 
 
 def _drop_the_address(server):
