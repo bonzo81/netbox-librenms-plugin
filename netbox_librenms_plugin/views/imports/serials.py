@@ -53,6 +53,8 @@ class SerialUse(StrEnum):
     """What an operation does with the serial of the row."""
 
     IGNORE = "ignore"
+    # Writes no serial and no link; is refused when the Device loses the serial that matched the row.
+    KEEP_MATCH = "keep_match"
     # Binds the row to the Device, and stores no serial.
     COMPARE = "compare"
     # Stores the serial when it identifies hardware.
@@ -168,6 +170,9 @@ def _serial_decision(
     if not display(incoming):
         return (NO_VALID_SERIAL if use is SerialUse.REQUIRE else None), None
     context = locked_context(device, rules=rules) if locked else rules.for_device(device)
+    if use is SerialUse.KEEP_MATCH:
+        lost = serial_matched and compare(device.serial, incoming, context) is not Comparison.SAME
+        return (SERIAL_MATCH_LOST if lost else None), None
     value = None
     if use is SerialUse.COMPARE:
         if context.unavailable:
@@ -178,7 +183,8 @@ def _serial_decision(
         if serial_matched and not same:
             return SERIAL_MATCH_LOST, None
         # A new type can give the incoming serial an identity that validation could not look up.
-        conflict = other_device_holder(device, incoming, rules=rules) if same or not admitted else None
+        newly_admitted = not admitted and is_identity(incoming, context)
+        conflict = other_device_holder(device, incoming, rules=rules) if same or newly_admitted else None
     else:
         try:
             assignment = device_assignment(device, incoming, rules=rules, context=context)

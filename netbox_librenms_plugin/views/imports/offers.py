@@ -110,7 +110,7 @@ SERIAL_USE = {
     Action.UPDATE: SerialUse.STORE,
     Action.UPDATE_SERIAL: SerialUse.REQUIRE,
     Action.SYNC_SERIAL: SerialUse.REQUIRE,
-    Action.UPDATE_TYPE: SerialUse.COMPARE,
+    Action.UPDATE_TYPE: SerialUse.KEEP_MATCH,
 }
 _NAME_WRITERS = frozenset({Action.LINK, Action.UPDATE})
 
