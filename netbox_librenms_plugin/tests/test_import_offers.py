@@ -49,6 +49,7 @@ from netbox_librenms_plugin.tests.import_action_cases import (
     post,
     read_dialog,
     serve,
+    stored,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, with_shown
@@ -792,6 +793,10 @@ class TestTheRequestWritesWhatTheDialogShowed:
 
         assert (written, refused) == (False, True), text
 
+    def test_an_object_that_was_edited_is_refused(self, client, operation):
+        """The match, or a merge candidate."""
+        _assert_each_edit_is_refused(client, _submission(client, operation))
+
 
 class _ReadRecorder(dict):
     """A LibreNMS row that keeps the names of the facts that its readers ask for."""
@@ -828,6 +833,68 @@ def test_an_operation_reads_no_fact_that_the_digest_leaves_out(client, server, o
     assert _submitted(client, *submission)[0]
     # The ID names the row, the table adds "_validation" to it, and the status is only shown.
     assert read - {"device_id", "_validation", "status"} == set(SHOWN_FACTS)
+
+
+def _assert_each_edit_is_refused(client, submission):
+    objects = [*Device.objects.order_by("pk"), *VirtualMachine.objects.order_by("pk")]
+    assert objects
+    for obj in objects:
+        savepoint = connection.savepoint()
+        obj.comments = "Edited"
+        obj.save()
+
+        written, refused, text = _submitted(client, *submission)
+
+        assert (written, refused) == (False, True), f"{obj}: {text}"
+        connection.savepoint_rollback(savepoint)
+        cache.clear()
+
+    written, refused, text = _submitted(client, *submission)
+    assert (written, refused) == (True, False), text
+
+
+def _move_the_link_to_a_new_sibling(server, device):
+    """Put *device* in a chassis whose first member stores its LibreNMS link, and has the name of the linked row."""
+    sibling = make_device(f"{device.name}-sibling")
+    seed_stored_mapping(sibling, stored(device), save=True)
+    seed_stored_mapping(device, {}, save=True)
+    make_virtual_chassis("shown-chassis", sibling, device)
+    if read_mapping(sibling).own_id(SERVER) == DONOR_ID:
+        serve(server, DONOR_ID, hostname=sibling.name, ip="198.51.100.73")
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize(
+    "operation",
+    ["link", "update", "update_serial", "attach", "merge", "map_type", "map_platform", "create_platform"],
+)
+def test_an_edited_member_with_the_link_of_the_chassis_is_refused(client, server, operation):
+    """A promotion needs the link on the matched Device, so no other member has it."""
+    OPERATIONS[operation][0](server)
+    # In a merge, the donor is the last Device of the state.
+    _move_the_link_to_a_new_sibling(server, Device.objects.order_by("pk").last())
+
+    _assert_each_edit_is_refused(client, _submission(client, operation))
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_chassis_position_that_the_netbox_form_changed_is_refused(client, server):
+    """The position is a part of the offered name."""
+    chassis_member_with_another_name(server)
+    members = list(Device.objects.order_by("vc_position"))
+    submission = _submission(client, "sync_name")
+    form = {"name": "offer-vc", "form-TOTAL_FORMS": 2, "form-INITIAL_FORMS": 2}
+    for index, member in enumerate(members):
+        form |= {f"form-{index}-id": member.pk, f"form-{index}-vc_position": member.vc_position + 2}
+
+    response = client.post(reverse("dcim:virtualchassis_edit", args=[members[0].virtual_chassis_id]), form)
+
+    assert response.status_code == 302
+    assert [Device.objects.get(pk=member.pk).vc_position for member in members] == [3, 4]
+    written, refused, text = _submitted(client, *submission)
+    assert (written, refused) == (False, True), text
 
 
 def _another_match():
@@ -929,6 +996,19 @@ class TestTheOpenDialogStaysUsable:
         written, refused, text = _submitted(client, view, form.fields)
 
         assert (written, refused) == (True, False), text
+
+    def test_a_second_action_after_a_new_platform(self, client, server):
+        """The first action saved the matched Device."""
+        device = seed_mapping(make_device("old-name"), SERVER, own=ROW_ID)
+        serve(server, hostname="new-name", os="new-os")
+        view, fields = _submission(client, "create_platform")
+
+        dialog = read_dialog(post(client, view, **fields))
+        written, refused, text = _submitted(client, LINK, dialog.form(LINK, action="sync_name").fields)
+
+        assert (written, refused) == (True, False), text
+        device.refresh_from_db()
+        assert (device.name, device.platform.name) == ("new-name", "Shown OS")
 
     def test_a_second_action_after_a_mapping(self, client, server):
         device = linked_with_drift(server)

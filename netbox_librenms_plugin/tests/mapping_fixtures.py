@@ -54,7 +54,7 @@ def _save(obj, fields):
     if obj.pk is None:
         obj.save()
     else:
-        obj.save(update_fields=sorted(fields))
+        obj.save(update_fields=[*sorted(fields), "last_updated"])
 
 
 def _seed(obj, change):
