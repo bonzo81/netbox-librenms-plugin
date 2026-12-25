@@ -70,7 +70,7 @@ Each action, and each **Link** action, reads the LibreNMS device again when you 
 
 - The LibreNMS device no longer matches the NetBox device by its name, serial number or IP address.
 - The LibreNMS device answers at the out-of-band IP address of a different NetBox device. The address of a member of the same Virtual Chassis, or of a device that was merged into this one, is not a different device.
-- The LibreNMS device would become the host, but it looks like a controller.
+- The LibreNMS device would become the host, but it looks like a controller. The rule applies to the NetBox device before the action and with the device type and the platform that the action writes.
 - Another NetBox object already has the LibreNMS ID.
 - Another member of the same Virtual Chassis already has a link to that server. **Add as OOB** stores the controller on the member that has the link.
 - LibreNMS reports no IP address for a device that has no link yet, and your selection of [host or controller](validation_and_configuration.md#import-a-device-without-an-ip-address) does not fit the action. A link that an action moves needs no address.
