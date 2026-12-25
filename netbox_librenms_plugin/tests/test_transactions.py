@@ -955,15 +955,15 @@ def test_a_savepoint_that_rolls_back_drops_the_events_of_its_block(refused):
     from dcim.models import Site
 
     with _netbox_request_context():
-        _site("before-the-block")
+        before = _site("before-the-block")
         try:
             with savepoint_with_events():
-                _site("in-the-block")
+                inside = _site("in-the-block")
                 if refused:
                     raise LookupError
         except LookupError:
             pass
-        names = [event["object"].name for event in _queued_events().values()]
+        queued = set(_queued_events())
 
-    assert names == ["before-the-block"] + ([] if refused else ["in-the-block"])
+    assert queued == {f"dcim.site:{before.pk}"} | (set() if refused else {f"dcim.site:{inside.pk}"})
     assert Site.objects.filter(name="in-the-block").exists() is (not refused)

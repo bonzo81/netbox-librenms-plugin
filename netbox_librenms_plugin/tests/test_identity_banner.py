@@ -101,6 +101,18 @@ class TestTheObjectPage:
         holder.oob_ip.save()
         assert _banners(_get(client, _fragment_url(obj))) == {(CONTROLLER, Reason.FOREIGN_CONTROLLER_ADDRESS)}
 
+    def test_a_request_without_a_resolved_url_gets_the_banner_element(self):
+        """NetBox 4.4 lets an error of a template extension break the page."""
+        from django.test import RequestFactory
+
+        from netbox_librenms_plugin.template_content import IdentityBannerExtension
+
+        device = seed_mapping(make_device("banner-no-match"), SERVER, own=HOST_ID)
+        request = RequestFactory().get("/")
+        request.user = make_superuser("identity-banner-no-match")
+
+        assert "data-identity-banner" in IdentityBannerExtension({"object": device, "request": request}).alerts()
+
     def test_an_accepted_link_has_no_banner(self, client, stub):
         device = seed_mapping(make_device("banner-accepted"), SERVER, own=HOST_ID, oob=OOB_ID)
         device.oob_ip = ip_on(device, f"{OOB_IP}/32", "mgmt0")
