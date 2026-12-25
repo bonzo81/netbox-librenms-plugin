@@ -194,6 +194,20 @@ class TestWhoSeesTheBanner:
             for value in (device.name, owner.name, str(HOST_ID), f"/devices/{device.pk}/", f"/devices/{owner.pk}/"):
                 assert value not in html
 
+    @pytest.mark.parametrize("sees_the_holder", [True, False])
+    def test_a_duplicate_link_names_its_other_owner_only_with_a_visible_holder(self, client, stub, sees_the_holder):
+        """The text has the ID of the link, and the ID belongs to the member that holds it."""
+        holder = seed_mapping(make_device("banner-holder"), SERVER, own=HOST_ID)
+        member = make_device("banner-member")
+        make_virtual_chassis("banner-vc", member, holder)
+        other = seed_mapping(make_device("banner-duplicate"), SERVER, own=HOST_ID)
+        _viewer(client, constraints={"pk__in": [member.pk, other.pk, *([holder.pk] if sees_the_holder else [])]})
+
+        html = _get(client, _fragment_url(member))
+
+        assert _banners(html) == {(HOST, Reason.IDENTITY_OWNED)}
+        assert (other.name in html, str(HOST_ID) in html) == (sees_the_holder, sees_the_holder)
+
 
 @pytest.mark.django_db
 class TestTheSyncPage:
