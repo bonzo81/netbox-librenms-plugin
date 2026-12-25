@@ -12,9 +12,11 @@ from django.core.exceptions import ValidationError
 
 from netbox_librenms_plugin.identity_rule import (
     MODEL_FIELDS,
+    REFUSALS,
     CheckedRow,
     Declared,
     Kind,
+    Reason,
     RowFacts,
     Signal,
     Slots,
@@ -27,6 +29,7 @@ from netbox_librenms_plugin.identity_rule import (
     storable_pks,
 )
 from netbox_librenms_plugin.import_utils.device_operations import attach_basis_holds, oob_type_of_row
+from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
 from netbox_librenms_plugin.import_validation_helpers import (
     LINKED_MATCHES,
     MERGE_WITHHELD,
@@ -259,6 +262,15 @@ def checked_import_row(
     )
 
 
+def host_match_refusal(validation) -> str:
+    """Return why the match of a row makes it the host of no object, else ""; the identity rule can still refuse it."""
+    if validation["serial_action"] == MERGE_WITHHELD:
+        return OUT_OF_SCOPE_MERGE_MESSAGE
+    if validation["match_refusal"]:
+        return validation["match_refusal"]
+    return REFUSALS[Reason.OWN_CONTROLLER_ID] if is_controller_by_serial(validation) else ""
+
+
 def needs_declared(row, validation) -> bool:
     """Return whether the user must say what *row* is: it has no address, and it matches an object without its link."""
     linked = validation.get("existing_match_type") in LINKED_MATCHES
@@ -370,6 +382,9 @@ class ImportOffers(Mapping):
         """Return what a request for *operation* does: its offer, or a WITHHELD one without the force it needs."""
         offer = self.get(operation)
         if offer is None:
+            # A match that is not certain can hide the operation from the list.
+            if refusal := self._validation["match_refusal"]:
+                return _withheld(refusal)
             promotes = isinstance(operation, Promote) and Promote() in self
             return _withheld(VALUE_NOT_OFFERED if promotes else NOT_OFFERED)
         if offer.force_required and not offer.withheld and not self._intent.force:
@@ -495,6 +510,9 @@ class ImportOffers(Mapping):
         return evidence or bool(self._validation.get("oob_candidate"))
 
     def _decide(self, operation) -> Offer:
+        # The operation can name the wrong object, so its own rules decide nothing.
+        if refusal := self._validation["match_refusal"]:
+            return _withheld(refusal)
         if isinstance(operation, Promote):
             return self._promote_offer(operation)
         if isinstance(operation, Merge):
@@ -525,6 +543,12 @@ class ImportOffers(Mapping):
     @cached_property
     def _host_check(self) -> CheckedRow:
         return checked_import_row(self._view, self._existing, self._row, self.device_id, declared=self._declared)
+
+    @property
+    def row_is_host(self) -> bool:
+        """Whether the hardware of the row can say something about the device type of the matched object."""
+        matched_as_host = self._validation["existing_match_type"] != "librenms_oob"
+        return matched_as_host and not host_match_refusal(self._validation) and self._host_check.allowed
 
     @cached_property
     def refused_host(self) -> Offer | None:

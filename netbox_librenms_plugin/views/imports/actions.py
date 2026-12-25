@@ -81,7 +81,6 @@ from netbox_librenms_plugin.import_utils.device_operations import (
     import_refusal,
     match_import_device_type,
 )
-from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
 from netbox_librenms_plugin.import_utils.naming import _resolve_device_name
 from netbox_librenms_plugin.import_utils.permissions import VM_IMPORT_PERMISSIONS
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
@@ -92,14 +91,12 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     unnumbered_virtual_chassis,
 )
 from netbox_librenms_plugin.import_validation_helpers import (
-    MERGE_WITHHELD,
     VM_SITE_PLACEMENT_ISSUE,
     VM_PLACEMENT_ISSUES,
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
     apply_role_to_validation,
-    is_controller_by_serial,
     merge_candidate_pks,
     remove_validation_issue,
     reset_cluster,
@@ -189,6 +186,7 @@ from netbox_librenms_plugin.views.imports.offers import (
     Step,
     checked_import_row,
     field_refusal,
+    host_match_refusal,
     import_offers,
     needs_declared,
 )
@@ -1968,17 +1966,20 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             use_sysname=use_sysname,
             strip_domain=strip_domain,
         )
-        platform_window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[device_id])
+        platform_window = ""
+        # The window refuses such a row, so the dialog does not open it.
+        if not host_match_refusal(validation):
+            platform_window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[device_id])
+            platform_window += f"?{urlencode({'server_key': self.librenms_api.server_key, **shown})}"
 
         context = {
             "libre_device": libre_device,
             "validation": validation,
-            "merge_withheld": validation["serial_action"] == MERGE_WITHHELD,
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
             "shown_fields": shown,
-            "platform_window_url": f"{platform_window}?{urlencode({'server_key': self.librenms_api.server_key, **shown})}",
+            "platform_window_url": platform_window,
             "declared_label": (
                 DECLARED_LABELS[selections.declared or PRESELECTED_DECLARED]
                 if lacks_address(libre_device) and not validation.get("existing_device")
@@ -2015,6 +2016,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         context = {
             # Every action has a key, so a template reads None for one that the match does not have.
             "offers": {action.value: offers.get(action) for action in Action},
+            "row_is_host": validation["existing_device"] is not None and offers.row_is_host,
             "host_action": host_action,
             "host_offer": offers.get(host_action),
             "host_changes": self._host_changes(validation["existing_device"], offers.get(host_action)),
@@ -2641,6 +2643,11 @@ class AddDeviceTypeMappingView(
         return mapping_hardware, None
 
 
+def _host_match_error(validation) -> HttpResponse | None:
+    refusal = host_match_refusal(validation)
+    return _htmx_error_response(refusal) if refusal else None
+
+
 class CreatePlatformFromImportView(
     LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, DeviceImportHelperMixin, View
 ):
@@ -2660,7 +2667,7 @@ class CreatePlatformFromImportView(
 
         libre_device, validation, selections, error = self.get_live_validated_device(device_id, request)
         if error is None:
-            error = self._match_error(validation)
+            error = _host_match_error(validation)
         if error is not None:
             return error
 
@@ -2760,15 +2767,6 @@ class CreatePlatformFromImportView(
 
         return self.render_dialog_and_row(request, device_id, live_device)
 
-    @staticmethod
-    def _match_error(validation) -> HttpResponse | None:
-        """Return why the platform of the row is not one for the object that it matches, or None."""
-        if validation["serial_action"] == MERGE_WITHHELD:
-            return _htmx_error_response(OUT_OF_SCOPE_MERGE_MESSAGE)
-        if is_controller_by_serial(validation):
-            return _htmx_error_response(REFUSALS[Reason.OWN_CONTROLLER_ID])
-        return None
-
     def _live_target(self, request, device_id):
         """
         Read the live row, and find and check the object that it matches.
@@ -2794,7 +2792,7 @@ class CreatePlatformFromImportView(
                 _htmx_error_response("Unable to confirm the target object for platform assignment."),
             )
         if error is None:
-            error = self._match_error(validation)
+            error = _host_match_error(validation)
         target = None if error is not None else validation["existing_device"]
         if target is None:
             return live_device, None, None, error
