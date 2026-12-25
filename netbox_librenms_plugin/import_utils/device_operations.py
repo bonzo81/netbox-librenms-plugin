@@ -195,13 +195,12 @@ def _detect_oob_type_from_name(name):
     return normalize_oob_type(name, "")
 
 
-def oob_type_of_row(libre_device: dict) -> str:
-    """Return the type of a LibreNMS row that is a controller: from its OS or hardware, its name, or the generic one."""
-    return (
-        normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", ""))
-        or normalize_oob_type(libre_device.get("hostname"), libre_device.get("sysName"))
-        or "oob"
-    )
+def oob_type_of_row(libre_device: dict, host: Device) -> str:
+    """Return the type of the row of a controller of *host*: from its OS or hardware, or a name that is not the one of the host."""
+    if oob_type := normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", "")):
+        return oob_type
+    named = foreign_name_types(host, filter(None, _name_candidates(libre_device)))
+    return min(named - {"oob"}, default="oob")
 
 
 def _name_holders(name) -> frozenset:
@@ -781,7 +780,7 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     if oob_possible:
         oob_candidate_data = {
             "device": link_owner,
-            "type": oob_type_of_row(libre_device),
+            "type": oob_type_of_row(libre_device, existing_by_serial),
             "version": libre_device.get("version") or None,
             "ip": libre_device.get("ip") or None,
         }
@@ -1704,7 +1703,7 @@ def validate_device_for_import(  # noqa: C901
                                 result["serial_action"] = "oob_candidate"
                                 result["oob_candidate"] = {
                                     "device": link_owner,
-                                    "type": oob_type_of_row(libre_device),
+                                    "type": oob_type_of_row(libre_device, device),
                                     "version": libre_device.get("version") or None,
                                     "ip": libre_device.get("ip") or None,
                                 }

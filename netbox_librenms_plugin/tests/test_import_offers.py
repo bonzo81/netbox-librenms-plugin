@@ -706,6 +706,18 @@ def test_the_own_name_with_an_oob_domain_is_no_controller_name(client, server):
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+def test_the_domain_of_the_own_name_gives_the_controller_no_type(client, server):
+    make_device("edge", serial=SERIAL)
+    serve(server, hostname="edge-oob", sysName="edge.ilo.example", serial=SERIAL)
+    naming = {"use-sysname-toggle": "on", "strip-domain-toggle": "off"}
+
+    post(client, OOB, **open_dialog(client, **naming).form(OOB).fields)
+
+    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": {"id": ROW_ID, "type": "oob"}}}
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_a_host_at_a_shared_primary_and_oob_address_can_take_a_new_platform(client, server):
     """The address is also the primary one, and nothing else names a controller."""
     address_match_at_an_oob_ip_that_is_also_primary(server)

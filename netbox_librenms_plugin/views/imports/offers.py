@@ -694,7 +694,7 @@ class ImportOffers(Mapping):
         ):
             return _withheld(ATTACH_BASIS_LOST)
         candidate = self._validation.get("oob_candidate") or {}
-        oob_type = candidate.get("type") or oob_type_of_row(self._row)
+        oob_type = candidate.get("type") or oob_type_of_row(self._row, matched)
         try:
             attach_oob(owner, self._server, self.device_id, oob_type=oob_type, verdict=checked.verdict)
         except ValueError as exc:
