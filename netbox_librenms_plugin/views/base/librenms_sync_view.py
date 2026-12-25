@@ -97,6 +97,15 @@ LEGACY_ID_SERIAL_SHARED = (
 )
 
 
+def shows_controller_rows_only(sync_device, server_key, librenms_id):
+    """Return whether only the stored controller of *sync_device* supplies rows, when its host ID is *librenms_id*."""
+    return (
+        librenms_id is None
+        and sync_device._meta.model_name == "device"
+        and read_mapping(sync_device).oob_id(server_key) is not None
+    )
+
+
 class BaseLibreNMSSyncView(
     LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectPermissionMixin, generic.ObjectListView
 ):
@@ -329,10 +338,9 @@ class BaseLibreNMSSyncView(
     @property
     def _controller_rows_only(self):
         """Whether only a stored controller supplies rows, which it does for every user."""
-        device = getattr(self, "_librenms_lookup_device", None)
-        if self._host_row is None or self.librenms_id is not None or device._meta.model_name != "device":
-            return False
-        return read_mapping(device).oob_id(self.librenms_api.server_key) is not None
+        return self._host_row is not None and shows_controller_rows_only(
+            self._librenms_lookup_device, self.librenms_api.server_key, self.librenms_id
+        )
 
     def _identity_context(self, lookup_device):
         """Return the banner context: each refused row of the page, or that nobody linked the host row."""

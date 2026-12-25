@@ -15,6 +15,7 @@ from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.urls import reverse
 
+from netbox_librenms_plugin.tests.conftest import make_device
 from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     SERVER_KEY,
     _mixed_device,
@@ -80,6 +81,18 @@ def test_a_virtual_machine_filter_pushes_the_virtual_machine_page(client, settin
     )
     links = re.findall(r'hx-get="([^"]+)"', _out_of_band(response.content.decode(), "librenmsSync"))
     assert {_query(link)["tab"][0] for link in links} == {"interfaces", "ipaddresses"}
+
+
+def test_a_filter_of_a_controller_only_device_links_only_the_cables_tab(client, settings):
+    """The page of a device with only a controller link has a pane for the cables tab alone."""
+    client = _superuser_client(client, settings, "tab-filter-controller")
+    device = make_device("tab-filter-controller", librenms_cf={SERVER_KEY: {"oob": {"id": 4711, "type": "bmc"}}})
+
+    response = _filter(client, device, tab="cables", query={**QUERY, "tab": "cables"})
+
+    assert response.status_code == 200
+    links = re.findall(r'hx-get="([^"]+)"', _out_of_band(response.content.decode(), "librenmsSync"))
+    assert [_query(link)["tab"][0] for link in links] == ["cables"]
 
 
 def test_a_tab_with_no_snapshot_answers_with_its_empty_state(client, settings):
