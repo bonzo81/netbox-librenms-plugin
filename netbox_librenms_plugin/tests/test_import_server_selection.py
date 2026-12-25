@@ -476,7 +476,7 @@ def test_synchronous_import_search_and_cache_are_scoped_to_the_active_server(cli
     details_start = secondary_html.index(f'hx-get="{validation_url}?')
     details_url = secondary_html[details_start : secondary_html.index('"', details_start + 8)]
     assert "server_key=secondary" in details_url
-    assert "object_type_46102=device" in details_url
+    assert "object_type_46102" not in details_url
     assert confirmation_response.status_code == 200
     assert b'id="bulk-import-confirm-form"' in confirmation_response.content
     assert b'<input type="hidden" name="server_key" value="secondary">' in confirmation_response.content

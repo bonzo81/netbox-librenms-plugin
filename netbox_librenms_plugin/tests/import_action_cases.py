@@ -35,15 +35,20 @@ def serve(server, device_id=ROW_ID, **row):
     return {"device_id": device_id, "ip": ADDRESS, **row}
 
 
-def post(client, view_name, **data):
-    """Post one import action of the row, with the digest of a dialog that was opened now, and return its text."""
+def respond(client, view_name, **data):
+    """Post one import action of the row, with the digest of a dialog that was opened now, and return its response."""
     response = client.post(
         reverse(f"plugins:netbox_librenms_plugin:{view_name}", args=[ROW_ID]),
         with_shown(client, ROW_ID, {"server_key": SERVER, **data}),
         headers={"HX-Request": "true"},
     )
     assert response.status_code == 200
-    return unescape(response.content.decode())
+    return response
+
+
+def post(client, view_name, **data):
+    """Post one import action of the row, and return its text."""
+    return unescape(respond(client, view_name, **data).content.decode())
 
 
 def stored(obj):
