@@ -20,40 +20,22 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: '3.12'
-          cache: 'pip'
+          python-version: "3.12"
+          activate-environment: true
 
-      - name: Install dependencies
+      - name: Run the pre-commit hooks
+        # The hook versions come from .pre-commit-config.yaml, so CI and a local commit run the same Ruff.
         run: |
-          python -m pip install --upgrade pip
-          pip install ruff
-
-      - name: Run Ruff linting
-        run: |
-          echo "::group::Ruff Linting"
-          ruff check . --output-format=github
-          echo "::endgroup::"
-
-      - name: Run Ruff formatting check
-        run: |
-          echo "::group::Ruff Formatting"
-          ruff format --check .
-          echo "::endgroup::"
-
-      - name: Check for unhashable membership tests
-        run: |
-          echo "::group::Unhashable membership"
-          python tools/lint_unhashable_membership.py netbox_librenms_plugin --github
-          echo "::endgroup::"
+          uv pip install pre-commit
+          pre-commit run --all-files --show-diff-on-failure
 
       - name: Report formatting issues
         if: failure()
         run: |
           echo "::error::Formatting or linting issues detected!"
           echo "To fix locally, run:"
-          echo "  ruff check --fix ."
-          echo "  ruff format ."
+          echo "  pre-commit run --all-files"
           echo "Then commit and push the changes."

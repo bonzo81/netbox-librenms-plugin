@@ -10,5 +10,16 @@ updates:
           - "*"
   - package-ecosystem: "uv"
     directory: "/"
+    # CI installs the newest version that a range allows, so a higher lower bound adds nothing.
+    versioning-strategy: "increase-if-necessary"
     schedule:
       interval: "weekly"
+  # The lint job takes the Ruff version from .pre-commit-config.yaml.
+  - package-ecosystem: "pre-commit"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      pre-commit:
+        patterns:
+          - "*"
