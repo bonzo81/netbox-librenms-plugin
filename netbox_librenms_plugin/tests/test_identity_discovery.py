@@ -426,3 +426,14 @@ class TestAUserWhoMayNotLinkTheObject:
         assert 'id="librenms-sync-tabs"' in page
         assert "leaf-1" in page
         assert _stored(device) == {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}
+
+    @pytest.mark.parametrize("finds", ["its own controller", "nothing"])
+    def test_a_device_with_only_a_controller_link_keeps_its_tabs_without_a_host(self, client, stub, login, finds):
+        device = make_device("controller-only", librenms_cf={SERVER: {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}})
+        if finds == "its own controller":
+            _answer(stub, device.name, device_id=CONTROLLER_ID, ip=ADDRESS)
+
+        page = _sync_page(client, device)
+
+        assert ("data-identity-refusal" in page) is (finds == "its own controller")
+        assert 'id="librenms-sync-tabs"' in page
