@@ -2090,14 +2090,29 @@ def test_number_that_is_no_sub_unit_is_hashed_whole_next_to_its_base(base, name)
     assert re.fullmatch(r"iface-[0-9a-f]{6}", _anonymized_if_names([base, name])[name])
 
 
-@pytest.mark.parametrize("names", [("ether1-red", "ether1-blue"), ("ether1-acme", "ether1")])
-def test_remote_port_of_a_recorded_device_takes_the_name_of_that_port(recording_server, names):
-    """A link back to the recorded device still finds its port by name when it has no remote port ID."""
+@pytest.mark.parametrize(
+    ("names", "advertised", "port_index"),
+    [
+        ([("ether1-red", "ether1-red"), ("ether1-blue", "ether1-blue")], "ether1-red", 0),
+        ([("ether1-acme", "ether1-acme"), ("ether1", "ether1")], "ether1-acme", 0),
+        # The ifDescr of the other port has the text that a shortened ifName would take.
+        ([("ether1-red", "eth2"), ("ether2", "ether1")], "ether1-red", 0),
+        # Two ports hold the name, so it finds no port.
+        ([("5", "eth1"), ("5.100", "5")], "5", None),
+        # No port holds the name, so it must not find the port that has the shortened name.
+        ([("ether1", "ether1"), ("ether2", "ether2")], "ether1-acme", None),
+    ],
+)
+def test_remote_port_of_a_recorded_device_finds_the_same_port(recording_server, names, advertised, port_index):
+    """A link back to the recorded device, without a remote port ID, finds by name what the raw link finds."""
     from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
 
-    ports = [{"port_id": i, "ifName": name, "ifDescr": name, "ifType": "other"} for i, name in enumerate(names, 1)]
+    ports = [
+        {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "other"}
+        for i, (if_name, if_descr) in enumerate(names, 1)
+    ]
     rec = _ports(*ports)
-    link = {"id": 1, "local_port_id": 2, "remote_device_id": 1, "remote_port_id": None, "remote_port": names[0]}
+    link = {"id": 1, "local_port_id": 2, "remote_device_id": 1, "remote_port_id": None, "remote_port": advertised}
     rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
 
     def matched_port(recording):
@@ -2107,22 +2122,33 @@ def test_remote_port_of_a_recorded_device_takes_the_name_of_that_port(recording_
         view._attach_remote_port_aliases(rows)
         return rows[0].get("remote_port_key")
 
-    anonymized = anonymize_recording(rec)
+    def expected_port(recording):
+        rows = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
+        return None if port_index is None else rows[port_index]["port_id"]
 
-    assert matched_port(rec) == 1
-    assert matched_port(anonymized) == _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]["port_id"]
+    for recording in (rec, anonymize_recording(rec)):
+        assert matched_port(recording) == expected_port(recording)
 
 
+@pytest.mark.parametrize("remote_device_id", [1, 9, 0])
+@pytest.mark.parametrize("local_is_base", [False, True])
 @pytest.mark.parametrize("base", ["5", "wlan-1-1", "ether1-customer"])
-def test_remote_sub_unit_is_still_masked_by_its_port(recording_server, base):
+def test_remote_sub_unit_is_still_masked_by_its_port(recording_server, base, local_is_base, remote_device_id):
     """A neighbour that reports a port and its sub-unit on one link still gives one cable row."""
     from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
 
-    rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
+    rec = _ports({"port_id": 1, "ifName": base if local_is_base else "ether9", "ifType": "ethernetCsmacd"})
     rec["responses"]["GET /api/v0/devices/1/links"] = {
         "status": "ok",
         "links": [
-            {"id": i, "local_port_id": 1, "remote_device_id": 9, "remote_port_id": None, "remote_port": name}
+            {
+                "id": i,
+                "local_port_id": 1,
+                "remote_device_id": remote_device_id,
+                "remote_hostname": "neighbour",
+                "remote_port_id": None,
+                "remote_port": name,
+            }
             for i, name in enumerate((base, f"{base}.100"), 1)
         ],
     }
@@ -2134,6 +2160,47 @@ def test_remote_sub_unit_is_still_masked_by_its_port(recording_server, base):
 
     assert remote_ports(rec) == [base]
     assert len(remote_ports(anonymize_recording(rec))) == 1
+
+
+@pytest.mark.parametrize("other_name", ["ether1", "ether1-blue", "ether1-red.100"])
+@pytest.mark.parametrize("other_device", ["controller", "neighbour"])
+def test_names_of_another_device_do_not_change_the_names_of_a_port(other_device, other_name):
+    """Only the ports of one device can have a name conflict or a sub-unit relation."""
+    port = {"port_id": 1, "ifName": "ether1-red", "ifDescr": "ether1-red", "ifType": "ethernetCsmacd"}
+    rec = _ports(port)
+    if other_device == "controller":
+        other_port = {"port_id": 2, "ifName": other_name, "ifDescr": other_name, "ifType": "ethernetCsmacd"}
+        rec["responses"]["GET /api/v0/devices/2/ports"] = {"status": "ok", "ports": [other_port]}
+    else:
+        link = {"id": 1, "local_port_id": 1, "remote_device_id": 9, "remote_port": other_name}
+        rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+
+    anonymized = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]
+
+    assert (anonymized["ifName"], anonymized["ifDescr"]) == ("ether1", "ether1")
+
+
+def test_a_neighbour_keeps_its_own_name_map():
+    """Two neighbours can advertise names with one token, because their ports are not the same port."""
+    rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
+    names = [(7, "", "ether1-red"), (8, "", "ether1-blue"), (0, "a", "ether2-red"), (0, "b", "ether2-blue")]
+    rec["responses"]["GET /api/v0/devices/1/links"] = {
+        "status": "ok",
+        "links": [
+            {
+                "id": i,
+                "local_port_id": 1,
+                "remote_device_id": device,
+                "remote_hostname": hostname,
+                "remote_port": name,
+            }
+            for i, (device, hostname, name) in enumerate(names, 1)
+        ],
+    }
+
+    links = _response(anonymize_recording(rec), "GET /api/v0/devices/1/links")["links"]
+
+    assert [link["remote_port"] for link in links] == ["ether1", "ether1", "ether2", "ether2"]
 
 
 def test_one_annotated_name_in_two_responses_keeps_its_token():
