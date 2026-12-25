@@ -1057,6 +1057,22 @@ class TestAMergeWithACandidateThatTheViewerMayNotSee:
 
 
 @pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_hardware_of_a_member_beside_the_link_holder_can_be_mapped(client, server):
+    """The chassis has its link on another member, so this member gets none; the mapping is global and needs none."""
+    holder = seed_mapping(make_device("chassis-holder"), SERVER, own=HOST_ID)
+    member = make_device("chassis-member")
+    make_virtual_chassis("offer-map-vc", holder, member)
+    serve(server, hostname="chassis-member", hardware="Unmapped hardware")
+    dialog = open_dialog(client)
+    assert dialog.reasons == {Reason.LINK_HELD_ELSEWHERE}
+
+    post(client, MAP_TYPE, **dialog.form(MAP_TYPE).fields)
+
+    assert DeviceTypeMapping.objects.get().netbox_device_type == member.device_type
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize(
     ("build", "hidden", "message"),
     [
