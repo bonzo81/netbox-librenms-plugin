@@ -16,6 +16,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import escape
 from django.views import View
+from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin.breakout_cables import (
     HIDDEN_REASONS,
@@ -42,6 +43,7 @@ from netbox_librenms_plugin.server_mappings import (
     identity_q,
     name_match_may_be_port,
     read_mapping,
+    read_mappings,
     resolve_device_port,
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
@@ -82,6 +84,20 @@ def _remote_name_candidates(hostname):
     if not isinstance(hostname, str) or not (hostname := hostname.strip()):
         return ()
     return hostname, hostname.split(".")[0]
+
+
+def _controller_ids(remote_ids, server_key) -> set:
+    """Return which LibreNMS IDs of *remote_ids* a Device or VM holds as its OOB controller on *server_key*."""
+    remote_ids = {remote_id for remote_id in remote_ids if remote_id is not None}
+    if not remote_ids:
+        return set()
+    held = set()
+    for model in (Device, VirtualMachine):
+        holders = model.objects.filter(
+            identity_q(model, server=server_key, identities=remote_ids, roles=(MappingRole.OOB,))
+        )
+        held.update(record.mapping.oob_id(server_key) for record in read_mappings(holders, fields=()))
+    return held
 
 
 def _serial_remote_labels(links):
@@ -534,7 +550,7 @@ class BaseCableTableView(
             normal_links, server_key
         )
         remote_device_by_link = self._resolve_remote_devices(
-            normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids
+            normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids, server_key
         )
         remote_owner_by_link = self._resolve_remote_owners(normal_links, remote_device_by_link)
         chassis_members, local_owner_by_link = self._resolve_local_owners(normal_links, obj)
@@ -590,8 +606,13 @@ class BaseCableTableView(
                 devices_by_librenms_id[device_librenms_id].append(device)
         return devices_by_name, devices_by_librenms_id, visible_device_ids
 
-    def _resolve_remote_devices(self, normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids):
+    def _resolve_remote_devices(
+        self, normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids, server_key
+    ):
         """Resolve each row's remote device, LibreNMS id first, then exact name, then stripped name."""
+        controller_ids = _controller_ids(
+            (coerce_librenms_id(link.get("remote_device_id")) for link in normal_links), server_key
+        )
         remote_device_by_link = {}
         for link in normal_links:
             remote_device = None
@@ -602,7 +623,8 @@ class BaseCableTableView(
                     devices_by_librenms_id.get(remote_id, []), visible_device_ids
                 )
             candidates = _remote_name_candidates(link.get("remote_device"))
-            if not blocked and candidates:
+            # A controller can have the name of its host or of any device, so its name shows no neighbour.
+            if not blocked and candidates and remote_id not in controller_ids:
                 remote_device, blocked = self._first_catalog_match(
                     devices_by_name.get(candidates[0].lower(), []), visible_device_ids
                 )
@@ -1467,7 +1489,8 @@ class BaseCableTableView(
                 return result[:3]
 
         candidates = _remote_name_candidates(hostname)
-        if not candidates:
+        # A controller can have the name of its host or of any device, so its name shows no neighbour.
+        if not candidates or _controller_ids({coerce_librenms_id(remote_device_id)}, server_key):
             return None, False, None
 
         # Fall back to name matching if no device found by ID. LibreNMS reports the neighbour
