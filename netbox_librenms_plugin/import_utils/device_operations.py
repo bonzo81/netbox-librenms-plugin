@@ -691,7 +691,8 @@ def validate_device_for_import(  # noqa: C901
                 'existing_librenms_link': dict or None,  # {host_id, oob_id, oob_type} current linkage
                     # of the matched object (devices; VMs get a host_id-only variant)
                 'serial_action': str or None,  # None, 'link', 'conflict', 'update_serial',
-                    # 'hostname_differs', 'oob_candidate', 'promote_to_host', 'merge_netbox_devices'
+                    # 'hostname_differs', 'oob_candidate', 'promote_to_host', 'merge_netbox_devices';
+                    # 'merge_withheld' is set only for a viewer who may not see both devices
                 'serial_confirmed': bool,  # librenms_id match and serial matches
                 'serial_duplicate': bool,  # Incoming serial already on a different device
                 'serial_role_choice_available': bool,  # Both oob_candidate and promote_to_host valid

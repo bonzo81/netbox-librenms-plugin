@@ -67,6 +67,8 @@ The validation modal lists both candidates (hostname-matched and serial-matched)
 
 A merge loses no LibreNMS ID of the donor. The host ID goes to the free host slot of the winner, or to its free OOB slot. The OOB ID goes to the free OOB slot. An ID that the winner already has stays there. When an ID has no free slot, the merge is refused and the reason names the link to remove first. An OOB entry without an ID is not a free slot.
 
+You need permission to view or change both devices. When you may not see one of them, the validation details say so without its name, and offer no action for the other one.
+
 ### When an action is refused
 
 The validation details read the LibreNMS device when you open them. The search table keeps its cached data. The validation details show only the actions that can write. An action that LibreNMS or NetBox data does not allow shows its reason in place of its button. In a promotion, the modal shows the reason for a combination of values that cannot be saved together. In a merge, a device that you cannot keep is disabled and shows its reason.

@@ -5,6 +5,7 @@ Each test opens the real dialog and posts to the real views, with the database a
 """
 
 from copy import deepcopy
+from html import unescape
 from itertools import product
 from urllib.parse import urlencode
 
@@ -19,6 +20,7 @@ from virtualization.models import VirtualMachine, VMInterface
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_plan import parse_import_row_intent
+from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
 from netbox_librenms_plugin.models import DeviceTypeMapping, IPAddressMapping, LibreNMSSettings, PlatformMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests._html_helpers import element_text, open_tags
@@ -403,6 +405,22 @@ def merge_with_the_donor_link_on_a_sibling(server):
     _merge_with_a_link_on_a_sibling(server, "donor")
 
 
+def merge_of_an_unlinked_name_match_and_its_controller(server):
+    """Without the serial match, the row looks like the controller of the name match."""
+    make_device("ambiguous.example.net")
+    seed_mapping(make_device("serial-holder", serial=SERIAL), SERVER, own=HOST_ID)
+    serve(server, HOST_ID, hostname="serial-holder.example.net", ip="198.51.100.74")
+    _device_type("iDRAC9", "Dell")
+    Platform.objects.create(name="idrac", slug="idrac")
+    serve(server, hostname="ambiguous.example.net", serial=SERIAL, os="idrac", hardware="iDRAC9")
+
+
+def name_match_with_the_serial_of_another_device(server):
+    make_device("ambiguous.example.net")
+    make_device("serial-holder", serial=SERIAL)
+    serve(server, hostname="ambiguous.example.net", serial=SERIAL, os="idrac")
+
+
 def legacy_vm_in_a_cluster(server):
     vm = make_vm("vm.example.net")
     seed_stored_mapping(vm, ROW_ID, save=True)
@@ -454,6 +472,8 @@ STATES = [
     merge_with_a_split_donor,
     merge_with_the_winner_link_on_a_sibling,
     merge_with_the_donor_link_on_a_sibling,
+    merge_of_an_unlinked_name_match_and_its_controller,
+    name_match_with_the_serial_of_another_device,
     legacy_vm_in_a_cluster,
 ]
 
@@ -698,6 +718,85 @@ class TestLimitedViewer:
         assert HIDDEN not in dialog.html
         assert "99871" not in dialog.html
         assert holder.get_absolute_url() not in dialog.html
+
+
+def _viewer_of_all_but(name):
+    """Return a user who may do what a superuser may, except to see or change the Device *name*."""
+    others = (VirtualMachine, Interface, IPAddress, DeviceType, Platform)
+    perms = [(action, model) for action in ("view", "add", "change") for model in others]
+    viewer = make_user_with_perms("import-offer-limited", perms)
+    for action in ("view", "change"):
+        viewer = grant(viewer, action, Device, constraints=[{"name__lt": name}, {"name__gt": name}])
+    return viewer
+
+
+def _offered_writes(client):
+    """Return the operations that the dialog offers and that a request writes; the two must be the same."""
+    dialog = open_dialog(client)
+    cache.clear()
+    writes = set()
+    for view, data, form in list(_requests(dialog, dialog.answer)):
+        force = {"force": "on"} if view == LINK else {}
+        changed, confirmed, text = _written(client, view, data | force)
+        assert (form is not None) or not (changed or confirmed), (view, data, text)
+        if changed or confirmed:
+            writes.add((view, *sorted(data.items())))
+    return writes
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("build", STATES)
+def test_a_viewer_who_sees_less_gets_no_action_that_a_full_viewer_does_not_get(client, server, build):
+    build(server)
+    client.force_login(make_superuser("import-offer-full"))
+    full = _offered_writes(client)
+
+    for name in list(Device.objects.order_by("pk").values_list("name", flat=True)):
+        savepoint = connection.savepoint()
+        client.force_login(_viewer_of_all_but(name))
+        assert _offered_writes(client) <= full, name
+        connection.savepoint_rollback(savepoint)
+
+
+@pytest.mark.django_db
+class TestAMergeWithACandidateThatTheViewerMayNotSee:
+    @pytest.fixture
+    def dialog(self, client, server):
+        merge_of_an_unlinked_name_match_and_its_controller(server)
+        client.force_login(_viewer_of_all_but("serial-holder"))
+        return open_dialog(client)
+
+    def test_the_dialog_says_it_without_the_name_or_the_id(self, dialog):
+        holder = Device.objects.get(name="serial-holder")
+
+        assert OUT_OF_SCOPE_MERGE_MESSAGE in unescape(dialog.html)
+        for hidden in (holder.name, holder.get_absolute_url(), str(HOST_ID)):
+            assert hidden not in dialog.html
+
+    def test_no_request_binds_the_row_or_takes_its_values(self, client, dialog):
+        matched = Device.objects.get(name="ambiguous.example.net")
+        before = _snapshot()
+
+        for view, data, form in list(_requests(dialog, dialog.answer)):
+            assert form is None, (view, data)
+            post(client, view, **data | ({"force": "on"} if view == LINK else {}))
+
+        assert _snapshot() == before
+        assert not stored(matched)
+
+    def test_no_platform_goes_to_the_visible_candidate(self, client, dialog):
+        window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[ROW_ID])
+        before = _snapshot()
+
+        text = post(client, "create_platform_from_import", platform_name="new-platform")
+        shown = with_shown(client, ROW_ID, {"server_key": SERVER})
+        opened = client.get(window, shown, headers={"HX-Request": "true"}).content.decode()
+
+        assert window not in dialog.html
+        assert OUT_OF_SCOPE_MERGE_MESSAGE in text
+        assert OUT_OF_SCOPE_MERGE_MESSAGE in unescape(opened)
+        assert _snapshot() == before
+        assert not Platform.objects.filter(name="new-platform").exists()
 
 
 @pytest.mark.django_db

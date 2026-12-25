@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from netbox_librenms_plugin.import_validation_helpers import (
     MERGE_CANDIDATE_SLOTS,
+    MERGE_WITHHELD,
     clear_match_derived_action_fields,
     reset_cluster,
     reset_device_role,
@@ -244,6 +245,8 @@ def _scope_merge_candidates(validation: dict, scope: ViewerScope) -> bool:
             conflict = validation.get("serial_conflict")
             clear_match_derived_action_fields(validation)
             validation["serial_conflict"] = conflict
+            # The row still matches two objects, so no action may bind it to the visible one.
+            validation["serial_action"] = MERGE_WITHHELD
             return True
     return False
 
