@@ -23,7 +23,7 @@ from netbox_librenms_plugin.librenms_api import (
     LIBRENMS_ID_OWNED_MESSAGE,
     LibreNMSIDConflictError,
     LibreNMSLookupError,
-    stored_librenms_id,
+    bound_librenms_id,
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
 from netbox_librenms_plugin.server_mappings import (
@@ -338,11 +338,15 @@ def _target_of(obj) -> tuple:
     return (type(obj), obj.pk, None) if _is_saved(obj) else (type(obj), None, id(obj))
 
 
-def _require_device_or_vm(obj) -> None:
+def _is_device_or_vm(obj) -> bool:
     from dcim.models import Device
     from virtualization.models import VirtualMachine
 
-    if not isinstance(obj, (Device, VirtualMachine)):
+    return isinstance(obj, (Device, VirtualMachine))
+
+
+def _require_device_or_vm(obj) -> None:
+    if not _is_device_or_vm(obj):
         raise TypeError(f"A {type(obj).__name__} has no LibreNMS device identity.")
 
 
@@ -723,7 +727,21 @@ def check_row(
 
 def _bound_id(obj, server: str) -> int | None:
     """Return the ID that *obj* holds now: the stored one, or the cached one of an object that stores none."""
-    return coerce_librenms_id(stored_librenms_id(obj, server))
+    return coerce_librenms_id(bound_librenms_id(obj, server))
+
+
+def checked_cached_id(obj, server: str) -> CheckedRow | None:
+    """
+    Check the cached ID of a Device or VM that stores none, from the database alone; None when there is none.
+
+    The database can refuse an ID that it allowed when a discovery cached it.
+    """
+    if not _is_device_or_vm(obj) or read_mapping(obj).own_id(server) is not None:
+        return None
+    device_id = _bound_id(obj, server)
+    if device_id is None:
+        return None
+    return check_row(obj, server, {"device_id": device_id}, signal=Signal.CACHED, kind=Kind.RESOLVE)
 
 
 def _in_scope_of(source, destination, server: str) -> bool:
