@@ -206,6 +206,11 @@ def remove_validation_issue(validation: dict, keyword: str) -> None:
     validation["issues"] = [issue for issue in validation["issues"] if keyword.lower() not in issue.lower()]
 
 
+def is_controller_by_serial(validation) -> bool:
+    """Return whether only the serial match makes the row the controller; the identity rule decides the other matches."""
+    return validation["existing_match_type"] == "serial" and validation["serial_action"] in OOB_CONTROLLER_ROLES
+
+
 def apply_oob_detection_result(
     result: dict,
     *,

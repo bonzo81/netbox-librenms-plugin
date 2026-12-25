@@ -87,12 +87,12 @@ from netbox_librenms_plugin.import_utils.permissions import VM_IMPORT_PERMISSION
 from netbox_librenms_plugin.import_utils.virtual_chassis import vc_master_view
 from netbox_librenms_plugin.import_validation_helpers import (
     MERGE_WITHHELD,
-    OOB_CONTROLLER_ROLES,
     VM_SITE_PLACEMENT_ISSUE,
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
     apply_role_to_validation,
+    is_controller_by_serial,
     merge_candidate_pks,
     reset_cluster,
     set_missing_vm_placement,
@@ -2745,10 +2745,9 @@ class CreatePlatformFromImportView(
     @staticmethod
     def _match_error(validation) -> HttpResponse | None:
         """Return why the platform of the row is not one for the object that it matches, or None."""
-        serial_action = validation["serial_action"]
-        if serial_action == MERGE_WITHHELD:
+        if validation["serial_action"] == MERGE_WITHHELD:
             return _htmx_error_response(OUT_OF_SCOPE_MERGE_MESSAGE)
-        if serial_action in OOB_CONTROLLER_ROLES:
+        if is_controller_by_serial(validation):
             return _htmx_error_response(REFUSALS[Reason.OWN_CONTROLLER_ID])
         return None
 

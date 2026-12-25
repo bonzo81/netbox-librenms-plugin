@@ -635,6 +635,29 @@ def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client,
     assert Device.objects.get(pk=host.pk).platform is None
 
 
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_host_at_a_shared_primary_and_oob_address_can_take_a_new_platform(client, server):
+    """The address is also the primary one, and nothing else names a controller."""
+    address_match_at_an_oob_ip_that_is_also_primary(server)
+
+    post(client, "create_platform_from_import", platform_name="Shared address OS")
+
+    assert Device.objects.get(name="by-address").platform.name == "Shared address OS"
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_host_at_a_shared_primary_and_oob_address_keeps_its_field_actions(client, server):
+    Platform.objects.create(name="ios", slug="ios")
+    address_match_at_an_oob_ip_that_is_also_primary(server)
+
+    form = open_dialog(client).form(LINK, action="sync_platform")
+    post(client, LINK, **form.fields)
+
+    assert Device.objects.get(name="by-address").platform.name == "ios"
+
+
 def _drop_the_address(server):
     """Serve the row of the state again without an address."""
     (row,) = server.routes[f"GET /api/v0/devices/{ROW_ID}"][1]["devices"]

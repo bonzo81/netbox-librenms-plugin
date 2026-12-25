@@ -111,6 +111,13 @@ def _import(client, row):
     return Device.objects.get(name=row["hostname"])
 
 
+def _shared_serial(row):
+    """Return the serial of the shared search row; None without a row. The import itself reads LibreNMS live."""
+    from netbox_librenms_plugin.import_utils.cache import cached_device_rows
+
+    return cached_device_rows([row["device_id"]], "default").get(row["device_id"], {}).get("serial")
+
+
 class _DeadCache:
     """A cache whose every operation raises, as Redis does when it is down."""
 
@@ -1149,6 +1156,7 @@ class TestLibreNMSChanges:
 
         assert failing.failed
         assert list(shown) == [363]
+        assert _shared_serial(row) is None
         assert _import(client, row).serial == "SN-NEW-363"
 
     def test_a_full_cache_outage_still_returns_the_fetched_rows(self, librenms, monkeypatch):
@@ -1239,6 +1247,7 @@ class TestLibreNMSChanges:
 
         _search_hardware(librenms, "Other hardware")
 
+        assert _shared_serial(row) == "SN-NEW-364"
         assert _import(client, row).serial == "SN-NEW-364"
 
     def test_a_mapping_action_keeps_the_read_time_of_the_row_that_it_reads(self, client, librenms):
@@ -1262,6 +1271,7 @@ class TestLibreNMSChanges:
 
         _search(librenms)
 
+        assert _shared_serial(row) is None
         assert _import(client, row).serial == "SN-NEW-369"
 
     @pytest.mark.parametrize("mapping", ["device_type", "platform"])
@@ -1407,6 +1417,7 @@ class TestLibreNMSChanges:
         librenms.server.register("/api/v0/devices/367", {"status": "ok", "devices": [{**row, "serial": "SN-WRONG"}]})
 
         assert fetch_device_with_cache(367, librenms.api) is None
+        assert _shared_serial(row) == "SN-RIGHT-368"
         assert _import(client, row).serial == "SN-RIGHT-368"
 
     def test_the_import_response_does_not_restore_a_deleted_row(self, client, librenms, monkeypatch):
