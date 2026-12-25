@@ -649,6 +649,41 @@ def test_a_generic_controller_name_keeps_the_type_confirmation_of_the_host_link(
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("hostname", ["edge", "other-name.example.net"])
+def test_a_serial_match_at_the_own_oob_ip_compares_no_hardware(client, server, hostname):
+    """Neither the name nor the hardware shows a controller, only the address does."""
+    host = make_device("edge", serial=SERIAL)
+    host.oob_ip = ip_on(host, f"{ADDRESS}/32", "mgmt0")
+    host.save()
+    _device_type("Row type")
+    serve(server, hostname=hostname, serial=SERIAL, hardware="Row type")
+
+    dialog = open_dialog(client)
+
+    assert dialog.form(OOB) is not None
+    assert dialog.form(LINK) is None
+    assert "Type mismatch" not in dialog.html
+    assert "Device type mismatch" not in dialog.html
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_promotion_can_map_unknown_hardware_when_the_row_can_have_both_roles(client, server):
+    """The dialog preselects the controller, but the promotion takes a device type only from mapped hardware."""
+    seed_mapping(make_device("neutral-old-name", serial=SERIAL), SERVER, own=HOST_ID)
+    serve(server, HOST_ID, hostname="neutral-old-name", ip="198.51.100.72")
+    serve(server, hostname="neutral-new-name", serial=SERIAL, hardware="Unmapped hardware")
+
+    dialog = open_dialog(client)
+
+    assert dialog.form(OOB) is not None
+    assert dialog.form(PROMOTE) is not None
+    fields = dialog.form(MAP_TYPE).fields | {"device_type_id": str(_device_type("Row type").pk)}
+    assert read_dialog(post(client, MAP_TYPE, **fields)).form(PROMOTE) is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_a_controller_whose_raw_hostname_names_the_host_is_attached(client, server):
     """The import prefers the sysName, which names no Device; only the raw hostname matches."""
     host = make_device("raw-edge.example")
