@@ -229,9 +229,9 @@ def serial_match_with_another_name(server):
     serve(server, hostname="new-name.example.net", serial=SERIAL)
 
 
-def serial_match_of_a_controller_that_only_its_sysname_names(server):
+def serial_match_of_a_controller_that_only_its_sysname_names(server, sysname="edge-oob"):
     make_device("edge", serial=SERIAL)
-    serve(server, hostname="edge-mgmt.example.net", sysName="edge-oob", serial=SERIAL)
+    serve(server, hostname="edge-mgmt.example.net", sysName=sysname, serial=SERIAL)
 
 
 def serial_match_with_the_same_name_in_a_chassis(server):
@@ -661,15 +661,30 @@ def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client,
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
-def test_a_serial_match_with_an_oob_sysname_is_offered_only_as_the_controller(client, server):
+@pytest.mark.parametrize("oob_type", ["oob", "idrac"])
+def test_a_serial_match_with_an_oob_sysname_is_offered_only_as_the_controller(client, server, oob_type):
     """LibreNMS often knows a device by its address, so the hostname says nothing about the role."""
-    serial_match_of_a_controller_that_only_its_sysname_names(server)
+    serial_match_of_a_controller_that_only_its_sysname_names(server, f"edge-{oob_type}")
     dialog = open_dialog(client)
     assert dialog.form(LINK, action="update") is None
 
     post(client, OOB, **dialog.form(OOB).fields)
 
-    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": {"id": ROW_ID, "type": "oob"}}}
+    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": {"id": ROW_ID, "type": oob_type}}}
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_hardware_of_a_controller_is_not_compared_with_the_type_of_its_host(client, server):
+    _device_type("iDRAC9", "Dell")
+    case = AttachCase(server)
+    serve(server, **case.row, hardware="iDRAC9")
+
+    details = reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[ROW_ID])
+    validation = client.get(details, {"server_key": SERVER}).context["validation"]
+
+    assert validation["existing_device"] == case.target
+    assert validation["device_type_mismatch"] is False
 
 
 @pytest.mark.django_db
