@@ -24,7 +24,7 @@ from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_plan import parse_import_row_intent
 from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
-from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
+from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MATCH_MESSAGE, OUT_OF_SCOPE_MERGE_MESSAGE
 from netbox_librenms_plugin.models import (
     DeviceTypeMapping,
     IPAddressMapping,
@@ -431,6 +431,15 @@ def merge_of_an_unlinked_name_match_and_its_controller(server):
     serve(server, hostname="ambiguous.example.net", serial=SERIAL, os="idrac", hardware="iDRAC9")
 
 
+def name_match_with_the_serial_of_an_unlinked_member_of_a_linked_chassis(server):
+    """Neither matched Device holds a link, so the row proves no pair."""
+    make_device("ambiguous.example.net")
+    master = seed_mapping(make_device("chassis-master"), SERVER, own=HOST_ID)
+    make_virtual_chassis("linked-chassis", master, make_device("serial-holder", serial=SERIAL))
+    serve(server, HOST_ID, hostname="chassis-master.example.net", ip="198.51.100.74")
+    serve(server, hostname="ambiguous.example.net", serial=SERIAL, os="idrac", hardware="iDRAC9")
+
+
 def name_match_with_the_serial_of_another_device(server):
     make_device("ambiguous.example.net")
     make_device("serial-holder", serial=SERIAL)
@@ -496,6 +505,7 @@ STATES = [
     merge_with_the_winner_link_on_a_sibling,
     merge_with_the_donor_link_on_a_sibling,
     merge_of_an_unlinked_name_match_and_its_controller,
+    name_match_with_the_serial_of_an_unlinked_member_of_a_linked_chassis,
     name_match_with_the_serial_of_another_device,
     serial_match_with_its_address_on_the_matched_member,
     legacy_vm_in_a_cluster,
@@ -911,19 +921,46 @@ class TestAMergeWithACandidateThatTheViewerMayNotSee:
         assert _snapshot() == before
         assert not stored(matched)
 
-    def test_no_platform_goes_to_the_visible_candidate(self, client, dialog):
-        window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[ROW_ID])
-        before = _snapshot()
+    def test_the_hardware_mapping_form_stays(self, client, server):
+        """The mapping is global and binds the row to no Device, so the hidden serial match does not matter."""
+        matched = make_device("ambiguous.example.net")
+        seed_mapping(make_device("serial-holder", serial=SERIAL), SERVER, own=HOST_ID)
+        serve(server, HOST_ID, hostname="serial-holder.example.net", ip="198.51.100.74")
+        serve(server, hostname="ambiguous.example.net", serial=SERIAL, hardware="Unmapped hardware")
+        client.force_login(grant(_viewer_of_all_but("serial-holder"), "add", DeviceTypeMapping))
+        dialog = open_dialog(client)
+        assert OUT_OF_SCOPE_MERGE_MESSAGE in unescape(dialog.html)
 
-        text = post(client, "create_platform_from_import", platform_name="new-platform")
-        shown = with_shown(client, ROW_ID, {"server_key": SERVER})
-        opened = client.get(window, shown, headers={"HX-Request": "true"}).content.decode()
+        post(client, MAP_TYPE, **dialog.form(MAP_TYPE).fields)
 
-        assert window not in dialog.html
-        assert OUT_OF_SCOPE_MERGE_MESSAGE in text
-        assert OUT_OF_SCOPE_MERGE_MESSAGE in unescape(opened)
-        assert _snapshot() == before
-        assert not Platform.objects.filter(name="new-platform").exists()
+        assert DeviceTypeMapping.objects.get().netbox_device_type == matched.device_type
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("build", "hidden", "message"),
+    [
+        (merge_of_an_unlinked_name_match_and_its_controller, "serial-holder", OUT_OF_SCOPE_MERGE_MESSAGE),
+        (_state_of(AttachCase), "attach-host", OUT_OF_SCOPE_MATCH_MESSAGE),
+    ],
+    ids=["merge candidate", "match"],
+)
+def test_a_row_with_a_hidden_match_creates_no_platform(client, server, build, hidden, message):
+    build(server)
+    client.force_login(_viewer_of_all_but(hidden))
+    dialog = open_dialog(client)
+    window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[ROW_ID])
+    before = _snapshot()
+
+    text = post(client, "create_platform_from_import", platform_name="new-platform")
+    shown = with_shown(client, ROW_ID, {"server_key": SERVER})
+    opened = client.get(window, shown, headers={"HX-Request": "true"}).content.decode()
+
+    assert window not in dialog.html
+    # The dialog already says it, so the refusal tells the viewer nothing new.
+    assert all(message in answer for answer in (unescape(dialog.html), text, unescape(opened)))
+    assert _snapshot() == before
+    assert not Platform.objects.filter(name="new-platform").exists()
 
 
 @pytest.mark.django_db
