@@ -720,6 +720,10 @@ class SyncVLANsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreN
                 messages.error(request, "No VLAN changes selected.")
             return self._redirect(object_type, object_id)
 
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(obj)) is not None:
+            messages.error(request, refusal)
+            return self._redirect(object_type, object_id)
         cached_vlans = cache.get(self.get_cache_key(obj, "vlans", self._post_server_key))
         if not cached_vlans:
             messages.error(request, "No cached VLAN data. Please refresh VLANs first.")

@@ -510,6 +510,29 @@ class TestRefusals:
         assert not VRF.objects.exists()
         assert len(_messages(response, "danger")) == 1
 
+    def test_a_snapshot_of_an_id_that_a_device_claims_later_is_refused(self, client, seeded):
+        """A VM that cannot store a mapping keeps its LibreNMS ID in the cache."""
+        from django.contrib.contenttypes.models import ContentType
+        from django.core.cache import cache
+        from extras.models import CustomField
+        from ipam.models import VRF
+        from virtualization.models import VirtualMachine
+
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+        owner = seeded("vrf-refuse-claimed", object_type="virtualmachine")
+        VirtualMachine.objects.filter(pk=owner.pk).update(custom_field_data={})
+        vm_type = ContentType.objects.get_for_model(VirtualMachine)
+        CustomField.objects.get(name="librenms_id").object_types.remove(vm_type)
+        cache.set(librenms_id_cache_key(VirtualMachine.objects.get(pk=owner.pk), SERVER_KEY), _DEVICE_ID, timeout=300)
+        claimer = make_device("vrf-claimer", librenms_cf={SERVER_KEY: {"oob": {"id": _DEVICE_ID, "type": "idrac"}}})
+
+        response = _create(_superuser_client(client), owner, RD_ROWS[0], object_type="virtualmachine")
+
+        assert not VRF.objects.exists()
+        (refusal,) = _messages(response, "danger")
+        assert claimer.name in refusal
+
     def test_a_migrated_donor_is_refused(self, client, seeded):
         from ipam.models import VRF
 

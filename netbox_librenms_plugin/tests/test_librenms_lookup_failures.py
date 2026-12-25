@@ -20,6 +20,8 @@ from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
     make_device,
     make_interface,
+    make_serial_device,
+    make_serial_row,
     make_superuser,
     make_vm,
 )
@@ -185,6 +187,77 @@ def _vm_whose_cached_id_a_device_claims(settings, librenms_server, tag, *, warm_
         method="GET",
     )
     return vm, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
+
+
+def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=make_device):
+    """Return a Device that cannot store a mapping, whose discovered ID a VM linked later, and the text of the refusal."""
+    from dcim.models import Device
+    from django.contrib.contenttypes.models import ContentType
+    from extras.models import CustomField
+
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    mapping_field = CustomField.objects.get(name="librenms_id")
+    mapping_field.object_types.remove(ContentType.objects.get_for_model(Device))
+    made = make(name)
+    device = Device.objects.get(name=name)
+    cache.set(librenms_id_cache_key(device, server_key), CONFLICTING_DEVICE_ID, timeout=300)
+    owner = seed_stored_mapping(make_vm(f"{name}-owner"), {server_key: {"id": CONFLICTING_DEVICE_ID}}, save=True)
+    return made, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to VM '{owner.name}'"
+
+
+@pytest.mark.django_db
+def test_the_vlan_sync_refuses_the_vlans_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
+    from ipam.models import VLAN
+
+    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
+
+    device, conflict = _device_whose_cached_id_a_vm_claims(settings, librenms_server, "claimed-vlans")
+    snapshot = [{"vlan_vlan": 3091, "vlan_name": "Application"}]
+    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), snapshot, timeout=300)
+    client.force_login(make_superuser("librenms-claimed-vlans-user"))
+    url = reverse(
+        "plugins:netbox_librenms_plugin:sync_selected_vlans", kwargs={"object_type": "device", "object_id": device.pk}
+    )
+    row = {"select": "3091", "vlan_group_3091": "", "expected_vlan_name_3091": "Application"}
+
+    response = client.post(url, {"server_key": "default", "action": "create_vlans", **row})
+
+    assert response.status_code == 302
+    assert not VLAN.objects.filter(vid=3091).exists()
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+
+
+@pytest.mark.django_db
+def test_the_cable_sync_refuses_the_links_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
+    from netbox_librenms_plugin.views.sync.cables import SyncCablesView
+
+    (local, (server_port,), _), conflict = _device_whose_cached_id_a_vm_claims(
+        settings, librenms_server, "claimed-cables", make=lambda name: make_serial_device(name, csp_names=["ttyS1"])
+    )
+    remote, _, (console,) = make_serial_device("claimed-cables-remote", cp_names=["console"])
+    row = make_serial_row(server_port, remote.name, local)
+    row_id = row["local_port_id"]
+    cache.set(SyncCablesView().get_cache_key(local, "links", "default"), {"links": [row]}, timeout=300)
+    client.force_login(make_superuser("librenms-claimed-cables-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:sync_device_cables", args=[local.pk]),
+        {
+            "server_key": "default",
+            "sync_one": row_id,
+            f"expected_local_id_{row_id}": server_port.pk,
+            f"expected_local_device_id_{row_id}": local.pk,
+            f"expected_remote_id_{row_id}": console.pk,
+            f"expected_remote_device_id_{row_id}": remote.pk,
+        },
+    )
+
+    assert response.status_code == 302
+    server_port.refresh_from_db()
+    assert server_port.cable_id is None
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
 
 
 @pytest.mark.django_db
