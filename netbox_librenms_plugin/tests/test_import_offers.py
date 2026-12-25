@@ -649,10 +649,13 @@ def test_a_generic_controller_name_keeps_the_type_confirmation_of_the_host_link(
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("slot_taken", [False, True])
 @pytest.mark.parametrize("hostname", ["edge", "other-name.example.net"])
-def test_a_serial_match_at_the_own_oob_ip_compares_no_hardware(client, server, hostname):
+def test_a_serial_match_at_the_own_oob_ip_compares_no_hardware(client, server, hostname, slot_taken):
     """Neither the name nor the hardware shows a controller, only the address does."""
     host = make_device("edge", serial=SERIAL)
+    if slot_taken:
+        seed_mapping(host, SERVER, own=HOST_ID, oob=DONOR_ID)
     host.oob_ip = ip_on(host, f"{ADDRESS}/32", "mgmt0")
     host.save()
     _device_type("Row type")
@@ -660,7 +663,7 @@ def test_a_serial_match_at_the_own_oob_ip_compares_no_hardware(client, server, h
 
     dialog = open_dialog(client)
 
-    assert dialog.form(OOB) is not None
+    assert (dialog.form(OOB) is None) is slot_taken
     assert dialog.form(LINK) is None
     assert "Type mismatch" not in dialog.html
     assert "Device type mismatch" not in dialog.html

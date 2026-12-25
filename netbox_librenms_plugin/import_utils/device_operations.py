@@ -759,11 +759,9 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     # or an existing link to a DIFFERENT id before treating a name mismatch as a chassis pair.
     existing_oob_from_name = _detect_oob_type_from_name(existing_by_serial.name)
     row_names = filter(None, _name_candidates(libre_device))
-    incoming_oob_signal = (
-        bool(oob_type_from_libre or foreign_name_types(existing_by_serial, row_names))
-        # The OOB IP of the Device shows its controller too, whatever the row is called.
-        or _is_refused_as_controller(existing_by_serial, libre_device, server_key)
-    )
+    # The OOB IP of the Device shows its controller too, whatever the row is called.
+    is_controller = bool(oob_type_from_libre) or _is_refused_as_controller(existing_by_serial, libre_device, server_key)
+    incoming_oob_signal = is_controller or bool(foreign_name_types(existing_by_serial, row_names))
     has_oob_signal = incoming_oob_signal or bool(existing_oob_from_name)
     # A name match normally means "just link" — but not when LibreNMS itself reports the incoming
     # device as an OOB controller (os/hardware → oob_type_from_libre). An iDRAC/iLO/IPMI sharing the
@@ -819,7 +817,7 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
         serial_action_value = None
 
     block_warnings: list = []
-    if oob_type_from_libre and existing_oob_recorded:
+    if is_controller and existing_oob_recorded:
         # OOB-typed incoming but existing already has an OOB linked -- inform without blocking.
         # Use a dedicated non-actionable value: "link" would render the generic host-link form
         # ("Link to LibreNMS" button) in device_validation_details.html, posting an
