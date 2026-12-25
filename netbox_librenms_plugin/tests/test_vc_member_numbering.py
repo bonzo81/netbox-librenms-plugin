@@ -560,6 +560,28 @@ class TestPreviews:
             assert broken.get_absolute_url() not in text
             assert "device_type_pattern" not in text
 
+    def test_a_broken_serial_rule_is_not_reported_as_a_broken_numbering_rule(self, client, live_librenms):
+        """The master is found by its serial, so a broken serial rule also stops the numbering."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_SERIAL_RULE_INVALID
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.bulk_create(
+            [
+                NormalizationRule(
+                    scope="serial", match_pattern="(", replacement="", manufacturer=_cisco_type().manufacturer
+                )
+            ]
+        )
+        row = _serve(live_librenms.server, _cisco_recording(), "cisco-serial-rule", CISCO_MODEL)
+        client.force_login(make_superuser("vc-numbering-serial-rule"))
+
+        details = client.get(
+            reverse("plugins:netbox_librenms_plugin:device_vc_details", args=[row["device_id"]]),
+            {"server_key": "default"},
+        )
+
+        assert details.context["vc_data"]["numbering_error"] == VC_SERIAL_RULE_INVALID
+
 
 class TestConfirmation:
     """The confirmation shows a numbering-blocked row and does not submit it."""
@@ -597,6 +619,7 @@ class TestConfirmation:
         assert f'name="select" value="{blocked["device_id"]}"' not in body
         assert blocked["hostname"] in body
         assert "data-bulk-confirm-submit disabled" not in body
+        assert not re.search(r"<code[^>]*>\s*None\b", body)
 
     def test_a_confirmation_of_only_blocked_rows_cannot_be_submitted(self, client, live_librenms):
         self._broken_cisco_rule()

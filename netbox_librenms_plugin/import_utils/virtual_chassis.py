@@ -359,6 +359,10 @@ VC_NUMBERING_INVALID = "The virtual chassis member numbers that LibreNMS reports
 VC_NUMBERING_RULE_INVALID = (
     "A virtual chassis member numbering rule does not work, so the stack is not imported. Fix the rule, then try again."
 )
+VC_SERIAL_RULE_INVALID = (
+    "A serial normalization rule does not work, so the master of the stack is unknown and the stack is not imported. "
+    "Fix the rule, then try again."
+)
 VC_NUMBERING_MISMATCH = (
     "The virtual chassis member numbers in NetBox do not agree with the LibreNMS inventory under the current "
     "member numbering rules. Restore a matching rule or correct the members, then refresh Modules."
@@ -396,7 +400,9 @@ def numbering_refusal_text(exc) -> str:
     if isinstance(exc, VCNumberingError):
         # A pick by comparison returns the constant, so no text of the exception object reaches a response.
         return next(text for text in _NUMBERING_TEXTS if exc.args == (text,))
-    return VC_NUMBERING_RULE_INVALID
+    from ..models import VCMemberNumberingRule
+
+    return VC_NUMBERING_RULE_INVALID if exc.rule_model is VCMemberNumberingRule else VC_SERIAL_RULE_INVALID
 
 
 def load_numbering_rules() -> tuple:
