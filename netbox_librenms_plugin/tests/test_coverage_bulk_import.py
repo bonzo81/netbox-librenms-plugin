@@ -708,9 +708,8 @@ class TestProcessDeviceFilters:
 
         assert validated["_validation"]["existing_device"].pk == named.pk
         assert validated["_validation"]["merge_candidates"] is None
-        assert any(
-            "Multiple NetBox devices share serial" in warning for warning in validated["_validation"]["warnings"]
-        )
+        assert "Multiple NetBox devices share serial" in validated["_validation"]["match_refusal"]
+        assert validated["_validation"]["match_refusal"] in validated["_validation"]["issues"]
 
     def test_live_list_is_cached_and_validated_again(self, live_librenms):
         from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters

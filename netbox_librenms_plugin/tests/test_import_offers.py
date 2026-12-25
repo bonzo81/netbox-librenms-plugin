@@ -11,7 +11,7 @@ from itertools import product
 from urllib.parse import urlencode
 
 import pytest
-from dcim.models import Device, DeviceType, Interface, Manufacturer, Platform, Rack
+from dcim.models import Device, DeviceType, Interface, Manufacturer, Platform, Rack, Site
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import connection
@@ -23,8 +23,15 @@ from virtualization.models import VirtualMachine, VMInterface
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_plan import parse_import_row_intent
+from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
 from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
-from netbox_librenms_plugin.models import DeviceTypeMapping, IPAddressMapping, LibreNMSSettings, PlatformMapping
+from netbox_librenms_plugin.models import (
+    DeviceTypeMapping,
+    IPAddressMapping,
+    LibreNMSSettings,
+    NormalizationRule,
+    PlatformMapping,
+)
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests._html_helpers import element_text, open_tags
 from netbox_librenms_plugin.tests.conftest import (
@@ -656,6 +663,34 @@ def test_a_host_at_a_shared_primary_and_oob_address_keeps_its_field_actions(clie
     post(client, LINK, **form.fields)
 
     assert Device.objects.get(name="by-address").platform.name == "ios"
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_shared_name_with_a_broken_serial_rule_offers_no_action(client, server):
+    """The serial names the first Device, but the broken rule of another manufacturer leaves the match unproved."""
+    first = make_device("shared-name.example.net", serial=SERIAL)
+    site = Site.objects.create(name="Shared name site", slug="shared-name-site")
+    Device.objects.create(name=first.name, device_type=first.device_type, role=first.role, site=site, status="active")
+    rule = NormalizationRule.objects.create(
+        scope="serial",
+        match_pattern=r"^OTHER-(.+)$",
+        replacement=r"\1",
+        manufacturer=Manufacturer.objects.create(name="Broken rule maker", slug="broken-rule-maker"),
+    )
+    # A stored row from before the model check of the replacement.
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"KEY-\1")
+    Platform.objects.create(name="ios", slug="ios")
+    serve(server, hostname=first.name, serial=SERIAL, os="ios")
+    dialog = open_dialog(client)
+
+    target = {"existing_device_id": str(first.pk), "existing_device_type": "device"}
+    text = post(client, LINK, **target, action="sync_platform")
+
+    assert dialog.forms == []
+    assert "Map or create platform" not in dialog.html
+    assert VALIDATION_ERROR_ISSUE_PREFIX in text
+    assert not Device.objects.exclude(platform=None).exists()
 
 
 def _drop_the_address(server):

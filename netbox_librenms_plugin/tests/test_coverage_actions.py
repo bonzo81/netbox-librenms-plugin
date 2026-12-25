@@ -1818,6 +1818,95 @@ class TestDeviceValidationDetailsView:
         assert "HTTP 503" in content
         assert "not found in LibreNMS" not in content
 
+    @pytest.mark.parametrize(
+        ("serial", "ambiguous"),
+        [("DETAILS-SHARED", True), ("DETAILS-UNMATCHED", False), ("", False)],
+        ids=["ambiguous", "no-match", "absent"],
+    )
+    def test_an_ambiguous_serial_prevents_ip_matching(self, client, serial, ambiguous):
+        from netbox_librenms_plugin.tests.conftest import ip_on
+
+        make_device("details-serial-exact", serial="DETAILS-SHARED")
+        make_device("details-serial-padded", serial="  DETAILS-SHARED  ")
+        host = make_device("details-ip-owner")
+        host.oob_ip = ip_on(host, "198.18.31.2/32", "mgmt0")
+        host.save(update_fields=["oob_ip"])
+        self.primary_server.device_info_response(
+            device_id=1, hostname="details-controller", hardware="iDRAC9", os="idrac", serial=serial, ip="198.18.31.2"
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+        client.force_login(make_superuser())
+
+        response = client.get(
+            url_for("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": 1}),
+            {"server_key": "default"},
+            headers={"HX-Request": "true"},
+        )
+
+        assert response.status_code == 200
+        validation = response.context["validation"]
+        assert validation["serial_duplicate"] is ambiguous
+        if ambiguous:
+            assert validation["existing_device"] is None
+            assert validation["existing_match_type"] is None
+            assert validation["oob_candidate"] is None
+            assert validation["can_import"] is False
+            assert validation["is_ready"] is False
+            assert len(validation["issues"]) == 1
+        else:
+            assert validation["existing_device"] == host
+            assert validation["existing_match_type"] == "primary_ip"
+            assert validation["oob_candidate"]["device"] == host
+
+    def test_a_controller_row_offers_no_hardware_mapping_to_the_host_type(self):
+        """The controller's hardware matches another DeviceType: the dialog must not map it to the host's type."""
+        from dcim.models import DeviceType
+
+        host = make_device("validation-details-oob-type-host", serial="HOST-SN-OOB-TYPE")
+        host.oob_ip = make_ip("198.18.37.1/32")
+        host.save()
+        DeviceType.objects.create(
+            manufacturer=host.device_type.manufacturer,
+            model="iDRAC9 controller",
+            slug="idrac9-controller",
+            part_number="IDRAC9-CTRL",
+        )
+        self.primary_server.device_info_response(
+            device_id=1, hostname=f"{host.name}-idrac", hardware="IDRAC9-CTRL", os="idrac", serial="-", ip="198.18.37.1"
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        assert response.status_code == 200
+        assert url_for("plugins:netbox_librenms_plugin:add_device_type_mapping", kwargs={"device_id": 1}) not in content
+
+    def test_an_unverified_match_offers_no_write_action(self):
+        """A broken serial rule stops the validation after the hostname match, so the match is not certain."""
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        host = make_device("details-unverified-host", serial="UNVERIFIED-NETBOX")
+        rule = NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^S/N (.+)$", replacement=r"\1", manufacturer=host.device_type.manufacturer
+        )
+        # A legacy row: clean() refuses this replacement today.
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+        self.primary_server.device_info_response(
+            device_id=1, hostname=host.name, hardware="Test chassis", os="linux", serial="UNVERIFIED-LIBRENMS", ip=""
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        assert host.name in content
+        assert 'name="action" value="link"' not in content
+        assert (
+            url_for("plugins:netbox_librenms_plugin:create_platform_from_import", kwargs={"device_id": 1})
+            not in content
+        )
+
     def test_a_serial_that_cannot_be_compared_shows_the_reason_not_a_match(self):
         from dcim.models import Device, VirtualChassis
         from django.utils.html import escape
@@ -2323,6 +2412,7 @@ class TestDeviceValidationDetailsView:
         from dcim.models import Manufacturer
         from django.db import OperationalError
 
+        from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
         from netbox_librenms_plugin.models import NormalizationRule
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
 
@@ -2374,6 +2464,11 @@ class TestDeviceValidationDetailsView:
 
         assert response.status_code == 200
         content = response.content.decode()
+        if holders == "query-error":
+            # The error stops the validation, so the match is not certain.
+            assert VALIDATION_ERROR_ISSUE_PREFIX in content
+            assert 'value="migrate_librenms_id"' not in content
+            return
         start = content.index('value="migrate_librenms_id"')
         form = content[start : content.index("</form>", start)]
         assert ('name="force"' in form) is shared
@@ -5228,6 +5323,39 @@ class TestDeviceConflictActionBranches:
         assert reloaded.device_type_id == reported_type.pk
         assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
 
+    def test_update_serial_refuses_an_id_match_whose_validation_stopped_at_an_error(self, monkeypatch):
+        """The LibreNMS ID proves the match, but an error stops validation before its DeviceType check."""
+        from dcim.models import Device, DeviceType
+        from django.db import DatabaseError
+
+        from netbox_librenms_plugin.import_utils import device_operations
+        from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+
+        target = make_device(
+            "branches-stopped-serial-target", serial="BRANCHES-STOPPED-OLD", librenms_cf={self.server_key: 42}
+        )
+        reported_type = DeviceType.objects.create(
+            manufacturer=target.device_type.manufacturer,
+            model="Branches Stopped Type",
+            slug="branches-stopped-type",
+            part_number="BRANCHES-STOPPED-HARDWARE",
+        )
+        self._register_device(
+            42, "branches-stopped-serial-source", serial="BRANCHES-STOPPED-NEW", hardware=reported_type.part_number
+        )
+
+        def failing_platform_assessment(*args, **kwargs):
+            raise DatabaseError("platform read failed")
+
+        monkeypatch.setattr(device_operations, "assess_platform", failing_platform_assessment)
+        request = self._request("update_serial", target, "branches-stopped-serial-user")
+
+        response = post_view(self._make_view(), request, device_id=42)
+
+        self._assert_htmx_error(response, VALIDATION_ERROR_ISSUE_PREFIX)
+        reloaded = Device.objects.get(pk=target.pk)
+        assert (reloaded.serial, reloaded.device_type_id) == ("BRANCHES-STOPPED-OLD", target.device_type_id)
+
     @pytest.mark.parametrize("serial", ["", "-"])
     def test_link_of_a_chassis_member_by_primary_ip_without_a_serial_keeps_its_name_and_serial(self, serial):
         from dcim.models import Device
@@ -5410,6 +5538,27 @@ class TestDeviceConflictActionBranches:
         assert response.headers.get("HX-Reswap") == "none"
         assert "not found" not in unescape(response.content.decode()).lower()
         assert self.server_key not in (stored_mapping_for_test(Device.objects.get(pk=target.pk)) or {})
+
+    def test_an_unverified_hostname_match_is_not_linked(self):
+        """Two Devices share the name; a broken serial rule stops validation before its duplicate check."""
+        from dcim.models import Device, Site
+
+        from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+        from netbox_librenms_plugin.tests.test_coverage_device_operations import _member_of_a_broken_rule_vendor
+
+        first = make_device("branches-unverified-node", serial="FIRST-A206")
+        other_site = Site.objects.create(name="branches-unverified-site", slug="branches-unverified-site")
+        Device.objects.create(
+            name=first.name, device_type=first.device_type, role=first.role, site=other_site, status="active"
+        )
+        for device in Device.objects.filter(name=first.name):
+            _member_of_a_broken_rule_vendor(device, f"branches-unverified-{device.pk}")
+        self._register_device(66, first.name, serial="REAL-A206")
+
+        response = post_view(self._make_view(), self._request("link", first, "unverified-user"), device_id=66)
+
+        assert VALIDATION_ERROR_ISSUE_PREFIX in response.content.decode()
+        assert not any(stored_mapping_for_test(device) for device in Device.objects.filter(name=first.name))
 
     @pytest.mark.parametrize("answer", ["html-page", "json-error", "error-empty-list"])
     def test_a_live_answer_that_is_not_json_is_no_absence(self, answer):
@@ -7303,6 +7452,92 @@ class TestCreatePlatformAssignmentIndependence:
         assert ("Device not found in LibreNMS." in text, "HTTP 500" in text) == (status == 404, status == 500)
         assert cache.get(get_import_device_cache_key(42, self.server_key)) is None
 
+    def test_an_unverified_hostname_match_gets_no_platform(self):
+        """Two Devices share the name; a broken serial rule stops validation before its duplicate check."""
+        from dcim.models import Device, Site
+
+        from netbox_librenms_plugin.tests.test_coverage_device_operations import _member_of_a_broken_rule_vendor
+
+        first = make_device("platform-unverified-node", serial="FIRST-PLATFORM")
+        other_site = Site.objects.create(name="platform-unverified-site", slug="platform-unverified-site")
+        Device.objects.create(
+            name=first.name, device_type=first.device_type, role=first.role, site=other_site, status="active"
+        )
+        for device in Device.objects.filter(name=first.name):
+            _member_of_a_broken_rule_vendor(device, f"platform-unverified-{device.pk}")
+        self.librenms_server.device_info_response(
+            device_id=42, hostname=first.name, os="test-os", serial="REAL-PLATFORM", ip=""
+        )
+        self.librenms_server.vc_inventory_callable(42, [], {})
+
+        first.refresh_from_db()
+
+        # The platform has the manufacturer of the device's type, so only the unverified match can refuse it.
+        self._post(first, "Unverified OS", first.device_type.manufacturer_id)
+
+        assert not Device.objects.filter(name=first.name, platform__isnull=False).exists()
+
+    @pytest.mark.parametrize(
+        ("refusal", "text"),
+        [
+            ("unavailable-serial", "PLATFORM-UNAVAILABLE-SERIAL-SN"),
+            ("shared-serial", "Multiple NetBox devices share serial"),
+            ("shared-id", "matches more than one existing NetBox record"),
+        ],
+    )
+    def test_a_row_whose_validation_refuses_every_match_creates_no_platform(self, refusal, text):
+        """No match is certain, so the validation cannot name the assignment target; the platform is not created."""
+        from html import unescape
+
+        from dcim.models import Platform
+
+        from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
+
+        serial = f"PLATFORM-{refusal.upper()}-SN"
+        if refusal == "unavailable-serial":
+            # The serial is on a member whose chassis names a master outside it.
+            holder = _stray_chassis_member("platform-unavailable", serial)
+        elif refusal == "shared-serial":
+            holder = make_device("platform-shared-serial-a", serial=serial)
+            make_device("platform-shared-serial-b", serial=serial)
+        else:
+            holder = make_device("platform-shared-id-a", librenms_cf={self.server_key: {"id": 42}})
+            make_device("platform-shared-id-b", librenms_cf={self.server_key: {"id": 42}})
+        self.librenms_server.device_info_response(
+            device_id=42, hostname=f"platform-{refusal}-row", os="test-os", serial=serial, ip=""
+        )
+        self.librenms_server.vc_inventory_callable(42, [], {})
+
+        response = self._post(holder, f"Refused {refusal} OS", holder.device_type.manufacturer_id, device_pk="")
+
+        assert text in unescape(response.content.decode())
+        assert response.headers.get("HX-Reswap") == "none"
+        assert not Platform.objects.filter(name=f"Refused {refusal} OS").exists()
+
+    def test_an_id_match_whose_validation_stopped_at_an_error_creates_no_platform(self, monkeypatch):
+        """The LibreNMS ID proves the match, but an error stops validation before the assignment is checked."""
+        from html import unescape
+
+        from dcim.models import Platform
+        from django.db import DatabaseError
+
+        from netbox_librenms_plugin.import_utils import device_operations
+
+        target = self._mapped_device("platform-stopped-target")
+
+        def failing_platform_assessment(*args, **kwargs):
+            raise DatabaseError("platform read failed")
+
+        monkeypatch.setattr(device_operations, "assess_platform", failing_platform_assessment)
+
+        response = self._post(target, "Stopped OS", target.device_type.manufacturer_id)
+
+        assert device_operations.VALIDATION_ERROR_ISSUE_PREFIX in unescape(response.content.decode())
+        assert response.headers.get("HX-Reswap") == "none"
+        assert not Platform.objects.filter(name="Stopped OS").exists()
+        target.refresh_from_db()
+        assert target.platform is None
+
     def test_a_live_row_that_names_another_device_gets_no_platform_on_the_shown_target(self):
         """The dialog matched one Device by the hostname; the live row for the same LibreNMS ID now names another."""
         shown_target = make_device("platform-host-shown")
@@ -7884,6 +8119,71 @@ class TestAddAsOOBViewPost:
         assert response.status_code == 200
         assert b"legacy" in response.content.lower()
         assert response["HX-Reswap"] == "none"
+
+    def test_a_failed_merge_peer_lookup_attaches_nothing(self, monkeypatch):
+        """The hostname names A and the serial names B; a failed lookup of B leaves the match unverified."""
+        from dcim.models import Device
+        from django.db import DatabaseError
+
+        from netbox_librenms_plugin.import_utils import device_operations
+
+        view = self._make_view()
+        host = make_device("merge-peer-fail-host", librenms_cf={self.server_key: {"id": 10}})
+        make_device("merge-peer-fail-peer", serial="MERGE-PEER-FAIL-SN")
+        self._register_oob_device(96, host.name, serial="MERGE-PEER-FAIL-SN")
+        resolve_device = device_operations.resolve_device
+
+        def failing_peer_lookup(serial, **kwargs):
+            if kwargs.get("exclude_pks"):
+                raise DatabaseError("peer lookup failed")
+            return resolve_device(serial, **kwargs)
+
+        monkeypatch.setattr(device_operations, "resolve_device", failing_peer_lookup)
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(host.pk)},
+            user=self._device_writer("merge-peer-fail-user"),
+            HTTP_HX_REQUEST="true",
+        )
+
+        response = post_view(view, request, device_id=96)
+
+        assert device_operations.VALIDATION_ERROR_ISSUE_PREFIX in response.content.decode()
+        assert response["HX-Reswap"] == "none"
+        assert read_mapping(Device.objects.get(pk=host.pk)).oob_id(self.server_key) is None
+
+    def test_an_unavailable_merge_peer_lookup_attaches_nothing(self):
+        """The hostname names A; the serial is on a member whose chassis names a master outside it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils.device_operations import (
+            serial_unavailable_issue,
+            validate_device_for_import,
+        )
+        from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
+        from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
+
+        view = self._make_view()
+        host = make_device("merge-peer-unavailable-host", librenms_cf={self.server_key: {"id": 10}})
+        _stray_chassis_member("merge-peer-unavailable", "MERGE-PEER-UNAVAILABLE-SN")
+        self._register_oob_device(97, host.name, serial="MERGE-PEER-UNAVAILABLE-SN")
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(host.pk)},
+            user=self._device_writer("merge-peer-unavailable-user"),
+            HTTP_HX_REQUEST="true",
+        )
+
+        response = post_view(view, request, device_id=97)
+
+        assert "MERGE-PEER-UNAVAILABLE-SN" in response.content.decode()
+        assert response["HX-Reswap"] == "none"
+        assert read_mapping(Device.objects.get(pk=host.pk)).oob_id(self.server_key) is None
+        validation = validate_device_for_import(
+            view.librenms_api.get_device_info(97)[1], api=view.librenms_api, server_key=self.server_key
+        )
+        assert validation["existing_device"] == host
+        assert serial_unavailable_issue("MERGE-PEER-UNAVAILABLE-SN", UNAVAILABLE_MASTER_LINK) in validation["issues"]
 
     def test_libre_device_not_found_returns_htmx_error(self):
         """When get_validated_device_with_selections returns no libre_device, returns HTMX error."""

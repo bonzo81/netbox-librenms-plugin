@@ -280,6 +280,41 @@ class TestCollisionScanFetchFailure:
             for message in _messages_from(caplog, _MODULE_LOGGER)
         )
 
+    def test_a_database_error_in_the_merge_peer_lookup_of_one_row_validates_the_other_rows(self, live_librenms):
+        """The matcher looks up the serial peer of a hostname match; a failed read refuses only its row."""
+        from django.db import connection, transaction
+
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            NETBOX_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
+
+        host = make_device("scan-peer-host")
+        live_librenms.server.register(
+            "/api/v0/devices/321",
+            {"status": "ok", "devices": [_libre_device(321, host.name, serial="SCAN-PEER-SN")]},
+        )
+        live_librenms.server.register(
+            "/api/v0/devices/322", {"status": "ok", "devices": [_libre_device(322, "scan-peer-other")]}
+        )
+        failed = []
+
+        def fail_the_merge_peer_lookup(execute, sql, params, many, context):
+            flat = [item for param in params or () for item in (param if isinstance(param, (list, tuple)) else [param])]
+            # Only the merge-peer lookup reads the serial holders without the hostname match.
+            if '"dcim_device"' in sql and "NOT" in sql and host.pk in flat and any("SCAN" in str(p) for p in flat):
+                failed.append(sql)
+                # PostgreSQL rejects this statement, so an open transaction is aborted as a server-side failure leaves it.
+                return execute("SELECT 1 / 0", (), many, context)
+            return execute(sql, params, many, context)
+
+        with transaction.atomic(), connection.execute_wrapper(fail_the_merge_peer_lookup):
+            _collisions, unresolved = detect_collisions_for_device_ids([321, 322], live_librenms.api, {})
+
+        assert len(failed) == 1
+        # Row 322 is not unresolved, so its NetBox reads ran in a transaction that the failed read did not abort.
+        assert unresolved == {321: NETBOX_ROW_UNREADABLE}
+
     def test_the_job_logger_receives_the_same_report(self, live_librenms, rq_job, caplog):
         from django.test import override_settings
 

@@ -370,20 +370,17 @@ class TestNameMatches:
         )
         assert RAW_NAMES_DISAGREE_ISSUE in validation["issues"]
         assert validation["can_import"] is False
+        assert validation["match_refusal"] == RAW_NAMES_DISAGREE_ISSUE
         client.force_login(make_superuser("b9-raw-names-linker"))
         client.post(
             reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[5546]),
-            with_shown(
-                client,
-                5546,
-                {
-                    "server_key": "default",
-                    "action": "link",
-                    "existing_device_id": str(other.pk),
-                    "use-sysname-toggle": "on",
-                    "strip-domain-toggle": "on",
-                },
-            ),
+            {
+                "server_key": "default",
+                "action": "link",
+                "existing_device_id": str(other.pk),
+                "use-sysname-toggle": "on",
+                "strip-domain-toggle": "on",
+            },
             HTTP_HX_REQUEST="true",
         )
         other.refresh_from_db()
