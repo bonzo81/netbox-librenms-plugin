@@ -2015,6 +2015,9 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             # Every action has a key, so a template reads None for one that the match does not have.
             "offers": {action.value: offers.get(action) for action in Action},
             "row_is_host": validation["existing_device"] is not None and offers.row_is_host,
+            # A promotion takes the device type of the row, so its hardware can need a mapping too.
+            "hardware_can_need_mapping": (validation["existing_device"] is not None and offers.row_is_host)
+            or (keep_values is not None and not keep_values.withheld),
             "host_action": host_action,
             "host_offer": offers.get(host_action),
             "host_changes": self._host_changes(validation["existing_device"], offers.get(host_action)),
