@@ -1875,6 +1875,13 @@ class DeviceVCDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         )
 
 
+def _usable_oob_interfaces(user, device):
+    """Return the interfaces of *device* that *user* may choose for the OOB IP; the form and its request share it."""
+    from dcim.models import Interface
+
+    return Interface.objects.restrict(user, "view").filter(device=device)
+
+
 def _suggest_oob_interface(device, oob_candidate, interfaces=None):
     """
     Suggest an interface (and default new-interface name) for an OOB IP.
@@ -2005,7 +2012,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
                 "declared_vals": _declared_vals(offers.device_id, declared),
             }
         if attach is not None and not attach.withheld:
-            interfaces = list(attach.plan.owner.interfaces.all())
+            interfaces = list(_usable_oob_interfaces(self.request.user, attach.plan.owner))
             suggested_pk, new_name = _suggest_oob_interface(
                 attach.plan.owner, {"type": attach.plan.oob_type}, interfaces=interfaces
             )
@@ -2890,12 +2897,12 @@ class AddAsOOBView(
                             "invalid (too long or contains unsupported characters).",
                         )
                     )
-                elif iface_reason == "name_out_of_scope":
+                elif iface_reason == "unavailable":
                     deferred_messages.append(
                         (
                             messages.WARNING,
-                            f"OOB linked, but OOB IP {oob_ip_str} not set — an interface with that name "
-                            "already exists on the device and is outside your view scope.",
+                            f"OOB linked, but OOB IP {oob_ip_str} not set — the chosen interface is not "
+                            "available to you. Choose another interface or another name.",
                         )
                     )
                 elif oob_iface is None:
@@ -3060,7 +3067,8 @@ class AddAsOOBView(
             # blocked. This is an unlocked pre-flight for the warning UX only —
             # _resolve_oob_interface() re-verifies 'add' from the locked row before any
             # real create, so a create-via-race can't slip past this read.
-            exists = device is not None and Interface.objects.filter(device=device, name=new_iface_name).exists()
+            usable = _usable_oob_interfaces(request.user, device).filter(name=new_iface_name)
+            exists = device is not None and usable.exists()
             if not exists:
                 needed.append(("add", Interface))
 
@@ -3094,7 +3102,8 @@ class AddAsOOBView(
                     selected_iface_pk = coerce_model_pk(iface_id)
                 elif iface_id == "__new__" and new_iface_name and device is not None:
                     selected_iface_pk = (
-                        Interface.objects.filter(device=device, name=new_iface_name)
+                        _usable_oob_interfaces(request.user, device)
+                        .filter(name=new_iface_name)
                         .values_list("pk", flat=True)
                         .first()
                     )
@@ -3139,7 +3148,7 @@ class AddAsOOBView(
             tuple: ``(interface, None)`` on success, ``(None, None)`` when no
                 selection was made, ``(None, "permission_add")`` when creating is
                 required but the user lacks Interface ``add``, ``(None, "invalid_name")``
-                for a malformed new name, or ``(None, "name_out_of_scope")`` when the
+                for a malformed new name, or ``(None, "unavailable")`` when the
                 requested interface is outside the caller's view scope.
 
         """
@@ -3157,11 +3166,11 @@ class AddAsOOBView(
             # Scope BEFORE locking: locking first lets a caller hold a row it cannot even see and
             # stall concurrent work on it. Lock only within the caller's view scope.
             existing = (
-                Interface.objects.restrict(request.user, "view")
+                _usable_oob_interfaces(request.user, device)
                 # of=("self",): restrict() joins the permission tables, and a bare
                 # select_for_update() would try to lock those joined rows too.
                 .select_for_update(of=("self",))
-                .filter(device=device, name=name)
+                .filter(name=name)
                 .first()
             )
             if existing is not None:
@@ -3169,7 +3178,7 @@ class AddAsOOBView(
             # The name may still be taken by a row outside that scope; refuse rather than race the
             # create below into an IntegrityError. `.exists()` reads no row data and takes no lock.
             if Interface.objects.filter(device=device, name=name).exists():
-                return None, "name_out_of_scope"
+                return None, "unavailable"
             if not request.user.has_perm(get_permission_for_model(Interface, "add")):
                 return None, "permission_add"
             # Nested savepoint: catching IntegrityError without one would poison the outer
@@ -3191,14 +3200,14 @@ class AddAsOOBView(
                 # not FK-protected, so a concurrent delete before the IP save would orphan
                 # oob_ip on a missing interface. select_for_update blocks that delete.
                 existing = (
-                    Interface.objects.restrict(request.user, "view")
+                    _usable_oob_interfaces(request.user, device)
                     .select_for_update(of=("self",))
-                    .filter(device=device, name=name)
+                    .filter(name=name)
                     .first()
                 )
                 # The winner of the race can sit outside the caller's view scope, which is the
                 # same refusal as the pre-create check above.
-                return (existing, None) if existing is not None else (None, "name_out_of_scope")
+                return (existing, None) if existing is not None else (None, "unavailable")
         if iface_id:
             # Same pk rule as every other client-supplied id: ASCII digits, positive, in range.
             iface_pk = coerce_model_pk(iface_id)
@@ -3209,15 +3218,11 @@ class AddAsOOBView(
                 # Scoped like every other client-supplied id: the device filter proves where the
                 # interface sits, not that the caller's grant covers it.
                 interface = (
-                    Interface.objects.restrict(request.user, "view")
-                    .select_for_update(of=("self",))
-                    .get(pk=iface_pk, device=device)
+                    _usable_oob_interfaces(request.user, device).select_for_update(of=("self",)).get(pk=iface_pk)
                 )
                 return interface, None
             except Interface.DoesNotExist:
-                if Interface.objects.filter(pk=iface_pk, device=device).exists():
-                    return None, "name_out_of_scope"
-                return None, None
+                return None, "unavailable"
         return None, None
 
     @staticmethod

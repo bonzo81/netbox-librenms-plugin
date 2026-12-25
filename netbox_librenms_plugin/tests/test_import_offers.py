@@ -7,10 +7,11 @@ Each test opens the real dialog and posts to the real views, with the database a
 from itertools import product
 
 import pytest
-from dcim.models import Device, DeviceType, Manufacturer, Platform
+from dcim.models import Device, DeviceType, Interface, Manufacturer, Platform
 from django.core.cache import cache
 from django.db import connection
 from django.urls import reverse
+from ipam.models import IPAddress
 from virtualization.models import VirtualMachine, VMInterface
 
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
@@ -731,6 +732,26 @@ class TestTheRequestWritesWhatTheFormShowed:
         serve(server, **case.row, os="shown-os")
         post(client, "add_platform_mapping", **mapping)
         assert PlatformMapping.objects.get().librenms_os == "shown-os"
+
+
+@pytest.mark.django_db
+def test_the_controller_form_lists_only_interfaces_that_the_request_accepts(client, server):
+    case = AttachCase(server)
+    serve(server, **case.row)
+    hidden = Interface.objects.create(device=case.target, name="idrac0", type="other")
+    usable = Interface.objects.create(device=case.target, name="usable-port", type="other")
+    viewer = make_user_with_perms("import-offer-ports", [(action, Device) for action in ("view", "change")])
+    viewer = grant(viewer, "add", IPAddress)
+    client.force_login(grant(viewer, "view", Interface, constraints={"name": usable.name}))
+
+    dialog = open_dialog(client)
+
+    assert f'<option value="{usable.pk}"' in dialog.html
+    assert f'<option value="{hidden.pk}"' not in dialog.html
+    form = dialog.form(OOB)
+    text = post(client, OOB, **form.fields | {"oob_interface_id": "__new__", "oob_new_interface_name": hidden.name})
+    assert Device.objects.get(pk=case.target.pk).oob_ip is None
+    assert "already exists" not in text
 
 
 @pytest.mark.django_db

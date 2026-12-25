@@ -6647,7 +6647,7 @@ class TestResolveOOBInterface:
 
         # A dedicated reason, not the "no selection made" pair: the caller DID choose a name, and
         # the message chain would otherwise tell the operator to choose one.
-        assert result_iface is None and reason == "name_out_of_scope"
+        assert result_iface is None and reason == "unavailable"
 
     def test_explicit_pk_outside_the_view_grant_reports_the_scope_reason(self):
         """An explicit PK the caller may not view must report the scope reason, not "no selection"."""
@@ -6669,7 +6669,7 @@ class TestResolveOOBInterface:
 
         # The caller DID select an interface, so the "no selection made" pair would make the
         # message chain tell the operator to choose one.
-        assert result_iface is None and reason == "name_out_of_scope"
+        assert result_iface is None and reason == "unavailable"
 
     def test_create_without_add_perm_returns_permission_add(self):
         """No existing row + user lacks Interface 'add' → the write-time re-check refuses the create rather than silently creating it."""
@@ -6992,6 +6992,7 @@ class TestMissingOOBIpPermissions:
 
     def test_new_interface_name_that_already_exists_does_not_require_add(self):
         """__new__ + an existing interface name is reused by _resolve_oob_interface, so no Interface write happens — 'add_interface' must NOT be required for a user with change-Device + add_ipaddress."""
+        from dcim.models import Interface
         from ipam.models import IPAddress
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface
 
@@ -7003,9 +7004,16 @@ class TestMissingOOBIpPermissions:
         req = make_view_request(
             "post",
             {"oob_interface_id": "__new__", "oob_new_interface_name": "idrac0"},
-            user=make_view_user("oob-perm-reuse-user", [("add", IPAddress)]),
+            user=make_view_user("oob-perm-reuse-user", [("add", IPAddress), ("view", Interface)]),
         )
         assert view._missing_oob_ip_permissions(req, "10.0.0.9", device=device) is None
+
+        # A user who may not view that interface gets the same answer as for a name that is free.
+        req.user = make_view_user("oob-perm-hidden-user", [("add", IPAddress)])
+        hidden = view._missing_oob_ip_permissions(req, "10.0.0.9", device=device)
+        req.POST = req.POST.copy()
+        req.POST["oob_new_interface_name"] = "free-name"
+        assert hidden == view._missing_oob_ip_permissions(req, "10.0.0.9", device=device) is not None
 
     def test_requires_add_ipaddress_when_creating(self):
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface
