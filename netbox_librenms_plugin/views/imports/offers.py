@@ -551,9 +551,24 @@ class ImportOffers(Mapping):
 
     @property
     def row_is_host(self) -> bool:
-        """Whether the hardware of the row can say something about the device type of the matched object."""
+        """Whether the row may be the host of the matched object."""
         matched_as_host = self._validation["existing_match_type"] != "librenms_oob"
         return matched_as_host and not _match_role_refusal(self._validation) and self._host_check.allowed
+
+    @property
+    def hardware_can_be_mapped(self) -> bool:
+        """Whether the row can show a hardware mapping: it is no controller, or a promotion can take its device type."""
+        promotion = self.get(Promote())
+        if promotion is not None and not promotion.withheld:
+            return True
+        verdict = self._host_check.verdict
+        return (
+            self._validation["existing_match_type"] != "librenms_oob"
+            and not _match_role_refusal(self._validation)
+            and verdict is not None
+            and not verdict.refused_as_controller
+            and Reason.FOREIGN_CONTROLLER_ADDRESS not in verdict.reasons
+        )
 
     @cached_property
     def refused_host(self) -> Offer | None:
