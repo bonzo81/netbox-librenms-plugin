@@ -1882,6 +1882,38 @@ class TestDeviceValidationDetailsView:
         assert response.status_code == 200
         assert url_for("plugins:netbox_librenms_plugin:add_device_type_mapping", kwargs={"device_id": 1}) not in content
 
+    @pytest.mark.parametrize("chassis", [True, False])
+    def test_a_serial_match_whose_link_owner_is_linked_elsewhere_gets_the_oob_offer(self, chassis):
+        """The serial names member B, which holds no link; the chassis owner holds host ID 7321, the row is ID 1."""
+        from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+        owner = make_device("details-owner-linked-a-owner")
+        member = make_device("details-owner-linked-b-member", serial="DETAILS-OWNER-LINKED-SN")
+        if chassis:
+            make_virtual_chassis("details-owner-linked-chassis", owner, member)
+        seed_mapping(owner if chassis else member, "default", own=7321)
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname="details-owner-linked-row",
+            hardware="Test chassis",
+            os="ios",
+            serial=member.serial,
+            ip="198.18.31.9",
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        api = LibreNMSAPI(server_key="default")
+        validation = validate_device_for_import(api.get_device_info(1)[1], api=api, server_key="default")
+        assert validation["existing_device"] == member
+        assert validation["oob_candidate"]["device"] == (owner if chassis else member)
+        assert url_for("plugins:netbox_librenms_plugin:device_add_as_oob", kwargs={"device_id": 1}) in content
+        assert url_for("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 1}) not in content
+
     def test_an_unverified_match_offers_no_write_action(self):
         """A broken serial rule stops the validation after the hostname match, so the match is not certain."""
         from netbox_librenms_plugin.models import NormalizationRule
@@ -8185,6 +8217,37 @@ class TestAddAsOOBViewPost:
         assert validation["existing_device"] == host
         assert serial_unavailable_issue("MERGE-PEER-UNAVAILABLE-SN", UNAVAILABLE_MASTER_LINK) in validation["issues"]
 
+    def test_a_serial_peer_whose_chassis_is_linked_gets_a_merge_and_no_attach(self):
+        """The hostname names unlinked A; the serial names member B, whose chassis master holds the host link."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+        from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
+
+        view = self._make_view()
+        host = make_device("merge-owner-link-host")
+        master = make_device("merge-owner-link-master", librenms_cf={self.server_key: {"id": 10}})
+        member = make_device("merge-owner-link-member", serial="MERGE-OWNER-LINK-SN")
+        make_virtual_chassis("merge-owner-link-chassis", master, member)
+        self._register_oob_device(98, host.name, serial="MERGE-OWNER-LINK-SN")
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(host.pk)},
+            user=self._device_writer("merge-owner-link-user"),
+            HTTP_HX_REQUEST="true",
+        )
+
+        response = post_view(view, request, device_id=98)
+
+        assert NOT_OFFERED in response.content.decode()
+        assert read_mapping(Device.objects.get(pk=host.pk)).oob_id(self.server_key) is None
+        validation = validate_device_for_import(
+            view.librenms_api.get_device_info(98)[1], api=view.librenms_api, server_key=self.server_key
+        )
+        assert validation["serial_action"] == "merge_netbox_devices"
+        assert validation["merge_candidates"]["oob_named"]["pk"] == member.pk
+
     def test_libre_device_not_found_returns_htmx_error(self):
         """When get_validated_device_with_selections returns no libre_device, returns HTMX error."""
         view = self._make_view()
@@ -8588,19 +8651,19 @@ class TestAddAsOOBViewPost:
         entry = stored_mapping_for_test(Device.objects.get(pk=existing_device.pk))[self.server_key]
         assert entry == {"id": 10}
 
-    @pytest.mark.parametrize("lost", ["serial", "second holder", "address"])
+    @pytest.mark.parametrize("lost", ["serial", "second holder", "address", "name"])
     def test_aborts_when_the_match_of_the_controller_is_lost_before_the_lock(self, lost):
         """The attach decides under the lock that the row still identifies the Device as its controller."""
         from dcim.models import Device
         from ipam.models import IPAddress
 
         view = self._make_view()
-        by_serial = lost != "address"
+        by_serial = lost in ("serial", "second holder")
         target = make_device("oob-match-lost", serial="OOB-MATCH-LOST" if by_serial else "")
-        if not by_serial:
+        if lost == "address":
             target.oob_ip = make_ip(f"{ROW_ADDRESS}/32", assigned_object=make_interface(target, "mgmt0"))
             target.save()
-        self._register_oob_device(17, "oob-match-lost-bmc", serial=target.serial)
+        self._register_oob_device(17, target.name if lost == "name" else "oob-match-lost-bmc", serial=target.serial)
         request = make_view_request(
             "post",
             {"server_key": self.server_key, "existing_device_id": str(target.pk)},
@@ -8613,6 +8676,8 @@ class TestAddAsOOBViewPost:
                 Device.objects.filter(pk=target.pk).update(serial="REPLACED")
             elif lost == "second holder":
                 make_device("oob-match-lost-second", serial=target.serial)
+            elif lost == "name":
+                Device.objects.filter(pk=target.pk).update(name="oob-match-renamed")
             else:
                 IPAddress.objects.filter(pk=target.oob_ip_id).update(address="192.0.2.201/32")
 

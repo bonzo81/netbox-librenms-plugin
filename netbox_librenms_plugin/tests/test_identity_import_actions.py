@@ -57,6 +57,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
 from netbox_librenms_plugin.tests.view_test_helpers import with_shown, make_user_with_perms
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
 from netbox_librenms_plugin.utils import advisory_lock_key
+from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
 
 
 @pytest.fixture
@@ -378,15 +379,16 @@ class TestAChassisHasOneLinkHolder:
         assert stored(member) is None
 
     @pytest.mark.parametrize(
-        "row",
+        ("row", "refusal"),
         [
-            {"hostname": "member.example.net"},
-            {"hostname": "member.example.net", "serial": SERIAL},
-            {"hostname": "renamed.example.net", "serial": "MEMBER-SERIAL"},
+            ({"hostname": "member.example.net"}, REFUSALS[Reason.LINK_HELD_ELSEWHERE]),
+            ({"hostname": "member.example.net", "serial": SERIAL}, REFUSALS[Reason.LINK_HELD_ELSEWHERE]),
+            # The chassis is linked to another ID, so this match offers only the controller role.
+            ({"hostname": "renamed.example.net", "serial": "MEMBER-SERIAL"}, NOT_OFFERED),
         ],
         ids=["same name", "other serial", "other name"],
     )
-    def test_a_member_beside_a_link_holder_is_refused(self, client, server, row):
+    def test_a_member_beside_a_link_holder_is_refused(self, client, server, row, refusal):
         holder = seed_mapping(make_device(HIDDEN), SERVER, own=HOST_ID)
         member = make_device("member.example.net", serial="MEMBER-SERIAL")
         make_virtual_chassis("identity-action-vc", holder, member)
@@ -394,7 +396,7 @@ class TestAChassisHasOneLinkHolder:
 
         text = post(client, LINK, action="link", existing_device_id=str(member.pk))
 
-        assert REFUSALS[Reason.LINK_HELD_ELSEWHERE] in text
+        assert refusal in text
         assert holder.name not in text
         assert (stored(member), Device.objects.get(pk=member.pk).serial) == (None, "MEMBER-SERIAL")
 

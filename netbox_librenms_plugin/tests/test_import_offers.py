@@ -1873,6 +1873,23 @@ def test_a_modelled_controller_with_the_serial_of_its_row_takes_its_own_link(cli
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+def test_a_modelled_controller_in_a_linked_chassis_takes_no_own_link(client, server):
+    """The chassis has another host ID, so its member cannot take the row as its own; the row is the controller."""
+    holder = seed_mapping(make_device("chassis-holder"), SERVER, own=HOST_ID)
+    member = _modelled_as_a_controller(make_device("chassis-bmc", serial=SERIAL), by_platform=True)
+    make_virtual_chassis("offer-vc", holder, member)
+    serve(server, hostname=member.name, serial=SERIAL, os="idrac")
+    dialog = open_dialog(client)
+
+    assert dialog.form(LINK) is None
+    post(client, OOB, **dialog.form(OOB).fields)
+
+    assert read_mapping(Device.objects.get(pk=holder.pk)).oob_id(SERVER) == ROW_ID
+    assert stored(member) is None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_the_dialog_offers_only_a_winner_that_keeps_each_link(client, server):
     merge_that_would_lose_a_controller(server)
     dialog = open_dialog(client)
