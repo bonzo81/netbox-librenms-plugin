@@ -246,8 +246,8 @@
       // The browser reports the end also when the answer removed the control or the dialog.
       xhr.addEventListener('loadend', function() {
         requests.delete(request);
-        if (!isImport && !replaced && (xhr.status < 200 || xhr.status >= 300)) {
-          // The card keeps the values of its last answer, so its control must show them again.
+        if (!isImport && !replaced && source.isConnected) {
+          // No answer replaced the card, so its control must show the values that the import has.
           source.querySelectorAll('option').forEach(function(option) { option.selected = option.defaultSelected; });
         }
         refreshDialog();
