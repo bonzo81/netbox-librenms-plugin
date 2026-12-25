@@ -16,7 +16,8 @@ class IdentityBannerExtension(PluginTemplateExtension):
         from netbox_librenms_plugin.views.object_sync.identity_banner import stored_links
 
         obj, request = self.context["object"], self.context["request"]
-        view_class = getattr(request.resolver_match.func, "view_class", object)
+        # A request that no URL resolved has no match.
+        view_class = getattr(getattr(request.resolver_match, "func", None), "view_class", object)
         # The Sync page shows the banner of its own server.
         if issubclass(view_class, BaseLibreNMSSyncView) or not request.user.has_perm(PERM_VIEW_PLUGIN):
             return ""
