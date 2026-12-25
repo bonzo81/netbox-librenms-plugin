@@ -5965,7 +5965,11 @@ class _MergeViewHarness:
         _serve_linked_rows(self.librenms_server, self.server_key, winner, donor)
         request = make_view_request(
             "post",
-            {"server_key": self.server_key, "winner_pk": str(winner.pk)},
+            {
+                "server_key": self.server_key,
+                "winner_pk": str(winner.pk),
+                "candidate_pk": [str(winner.pk), str(donor.pk)],
+            },
             user=make_view_user(
                 f"merge-user-{winner.pk}-{donor.pk}",
                 [("change", Device)],
@@ -8202,7 +8206,11 @@ class TestPromoteAndMergeObjectScope:
         _serve_linked_rows(self.librenms_server, "default", winner, donor)
         request = make_view_request(
             "post",
-            {"winner_pk": str(winner.pk), "server_key": "default"},
+            {
+                "winner_pk": str(winner.pk),
+                "candidate_pk": [str(winner.pk), str(donor.pk)],
+                "server_key": "default",
+            },
             user=user,
             HTTP_HX_REQUEST="true",
         )

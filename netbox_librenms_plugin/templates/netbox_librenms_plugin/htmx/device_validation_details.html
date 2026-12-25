@@ -516,6 +516,7 @@
           <div class="text-muted small mb-2">Choose the winner (kept). The other becomes the donor (absorbed):</div>
           {% for direction in merge_directions %}
           {% with candidate=direction.candidate offer=direction.offer %}
+          <input type="hidden" name="candidate_pk" value="{{ candidate.pk }}">
           <div class="form-check mb-1">
             <input class="form-check-input merge-winner-radio" type="radio" name="winner_pk"
                    id="merge-winner-{{ candidate.pk }}-{{ libre_device.device_id }}"

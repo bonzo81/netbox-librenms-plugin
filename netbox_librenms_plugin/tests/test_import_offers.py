@@ -48,6 +48,7 @@ from netbox_librenms_plugin.tests.import_action_cases import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+from netbox_librenms_plugin.views.imports.offers import PAIR_CHANGED
 
 ACTIONS = (
     "link",
@@ -398,8 +399,9 @@ def _promotions(dialog, data, answer):
 
 def _merges(dialog, winner, answer):
     form = dialog.form(MERGE)
+    candidates = form.fields["candidate_pk"] if form is not None else [str(winner.pk)]
     offered = form is not None and form.enabled and str(winner.pk) in form.options.get("winner_pk", [])
-    yield MERGE, {"winner_pk": str(winner.pk)} | answer, form if offered else None
+    yield MERGE, {"winner_pk": str(winner.pk), "candidate_pk": candidates} | answer, form if offered else None
 
 
 @pytest.mark.django_db
@@ -556,3 +558,27 @@ class TestLimitedViewer:
         assert HIDDEN not in dialog.html
         assert "99871" not in dialog.html
         assert holder.get_absolute_url() not in dialog.html
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+class TestTheRequestWritesWhatTheFormShowed:
+    def test_a_merge_of_another_pair_is_refused(self, client, server):
+        case = MergeCase(server)
+        serve(server, **case.row)
+        form = open_dialog(client).form(MERGE)
+        seed_mapping(make_device("unseen-donor", serial="UNSEEN-SERIAL"), SERVER, own=99872)
+        serve(server, 99872, hostname="unseen-donor", ip="198.51.100.74")
+        serve(server, **{**case.row, "serial": "UNSEEN-SERIAL"})
+        before = _snapshot()
+
+        text = post(client, MERGE, **form.fields)
+
+        assert (PAIR_CHANGED in text, _snapshot() == before) == (True, True)
+
+    def test_a_merge_that_names_no_donor_is_refused(self, client, server):
+        case = MergeCase(server)
+        serve(server, **case.row)
+
+        assert not _written(client, MERGE, {"winner_pk": str(case.target.pk)})[0]
+        assert _written(client, MERGE, case.data)[0]
