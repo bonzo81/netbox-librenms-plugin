@@ -32,7 +32,7 @@ When a searched LibreNMS device looks like an OOB controller (by its OS/hardware
 ![OOB Detected validation panel, showing the OOB attach effect and the Add-as-OOB action](../img/oob/oob-detected-validation.png)
 
 !!! tip "Not seeing the panel?"
-    The panel only appears when **both** conditions hold: the incoming LibreNMS device's `os`/`hardware` (or hostname) matches an OOB pattern (`idrac`, `ilo`, `ipmi`, `bmc`, `drac`, `cimc`), **and** it matches an existing NetBox device by unique **serial** or by **management IP**. If the incoming hostname already matches a NetBox device name it takes the plain hostname-match path instead, and if the device is already linked to LibreNMS no OOB action is offered. (Device identifiers are blurred in these screenshots.)
+    The panel appears when the incoming LibreNMS device matches one NetBox device by **hostname**, **serial** or **management IP**, and one of these shows that it is an OOB controller: its `os`/`hardware` names an OOB type (`idrac`, `ilo`, `ipmi`, `bmc`, `drac`, `cimc`), one of its names has such a token and is not the name of the NetBox device, or its address is the OOB IP of the NetBox device or of a member of its Virtual Chassis. A serial match also offers the OOB role when the NetBox device, or another member of its Virtual Chassis, is linked to another LibreNMS ID. An incoming device that is already linked gets no OOB action. (Device identifiers are blurred in these screenshots.)
 
 ### Add as OOB
 
@@ -86,11 +86,14 @@ The validation details read the LibreNMS device when you open them. The search t
 Each action, and each **Link** action, reads the LibreNMS device again when you submit it. The action writes nothing and shows the reason when one of these is true:
 
 - The LibreNMS device no longer matches the NetBox device by its name, serial number or IP address.
+- The match is not certain. More than one NetBox object has the LibreNMS ID, the name, the serial number or the IP address, the hostname and the sysName name different objects, or a NetBox lookup failed.
 - The LibreNMS device answers at the out-of-band IP address of a different NetBox device. The address of a member of the same Virtual Chassis, or of a device that was merged into this one, is not a different device.
 - The LibreNMS device would become the host, but it looks like a controller. The rule applies to the NetBox device before the action and with the device type and the platform that the action writes.
 - Another NetBox object already has the LibreNMS ID.
 - Another member of the same Virtual Chassis already has a link to that server. **Add as OOB** stores the controller on the member that has the link.
 - A Virtual Chassis of the action has LibreNMS links on more than one member for that server. In a merge, this applies to the chassis of both devices.
+- The NetBox device, or a member of its Virtual Chassis, was merged into another device for that server. In a merge, this applies to both devices.
+- In a merge, another device was merged into the donor before. The marker of that device names the donor, so keep the donor instead.
 - LibreNMS reports no IP address for a device that has no link yet, and your selection of [host or controller](validation_and_configuration.md#import-a-device-without-an-ip-address) does not fit the action. A link that an action moves needs no address.
 - The data changed since you opened the validation details: the hostname, sysName, hardware, OS, version, serial number, IP address or location in LibreNMS, or the NetBox objects that match the device. For **Add as OOB**, a change of what the action does with the OOB IP is also a change, for example a new IP mapping that ignores the address. A new name that the action would write is also a change: the name of the device, or of the platform. An edit of the matched object, of a device of a merge, or of the Virtual Chassis member that has the LibreNMS link is a change. This rule applies to each form of the validation details, and to the platform window. Open the validation details again.
 - The NetBox device has a legacy LibreNMS ID. Convert it first, as described in [Custom Field Setup](../configuration/custom_field.md).
