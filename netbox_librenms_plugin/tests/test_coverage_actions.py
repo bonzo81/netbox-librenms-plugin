@@ -5047,6 +5047,81 @@ class TestDeviceConflictActionBranches:
         reloaded = Device.objects.get(pk=target.pk)
         assert (reloaded.serial, reloaded.device_type_id) == ("BEFORE123", target.device_type_id)
 
+    def test_a_chassis_that_loses_its_master_under_an_open_dialog_refuses_the_forced_type_change(self, client):
+        """Without a master, the new type of the member decides its serial, and the dialog showed no serial change."""
+        from dcim.models import Device, DeviceType, Manufacturer, VirtualChassis
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+        from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
+
+        master = make_device("branches-lost-master", serial="LOST-MASTER-1")
+        target = make_device("branches-lost-member", serial="BEFORE123")
+        chassis = make_virtual_chassis("branches-lost-chassis", master, target)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+        target = Device.objects.get(pk=target.pk)
+        target.primary_ip4 = ip_on(target, f"{ROW_ADDRESS}/32", "mgmt0")
+        target.save()
+        NormalizationRule.objects.create(
+            scope="serial",
+            match_pattern=r"^OLD-(.+)$",
+            replacement=r"\1",
+            manufacturer=target.device_type.manufacturer,
+        )
+        reported_type = DeviceType.objects.create(
+            manufacturer=Manufacturer.objects.create(name="Lost master maker", slug="lost-master-maker"),
+            model="Lost master",
+            slug="lost-master",
+            part_number="LOST-MASTER",
+        )
+        self._register_device(42, f"{target.name}-renamed", serial="OLD-0", hardware=reported_type.part_number)
+        client.force_login(make_view_user("branches-lost-master-user", [("change", Device)]))
+        data = {"server_key": self.server_key, "action": "update", "existing_device_id": target.pk, "force": "on"}
+        data = with_shown(client, 42, data)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=None)
+
+        response = client.post(
+            url_for("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 42}),
+            data,
+            HTTP_HX_REQUEST="true",
+        )
+
+        self._assert_htmx_error(response, SHOWN_CHANGED)
+        reloaded = Device.objects.get(pk=target.pk)
+        assert (reloaded.serial, reloaded.device_type_id) == ("BEFORE123", target.device_type_id)
+
+    def test_a_link_is_withheld_when_a_broken_serial_rule_stops_its_lock(self, client):
+        """The lock of a link reads the rules of every manufacturer, so the dialog reads them too."""
+        from dcim.models import Device, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        target = make_device("branches-broken-link", serial="ABC123")
+        other = Manufacturer.objects.create(name="Broken link other", slug="broken-link-other")
+        NormalizationRule.objects.create(
+            scope="serial",
+            match_pattern=r"^OLD-(.+)$",
+            replacement=r"\1",
+            manufacturer=target.device_type.manufacturer,
+        )
+        rule = NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^X-(.+)$", replacement=r"\1", manufacturer=other
+        )
+        # A QuerySet.update() skips clean(), as an upgrade from an older release can leave the rule.
+        NormalizationRule.objects.filter(pk=rule.pk).update(match_pattern="(")
+        self._register_device(42, target.name, serial="OLD-0")
+        client.force_login(make_view_user("branches-broken-link-user", [("change", Device)]))
+
+        details = client.get(
+            url_for("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": 42}),
+            {"server_key": self.server_key},
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert details.status_code == 200
+        assert details.context["offers"][Action.LINK].withheld
+        assert b'name="action" value="link"' not in details.content
+
     def test_a_type_update_is_withheld_when_a_broken_serial_rule_stops_its_locks(self, client):
         """The locks of a type change read the rules of every manufacturer, so the dialog reads them too."""
         from dcim.models import Device, DeviceType, Manufacturer

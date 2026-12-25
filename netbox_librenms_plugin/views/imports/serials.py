@@ -1,5 +1,6 @@
 """What an import action does with the serials of a Device: the dialog and the locked write decide it here."""
 
+import copy
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
@@ -26,6 +27,7 @@ from netbox_librenms_plugin.serial_identity import (
     locked_device_type,
     message_text,
     other_device_holder,
+    read_lock_rules,
     retype_conflict,
     retype_held,
     retype_lock,
@@ -82,6 +84,19 @@ def serial_state(device, incoming, *, rules: SerialRules, user) -> SerialState:
     return SerialState(same=same, differs=differs)
 
 
+def serial_contexts(device, device_type, incoming, *, rules: SerialRules) -> list[str] | None:
+    """Return the fingerprints of what decides *incoming* on *device* now and with *device_type*; None without a decision."""
+    if not isinstance(device, Device) or not display(incoming):
+        return None
+    changed = copy.copy(device)
+    if device_type is not None:
+        changed.device_type = device_type
+    try:
+        return [rules.for_device(obj).fingerprint for obj in (device, changed)]
+    except RuleConfigurationError:
+        return None
+
+
 def lock_serials(device, incoming, *, rules: SerialRules, retypes: bool) -> RetypeScope | None:
     """Take the serial identity locks of a write on *device*, before its claim and row locks; return the retype scope."""
     if retypes:
@@ -100,6 +115,8 @@ def set_row_values(
 
     The dialog decides on a copy. A writer passes the *locked* row, and the *scope* of :func:`lock_serials`.
     """
+    if not locked and use is not SerialUse.IGNORE:
+        read_lock_rules([incoming], rules=rules)
     # Read before the new type is set: the type that the Device has now selected the action.
     admitted = use is not SerialUse.IGNORE and display(incoming) and is_identity(incoming, rules.for_device(device))
     device_type = fields.get("device_type")
