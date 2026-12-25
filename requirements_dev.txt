@@ -1,4 +1,5 @@
-Django>=5.2,<6.2
+# No version: NetBox pins Django, and each supported NetBox release pins another one.
+Django
 packaging
 playwright>=1.66.0
 PyYAML

@@ -118,22 +118,17 @@ def test_no_test_module_registers_a_session_wide_plugin():
     )
 
 
-# Import root -> the distribution name that provides it.
-THIRD_PARTY_TEST_IMPORT_ROOTS = {
-    "django": "django",
-    "packaging": "packaging",
-    "playwright": "playwright",
-    "pytest": "pytest",
-    "requests": "requests",
-    "xdist": "pytest-xdist",
-    "yaml": "pyyaml",
-}
+# Import root -> its distribution, for each root that has another name.
+DISTRIBUTION_NAMES = {"xdist": "pytest-xdist", "yaml": "pyyaml"}
 
-# Gating NetBox ref -> the Django version its requirements.txt pins.
-NETBOX_REF_DJANGO_PINS = {
-    "v4.4.0": "5.2.5",
-    "v4.6.5": "6.0.7",
-}
+# NetBox and its requirements.txt provide these.
+NETBOX_IMPORT_ROOTS = frozenset(
+    "core dcim django_htmx django_rq django_tables2 drf_spectacular extras ipam netaddr netbox psycopg redis "
+    "rest_framework rq taggit tenancy users utilities virtualization".split()
+)
+
+# The dependencies of the plugin itself.
+PLUGIN_IMPORT_ROOTS = frozenset({"netbox_librenms_plugin", "re2"})
 
 
 def calls_get_librenms_id(tree: ast.AST) -> bool:
@@ -153,47 +148,47 @@ def calls_get_librenms_id(tree: ast.AST) -> bool:
     )
 
 
-def _third_party_roots_the_test_suite_imports():
-    """Return the third-party import roots the test modules use directly, at any indent."""
-    pattern = re.compile(r"^[ \t]*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
-    roots = set()
-    for module in (REPOSITORY_ROOT / "netbox_librenms_plugin" / "tests").rglob("*.py"):
-        roots.update(pattern.findall(module.read_text()))
-    return roots & THIRD_PARTY_TEST_IMPORT_ROOTS.keys()
+def _external_import_roots(tree: ast.AST) -> set[str]:
+    """Return the roots of the absolute imports in *tree* that the standard library does not provide."""
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            modules.add(node.module)
+    return {module.partition(".")[0] for module in modules} - sys.stdlib_module_names
+
+
+def _undeclared_imports(imported: set[str], requirements: str) -> list[str]:
+    """Return the roots of *imported* that NetBox, the plugin and *requirements* do not provide."""
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    lines = [line for line in requirements.splitlines() if line and not line.startswith(("#", "-"))]
+    names = {canonicalize_name(Requirement(line).name) for line in lines}
+    external = imported - NETBOX_IMPORT_ROOTS - PLUGIN_IMPORT_ROOTS
+    return sorted(root for root in external if canonicalize_name(DISTRIBUTION_NAMES.get(root, root)) not in names)
 
 
 def test_packages_the_test_suite_imports_directly_are_declared():
-    """Declare packages imported directly by the test suite."""
-    requirements = (REPOSITORY_ROOT / "requirements_dev.txt").read_text().splitlines()
-    names = {re.split(r"[<>=!~;\s]", requirement, maxsplit=1)[0].lower() for requirement in requirements}
-    imported = _third_party_roots_the_test_suite_imports()
-    assert imported, "the scan found no third-party import, so every name below would pass vacuously"
+    """A package that only a developer machine has fails the import in CI."""
+    test_modules = list((REPOSITORY_ROOT / "netbox_librenms_plugin" / "tests").rglob("*.py"))
+    local = {path.stem for path in (*test_modules, *(REPOSITORY_ROOT / "tools").glob("*.py"))}
+    imported = set().union(*(_external_import_roots(ast.parse(path.read_text())) for path in test_modules))
+    assert {"django", "pytest"} <= imported, "the scan found no known import, so the check below proves nothing"
 
-    undeclared = sorted(
-        THIRD_PARTY_TEST_IMPORT_ROOTS[root] for root in imported if THIRD_PARTY_TEST_IMPORT_ROOTS[root] not in names
-    )
+    undeclared = _undeclared_imports(imported - local, (REPOSITORY_ROOT / "requirements_dev.txt").read_text())
 
     assert not undeclared, f"imported by the test suite but not declared in requirements_dev.txt: {undeclared}"
 
 
-def test_declared_django_range_covers_every_gating_netbox_release():
-    """The dev requirements are installed next to NetBox, so a narrower range downgrades its Django."""
-    from packaging.requirements import Requirement
+def test_the_import_check_reports_an_unknown_package():
+    """The check must also find a package that no list names, at any indent."""
+    source = "import os\nimport dcim.models\nimport xdist\ndef parse():\n    from unknown_package import html\n"
+    imported = _external_import_roots(ast.parse(source))
 
-    workflow = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/test.yaml").read_text())
-    matrix = workflow["jobs"]["test-netbox"]["strategy"]["matrix"]["include"]
-    gating_refs = sorted({entry["netbox-ref"] for entry in matrix if not entry.get("experimental")})
-    assert gating_refs, "the matrix scan found no gating NetBox ref, so the checks below would pass vacuously"
-
-    unmapped = [ref for ref in gating_refs if ref not in NETBOX_REF_DJANGO_PINS]
-    assert not unmapped, f"record the Django pin of each gating NetBox ref in NETBOX_REF_DJANGO_PINS: {unmapped}"
-
-    declared = (REPOSITORY_ROOT / "requirements_dev.txt").read_text().splitlines()
-    requirements = [Requirement(line) for line in declared if line and not line.startswith(("#", "-"))]
-    django = next(requirement for requirement in requirements if requirement.name.lower() == "django")
-
-    excluded = sorted(ref for ref in gating_refs if not django.specifier.contains(NETBOX_REF_DJANGO_PINS[ref]))
-    assert not excluded, f"{django} excludes the Django pin of {excluded}"
+    assert _undeclared_imports(imported, "# note\npytest_xdist>=3.9.0\n") == ["unknown_package"]
+    assert _undeclared_imports(imported, "pytest-xdist\nunknown.package>=1\n") == []
 
 
 def test_testing_guide_uses_available_real_object_and_loopback_helpers():
