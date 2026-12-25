@@ -2163,21 +2163,57 @@ def test_remote_sub_unit_is_still_masked_by_its_port(recording_server, base, loc
 
 
 @pytest.mark.parametrize("other_name", ["ether1", "ether1-blue", "ether1-red.100"])
-@pytest.mark.parametrize("other_device", ["controller", "neighbour"])
-def test_names_of_another_device_do_not_change_the_names_of_a_port(other_device, other_name):
+def test_names_of_a_neighbour_do_not_change_the_names_of_a_port(other_name):
     """Only the ports of one device can have a name conflict or a sub-unit relation."""
-    port = {"port_id": 1, "ifName": "ether1-red", "ifDescr": "ether1-red", "ifType": "ethernetCsmacd"}
-    rec = _ports(port)
-    if other_device == "controller":
-        other_port = {"port_id": 2, "ifName": other_name, "ifDescr": other_name, "ifType": "ethernetCsmacd"}
-        rec["responses"]["GET /api/v0/devices/2/ports"] = {"status": "ok", "ports": [other_port]}
-    else:
-        link = {"id": 1, "local_port_id": 1, "remote_device_id": 9, "remote_port": other_name}
-        rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+    rec = _ports({"port_id": 1, "ifName": "ether1-red", "ifDescr": "ether1-red", "ifType": "ethernetCsmacd"})
+    link = {"id": 1, "local_port_id": 1, "remote_device_id": 9, "remote_port": other_name}
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
 
-    anonymized = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]
+    port = _response(anonymize_recording(rec), "GET /api/v0/devices/1/ports")["ports"][0]
 
-    assert (anonymized["ifName"], anonymized["ifDescr"]) == ("ether1", "ether1")
+    assert (port["ifName"], port["ifDescr"]) == ("ether1", "ether1")
+
+
+def test_a_controller_port_does_not_take_the_name_of_a_host_port():
+    """The interfaces tab puts the ports of a host and its OOB controller on one NetBox device."""
+    rec = _ports({"port_id": 1, "ifName": "eth0-red", "ifType": "ethernetCsmacd"})
+    controller_port = {"port_id": 2, "ifName": "eth0", "ifType": "ethernetCsmacd"}
+    rec["responses"]["GET /api/v0/devices/2/ports"] = {"status": "ok", "ports": [controller_port]}
+    rec["meta"] = {"oob_id": 2}
+    link = {"id": 1, "local_port_id": 1, "remote_device_id": 2, "remote_port": "eth0-red"}
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+
+    anonymized = anonymize_recording(rec)
+    responses = anonymized["responses"]
+    host = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]
+    controller = responses[f"GET /api/v0/devices/{anonymized['meta']['oob_id']}/ports"]["ports"][0]
+
+    assert controller["ifName"] == "eth0"
+    assert re.fullmatch(r"iface-[0-9a-f]{6}", host["ifName"])
+    # A link to a recorded device reads the same name map.
+    assert _response(anonymized, "GET /api/v0/devices/1/links")["links"][0]["remote_port"] == host["ifName"]
+
+
+def test_two_ports_with_the_same_two_names_keep_the_names_apart(recording_server):
+    """Two names that the same two ports hold still conflict, so a sub-unit still finds its parent."""
+    names = [("ether1", "ether1-red"), ("ether1-red", "ether1"), ("ether1.100", "ether9")]
+    rec = _ports(
+        *(
+            {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "ethernetCsmacd"}
+            for i, (if_name, if_descr) in enumerate(names, 1)
+        )
+    )
+    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
+
+    def resolve(recording):
+        _server, api = recording_server(recording)
+        _ports_ok, ports = api.get_ports(recording["device_id"])
+        _stack_ok, stack = api.get_port_stack(recording["device_id"])
+        relationships = api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})
+        index = {port["port_id"]: i for i, port in enumerate(ports["ports"])}
+        return {index[child]: index[parent] for child, parent in relationships["sub_interfaces"].items()}
+
+    assert resolve(rec) == resolve(anonymize_recording(rec)) == {2: 0}
 
 
 def test_a_neighbour_keeps_its_own_name_map():

@@ -938,8 +938,10 @@ class _Rules(NamedTuple):
     # across recordings: anonymize_recording always passes a fresh dict, and None means "no
     # recording context", which only a direct _Rules() in a test produces.
     doc_ips: dict | None = None
+    # The LibreNMS IDs of the devices whose responses the recording holds.
+    recorded_devices: frozenset = frozenset()
     # For each device (see _name_owner), the anonymized name of each of its raw port names.
-    interface_names: Mapping[int | str, Mapping[str, str]] = MappingProxyType({})
+    interface_names: Mapping[int | str | None, Mapping[str, str]] = MappingProxyType({})
 
 
 # A serial port_name_pattern is a short template like "ttyS{N}" / "Line {N}" (the model caps it at
@@ -986,37 +988,41 @@ def _is_interface_name(key, value):
     return key in INTERFACE_NAME_KEYS and isinstance(value, str) and value not in ("", "-")
 
 
-def _name_owner(key, row, device):
+def _name_owner(key, row, recorded_devices):
     """
     Identify the device whose port a name in *row* names.
 
     Args:
         key (str): The interface-name key.
         row (dict): The row that holds the name.
-        device (int): The LibreNMS ID of the device that the response describes.
+        recorded_devices (frozenset[int]): The LibreNMS IDs of the devices that the recording holds.
 
     Returns:
-        int | str: The LibreNMS device ID, or the hostname of a neighbour that LibreNMS does not know.
+        int | str | None: The LibreNMS device ID of a neighbour, or its hostname when LibreNMS does not
+            know it. None for a recorded device: a host and its OOB controller share one NetBox device.
 
     """
     if key != "remote_port":
-        return device
-    return _database_id(row.get("remote_device_id")) or str(row.get("remote_hostname") or "").strip().casefold()
+        return None
+    device = _database_id(row.get("remote_device_id"))
+    if device in recorded_devices:
+        return None
+    return device or str(row.get("remote_hostname") or "").strip().casefold()
 
 
-def _collect_interface_names(obj, device, found):
+def _collect_interface_names(obj, recorded_devices, found):
     """Add the ports that hold each raw name to *found*, by device and name; a link adds only the name."""
     if isinstance(obj, dict):
         for key, value in obj.items():
             if _is_interface_name(key, value):
-                ports = found[_name_owner(key, obj, device)][value]
+                ports = found[_name_owner(key, obj, recorded_devices)][value]
                 if key != "remote_port":
                     ports.add(_database_id(obj.get("port_id")) or f"row-{id(obj)}")
             else:
-                _collect_interface_names(value, device, found)
+                _collect_interface_names(value, recorded_devices, found)
     elif isinstance(obj, list):
         for item in obj:
-            _collect_interface_names(item, device, found)
+            _collect_interface_names(item, recorded_devices, found)
 
 
 def _map_interface_names(ports_by_name, rules):
@@ -1037,10 +1043,14 @@ def _map_interface_names(ports_by_name, rules):
 
     """
     mapped = {name: _anon_interface_name(name, rules) for name in ports_by_name}
-    holders = defaultdict(set)
+    names_by_kept = defaultdict(set)
     for name, kept in mapped.items():
-        holders[kept].add(frozenset(ports_by_name[name] or {name}))
-    hashed = {name for name, kept in mapped.items() if kept != name and len(holders[kept]) > 1}
+        names_by_kept[kept].add(name)
+    hashed = set()
+    for kept, names in names_by_kept.items():
+        ports = set().union(*(ports_by_name[name] or {name} for name in names))
+        if len(names) > 1 and len(ports) > 1:
+            hashed |= names - {kept}
     sub_units = {}
     for name in ports_by_name:
         sub_unit = _split_sub_unit(name)
@@ -1053,20 +1063,20 @@ def _map_interface_names(ports_by_name, rules):
     return mapped
 
 
-def _walk(obj, rules, device, container=None):
-    """Recursively anonymize the parsed JSON body (dict/list/scalar) of a response for *device*."""
+def _walk(obj, rules, container=None):
+    """Recursively anonymize a parsed JSON body (dict/list/scalar)."""
     if isinstance(obj, dict):
         anonymized = {}
         for key, value in obj.items():
             if isinstance(value, (dict, list)):
-                anonymized[key] = _walk(value, rules, device, key)
+                anonymized[key] = _walk(value, rules, key)
             elif _is_interface_name(key, value):
-                anonymized[key] = rules.interface_names[_name_owner(key, obj, device)][value]
+                anonymized[key] = rules.interface_names[_name_owner(key, obj, rules.recorded_devices)][value]
             else:
                 anonymized[key] = _anon_value(key, value, rules, container)
         return anonymized
     if isinstance(obj, list):
-        return [_walk(item, rules, device, container) for item in obj]
+        return [_walk(item, rules, container) for item in obj]
     return obj
 
 
@@ -1105,18 +1115,16 @@ def anonymize_recording(recording, *, salt="", serial_key=None):
         serial_default_labels=_compile_serial_default_labels(recording),
         doc_ips={},
     )
-    # A route without a device ID describes the recorded device.
-    responses = [
-        (route, body, _database_id(match[2] if (match := _DEVICE_ROUTE_RE.search(route)) else recording["device_id"]))
-        for route, body in recording.get("responses", {}).items()
-    ]
+    responses = recording.get("responses", {})
+    routes = filter(None, map(_DEVICE_ROUTE_RE.search, responses))
+    recorded_devices = frozenset({_database_id(recording["device_id"]), *(int(route[2]) for route in routes)} - {None})
     ports_by_name = defaultdict(lambda: defaultdict(set))
-    for _route, body, device in responses:
-        _collect_interface_names(body, device, ports_by_name)
+    _collect_interface_names(responses, recorded_devices, ports_by_name)
     rules = rules._replace(
-        interface_names={device: _map_interface_names(names, rules) for device, names in ports_by_name.items()}
+        recorded_devices=recorded_devices,
+        interface_names={device: _map_interface_names(names, rules) for device, names in ports_by_name.items()},
     )
-    out["responses"] = {database_ids.route(route): _walk(body, rules, device) for route, body, device in responses}
+    out["responses"] = {database_ids.route(route): _walk(body, rules) for route, body in responses.items()}
     expected = recording.get("expected")
     if isinstance(expected, dict):
         out["expected"] = dict(expected)
