@@ -2442,6 +2442,7 @@ class DeviceConflictActionView(
                 incoming,
                 rules=serial_rules,
                 user=self.request.user,
+                serial_matched=plan.serial_matched,
                 locked=True,
                 scope=scope,
                 planned=plan.serial,

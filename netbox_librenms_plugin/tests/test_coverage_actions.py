@@ -4892,6 +4892,7 @@ class TestDeviceConflictActionBranches:
         from dcim.models import Device, DeviceType, Manufacturer
 
         from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import RETYPE_HELD
 
         view = self._make_view()
         tag = f"branches-retype-{action}".replace("_", "-")
@@ -4914,8 +4915,12 @@ class TestDeviceConflictActionBranches:
         response = post_view(view, request, device_id=42)
 
         assert response.headers.get("HX-Reswap") == "none"
-        # The serial check runs first under the new type and names the holder that this user can see.
-        self._assert_htmx_error(response, f"Serial conflict: 'XABC' is already assigned to device '{holder.name}'")
+        if action == "link":
+            # The serial check runs first under the new type and names the holder that this user can see.
+            self._assert_htmx_error(response, f"Serial conflict: 'XABC' is already assigned to device '{holder.name}'")
+        else:
+            self._assert_htmx_error(response, RETYPE_HELD)
+            assert holder.name.encode() not in response.content
         assert Device.objects.get(pk=target.pk).device_type_id == old_type_id
 
     @pytest.mark.parametrize("action", ["link", "update_type"])
@@ -4960,6 +4965,84 @@ class TestDeviceConflictActionBranches:
         self._assert_htmx_error(response, expected)
         target.refresh_from_db()
         assert (target.device_type_id, stored_mapping_for_test(target)) == (old_type_id, None)
+
+    def test_a_type_update_refuses_when_the_reported_type_gets_a_rule_that_loses_the_matched_serial(self):
+        """The reported type moves to the ruled manufacturer after the offer and before the locks."""
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.views.imports.serials import SERIAL_MATCH_LOST
+
+        view = self._make_view()
+        target = make_device("branches-retype-moved", serial="XABC")
+        plain, ruled = (
+            Manufacturer.objects.create(name=f"Retype moved {n}", slug=f"retype-moved-{n}") for n in ("plain", "ruled")
+        )
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^X(AB)C$", replacement=r"\1", manufacturer=ruled
+        )
+        new_type = DeviceType.objects.create(
+            manufacturer=plain, model="Retype moved", slug="retype-moved", part_number="RETYPE-MOVED-HW"
+        )
+        old_type_id = target.device_type_id
+        self._register_device(42, "branches-retype-moved-source", serial="XABC", hardware=new_type.part_number)
+        request = self._request("update_type", target, "branches-retype-moved-user", force="on")
+
+        response = _post_at_the_first_lock(
+            view, request, 42, lambda: DeviceType.objects.filter(pk=new_type.pk).update(manufacturer=ruled)
+        )
+
+        self._assert_htmx_error(response, SERIAL_MATCH_LOST)
+        target.refresh_from_db()
+        assert target.device_type_id == old_type_id
+
+    def test_a_type_update_keeps_a_serial_that_two_devices_share_when_the_rules_stay(self):
+        """The update writes no serial, so a duplicate from before is no reason to refuse the type."""
+        from dcim.models import DeviceType
+
+        view = self._make_view()
+        target = make_device("branches-retype-shared", serial="SHARED-SN-1", librenms_cf={self.server_key: 42})
+        make_device("branches-retype-shared-other", serial="SHARED-SN-1")
+        new_type = DeviceType.objects.create(
+            manufacturer=target.device_type.manufacturer,
+            model="Retype shared",
+            slug="retype-shared",
+            part_number="RETYPE-SHARED-HW",
+        )
+        self._register_device(42, target.name, serial="SHARED-SN-1", hardware=new_type.part_number)
+
+        response = post_view(
+            view, self._request("update_type", target, f"{target.name}-user", force="on"), device_id=42
+        )
+
+        self._assert_success(response)
+        target.refresh_from_db()
+        assert target.device_type_id == new_type.pk
+
+    def test_a_name_link_ignores_a_serial_that_has_no_identity_for_the_device(self):
+        """The rule of the Device's own manufacturer keeps only "AB"; the type does not change."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        view = self._make_view()
+        target = make_device("branches-link-no-identity")
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^X(AB)C$", replacement=r"\1", manufacturer=target.device_type.manufacturer
+        )
+        other_type = DeviceType.objects.create(
+            manufacturer=Manufacturer.objects.create(name="Link other maker", slug="link-other-maker"),
+            model="Link other",
+            slug="link-other",
+        )
+        other = make_device("branches-link-no-identity-other", serial="XABC")
+        Device.objects.filter(pk=other.pk).update(device_type=other_type)
+        self._register_device(42, target.name, serial="XABC")
+
+        response = post_view(view, self._request("link", target, f"{target.name}-user"), device_id=42)
+
+        self._assert_success(response)
+        assert stored_mapping_for_test(Device.objects.get(pk=target.pk)) == {self.server_key: 42}
 
     @pytest.mark.parametrize("shape", ["chassis-members", "device-modules"])
     def test_a_forced_type_change_refuses_two_serials_that_the_new_rules_key_to_one(self, shape):
