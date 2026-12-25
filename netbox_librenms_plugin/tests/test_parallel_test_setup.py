@@ -260,15 +260,15 @@ def test_lint_workflow_python_meets_the_project_minimum():
     assert floor_match is not None, f"requires-python has no inclusive floor: {requires_python!r}"
 
     workflow = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/lint-format.yaml").read_text())
-    setup_python_steps = [
+    setup_uv_steps = [
         step
         for step in workflow["jobs"]["format-and-lint"]["steps"]
-        if str(step.get("uses", "")).startswith("actions/setup-python@")
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
     ]
-    assert len(setup_python_steps) == 1
+    assert len(setup_uv_steps) == 1
 
     floor = tuple(int(part) for part in floor_match.group(1).split("."))
-    workflow_version = tuple(int(part) for part in str(setup_python_steps[0]["with"]["python-version"]).split("."))
+    workflow_version = tuple(int(part) for part in str(setup_uv_steps[0]["with"]["python-version"]).split("."))
     width = max(len(floor), len(workflow_version))
     assert workflow_version + (0,) * (width - len(workflow_version)) >= floor + (0,) * (width - len(floor))
 
