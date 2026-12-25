@@ -23,15 +23,11 @@ _IMPORT_NAMING_CONTROL_SELECTORS = ("#use-sysname-toggle", "#strip-domain-toggle
 
 def import_row_hx_include(source_device_id: int) -> str:
     """Return the complete selector list for one import row's HTMX requests."""
-    return ", ".join((import_row_controls(source_device_id), *_IMPORT_NAMING_CONTROL_SELECTORS))
-
-
-def import_row_controls(source_device_id: int) -> str:
-    """Return the selectors of the row's own controls: a dialog posts its naming preferences itself."""
     source_device_id = coerce_positive_int(source_device_id)
     # The modal can hold a control with the same name, so the row is the scope.
     row = f"#device-row-{source_device_id}"
-    return ", ".join(f"{row} [name={prefix}_{source_device_id}]" for prefix in _IMPORT_ROW_CONTROL_PREFIXES)
+    selectors = [f"{row} [name={prefix}_{source_device_id}]" for prefix in _IMPORT_ROW_CONTROL_PREFIXES]
+    return ", ".join((*selectors, *_IMPORT_NAMING_CONTROL_SELECTORS))
 
 
 class ImportObjectType(StrEnum):
@@ -202,6 +198,20 @@ def parse_import_row_intent(
         host_device_id=_optional_pk(data, f"host_device_{source_device_id}"),
         declared=_optional_declared(_single_value(data, f"declared_{source_device_id}")),
     )
+
+
+def import_row_fields(intent: ImportRowIntent) -> dict[str, str]:
+    """Return the form fields that ``parse_import_row_intent`` reads as *intent*."""
+    values = {
+        "object_type": intent.object_type,
+        "vm_placement": intent.vm_placement_method,
+        "role": intent.role_id,
+        "rack": intent.rack_id,
+        "cluster": intent.cluster_id,
+        "host_device": intent.host_device_id,
+        "declared": intent.declared,
+    }
+    return {f"{name}_{intent.source_device_id}": str(value) for name, value in values.items() if value is not None}
 
 
 def compile_import_row_plan(intent: ImportRowIntent) -> ImportRowPlan:

@@ -5,23 +5,26 @@ Each test opens the real dialog and posts to the real views, with the database a
 """
 
 from itertools import product
+from urllib.parse import urlencode
 
 import pytest
-from dcim.models import Device, DeviceType, Interface, Manufacturer, Platform
+from dcim.models import Device, DeviceType, Interface, Manufacturer, Platform, Rack
 from django.core.cache import cache
 from django.db import connection
-from django.urls import reverse
+from django.urls import resolve, reverse
 from ipam.models import IPAddress
 from virtualization.models import VirtualMachine, VMInterface
 
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
+from netbox_librenms_plugin.import_plan import parse_import_row_intent
 from netbox_librenms_plugin.models import DeviceTypeMapping, PlatformMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     ip_on,
+    make_cluster,
     make_device,
     make_ip,
     make_superuser,
@@ -700,7 +703,7 @@ class TestTheStateThatTheWriteLeaves:
 def _window(client, dialog):
     """Open the platform window with the button of *dialog*."""
     (button,) = [tag for tag in open_tags(dialog.html, "button") if tag.get("aria-label") == "Map or create platform"]
-    response = client.get(button["hx-get"], headers={"HX-Request": "true"})
+    response = client.get(f"{button['hx-get']}&{urlencode(dialog.answer)}", headers={"HX-Request": "true"})
     return read_dialog(response.content.decode())
 
 
@@ -1022,6 +1025,43 @@ class TestTheOpenDialogStaysUsable:
         assert _submitted(client, LINK, form.fields)[:2] == (True, False)
         device.refresh_from_db()
         assert device.device_type == _device_type("Row type")
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+class TestTheFormsRepeatTheChoicesOfTheRow:
+    def test_a_vm_match_that_only_the_vm_mode_finds(self, client, server):
+        vm_by_address(server)
+        make_device("serial-owner", serial=SERIAL)
+        serve(server, hostname="new-name.example.net", serial=SERIAL)
+        form = open_dialog(client, **{f"object_type_{ROW_ID}": "virtualmachine"}).form(LINK, action="update")
+
+        written, refused, text = _submitted(client, LINK, form.fields)
+
+        assert (written, refused) == (True, False), text
+        assert stored(VirtualMachine.objects.get()) == {SERVER: ROW_ID}
+
+    @pytest.mark.parametrize("as_vm", [False, True])
+    @pytest.mark.parametrize("ip", [ADDRESS, ""])
+    def test_each_form_has_the_choices_that_the_dialog_was_validated_with(self, client, server, as_vm, ip):
+        device = LinkCase(server).target
+        role = device.role_id
+        if as_vm:
+            choices = {"object_type": "virtualmachine", "vm_placement": "cluster", "cluster": make_cluster("offer").pk}
+        else:
+            choices = {"object_type": "device", "rack": Rack.objects.create(name="offer", site=device.site).pk}
+        row = {f"{name}_{ROW_ID}": str(value) for name, value in {**choices, "role": role, "declared": "host"}.items()}
+        serve(server, hostname=device.name, ip=ip)
+        intent = parse_import_row_intent(row, ROW_ID)
+        seed_mapping(device, SERVER, own=HOST_ID)
+
+        dialog = open_dialog(client, **row)
+
+        forms = dialog.forms + _window(client, dialog).forms + _confirmation(client, dialog).forms
+        assert {MAP_TYPE, LINK, MAP_PLATFORM, "create_platform_from_import"} <= {
+            resolve(form.url).url_name for form in forms
+        }
+        assert {parse_import_row_intent(form.fields, ROW_ID) for form in forms} == {intent}
 
 
 @pytest.mark.django_db

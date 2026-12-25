@@ -23,8 +23,8 @@
   <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
 </div>
 
-{# Each request of the dialog carries the answer for a device without an IP address. #}
-<div class="modal-body"{% if declared_vals %} hx-vals="{{ declared_vals }}"{% endif %}>
+{# Each request of the dialog carries the present answer of its control for a device without an IP address. #}
+<div class="modal-body"{% if declared_choices %} hx-include="#dialog-declared-{{ libre_device.device_id }}"{% endif %}>
 
   {# Compute existing device URL once for use throughout #}
   {% if validation.existing_device %}
@@ -84,8 +84,7 @@
                           hx-sync="this:replace"
                           hx-target="#htmx-modal-content"
                           hx-swap="innerHTML"
-                          hx-include="#use-sysname-toggle, #strip-domain-toggle"
-                          hx-vals="unset">
+                          hx-include="#use-sysname-toggle, #strip-domain-toggle">
                     {% for choice, label in declared_choices %}
                       <option value="{{ choice.value }}"{% if choice == declared %} selected{% endif %}>{{ label }}</option>
                     {% endfor %}

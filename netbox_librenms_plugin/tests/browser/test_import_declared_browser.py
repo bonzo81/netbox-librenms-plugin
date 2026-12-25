@@ -94,7 +94,7 @@ def _import_row(declared, role=""):
         "reverse": lambda *args, **kwargs: UPDATE_URL,
     }
     selectors = {"_IMPORT_ROW_CONTROL_PREFIXES", "_IMPORT_NAMING_CONTROL_SELECTORS"}
-    _definitions("import_plan.py", selectors | {"import_row_controls", "import_row_hx_include"}, namespace)
+    _definitions("import_plan.py", selectors | {"import_row_hx_include"}, namespace)
     controls = {"render_netbox_role", "render_declared", "_row_update_attrs"}
     _definitions("tables/device_status.py", controls, namespace)
     roles = [SimpleNamespace(pk=pk, name=f"Role {pk}") for pk in (1, 2)]
