@@ -134,7 +134,7 @@
                         {% endif %}
                       </span>
                       <div class="flex-grow-1 d-flex align-items-center gap-2">
-                        <code class="flex-grow-1 mb-0">{{ member.suggested_name|default:member.name|default:"(unknown)" }}
+                        <code class="flex-grow-1 mb-0">{% firstof member.suggested_name member.name "(unknown)" %}
                         {% if member.is_master %}
                           <span class="badge bg-success text-white">Master</span>
                         {% endif %}
