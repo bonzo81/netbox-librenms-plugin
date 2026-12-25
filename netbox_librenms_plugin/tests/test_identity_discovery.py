@@ -4,6 +4,7 @@ Discovery binds a LibreNMS row to a NetBox object only when the row can be that 
 Each test goes through a real view, the database and the LibreNMS stub.
 """
 
+import json
 import re
 
 import pytest
@@ -429,6 +430,16 @@ class TestAUserWhoMayNotLinkTheObject:
         assert "leaf-1" in page
         assert _stored(device) == {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}
 
+    def test_a_failed_refresh_of_a_controller_names_the_controller(self, client, stub, login):
+        device = make_device("controller-fails", librenms_cf={SERVER: {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}})
+        ConsoleServerPort.objects.create(device=device, name="console 1")
+        stub.register(f"/api/v0/devices/{CONTROLLER_ID}/links", {"status": "error"}, status=500)
+
+        texts = _refresh(client, device, "cable")
+
+        assert [text for text in texts if "controller" in text], texts
+        assert not [text for text in texts if "host mapping" in text]
+
     @pytest.mark.parametrize("finds", ["its own controller", "nothing"])
     def test_a_device_with_only_a_controller_link_keeps_its_tabs_without_a_host(self, client, stub, login, finds):
         device = make_device("controller-only", librenms_cf={SERVER: {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}})
@@ -441,4 +452,7 @@ class TestAUserWhoMayNotLinkTheObject:
         assert ("data-librenms-not-found" in page) is (finds == "nothing")
         assert 'id="librenms-sync-tabs"' in page
         assert re.findall(r'data-tab-id="(\w+)"', page) == ["cables"]
+        # The browser code locks the page when a tab of this contract has no pane.
+        [contract] = re.findall(r'<script id="librenms-sync-cache-contract"[^>]*>(.*?)</script>', page)
+        assert list(json.loads(contract)["tabs"]) == ["cables"]
         assert f'hx-post="{reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[device.pk])}"' in page
