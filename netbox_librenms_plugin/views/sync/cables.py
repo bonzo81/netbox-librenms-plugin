@@ -225,12 +225,16 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
 
         """
         self._cable_row_identity_error = False
-        self._cable_source_permission_error = False
+        self._cable_source_refusal = None
         self._incomplete_sources = set()
         server_key = getattr(self, "_post_server_key", None) or self.librenms_api.server_key
         cache_obj = get_librenms_sync_device(obj, server_key=server_key) or obj
         if not self.restricted_queryset(Device, "view").filter(pk=cache_obj.pk).exists():
-            self._cable_source_permission_error = True
+            self._cable_source_refusal = "You do not have permission to view the LibreNMS cable source device."
+            return None
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(cache_obj)) is not None:
+            self._cable_source_refusal = refusal
             return None
         self._cache_device = cache_obj
         cache_key = self.get_cache_key(cache_obj, "links", server_key)
@@ -970,11 +974,8 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
             bool: True when cable sync can continue.
 
         """
-        if getattr(self, "_cable_source_permission_error", False):
-            messages.error(
-                self.request,
-                "You do not have permission to view the LibreNMS cable source device.",
-            )
+        if refusal := getattr(self, "_cable_source_refusal", None):
+            messages.error(self.request, refusal)
             return False
 
         if getattr(self, "_cable_row_identity_error", False):
@@ -1673,6 +1674,8 @@ class CableRemoteCreateView(SyncCablesView):
         self._post_server_key = server_key
         row_id = data.get("row_id", "")
         links = self.get_cached_links_data(request, obj)
+        if self._cable_source_refusal:
+            return None, HttpResponse(self._cable_source_refusal, status=409, content_type="text/plain")
         if links is None:
             error = render_sync_cache_miss(request, "Cables") if request.method == "GET" else None
             if error is None:

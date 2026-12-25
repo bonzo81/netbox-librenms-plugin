@@ -1482,6 +1482,10 @@ class CreateVRFFromIPRowView(SyncIPAddressesView):
         if isinstance(obj, Device) and build_migrated_context(obj, server_key).get("migrated_to_marker"):
             messages.error(request, "This LibreNMS source has been migrated and is read-only.")
             return self.redirect_to_ip_tab(request, obj)
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(obj)) is not None:
+            messages.error(request, refusal)
+            return self.redirect_to_ip_tab(request, obj)
         snapshot = self.get_cached_ip_snapshot(obj)
         if snapshot is None:
             messages.error(request, "Cache has expired. Please refresh the IP data.")
