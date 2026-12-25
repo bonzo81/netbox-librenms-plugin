@@ -193,11 +193,16 @@ def _detect_oob_type_from_name(name):
     return normalize_oob_type(name, "")
 
 
+def _oob_type_of_names(libre_device: dict) -> str | None:
+    """Return the OOB type in the hostname or the sysName of a LibreNMS row, or None; the hostname can be an address."""
+    return normalize_oob_type(libre_device.get("hostname"), libre_device.get("sysName"))
+
+
 def oob_type_of_row(libre_device: dict) -> str:
     """Return the type of a LibreNMS row that is a controller: from its OS or hardware, its name, or the generic one."""
     return (
         normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", ""))
-        or _detect_oob_type_from_name(libre_device.get("hostname") or libre_device.get("sysName") or "")
+        or _oob_type_of_names(libre_device)
         or "oob"
     )
 
@@ -757,10 +762,7 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     # signal (incoming os/hardware or hostname looks OOB, or the existing device's name looks OOB)
     # or an existing link to a DIFFERENT id before treating a name mismatch as a chassis pair.
     existing_oob_from_name = _detect_oob_type_from_name(existing_by_serial.name)
-    incoming_oob_signal = bool(
-        oob_type_from_libre
-        or _detect_oob_type_from_name(libre_device.get("hostname") or libre_device.get("sysName") or "")
-    )
+    incoming_oob_signal = bool(oob_type_from_libre or _oob_type_of_names(libre_device))
     has_oob_signal = incoming_oob_signal or bool(existing_oob_from_name)
     # A name match normally means "just link" — but not when LibreNMS itself reports the incoming
     # device as an OOB controller (os/hardware → oob_type_from_libre). An iDRAC/iLO/IPMI sharing the
