@@ -1940,7 +1940,7 @@ class TestIdentityOwners:
         built = []
 
         def record(instance, **kwargs):
-            built.append(instance.custom_field_data["librenms_id"])
+            built.append(stored_mapping_for_test(instance))
 
         post_init.connect(record, sender=Device)
         try:
