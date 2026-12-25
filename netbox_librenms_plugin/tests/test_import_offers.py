@@ -1824,6 +1824,20 @@ def test_a_modelled_controller_takes_the_controller_row_as_its_own_link(client, 
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+@pytest.mark.parametrize(("hostname", "action"), [("link.example.net", "link"), ("bmc-2.example.net", "update")])
+def test_a_modelled_controller_with_the_serial_of_its_row_takes_its_own_link(client, server, hostname, action):
+    target = _modelled_as_a_controller(LinkCase(server).target, by_platform=True)
+    Device.objects.filter(pk=target.pk).update(serial=SERIAL)
+    serve(server, hostname=hostname, os="idrac", serial=SERIAL)
+
+    form = open_dialog(client).form(LINK, action=action)
+    post(client, LINK, **form.fields)
+
+    assert read_mapping(Device.objects.get(pk=target.pk)).own_id(SERVER) == ROW_ID
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_the_dialog_offers_only_a_winner_that_keeps_each_link(client, server):
     merge_that_would_lose_a_controller(server)
     dialog = open_dialog(client)
