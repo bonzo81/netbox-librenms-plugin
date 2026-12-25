@@ -25,6 +25,7 @@ from django.db.models.fields.json import KeyTransform
 
 from netbox_librenms_plugin.constants import OOB_TYPE_PATTERN, OOB_TYPES, normalize_oob_type
 from netbox_librenms_plugin.librenms_ids import (
+    LIBRENMS_ID_TEXT_PATTERN,
     coerce_librenms_id,
     librenms_id_text_pattern,
     normalize_librenms_port_id,
@@ -487,6 +488,8 @@ def _legacy_text_holders(model, identity: int):
     """Yield the rows whose bare legacy text reads as *identity*; no lookup pattern matches a form such as "4_2"."""
     stored_type = Func(KeyTransform(_MAPPING_KEY, _STORAGE_FIELD), function="jsonb_typeof", output_field=TextField())
     rows = model.objects.annotate(_librenms_id_type=stored_type).filter(_librenms_id_type="string")
+    # The lookup finds a plain number, so only the other texts need the decoder.
+    rows = rows.exclude(**{f"{_STORAGE_FIELD}__{_MAPPING_KEY}__regex": LIBRENMS_ID_TEXT_PATTERN})
     for row in rows.iterator(chunk_size=LEGACY_SCAN_BATCH):
         if read_mapping(row).legacy.readable_id == identity:
             yield row
