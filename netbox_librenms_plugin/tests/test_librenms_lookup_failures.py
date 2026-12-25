@@ -581,19 +581,22 @@ def test_the_device_status_list_answers_with_a_server_that_has_no_api_token(clie
 
 
 @pytest.mark.django_db
-def test_the_batch_cache_reader_refuses_the_cached_id_of_a_merged_chassis(librenms_server, settings):
-    """The batch reader reads its objects once and gives no ID for a member of a chassis that a merge retired."""
+def test_the_batch_reader_gives_a_device_the_same_id_as_the_single_reader(librenms_server, settings):
+    """A merge retired one chassis, and one device got a stored link after its discovery cached another ID."""
     from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
 
     server_key = _point_plugin_at(settings, librenms_server.url)
     master, member = make_device("batch-cache-merged-master"), make_device("batch-cache-marked-member")
     retire_into(member, make_device("batch-cache-merge-winner"), server_key)
     make_virtual_chassis("batch-cache-merged", master, member)
-    clean = make_device("batch-cache-clean")
-    cache.set(librenms_id_cache_key(master, server_key), 7101)
-    cache.set(librenms_id_cache_key(clean, server_key), 7102)
+    clean, linked = make_device("batch-cache-clean"), make_device("batch-cache-linked")
+    seed_mapping(linked, server_key, own=7104)
+    for device, cached_id in ((master, 7101), (clean, 7102), (linked, 7103)):
+        cache.set(librenms_id_cache_key(device, server_key), cached_id)
+    api, devices = _api_for(server_key), (master, clean, linked)
 
-    assert _api_for(server_key).get_cached_librenms_ids(obj for obj in (master, clean)) == [None, 7102]
+    assert api.get_cached_librenms_ids(device for device in devices) == [None, 7102, 7104]
+    assert [api.get_stored_librenms_id(device) for device in devices] == [None, 7102, 7104]
 
 
 @pytest.mark.django_db
