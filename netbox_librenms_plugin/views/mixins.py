@@ -645,6 +645,9 @@ class LibreNMSAPIMixin:
             # A refused discovery is logged where it is refused.
             if checked.device_id is not None:
                 log_refusal(checked.verdict)
+            # The named text has the ID of the link, so it needs a user who may see *obj* too.
+            if not visible_pks(type(obj), [obj.pk], self.request.user):
+                return checked.message
             return self.scoped_lookup_message(refused_row_error(obj, checked))
         if checked.message is not None:
             return checked.message
