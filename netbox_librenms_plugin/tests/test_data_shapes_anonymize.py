@@ -2321,6 +2321,8 @@ def test_a_neighbour_keeps_its_own_name_map():
     """Two neighbours can advertise names with one token, because their ports are not the same port."""
     rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
     names = [(7, "", "ether1-red"), (8, "", "ether1-blue"), (0, "a", "ether2-red"), (0, "b", "ether2-blue")]
+    # A row without an ID and without a hostname names no known neighbour.
+    names += [(0, "", "ether3-red"), (0, "", "ether3-blue")]
     rec["responses"]["GET /api/v0/devices/1/links"] = {
         "status": "ok",
         "links": [
@@ -2337,7 +2339,7 @@ def test_a_neighbour_keeps_its_own_name_map():
 
     links = _response(anonymize_recording(rec), "GET /api/v0/devices/1/links")["links"]
 
-    assert [link["remote_port"] for link in links] == ["ether1", "ether1", "ether2", "ether2"]
+    assert [link["remote_port"] for link in links] == ["ether1", "ether1", "ether2", "ether2", "ether3", "ether3"]
 
 
 def test_one_annotated_name_in_two_responses_keeps_its_token():

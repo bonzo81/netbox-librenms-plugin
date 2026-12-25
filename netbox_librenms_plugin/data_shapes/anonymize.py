@@ -946,7 +946,7 @@ class _Rules(NamedTuple):
     # The LibreNMS IDs of the devices whose responses the recording holds.
     recorded_devices: frozenset = frozenset()
     # For each device (see _name_owner), the anonymized name of each of its raw port names.
-    interface_names: Mapping[int | str | None, Mapping[str, str]] = MappingProxyType({})
+    interface_names: Mapping[int | str | tuple | None, Mapping[str, str]] = MappingProxyType({})
 
 
 # A serial port_name_pattern is a short template like "ttyS{N}" / "Line {N}" (the model caps it at
@@ -1003,8 +1003,9 @@ def _name_owner(key, row, recorded_devices):
         recorded_devices (frozenset[int]): The LibreNMS IDs of the devices that the recording holds.
 
     Returns:
-        int | str | None: The LibreNMS device ID of a neighbour, or its hostname when LibreNMS does not
-            know it. None for a recorded device: a host and its OOB controller share one NetBox device.
+        int | str | tuple | None: The LibreNMS device ID of a neighbour, or its hostname when LibreNMS
+            does not know it, or the row itself when it has neither. None for a recorded device: a host
+            and its OOB controller share one NetBox device.
 
     """
     if key != "remote_port":
@@ -1012,7 +1013,7 @@ def _name_owner(key, row, recorded_devices):
     device = _database_id(row.get("remote_device_id"))
     if device in recorded_devices:
         return None
-    return device or str(row.get("remote_hostname") or "").strip().casefold()
+    return device or str(row.get("remote_hostname") or "").strip().casefold() or ("row", id(row))
 
 
 def _collect_interface_names(obj, recorded_devices, found):
