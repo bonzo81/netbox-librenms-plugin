@@ -455,4 +455,6 @@ class TestAUserWhoMayNotLinkTheObject:
         # The browser code locks the page when a tab of this contract has no pane.
         [contract] = re.findall(r'<script id="librenms-sync-cache-contract"[^>]*>(.*?)</script>', page)
         assert list(json.loads(contract)["tabs"]) == ["cables"]
+        # A tab link replaces this region, so the contract must be in it.
+        assert page.index('id="librenms-sync-tabs"') < page.index('id="librenms-sync-cache-contract"')
         assert f'hx-post="{reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[device.pk])}"' in page
