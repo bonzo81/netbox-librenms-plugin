@@ -91,7 +91,7 @@ jobs:
       - name: Install NetBox and the plugin
         working-directory: netbox-librenms-plugin
         # One resolution: a development requirement that conflicts with a pin of NetBox fails here.
-        run: uv pip install --system-certs -r ../netbox/requirements.txt -r requirements_dev.txt -e .
+        run: uv pip install -r ../netbox/requirements.txt -r requirements_dev.txt -e .
 
       - name: Set up configuration
         working-directory: netbox
@@ -139,7 +139,7 @@ jobs:
       - name: Install Playwright
         working-directory: netbox-librenms-plugin
         run: |
-          uv pip install --system-certs -r requirements_dev.txt
+          uv pip install -r requirements_dev.txt
           python -m playwright install --with-deps chromium
 
       - name: Run browser tests
@@ -182,11 +182,11 @@ jobs:
         # Playwright downloads its own Chromium, so the Google Chrome source is not needed.
         run: |
           sudo rm -f /etc/apt/sources.list.d/google-chrome.list /etc/apt/sources.list.d/google-chrome.sources
-          uv run --system-certs --no-project --with-requirements tests/e2e/requirements.txt \
+          uv run --no-project --with-requirements tests/e2e/requirements.txt \
             playwright install --with-deps chromium
 
       - name: Build the plugin wheel
-        run: uv build --system-certs --wheel
+        run: uv build --wheel
 
       - name: Start the end-to-end stack
         run: tests/e2e/setup.sh
@@ -195,7 +195,7 @@ jobs:
 
       - name: Run end-to-end tests
         run: >-
-          uv run --system-certs --no-project --with-requirements tests/e2e/requirements.txt
+          uv run --no-project --with-requirements tests/e2e/requirements.txt
           pytest -c tests/e2e/pytest.ini tests/e2e -v
 
       - name: Upload Playwright traces

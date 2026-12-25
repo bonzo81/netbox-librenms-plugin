@@ -29,7 +29,7 @@ jobs:
       - name: Run the pre-commit hooks
         # The hook versions come from .pre-commit-config.yaml, so CI and a local commit run the same Ruff.
         run: |
-          uv pip install --system-certs pre-commit
+          uv pip install pre-commit
           pre-commit run --all-files --show-diff-on-failure
 
       - name: Report formatting issues
