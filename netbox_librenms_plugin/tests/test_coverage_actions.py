@@ -1937,13 +1937,15 @@ class TestDeviceValidationDetailsView:
         window = url_for("plugins:netbox_librenms_plugin:create_platform_from_import", kwargs={"device_id": 1})
         assert window not in content
 
-    def test_a_controller_row_offers_no_hardware_mapping_to_the_host_type(self):
-        """The controller's hardware matches another DeviceType: the dialog must not map it to the host's type."""
+    @pytest.mark.parametrize("match", ["address", "name"])
+    def test_the_hardware_of_a_controller_row_is_not_compared_with_the_host_type(self, match):
+        """The controller's hardware matches another DeviceType, which says nothing about the match or the host."""
         from dcim.models import DeviceType
 
         host = make_device("validation-details-oob-type-host", serial="HOST-SN-OOB-TYPE")
-        host.oob_ip = make_ip("198.18.37.1/32")
-        host.save()
+        if match == "address":
+            host.oob_ip = make_ip("198.18.37.1/32")
+            host.save()
         DeviceType.objects.create(
             manufacturer=host.device_type.manufacturer,
             model="iDRAC9 controller",
@@ -1951,7 +1953,12 @@ class TestDeviceValidationDetailsView:
             part_number="IDRAC9-CTRL",
         )
         self.primary_server.device_info_response(
-            device_id=1, hostname=f"{host.name}-idrac", hardware="IDRAC9-CTRL", os="idrac", serial="-", ip="198.18.37.1"
+            device_id=1,
+            hostname=f"{host.name}-idrac" if match == "address" else host.name,
+            hardware="IDRAC9-CTRL",
+            os="idrac",
+            serial="-",
+            ip="198.18.37.1",
         )
         self.primary_server.vc_inventory_callable(1, [], {})
 
@@ -1959,6 +1966,7 @@ class TestDeviceValidationDetailsView:
 
         content = response.content.decode()
         assert response.status_code == 200
+        assert "Device type mismatch" not in content
         assert url_for("plugins:netbox_librenms_plugin:add_device_type_mapping", kwargs={"device_id": 1}) not in content
 
     @pytest.mark.parametrize("chassis", [True, False])
