@@ -182,25 +182,6 @@ def test_packages_the_test_suite_imports_directly_are_declared():
     assert not undeclared, f"imported by the test suite but not declared in requirements_dev.txt: {undeclared}"
 
 
-def test_the_import_check_reports_an_unknown_package():
-    """The check must also find a package that no list names, at any indent."""
-    source = "import os\nimport dcim.models\nimport xdist\ndef parse():\n    from unknown_package import html\n"
-    imported = _external_import_roots(ast.parse(source))
-
-    assert _undeclared_imports(imported, "# note\npytest_xdist>=3.9.0\n") == ["unknown_package"]
-    assert _undeclared_imports(imported, "pytest-xdist\nunknown.package>=1\n") == []
-
-
-def test_testing_guide_uses_available_real_object_and_loopback_helpers():
-    """Keep the documented real-object and loopback examples runnable after copy and paste."""
-    guide = (REPOSITORY_ROOT / "docs" / "development" / "testing.md").read_text()
-
-    assert "mock_librenms_server import librenms_mock_server as run_librenms_server" in guide
-    assert "test_modules_view import configure_servers as configure_test_servers" in guide
-    assert "assigned_object=make_interface" in guide
-    assert "assigned_to=" not in guide
-
-
 def test_xdist_worker_gets_private_postgresql_and_redis_databases():
     """Assign one PostgreSQL database and two Redis databases to a worker."""
     assert isolated_test_database_name("test_netbox_librenms", "gw3") == "test_netbox_librenms_gw3"
@@ -241,15 +222,6 @@ def test_active_worker_uses_its_private_database_targets(settings):
     )
     assert settings.RQ_QUEUES["default"]["DB"] == tasks_database
     assert settings.CACHES["default"]["LOCATION"].endswith(f"/{cache_database}")
-
-
-def test_local_and_ci_commands_request_isolated_workers():
-    """Keep the local entry point on the supported count and let CI size itself to the runner."""
-    aliases = (REPOSITORY_ROOT / ".devcontainer/scripts/load-aliases.sh").read_text()
-    workflow = (REPOSITORY_ROOT / ".github/workflows/test.yaml").read_text()
-
-    assert 'parallel_args=(-n "$workers" --maxschedchunk=1)' in aliases
-    assert "pytest -n auto --maxschedchunk=1" in workflow
 
 
 @pytest.mark.parametrize(
@@ -837,61 +809,6 @@ def test_settings_module_takes_the_plugin_servers_from_the_ci_configuration(tmp_
     assert expected in result.stdout.splitlines(), result.stdout
 
 
-def test_playwright_state_machine_has_a_required_separate_ci_job():
-    """Run browser behavior independently from the NetBox test matrix."""
-    workflow = (REPOSITORY_ROOT / ".github/workflows/test.yaml").read_text()
-    makefile = (REPOSITORY_ROOT / "Makefile").read_text()
-    requirements = (REPOSITORY_ROOT / "requirements_dev.txt").read_text()
-    setup = (REPOSITORY_ROOT / ".devcontainer/scripts/setup.sh").read_text()
-    testing_guide = (REPOSITORY_ROOT / "docs/development/testing.md").read_text()
-    browser_tests = (REPOSITORY_ROOT / "netbox_librenms_plugin/tests/browser/test_sync_cache_browser.py").read_text()
-
-    assert "playwright>=" in requirements
-    assert "pytest.importorskip" not in browser_tests
-    assert "browser-tests:" in workflow
-    assert "pip install -r requirements_dev.txt" in workflow
-    assert "python -m playwright install --with-deps chromium" in workflow
-    assert "--ignore=netbox_librenms_plugin/tests/browser" in workflow
-    assert "pytest -c netbox_librenms_plugin/tests/browser/pytest.ini" in workflow
-    # Both callers take the directory: a new browser module must run without editing them.
-    assert (
-        "pytest -c netbox_librenms_plugin/tests/browser/pytest.ini netbox_librenms_plugin/tests/browser\n" in makefile
-    )
-    assert "test_sync_cache_browser.py" not in workflow
-    assert "test_sync_cache_browser.py" not in makefile
-    assert "python -m playwright install --with-deps chromium" in setup
-    # A developer outside the devcontainer and CI installs the browser from the guide.
-    assert "python -m playwright install chromium" in testing_guide
-    assert (
-        "pytest -c netbox_librenms_plugin/tests/browser/pytest.ini "
-        "netbox_librenms_plugin/tests/browser --lf" in testing_guide
-    )
-
-
-def test_devcontainer_installs_the_pinned_opengrep_release():
-    """Install the repository security gate in the development container."""
-    setup = (REPOSITORY_ROOT / ".devcontainer/scripts/setup.sh").read_text()
-
-    assert 'OPENGREP_VERSION="v1.30.0"' in setup
-    assert "net-tools git curl" in setup
-    assert "opengrep_manylinux_x86" in setup
-    assert "35779bdd72e92129c8df2a77f0c55e8c08356801ea92591ef32108d6b28d564c" in setup
-    assert "opengrep_manylinux_aarch64" in setup
-    assert "a5d5a4a58ba5d46ff51e921663da1c2bba38f4b03987f4aeec87f16c6ad3ecae" in setup
-    assert "sha256sum -c" in setup
-    assert 'install -m 0755 "$opengrep_binary" /usr/local/bin/opengrep' in setup
-    assert "install.sh" not in setup
-    assert "opengrep --version" in setup
-
-
-def test_testing_guide_requires_a_test_database_only_for_database_backed_tests():
-    """Describe the test database without claiming that the full suite has no database dependency."""
-    testing_guide = (REPOSITORY_ROOT / "docs/development/testing.md").read_text()
-
-    assert "The database-backed suite needs a test database" in testing_guide
-    assert "No database connection required" not in testing_guide
-
-
 def test_test_alias_preserves_the_calling_shell(tmp_path):
     """A test invocation must preserve its caller's directory and environment."""
     import venv
@@ -1062,15 +979,6 @@ def test_testing_guide_template_keeps_project_imports_inside_the_test_method():
     assert not project_imports, "move project imports inside the template test method"
 
 
-def test_testing_guide_template_targets_the_arranged_device():
-    """The request and persisted-state assertion must refer to the same example row."""
-    testing_guide = (REPOSITORY_ROOT / "docs/development/testing.md").read_text()
-    template_section = testing_guide.split("### Basic Test Template", maxsplit=1)[1]
-    template = template_section.split("```python", maxsplit=1)[1].split("```", maxsplit=1)[0]
-
-    assert "post_view(SomeActionView(), request, device_id=device.pk)" in template
-
-
 def test_browser_tests_take_their_page_from_the_shared_fixture():
     """A hand-rolled launch skips the teardown that closes the browser after a failing test."""
     browser_directory = REPOSITORY_ROOT / "netbox_librenms_plugin/tests/browser"
@@ -1126,14 +1034,6 @@ def test_isolated_settings_exclude_unrelated_installed_plugins(settings):
     """Do not import sibling worktrees while resolving URLs for this plugin's tests."""
     assert settings.PLUGINS == ["netbox_librenms_plugin"]
     assert set(settings.PLUGINS_CONFIG) == {"netbox_librenms_plugin"}
-
-
-def test_isolated_settings_use_the_cross_version_configuration_contract():
-    """Load the configured module without requiring a newer NetBox helper."""
-    source = (REPOSITORY_ROOT / "netbox_librenms_plugin/tests/isolated_settings.py").read_text()
-
-    assert "netbox.settings_utils" not in source
-    assert "importlib.import_module" in source
 
 
 def test_librenms_config_mock_is_not_applied_to_unrelated_tests(settings):

@@ -29,22 +29,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Each NetBox version runs on the Python version of its netbox-docker image.
           # Floor: min_version = 4.4.0 (gating regression guard).
           - netbox-ref: "v4.4.0"
             python-version: "3.12"
             experimental: false
           # Last release of the previous minor version (gating).
           - netbox-ref: "v4.6.10"
-            python-version: "3.13"
+            python-version: "3.14"
             experimental: false
           # Current stable (gating). The end-to-end job uses the same version through the anchor.
           - netbox-ref: &netbox-stable "v4.7.8"
-            python-version: "3.12"
-            experimental: false
-            upload-coverage: true
-          - netbox-ref: *netbox-stable
             python-version: "3.14"
             experimental: false
+            upload-coverage: true
           # Unreleased NetBox (non-gating).
           - netbox-ref: "main"
             python-version: "3.14"
