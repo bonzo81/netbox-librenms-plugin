@@ -1,6 +1,7 @@
 """Browser checks for the host-or-controller choice of an import row without an IP address."""
 
 import ast
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -265,8 +266,7 @@ def test_the_submit_button_agrees_with_the_cards_after_two_answers_in_the_wrong_
     for device_id in (7, 8):
         with page.expect_request(UPDATE_URL):
             page.locator(f'[name="declared_{device_id}"]').select_option("controller")
-    while len(held) < 2:
-        page.wait_for_timeout(10)
+    _wait_for_pending(page, held, 2, 2)
     held[1].fulfill(content_type="text/html", body=_confirmation("controller", (7, 8), withheld=(7, 8)))
     page.wait_for_function("window.pendingRequests === 1")
     held[0].fulfill(content_type="text/html", body=_confirmation("controller", (7, 8), withheld=(7,)))
@@ -276,19 +276,92 @@ def test_the_submit_button_agrees_with_the_cards_after_two_answers_in_the_wrong_
     expect(page.locator("[data-bulk-confirm-submit]")).to_be_disabled()
 
 
-def test_an_update_during_the_import_keeps_the_submit_button_disabled(page):
-    """A second click during the import would start it again."""
+def _open_dialog(page, *args, **kwargs):
+    """Show a confirmation, and return the list that collects its unanswered requests."""
     held = []
     page.route(UPDATE_URL, lambda route: held.append(route))
-    page.set_content(_confirmation("host", (7, 8)))
+    page.set_content(f'<div id="htmx-modal-content">{_confirmation(*args, **kwargs)}</div>')
     page.add_script_tag(path=HTMX_PATH)
     page.evaluate(COUNT_PENDING_REQUESTS)
+    return held
 
-    with page.expect_request(UPDATE_URL):
-        page.locator('[name="declared_7"]').select_option("controller")
-    with page.expect_request(UPDATE_URL):
-        page.locator("[data-bulk-confirm-submit]").click()
+
+def _wait_for_pending(page, held, received, pending):
+    while len(held) < received:
+        page.wait_for_timeout(10)
+    page.wait_for_function(f"window.pendingRequests === {pending}")
+
+
+def test_the_import_waits_for_the_answer_of_a_card(page):
+    """An import before the answer would miss the device that the user just made a host."""
+    held = _open_dialog(page, "controller", (7, 8), withheld=(7,))
+    submit = page.locator("[data-bulk-confirm-submit]")
+    expect(submit).to_be_enabled()
+
+    page.locator('[name="declared_7"]').select_option("host")
+    expect(submit).to_be_disabled()
+    _wait_for_pending(page, held, 1, 1)
     held[0].fulfill(content_type="text/html", body=_confirmation("host", (7, 8)))
-    page.wait_for_function("window.pendingRequests === 1")
 
-    expect(page.locator("[data-bulk-confirm-submit]")).to_be_disabled()
+    expect(submit).to_be_enabled()
+    submit.click()
+    _wait_for_pending(page, held, 2, 1)
+    assert parse_qs(held[1].request.post_data)["select"] == ["7", "8"]
+
+
+def test_a_card_update_during_the_import_keeps_the_submit_button_disabled(page):
+    """A second click would start the import again, and a failed import must not offer an empty one."""
+    held = _open_dialog(page, "host")
+    submit = page.locator("[data-bulk-confirm-submit]")
+
+    submit.click()
+    _wait_for_pending(page, held, 1, 1)
+    page.locator('[name="declared_7"]').select_option("controller")
+    _wait_for_pending(page, held, 2, 2)
+    held[1].fulfill(content_type="text/html", body=_confirmation("host"))
+    _wait_for_pending(page, held, 2, 1)
+    expect(submit).to_be_disabled()
+
+    page.locator('[name="declared_7"]').evaluate(CHOOSE, "controller")
+    _wait_for_pending(page, held, 3, 2)
+    held[2].fulfill(content_type="text/html", body=_confirmation("controller", withheld=(7,)))
+    held[0].fulfill(status=400, body="The import failed")
+    _wait_for_pending(page, held, 3, 0)
+
+    expect(submit).to_be_disabled()
+    expect(page.locator("[data-state='loading']")).to_have_class(re.compile("d-none"))
+
+
+def test_a_dialog_after_a_collision_can_import(page):
+    """The answer of the import replaces the dialog that sent it."""
+    held = _open_dialog(page, "host")
+    page.locator("[data-bulk-confirm-submit]").click()
+    _wait_for_pending(page, held, 1, 1)
+    collision = '<div id="htmx-modal-content" hx-swap-oob="innerHTML">Two rows are one device</div>'
+    held[0].fulfill(content_type="text/html", body=collision)
+    expect(page.locator("#htmx-modal-content")).to_have_text("Two rows are one device")
+
+    page.evaluate(
+        "html => htmx.swap('#htmx-modal-content', html, { swapStyle: 'innerHTML' })", _confirmation("host", (7, 8))
+    )
+    page.locator('[name="declared_7"]').select_option("controller")
+    _wait_for_pending(page, held, 2, 1)
+    held[1].fulfill(content_type="text/html", body=_confirmation("controller", (7, 8), withheld=(7,)))
+
+    expect(page.locator('[name="select"]')).to_have_count(1)
+    expect(page.locator("[data-bulk-confirm-submit]")).to_be_enabled()
+
+
+def test_the_introduction_agrees_with_the_cards(page):
+    """The only refused device becomes a host."""
+    held = _open_dialog(page, "controller", withheld=(7,))
+    review, empty = page.locator("[data-bulk-confirm-review]"), page.locator("[data-bulk-confirm-empty]")
+    hidden = re.compile("d-none")
+    expect(review).to_have_class(hidden)
+
+    page.locator('[name="declared_7"]').select_option("host")
+    _wait_for_pending(page, held, 1, 1)
+    held[0].fulfill(content_type="text/html", body=_confirmation("host"))
+
+    expect(empty).to_have_class(hidden)
+    expect(review).not_to_have_class(hidden)

@@ -6,7 +6,8 @@
   <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
 </div>
 <div class="modal-body">
-  <p class="mb-3">{% if device_count %}Review the devices that will be created in NetBox.{% else %}No valid devices selected.{% endif %}</p>
+  <p class="mb-3{% if not device_count %} d-none{% endif %}" data-bulk-confirm-review>Review the devices that will be created in NetBox.</p>
+  <p class="mb-3{% if device_count %} d-none{% endif %}" data-bulk-confirm-empty>No valid devices selected.</p>
 
   {% if errors %}
     <div class="alert alert-warning" role="alert">
@@ -209,44 +210,41 @@
     const checkboxId = 'use-background-job-checkbox';
     const hiddenId = 'use-background-job-hidden';
 
-    let importing = false;
+    // The running requests of a dialog: its import and the updates of its cards.
+    const requests = new Set();
 
-    function toggleButtonState(isLoading) {
-      importing = isLoading;
+    // The button follows the cards of the dialog, because the updates can end in any order.
+    function refreshDialog() {
       const form = document.getElementById(formId);
       if (!form) {
         return;
       }
-      const button = form.querySelector('[data-bulk-confirm-submit]');
-      if (!button) {
-        return;
-      }
-      const idle = button.querySelector('[data-state="idle"]');
-      const loading = button.querySelector('[data-state="loading"]');
-      button.disabled = isLoading;
-      if (idle) {
-        idle.classList.toggle('d-none', isLoading);
-      }
-      if (loading) {
-        loading.classList.toggle('d-none', !isLoading);
-      }
-    }
-
-    // Two cards can update at the same time, so the button counts the cards that the dialog has now.
-    function countSelectedDevices() {
-      const form = document.getElementById(formId);
-      if (!form) {
-        return;
-      }
+      const running = [...requests].filter(function(request) { return request.form === form; });
+      const importing = running.some(function(request) { return request.isImport; });
       const count = new FormData(form).getAll('select').length;
-      form.querySelector('[data-bulk-confirm-count]').textContent = `Import ${count} device${count === 1 ? '' : 's'}`;
-      form.querySelector('[data-bulk-confirm-submit]').disabled = importing || count === 0;
+      const button = form.querySelector('[data-bulk-confirm-submit]');
+      button.disabled = running.length > 0 || count === 0;
+      button.querySelector('[data-state="idle"]').classList.toggle('d-none', importing);
+      button.querySelector('[data-state="loading"]').classList.toggle('d-none', !importing);
+      button.querySelector('[data-bulk-confirm-count]').textContent = `Import ${count} device${count === 1 ? '' : 's'}`;
+      document.querySelector('[data-bulk-confirm-review]').classList.toggle('d-none', count === 0);
+      document.querySelector('[data-bulk-confirm-empty]').classList.toggle('d-none', count > 0);
     }
 
-    document.addEventListener('htmx:afterSwap', function(event) {
-      if (event.detail.target.id.startsWith('bulk-entry-')) {
-        countSelectedDevices();
+    document.addEventListener('htmx:beforeSend', function(event) {
+      const source = event.detail.elt;
+      const isImport = source.id === formId;
+      if (!isImport && !source.closest('[id^="bulk-entry-"]')) {
+        return;
       }
+      const request = { form: document.getElementById(formId), isImport: isImport };
+      requests.add(request);
+      refreshDialog();
+      // The browser reports the end also when the answer removed the control or the dialog.
+      event.detail.xhr.addEventListener('loadend', function() {
+        requests.delete(request);
+        refreshDialog();
+      });
     });
 
     // Delegated so it survives HTMX re-renders of the modal fragment.
@@ -256,18 +254,6 @@
         if (hiddenInput) {
           hiddenInput.value = event.target.checked ? 'on' : 'off';
         }
-      }
-    });
-
-    document.addEventListener('htmx:beforeRequest', function(event) {
-      if (event.target && event.target.id === formId) {
-        toggleButtonState(true);
-      }
-    });
-
-    document.addEventListener('htmx:afterRequest', function(event) {
-      if (event.target && event.target.id === formId) {
-        toggleButtonState(false);
       }
     });
   })();

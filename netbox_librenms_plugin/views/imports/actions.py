@@ -66,7 +66,7 @@ from netbox_librenms_plugin.import_utils import (
 )
 from netbox_librenms_plugin.import_utils.device_operations import (
     effective_import_device_type,
-    has_new_object_refusal,
+    identity_blocks_import,
     match_import_device_type,
 )
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
@@ -1352,7 +1352,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     "placement_method": placement_method,
                     "declared": plan.declared,
                     "needs_declared": lacks_address(libre_device) and not validation.get("existing_device"),
-                    "executable": not has_new_object_refusal(validation),
+                    "executable": not identity_blocks_import(validation),
                 }
             )
 
