@@ -140,6 +140,11 @@ class Form:
     options: dict = field(default_factory=dict)
     enabled: bool = True
 
+    def submit(self, name, value):
+        """Add one submitted field; a request refuses a field of the import row that it gets twice."""
+        assert name not in self.fields, f"{self.url} submits {name} twice"
+        self.fields[name] = value
+
 
 @dataclass
 class Dialog:
@@ -185,10 +190,11 @@ class _DialogParser(HTMLParser):
         if tag == "form":
             self._form = Form(attrs.get("hx-post"), {})
             for _tag, opened in self._open:
-                self._form.fields |= json.loads(opened.get("hx-vals") or "{}")
+                for name, value in json.loads(opened.get("hx-vals") or "{}").items():
+                    self._form.submit(name, value)
                 if opened.get("hx-include") == f"#dialog-declared-{ROW_ID}":
                     self.dialog.answer = {f"declared_{ROW_ID}": self.dialog.declared}
-                    self._form.fields |= self.dialog.answer
+                    self._form.submit(f"declared_{ROW_ID}", self.dialog.declared)
             self.dialog.forms.append(self._form)
         elif tag == "input" and self._form is not None and "disabled" not in attrs:
             self._read_input(attrs)
@@ -200,7 +206,7 @@ class _DialogParser(HTMLParser):
                 self.dialog.declared_url = attrs[self._url_attribute]
         elif tag == "option" and self._select is not None and "selected" in attrs:
             if self._form is not None:
-                self._form.fields[self._select["name"]] = attrs["value"]
+                self._form.submit(self._select["name"], attrs["value"])
             elif self._select.get("name") == f"declared_{ROW_ID}":
                 self.dialog.declared = attrs["value"]
         if "data-offer-refusal" in attrs:
@@ -212,15 +218,15 @@ class _DialogParser(HTMLParser):
     def _read_input(self, attrs):
         name, kind = attrs.get("name"), attrs.get("type")
         if kind == "hidden":
-            self._form.fields[name] = attrs.get("value", "")
+            self._form.submit(name, attrs.get("value", ""))
         elif kind == "radio":
             self._form.options.setdefault(name, []).append(attrs.get("data-override-value", attrs.get("value")))
             if "checked" in attrs:
-                self._form.fields[name] = attrs["value"]
+                self._form.submit(name, attrs["value"])
         elif kind == "checkbox":
             self._form.options[name] = [attrs.get("value", "on")]
         elif name:
-            self._form.fields[name] = attrs.get("value", "")
+            self._form.submit(name, attrs.get("value", ""))
 
     def handle_data(self, data):
         if self._text == "promote":

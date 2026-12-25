@@ -382,6 +382,13 @@ def merge_with_a_split_donor(server):
     _merge_of_a_split_chassis(server, "donor")
 
 
+def legacy_vm_in_a_cluster(server):
+    vm = make_vm("vm.example.net")
+    seed_stored_mapping(vm, ROW_ID, save=True)
+    serve(server, hostname=vm.name)
+    return vm
+
+
 STATES = [
     *map(_state_of, (LinkCase, AttachCase, PromoteCase, MergeCase)),
     linked_with_drift,
@@ -424,6 +431,7 @@ STATES = [
     merge_that_would_lose_a_controller,
     merge_with_a_split_winner,
     merge_with_a_split_donor,
+    legacy_vm_in_a_cluster,
 ]
 
 
@@ -1216,3 +1224,43 @@ def test_the_dialog_offers_only_a_winner_that_keeps_each_link(client, server):
 
     assert (form.enabled, form.options.get("winner_pk")) == (False, None)
     assert any("#30" in text for _reason, text in dialog.refusals)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("mode", ["device", "virtualmachine"])
+@pytest.mark.parametrize("build", [legacy_vm_in_a_cluster, *(state for state, *_rest in OPERATIONS.values())])
+def test_no_form_submits_a_field_twice(client, server, build, mode):
+    """The reader of the dialog refuses a second field of the same name."""
+    build(server)
+    vm = VirtualMachine.objects.first()
+    cluster = vm.cluster if vm is not None else make_cluster("offer")
+    row = {f"object_type_{ROW_ID}": mode}
+    if mode == "virtualmachine":
+        row |= {f"vm_placement_{ROW_ID}": "cluster", f"cluster_{ROW_ID}": str(cluster.pk)}
+
+    dialog = open_dialog(client, **row)
+
+    windows = [dialog, _window(client, dialog)]
+    link = dialog.form(LINK, action="link")
+    if link is not None:
+        windows.append(_confirmation(client, dialog))
+    forms = [form for window in windows for form in window.forms]
+    assert forms
+    for form in forms:
+        assert parse_import_row_intent(form.fields, ROW_ID) == parse_import_row_intent(row, ROW_ID)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_legacy_vm_is_migrated_with_the_cluster_of_the_import_row(client, server):
+    vm = legacy_vm_in_a_cluster(server)
+    row = {"object_type": "virtualmachine", "vm_placement": "cluster", "cluster": vm.cluster_id}
+    dialog = open_dialog(client, **{f"{name}_{ROW_ID}": str(value) for name, value in row.items()})
+
+    written, refused, text = _submitted(
+        client, LINK, dialog.form(LINK, action="migrate_librenms_id").fields | {"force": "on"}
+    )
+
+    assert (written, refused) == (True, False), text
+    assert stored(vm) == {SERVER: ROW_ID}
