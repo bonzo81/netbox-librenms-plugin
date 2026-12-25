@@ -281,7 +281,7 @@
                         <span class="text-warning small d-block"><i class="mdi mdi-alert"></i> No mapping for LibreNMS hardware</span>
                         {% include "netbox_librenms_plugin/htmx/_dt_mapping_form.html" with preselect_device_type=validation.existing_device.device_type submit_label="Map LibreNMS hardware to current type" %}
                       </div>
-                    {% elif validation.device_type.device_type %}
+                    {% elif validation.device_type.device_type == validation.existing_device.device_type %}
                       <span class="text-success"><i class="mdi mdi-check-circle"></i></span>
                     {% endif %}
                   {% elif validation.device_type.device_type %}

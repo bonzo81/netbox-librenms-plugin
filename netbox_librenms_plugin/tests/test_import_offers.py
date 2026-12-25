@@ -681,10 +681,27 @@ def test_the_hardware_of_a_controller_is_not_compared_with_the_type_of_its_host(
     serve(server, **case.row, hardware="iDRAC9")
 
     details = reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[ROW_ID])
-    validation = client.get(details, {"server_key": SERVER}).context["validation"]
+    response = client.get(details, {"server_key": SERVER})
+    validation = response.context["validation"]
+    (type_cell,) = re.findall(r">Device Type</td>\s*<td>(.*?)</td>", response.content.decode(), flags=re.S)
 
     assert validation["existing_device"] == case.target
     assert validation["device_type_mismatch"] is False
+    assert str(case.target.device_type) in type_cell
+    assert "mdi-check-circle" not in type_cell
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_own_name_with_an_oob_domain_is_no_controller_name(client, server):
+    make_device("edge", serial=SERIAL)
+    serve(server, hostname=ADDRESS, sysName="edge.oob.example", serial=SERIAL)
+    naming = {"use-sysname-toggle": "on", "strip-domain-toggle": "off"}
+
+    dialog = open_dialog(client, **naming)
+
+    assert dialog.form(LINK, action="update") is not None
+    assert dialog.form(OOB) is None
 
 
 @pytest.mark.django_db
