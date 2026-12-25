@@ -182,6 +182,8 @@ class Reason(StrEnum):
     IDENTITY_CHANGED = "identity_changed"
 
 
+CONTROLLER_REASONS = frozenset({Reason.OWN_CONTROLLER_ID, Reason.OWN_CONTROLLER_ADDRESS, Reason.CONTROLLER_TYPE})
+
 # The first reason in this order is the one a user sees.
 PRECEDENCE = (
     Reason.IDENTITY_CHANGED,
@@ -280,6 +282,11 @@ class Verdict(Decision):
     # Of a host verdict: the row looks like a controller, whatever the chassis and the owners say.
     controller_evidence: bool
     declared: Declared | None
+
+    @property
+    def refused_as_controller(self) -> bool:
+        """Return whether the row cannot be the host because it is a controller."""
+        return bool(self.reasons & CONTROLLER_REASONS)
 
     def covers(
         self, obj, server: str, device_id, role: MappingRole, slots_after: Slots, transfer: Transfer | None = None

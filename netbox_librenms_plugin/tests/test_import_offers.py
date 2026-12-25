@@ -630,6 +630,25 @@ def test_a_generic_controller_name_offers_both_roles(client, server):
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+def test_a_generic_controller_name_keeps_the_type_confirmation_of_the_host_link(client, server):
+    """The row can still be the host, so a link must confirm that its hardware is another DeviceType."""
+    from dcim.models import DeviceType
+
+    host = make_device("same-name.example.net")
+    DeviceType.objects.create(
+        manufacturer=host.device_type.manufacturer, model="Other hardware", slug="other-hw", part_number="OTHER-HW"
+    )
+    serve(server, hostname="same-name-oob.example.net", sysName="same-name.example.net", hardware="OTHER-HW")
+
+    dialog = open_dialog(client)
+
+    link = dialog.form(LINK, action="link").fields
+    assert _written(client, LINK, {name: value for name, value in link.items() if name != "force"})[:2] == (False, None)
+    assert dialog.form(OOB) is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_a_controller_whose_raw_hostname_names_the_host_is_attached(client, server):
     """The import prefers the sysName, which names no Device; only the raw hostname matches."""
     host = make_device("raw-edge.example")
