@@ -1929,6 +1929,28 @@ class TestIdentityOwners:
 
         assert identity_owners("default", 42) == [owner]
 
+    def test_the_legacy_scan_reads_no_text_that_the_lookup_finds(self):
+        """A plain number costs no decode in each search."""
+        from dcim.models import Device
+        from django.db.models.signals import post_init
+
+        for stored in ("41", " 43 ", "+44", "0045", "9_9"):
+            _dev(stored)
+        owners = [_dev("42"), _dev("4_2")]
+        built = []
+
+        def record(instance, **kwargs):
+            built.append(instance.custom_field_data["librenms_id"])
+
+        post_init.connect(record, sender=Device)
+        try:
+            found = identity_owners("default", 42)
+        finally:
+            post_init.disconnect(record, sender=Device)
+
+        assert found == owners
+        assert sorted(built) == ["42", "4_2", "9_9"]
+
     def test_an_excluded_row_is_no_owner(self):
         from dcim.models import Device
 

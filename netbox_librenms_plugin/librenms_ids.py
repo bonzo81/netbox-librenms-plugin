@@ -7,9 +7,9 @@ _ID_TEXT_SPACE = r"[ \t\r\n\f\v]*"
 _ID_TEXT_SIGN = r"\+?"
 _ID_TEXT_MAX_DIGITS = 19
 _ID_MAX = 2**63 - 1  # The largest PostgreSQL bigint.
-_ASCII_POSITIVE_INTEGER_RE = re.compile(
-    rf"^{_ID_TEXT_SPACE}{_ID_TEXT_SIGN}[0-9]{{1,{_ID_TEXT_MAX_DIGITS}}}{_ID_TEXT_SPACE}$"
-)
+# Python and PostgreSQL both read this pattern. It covers every text that librenms_id_text_pattern() can match.
+LIBRENMS_ID_TEXT_PATTERN = rf"^{_ID_TEXT_SPACE}{_ID_TEXT_SIGN}[0-9]{{1,{_ID_TEXT_MAX_DIGITS}}}{_ID_TEXT_SPACE}$"
+_ASCII_POSITIVE_INTEGER_RE = re.compile(LIBRENMS_ID_TEXT_PATTERN)
 
 
 def coerce_librenms_id(value) -> int | None:
