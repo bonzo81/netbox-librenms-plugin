@@ -692,7 +692,26 @@ def _resolve(
     return results
 
 
-def resolve_devices(serials: Iterable, *, rules: SerialRules | None = None, exclude_pks=(), lock=False) -> dict:
+def _row_context(rules: SerialRules, master, context: SerialContext | None = None):
+    """
+    Return the context reader of a Device lookup.
+
+    It reads the members of the chassis master *master* under *context*; None takes the type that the object holds.
+    """
+    if master is None or master.virtual_chassis_id is None:
+        return rules.for_device
+
+    def row_context(row):
+        if row.virtual_chassis_id == master.virtual_chassis_id and row.virtual_chassis.master_id == master.pk:
+            return rules.for_device(master) if context is None else context
+        return rules.for_device(row)
+
+    return row_context
+
+
+def resolve_devices(
+    serials: Iterable, *, rules: SerialRules | None = None, exclude_pks=(), lock=False, master=None
+) -> dict:
     """
     Return ``{serial_text: Resolution}``: the Devices that hold each incoming serial, in one query.
 
@@ -701,6 +720,7 @@ def resolve_devices(serials: Iterable, *, rules: SerialRules | None = None, excl
         rules: The batch's serial rules; None reads them.
         exclude_pks: Devices to leave out before the count, for example the device that a write changes.
         lock: Lock confirmed matches ``FOR UPDATE`` and check their identity again; the caller holds a transaction.
+        master: A chassis master whose object can hold a new type; its members are read under that type.
 
     """
     from dcim.models import Device
@@ -709,7 +729,7 @@ def resolve_devices(serials: Iterable, *, rules: SerialRules | None = None, excl
     queryset = Device.objects.select_related("device_type", "virtual_chassis__master__device_type")
     if exclude_pks:
         queryset = queryset.exclude(pk__in=list(exclude_pks))
-    return _resolve(queryset, serials, rules=rules, row_context=rules.for_device, lock=lock)
+    return _resolve(queryset, serials, rules=rules, row_context=_row_context(rules, master), lock=lock)
 
 
 def resolve_device(serial, *, rules: SerialRules | None = None, exclude_pks=(), lock=False) -> Resolution:
@@ -738,14 +758,7 @@ def resolve_devices_write(
     queryset = Device.objects.select_related("device_type", "virtual_chassis__master__device_type")
     if exclude_pks:
         queryset = queryset.exclude(pk__in=list(exclude_pks))
-    row_context = rules.for_device
-    if master is not None and master.virtual_chassis_id is not None:
-
-        def row_context(row):
-            if row.virtual_chassis_id == master.virtual_chassis_id and row.virtual_chassis.master_id == master.pk:
-                return context
-            return rules.for_device(row)
-
+    row_context = _row_context(rules, master, context)
     return _resolve(queryset, serials, rules=rules, row_context=row_context, lock=False, writer=context)
 
 
@@ -979,7 +992,7 @@ def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=(),
 
 def other_device_holder(device, incoming, *, rules: SerialRules) -> Resolution | None:
     """Return the refusing Resolution of the Devices apart from *device* that hold *incoming*, as an import lookup counts them."""
-    other = resolve_device(incoming, rules=rules, exclude_pks=[device.pk])
+    other = resolve_devices([incoming], rules=rules, exclude_pks=[device.pk], master=device)[_text(incoming)]
     return other if other.kind in REFUSING else None
 
 
