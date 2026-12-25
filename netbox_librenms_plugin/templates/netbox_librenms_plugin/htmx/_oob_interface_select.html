@@ -12,13 +12,15 @@ oob_default_new_name, can_add_interface.
 <div class="mb-2 text-start">
   <label class="form-label small mb-1" for="oob-iface-{{ libre_device.device_id }}">OOB IP interface</label>
   <select name="oob_interface_id" id="oob-iface-{{ libre_device.device_id }}" class="form-select form-select-sm" required>
+    {# The browser refuses the empty value of a required select only in the first option. #}
+    {% if not can_add_interface and not oob_suggested_interface_id %}
+    <option value="" selected>Choose an interface</option>
+    {% endif %}
     {% for iface in oob_interfaces %}
       <option value="{{ iface.pk }}" {% if iface.pk == oob_suggested_interface_id %}selected{% endif %}>{{ iface.name }}</option>
     {% endfor %}
     {% if can_add_interface %}
     <option value="__new__" {% if not oob_suggested_interface_id %}selected{% endif %}>+ Create new interface…</option>
-    {% elif not oob_suggested_interface_id %}
-    <option value="" selected>Choose an interface</option>
     {% endif %}
   </select>
   <div id="oob-new-iface-{{ libre_device.device_id }}" class="mt-1"{% if oob_suggested_interface_id or not can_add_interface %} style="display:none"{% endif %}>
