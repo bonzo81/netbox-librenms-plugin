@@ -8232,13 +8232,12 @@ class TestAddAsOOBViewPost:
         assert validation["existing_device"] == host
         assert serial_unavailable_issue("MERGE-PEER-UNAVAILABLE-SN", UNAVAILABLE_MASTER_LINK) in validation["issues"]
 
-    def test_a_serial_peer_whose_chassis_is_linked_gets_a_merge_and_no_attach(self):
+    def test_a_link_on_a_sibling_of_the_serial_peer_gives_an_attach_and_no_merge(self):
         """The hostname names unlinked A; the serial names member B, whose chassis master holds the host link."""
         from dcim.models import Device
 
         from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
-        from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
 
         view = self._make_view()
         host = make_device("merge-owner-link-host")
@@ -8253,15 +8252,15 @@ class TestAddAsOOBViewPost:
             HTTP_HX_REQUEST="true",
         )
 
-        response = post_view(view, request, device_id=98)
-
-        assert NOT_OFFERED in response.content.decode()
-        assert read_mapping(Device.objects.get(pk=host.pk)).oob_id(self.server_key) is None
         validation = validate_device_for_import(
             view.librenms_api.get_device_info(98)[1], api=view.librenms_api, server_key=self.server_key
         )
-        assert validation["serial_action"] == "merge_netbox_devices"
-        assert validation["merge_candidates"]["oob_named"]["pk"] == member.pk
+        assert validation["existing_device"] == host
+        assert validation["merge_candidates"] is None
+
+        post_view(view, request, device_id=98)
+
+        assert read_mapping(Device.objects.get(pk=host.pk)).oob_id(self.server_key) == 98
 
     def test_libre_device_not_found_returns_htmx_error(self):
         """When get_validated_device_with_selections returns no libre_device, returns HTMX error."""
