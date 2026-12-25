@@ -503,11 +503,16 @@ def _split_sub_unit(name):
     return match.groups() if match and not _TWO_DOTTED_PARTS_RE.search(name) else None
 
 
+def _interface_token(name, rules):
+    """Return the ``iface-<hash>`` pseudonym of a port name, one for all its upper and lower case spellings."""
+    return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(name.casefold(), rules.salt)}"
+
+
 def _anon_interface_name(value, rules):
     """Anonymize an ifName/ifDescr, and hash it whole when the result still holds address text."""
     name = _anon_interface_name_parts(value, rules)
     if _TWO_DOTTED_PARTS_RE.search(name) or _COLON_RUN_RE.search(name) or _INTERFACE_MAC_RE.search(name):
-        return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
+        return _interface_token(value, rules)
     return name
 
 
@@ -530,17 +535,17 @@ def _anon_interface_name_parts(value, rules):
 
     """
     if _TWO_SUB_UNITS_RE.search(value):
-        return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
+        return _interface_token(value, rules)
     if ANON_INTERFACE_NAME_RE.fullmatch(value):
         return value
     if _INTERFACE_IPV4_RE.search(value) or _DOTTED_NUMBER_RE.fullmatch(value):
-        return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
+        return _interface_token(value, rules)
     match = _PORT_TOKEN_RE.match(value)
     if match:
         # The slot-path run can end on the '-' of a free-text tail ("ether1-customer").
         token = match.group(0).rstrip("-")
         if not _KEPT_PORT_FORM_RE.fullmatch(token) or _HEX_CONTINUATION_RE.match(value, match.end()):
-            return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
+            return _interface_token(value, rules)
         # Whole value is a port name → keep it; otherwise it had a free-text tail → keep only
         # the token (e.g. "lag2, IP interface, ** core-rtr ae42 **" → "lag2").
         return token
@@ -556,7 +561,7 @@ def _anon_interface_name_parts(value, rules):
         # XOS has no ".N" sub-unit, so an XOS base does not keep one.
         if not _XOS_PORT_TOKEN_RE.fullmatch(kept_base):
             return f"{kept_base}.{unit}"
-    return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
+    return _interface_token(value, rules)
 
 
 # A default Avocent serial-port label is a generic, device-agnostic port name: a known serial/console
@@ -1025,26 +1030,69 @@ def _collect_interface_names(obj, recorded_devices, found):
             _collect_interface_names(item, recorded_devices, found)
 
 
+def _respell(token, index):
+    """Return *token* with a pattern of upper case letters that is unique to spelling number *index*."""
+    return "".join(char.upper() if index >> bit & 1 else char for bit, char in enumerate(token))
+
+
+def _anon_spellings(names, rules):
+    """
+    Anonymize the spellings of one port name, which differ only in case, so that they still do.
+
+    Args:
+        names (Iterable[str]): The raw spellings.
+        rules (_Rules): The recording-derived rules.
+
+    Returns:
+        dict[str, str]: The anonymized name of each spelling.
+
+    """
+    names = sorted(names)
+    kept = [_anon_interface_name(name, rules) for name in names]
+    # The port-name prefixes are case-sensitive: when one spelling keeps its token, each spelling keeps it.
+    lengths = [len(token) for name, token in zip(names, kept, strict=True) if name.startswith(token)]
+    if lengths:
+        return {name: name[: min(lengths)] for name in names}
+    return {name: _respell(kept[0], index) for index, name in enumerate(names)}
+
+
 def _map_interface_names(ports_by_name, rules):
     """
     Map each raw port name of one device to its anonymized name.
 
     Lookups by name relate two ports that hold one name, and a port "X" to its sub-unit "X.N". The
-    map must not add such a relation, so a shortened name that would have one is hashed whole. A port
-    and its sub-units keep their names only when the recording can keep all of them. Otherwise the
-    port is hashed whole, and each sub-unit takes that pseudonym and its own ".N".
+    cables tab ignores case and the port relationships do not. So names that differ only in case are
+    spellings of one name: the map keeps them equal without regard to case, and different with it.
+
+    The map must not add a relation, so a shortened name that would have one with another port is
+    hashed whole. A port and its sub-units keep their names only when the recording can keep all of
+    them. Otherwise the port is hashed whole, and each sub-unit takes that pseudonym and its own ".N".
 
     Args:
         ports_by_name (dict[str, set]): The ports that hold each raw name. A name that only a link
-            advertises has no port, and counts as a port of its own.
+            advertises, in each spelling, has no port, and counts as a port of its own.
         rules (_Rules): The recording-derived rules.
 
     Returns:
         dict[str, str]: The anonymized name of each raw name.
 
     """
-    mapped = {name: _anon_interface_name(name, rules) for name in ports_by_name}
-    # Fold case, because the cables tab finds a port by name without regard to case.
+    spellings, ports = defaultdict(set), defaultdict(set)
+    for name, holders in ports_by_name.items():
+        spellings[name.casefold()].add(name)
+        ports[name.casefold()] |= holders
+    sub_units = {}
+    for name in ports_by_name:
+        sub_unit = _split_sub_unit(name)
+        if sub_unit and sub_unit[0].casefold() in ports:
+            sub_units[name] = sub_unit
+            # A sub-unit can spell its port in its own way, so a port and its sub-units share their spellings.
+            spellings[sub_unit[0].casefold()].add(sub_unit[0])
+    for name, (base, unit) in sub_units.items():
+        spellings[name.casefold()] |= {f"{spelling}.{unit}" for spelling in spellings[base.casefold()]}
+    mapped = {}
+    for names in spellings.values():
+        mapped.update(_anon_spellings(names, rules))
     names_by_kept, sub_units_by_base = defaultdict(set), defaultdict(set)
     for name, kept in mapped.items():
         names_by_kept[kept.casefold()].add(name)
@@ -1053,17 +1101,15 @@ def _map_interface_names(ports_by_name, rules):
     hashed = set()
     for kept, names in names_by_kept.items():
         related = names | sub_units_by_base[kept]
-        ports = set().union(*(ports_by_name[name] or {name} for name in related))
-        if len(related) > 1 and len(ports) > 1:
-            hashed |= {name for name in related if mapped[name] != name}
-    sub_units = {}
-    for name in ports_by_name:
-        sub_unit = _split_sub_unit(name)
-        if sub_unit and sub_unit[0] in ports_by_name:
-            base, unit = sub_units[name] = sub_unit
-            if mapped[name] != f"{mapped[base]}.{unit}":
-                hashed.add(base)
-    mapped.update({name: f"{ANON_INTERFACE_NAME_PREFIX}{_hash(name, rules.salt)}" for name in hashed})
+        holders = set().union(*(ports[name.casefold()] or {name.casefold()} for name in related))
+        if len(related) > 1 and len(holders) > 1:
+            hashed |= {name.casefold() for name in related if mapped[name] != name}
+    for name, (base, unit) in sub_units.items():
+        if mapped[name] != f"{mapped[base]}.{unit}":
+            hashed.add(base.casefold())
+    for name in hashed:
+        token = _interface_token(name, rules)
+        mapped.update({spelling: _respell(token, index) for index, spelling in enumerate(sorted(spellings[name]))})
     mapped.update({name: f"{mapped[base]}.{unit}" for name, (base, unit) in sub_units.items()})
     return mapped
 

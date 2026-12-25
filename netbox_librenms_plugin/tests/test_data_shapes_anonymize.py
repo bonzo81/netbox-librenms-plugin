@@ -2101,6 +2101,12 @@ def test_number_that_is_no_sub_unit_is_hashed_whole_next_to_its_base(base, name)
         ([("5", "eth1"), ("5.100", "5")], "5", None),
         # No port holds the name, so it must not find the port that has the shortened name.
         ([("ether1", "ether1"), ("ether2", "ether2")], "ether1-acme", None),
+        # The cables tab ignores case.
+        ([("eth1-red", "eth1-red"), ("eth1-blue", "eth1-blue")], "Eth1-red", 0),
+        ([("eth1-red", "eth1-red")], "eth1-RED", 0),
+        ([("customer", "customer"), ("customer.100", "customer.100")], "Customer.100", 1),
+        ([("GigabitEthernet0/1", "uplink")], "gigabitethernet0/1", 0),
+        ([("Loopback", "eth1"), ("loopback", "eth2")], "loopback", None),
     ],
 )
 def test_remote_port_of_a_recorded_device_finds_the_same_port(recording_server, names, advertised, port_index):
@@ -2221,6 +2227,7 @@ def test_anonymization_keeps_each_name_relation_of_two_ports(recording_server):
     names = [
         *("ether1", "ether1-red", "ether1_blue", "ether1.100", "ether1.100 to core", "ether1-red.100"),
         *("eth1", "Eth1-red", "Eth1.100", "5", "5.100", "wlan-1-1", "wlan-1-1.100", "custom", "custom.100"),
+        *("eth1-red", "ETH1-Red.100", "Custom", "CUSTOM.100", "WLAN-1-1"),
     ]
     ports = [
         {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "ethernetCsmacd"}
@@ -2234,7 +2241,8 @@ def test_anonymization_keeps_each_name_relation_of_two_ports(recording_server):
         for field in fields:
             resolved = api.resolve_port_relationships(rows, [], lag_patterns={}, interface_name_field=field)
             found[field] = {index[child]: index[parent] for child, parent in resolved["sub_interfaces"].items()}
-        found["same name"] = [rows[0][a].casefold() == rows[1][b].casefold() for a in fields for b in fields]
+        pairs = [(rows[0][a], rows[1][b]) for a in fields for b in fields]
+        found["same name"] = [(a == b, a.casefold() == b.casefold()) for a, b in pairs]
         return found
 
     changed = []
@@ -2262,6 +2270,35 @@ def test_a_shortened_remote_port_does_not_mask_a_sub_unit(recording_server, remo
         _server, api = recording_server(recording)
         _links_ok, found = api.get_device_links(recording["device_id"])
         assert len(BaseCableTableView._collect_cable_links(found["links"], {}, {}, "main")) == 2
+
+
+def test_a_port_name_is_kept_when_a_link_spells_it_in_another_case():
+    """The other spelling shows nothing more than the kept name, so the port does not lose its name."""
+    rec = _ports({"port_id": 1, "ifName": "Port-channel1", "ifType": "propVirtual"})
+    link = {"id": 1, "local_port_id": 1, "remote_device_id": 1, "remote_port": "PORT-CHANNEL1"}
+    rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
+
+    anonymized = anonymize_recording(rec)
+
+    assert _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]["ifName"] == "Port-channel1"
+    assert _response(anonymized, "GET /api/v0/devices/1/links")["links"][0]["remote_port"] == "PORT-CHANNEL1"
+
+
+def test_a_port_name_is_kept_when_a_sub_unit_spells_it_in_another_case():
+    """Nokia SR OS reports both "lag-11.100" and "LAG-11.111" on one LAG "lag-11"."""
+    names = ["lag-11", "lag-11.100", "LAG-11.111"]
+    assert _anonymized_if_names(names) == {name: name for name in names}
+
+
+def test_names_that_differ_only_in_case_stay_the_same_when_anonymized_again():
+    """A recording is anonymized again when it is submitted, so each pseudonym form must stay."""
+    ports = [{"port_id": i, "ifName": name, "ifType": "other"} for i, name in enumerate(("Custom", "custom"), 1)]
+    once = anonymize_recording(_ports(*ports))
+    names = [port["ifName"] for port in _response(once, "GET /api/v0/devices/1/ports")["ports"]]
+
+    assert names[0] != names[1] and names[0].casefold() == names[1].casefold()
+    again = _response(anonymize_recording(once), "GET /api/v0/devices/1/ports")["ports"]
+    assert [port["ifName"] for port in again] == names
 
 
 def test_a_neighbour_keeps_its_own_name_map():
