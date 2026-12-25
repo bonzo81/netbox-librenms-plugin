@@ -1032,8 +1032,22 @@ def _collect_interface_names(obj, recorded_devices, found):
 
 
 def _respell(token, index):
-    """Return *token* with a pattern of upper case letters that is unique to spelling number *index*."""
-    return "".join(char.upper() if index >> bit & 1 else char for bit, char in enumerate(token))
+    """
+    Return *token* with a pattern of upper case letters that is unique to spelling number *index*.
+
+    Raises:
+        RuntimeError: When the letters of *token* cannot spell that many different patterns.
+
+    """
+    chars = []
+    for char in token:
+        if char.isalpha():
+            index, upper = divmod(index, 2)
+            char = char.upper() if upper else char
+        chars.append(char)
+    if index:
+        raise RuntimeError("Cannot keep the spellings of one port name apart; the recording has too many of them")
+    return "".join(chars)
 
 
 def _anon_spellings(names, rules):
@@ -1053,8 +1067,12 @@ def _anon_spellings(names, rules):
     # The port-name prefixes are case-sensitive: when one spelling keeps its token, each spelling keeps it.
     lengths = [len(token) for name, token in zip(names, kept, strict=True) if name.startswith(token)]
     if lengths:
-        return {name: name[: max(lengths)] for name in names}
-    return {name: _respell(kept[0], index) for index, name in enumerate(names)}
+        cut = {name: name[: max(lengths)] for name in names}
+        if len({token.casefold() for token in cut.values()}) == 1:
+            return cut
+    # The ".N" of a hashed name stays only when the rules of each spelling keep it.
+    token = kept[0] if len(set(kept)) == 1 else _interface_token(names[0], rules)
+    return {name: _respell(token, index) for index, name in enumerate(names)}
 
 
 def _map_interface_names(ports_by_name, rules):

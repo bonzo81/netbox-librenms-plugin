@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from ipaddress import ip_address, ip_network
+from itertools import islice, product
 import re
 
 import pytest
@@ -2107,6 +2108,8 @@ def test_number_that_is_no_sub_unit_is_hashed_whole_next_to_its_base(base, name)
         ([("customer", "customer"), ("customer.100", "customer.100")], "Customer.100", 1),
         ([("GigabitEthernet0/1", "uplink")], "gigabitethernet0/1", 0),
         ([("Loopback", "eth1"), ("loopback", "eth2")], "loopback", None),
+        # U+FB06 folds to "st", so the two spellings have different lengths.
+        ([("FastEthernet1private", "FastEthernet1private")], "Fa\ufb06Ethernet1private", 0),
     ],
 )
 def test_remote_port_of_a_recorded_device_finds_the_same_port(recording_server, names, advertised, port_index):
@@ -2304,6 +2307,45 @@ def test_sub_units_that_differ_only_in_case_keep_their_number():
     assert first != second and first.casefold() == second.casefold()
     assert re.fullmatch(r"(?i:iface)-[0-9a-f]{6}\.100", first)
     assert (names["eth1-red"], names["Eth1-red"]) == ("eth1", "Eth1")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Mgmt.100",  # XOS has no ".N"
+        "lte0aabb.0011",
+        "eth1-cafe.0011",
+        "sfp-192.168.1.10",
+        "sfp-00:11:22:33:44:55",
+        "lte0011.2233.4455",
+        "lte2001:db8::1",
+    ],
+)
+def test_a_name_that_is_hashed_whole_in_one_spelling_shows_no_part_in_another(name):
+    """The prefixes are case-sensitive, so the rules can find address text in only one of the spellings."""
+    names = _anonymized_if_names([name.upper(), name])
+    assert len(set(names.values())) == 2 and len({out.casefold() for out in names.values()}) == 1
+    assert all(re.fullmatch(r"(?i:iface)-[0-9A-Fa-f]{6}", out) for out in names.values())
+
+
+def _case_variants(name, count):
+    """Return *count* spellings of *name* that differ only in case."""
+    return ["".join(letters) for letters in islice(product(*((char, char.upper()) for char in name)), count)]
+
+
+def test_each_spelling_of_one_name_stays_different():
+    """The hyphen of a pseudonym has no upper case, so it cannot tell two spellings apart."""
+    names = _anonymized_if_names(_case_variants("custom", 64))
+    assert len(set(names.values())) == 64
+    assert len({name.casefold() for name in names.values()}) == 1
+
+
+def test_more_spellings_than_a_pseudonym_can_have_are_refused():
+    """No two ports get one name when the letters of the pseudonym are used up."""
+    # The pseudonym "iface-025006" of this name has five letters, so it has 32 spellings.
+    names = _case_variants("storage", 33)
+    with pytest.raises(RuntimeError, match="too many"):
+        _anonymized_if_names(names)
 
 
 def test_names_that_differ_only_in_case_stay_the_same_when_anonymized_again():
