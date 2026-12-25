@@ -605,6 +605,36 @@ def test_a_generic_controller_name_offers_both_roles(client, server):
     assert dialog.form(OOB) is not None
 
 
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_controller_whose_raw_hostname_names_the_host_is_attached(client, server):
+    """The import prefers the sysName, which names no Device; only the raw hostname matches."""
+    host = make_device("raw-edge.example")
+    serve(server, hostname="raw-edge.example", sysName="raw-edge-oob")
+    naming = {"use-sysname-toggle": "on"}
+    form = open_dialog(client, **naming).form(OOB)
+
+    post(client, OOB, **form.fields | naming)
+
+    assert read_mapping(Device.objects.get(pk=host.pk)).oob_id(SERVER) == ROW_ID
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client, server):
+    """The row has the role of the controller only by its serial: its name and OS name no controller type."""
+    host = make_device("platform-edge", serial=f"\u00a0{SERIAL}\u00a0")
+    serve(server, hostname="platform-edge-oob", serial=SERIAL)
+    dialog = open_dialog(client)
+    assert dialog.form(OOB) is not None
+
+    text = post(client, "create_platform_from_import", platform_name="Controller OS")
+
+    assert REFUSALS[Reason.OWN_CONTROLLER_ID] in text
+    assert not Platform.objects.filter(name="Controller OS").exists()
+    assert Device.objects.get(pk=host.pk).platform is None
+
+
 def _drop_the_address(server):
     """Serve the row of the state again without an address."""
     (row,) = server.routes[f"GET /api/v0/devices/{ROW_ID}"][1]["devices"]
