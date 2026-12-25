@@ -8,6 +8,7 @@ marker; a test puts a built change on its object with ``apply_mapping_change``.
 """
 
 import itertools
+import re
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
@@ -33,6 +34,7 @@ from netbox_librenms_plugin.server_mappings import (
     identity_q,
     mapped_device_servers,
     mark_migrated,
+    merge_geometry,
     merge_links,
     name_match_may_be_port,
     read_mapping,
@@ -1435,16 +1437,56 @@ class TestMergeLinks:
         with pytest.raises(ValueError, match="not checked for this object"):
             merge_links(winner, donor, "default", verdicts=given)
 
-    def test_distinct_donor_host_and_oob_with_only_one_winner_slot_fails_closed(self):
-        """Two distinct donor links cannot be compressed into the winner's one free OOB slot."""
-        import pytest
+    @pytest.mark.parametrize(
+        ("winner_entry", "donor_entry", "stuck"),
+        [
+            ({"id": 42}, {"id": 99, "oob": {"id": 77, "type": "ilo"}}, {77}),
+            ({"id": 42, "oob": {"id": 50, "type": "idrac"}}, {"id": 99}, {99}),
+            ({"id": 42, "oob": {"id": 50, "type": "idrac"}}, {"oob": {"id": 77, "type": "ipmi"}}, {77}),
+            ({"id": 42, "oob": {"id": 50, "type": "idrac"}}, {"id": 99, "oob": {"id": 77}}, {99, 77}),
+            ({"id": 42, "oob": {"type": "drac"}}, {"oob": {"id": 77, "type": "ipmi"}}, {77}),
+            ({"oob": {"id": 50, "type": "idrac"}}, {"id": 99, "oob": {"id": 77}}, {77}),
+        ],
+    )
+    def test_a_donor_link_without_a_free_slot_refuses_the_merge(self, winner_entry, donor_entry, stuck):
+        """The text names each link that has no place, and no other one."""
+        winner = self._make_dev("eve-ng-02", {"default": winner_entry})
+        donor = self._make_dev("router-spare", {"default": donor_entry})
 
-        winner = self._make_dev("eve-ng-02", {"default": {"id": 42}})
-        donor = self._make_dev("idrac-jhw6nc4", {"default": {"id": 99, "oob": {"id": 77, "type": "ilo"}}})
-        with pytest.raises(ValueError, match="two distinct LibreNMS links"):
+        with pytest.raises(ValueError, match="Cannot merge") as refused:
             _merge_into_winner(winner, donor, "default")
 
-        assert stored_mapping_for_test(winner)["default"] == {"id": 42}
+        assert {int(device_id) for device_id in re.findall(r"#(\d+)", str(refused.value))} == stuck
+        assert stored_mapping_for_test(winner)["default"] == winner_entry
+        assert stored_mapping_for_test(donor)["default"] == donor_entry
+
+    def test_a_merge_keeps_each_link_of_both_sides(self):
+        """Every combination: the winner keeps its slots, and it has each ID of the donor afterwards."""
+        winner, donor = self._make_dev("host-win", {}), self._make_dev("host-don", {})
+        entries = [
+            {name: value for name, value in (("id", host), ("oob", oob)) if value is not None}
+            for host, oob in itertools.product(
+                (None, 1, 2, 3), (None, {"type": "idrac"}, {"id": 1}, {"id": 2}, {"id": 4})
+            )
+        ]
+
+        def ids(entry):
+            return {entry.get("id"), (entry.get("oob") or {}).get("id")} - {None}
+
+        merged = 0
+        for winner_entry, donor_entry in itertools.product(entries, entries):
+            seed_stored_mapping(winner, {"default": winner_entry})
+            seed_stored_mapping(donor, {"default": donor_entry})
+            try:
+                geometry = merge_geometry(winner, donor, "default")
+            except ValueError:
+                continue
+            merged += 1
+            after = {geometry.host_after, geometry.oob_after} - {None}
+            assert after == ids(winner_entry) | ids(donor_entry), (winner_entry, donor_entry)
+            assert geometry.host_after == winner_entry.get("id", geometry.host_after)
+            assert "oob" not in winner_entry or geometry.oob_entry is None
+        assert merged
 
     def test_donor_id_demoted_to_oob_generic_when_no_pattern_in_name(self):
         """Donor id is always demoted; type falls back to 'oob' when no keyword in name."""
@@ -1558,26 +1600,14 @@ class TestMergeLinks:
         # Must not raise; the blank winner oob id is treated leniently as "no id".
         _merge_into_winner(winner, donor, "default")
 
-    def test_distinct_donor_host_id_with_winner_holding_both_slots_fails_closed(self):
-        """A distinct donor host id with the winner holding both its host and oob slots fails closed."""
-        import pytest
-
+    @pytest.mark.parametrize("donor_entry", [{"id": 100}, {"oob": {"id": 50}}, {"id": 50, "oob": {"id": 100}}])
+    def test_a_donor_id_that_the_winner_holds_already_changes_nothing(self, donor_entry):
         winner = self._make_dev("eve-ng-02", {"default": {"id": 100, "oob": {"id": 50, "type": "idrac"}}})
-        donor = self._make_dev("router-spare", {"default": {"id": 200}})
-        with pytest.raises(ValueError, match="already holds both a LibreNMS host id and an OOB link"):
-            _merge_into_winner(winner, donor, "default")
-        # The donor's link must be left untouched (nothing captured, no partial mutation of winner).
-        assert stored_mapping_for_test(winner)["default"] == {"id": 100, "oob": {"id": 50, "type": "idrac"}}
-
-    def test_duplicate_donor_host_id_with_winner_holding_both_slots_is_allowed(self):
-        """A donor host id equal to the winner's is a duplicate mapping, not an orphan, so it is allowed."""
-
-        winner = self._make_dev("eve-ng-02", {"default": {"id": 100, "oob": {"id": 50, "type": "idrac"}}})
-        donor = self._make_dev("eve-ng-02-dup", {"default": {"id": 100}})
+        donor = self._make_dev("eve-ng-02-dup", {"default": donor_entry})
         summary = _merge_into_winner(winner, donor, "default")
-        # Winner is unchanged (same host id, keeps its own oob); nothing was demoted or dropped.
+
         assert stored_mapping_for_test(winner)["default"] == {"id": 100, "oob": {"id": 50, "type": "idrac"}}
-        assert summary["donor_id_demoted_to_oob"] is None
+        assert summary == {"host_id_from_donor": None, "oob_from_donor": None, "donor_id_demoted_to_oob": None}
 
     def test_donor_oob_id_coerced_to_int_on_inherit(self):
         """A numeric-string donor oob id is normalized to int when inherited."""
@@ -1628,15 +1658,6 @@ class TestMergeLinks:
         donor = self._make_dev("idrac-host", {"default": {"id": 99, "oob": {"id": "abc", "type": "idrac"}}})
         with pytest.raises(ValueError, match="unparseable librenms_id.*oob id"):
             _merge_into_winner(winner, donor, "default")
-
-    def test_winner_oob_never_overwritten(self):
-
-        winner = self._make_dev("eve-ng-02", {"default": {"id": 42, "oob": {"id": 11, "type": "drac"}}})
-        donor = self._make_dev("eve-ng-02-old", {"default": {"oob": {"id": 77, "type": "ipmi"}}})
-        summary = _merge_into_winner(winner, donor, "default")
-
-        assert stored_mapping_for_test(winner)["default"]["oob"] == {"id": 11, "type": "drac"}
-        assert summary["oob_from_donor"] is None
 
     def test_legacy_bare_int_raises(self):
         import pytest

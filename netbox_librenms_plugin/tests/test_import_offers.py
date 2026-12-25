@@ -356,6 +356,16 @@ def merge_inside_one_chassis(server):
     serve(server, **case.row)
 
 
+def merge_that_would_lose_a_controller(server):
+    """The serial match can take the links of the name match only by the loss of its controller."""
+    named = seed_mapping(make_device("merge.example.net"), SERVER, oob=30)
+    seed_mapping(make_device("merge-donor", serial=SERIAL), SERVER, own=DONOR_ID, oob=50)
+    for device_id in (30, 50):
+        serve(server, device_id, os="idrac", ip=f"198.51.100.{device_id}")
+    server.register(f"/api/v0/devices/{DONOR_ID}", {"status": "error"}, status=404, method="GET")
+    serve(server, hostname=named.name, serial=SERIAL)
+
+
 STATES = [
     *map(_state_of, (LinkCase, AttachCase, PromoteCase, MergeCase)),
     linked_with_drift,
@@ -395,6 +405,7 @@ STATES = [
     merge_with_an_empty_controller_slot,
     merge_with_full_slots,
     merge_inside_one_chassis,
+    merge_that_would_lose_a_controller,
 ]
 
 
@@ -1132,3 +1143,15 @@ def test_a_modelled_controller_takes_the_controller_row_as_its_own_link(client, 
     post(client, LINK, **form.fields)
 
     assert read_mapping(Device.objects.get(pk=target.pk)).own_id(SERVER) == ROW_ID
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_dialog_offers_only_a_winner_that_keeps_each_link(client, server):
+    merge_that_would_lose_a_controller(server)
+    dialog = open_dialog(client)
+
+    form = dialog.form(MERGE)
+
+    assert (form.enabled, form.options.get("winner_pk")) == (False, None)
+    assert any("#30" in text for _reason, text in dialog.refusals)
