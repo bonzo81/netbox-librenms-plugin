@@ -997,6 +997,21 @@ class TestTheRequestWritesWhatTheDialogShowed:
         _assert_each_edit_is_refused(client, _submission(client, operation))
 
 
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_serial_that_changes_from_zero_to_missing_is_refused(client, server):
+    """LibreNMS sends an all-digit serial as a JSON number, so 0 is a serial."""
+    OPERATIONS["sync_name"][0](server)
+    (row,) = server.routes[f"GET /api/v0/devices/{ROW_ID}"][1]["devices"]
+    row["serial"] = 0
+    submission = _submission(client, "sync_name")
+    row["serial"] = None
+
+    written, refused, text = _submitted(client, *submission)
+
+    assert (written, refused) == (False, True), text
+
+
 class _ReadRecorder(dict):
     """A LibreNMS row that keeps the names of the facts that its readers ask for."""
 
