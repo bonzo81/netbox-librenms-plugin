@@ -855,8 +855,9 @@ def test_a_sync_state_choice_filters_the_tab_at_once(page):
     route = _next_request(page, held, 1)
     assert parse_qs(urlsplit(route.request.url).query)["interfaces_sync_state"] == ["mismatched"]
     _answer(route)
+    # The select shows the choice before the response, so the pushed URL is what tells that the swap ended.
+    page.wait_for_url(lambda url: parse_qs(urlsplit(url).query).get("interfaces_sync_state") == ["mismatched"])
     expect(page.locator("#id_interfaces_sync_state")).to_have_value("mismatched")
-    assert parse_qs(urlsplit(page.url).query)["interfaces_sync_state"] == ["mismatched"]
 
 
 @pytest.mark.parametrize("control", ["sync_state", "filter_name"])
