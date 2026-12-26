@@ -19,8 +19,10 @@ UPDATE_URL = "https://plugin.example.com/import-choice"
 LABELS = {"host": "Host", "controller": "Controller"}
 COUNT_PENDING_REQUESTS = """() => {
     window.pendingRequests = 0;
+    window.sentRequests = 0;
     document.body.addEventListener("htmx:beforeSend", event => {
         window.pendingRequests += 1;
+        window.sentRequests += 1;
         // The browser reports the end also for a control that a response removed.
         event.detail.xhr.addEventListener("loadend", () => { window.pendingRequests -= 1; });
     });
@@ -268,7 +270,8 @@ def test_the_last_of_two_opened_dialogs_shows(page):
     # Only the second dialog request stays open, also when the user clicks its button twice.
     _wait_for_pending(page, held, 3, 1)
     details.evaluate("button => { button.click(); button.click(); }")
-    _wait_for_pending(page, held, 5, 1)
+    # The page can end the first request of the double click before the route handler gets it.
+    page.wait_for_function("window.sentRequests === 5 && window.pendingRequests === 1")
 
 
 def _bulk_import_button():
