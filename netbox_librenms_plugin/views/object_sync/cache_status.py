@@ -154,7 +154,7 @@ class SyncCacheFragmentView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
         elif sync_tab == SyncTab.MODULES:
             payload = {"module_sync": tab_view.get_context_data(request, obj)}
         else:
-            payload = {"vlan_sync": tab_view.get_vlan_context(request, obj, server_key)}
+            payload = {"vlan_sync": tab_view.get_vlan_context(request, obj)}
         return obj, tab_view, server_key, payload, None
 
 
