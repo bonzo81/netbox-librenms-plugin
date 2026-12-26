@@ -14,9 +14,10 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.urls import reverse
+from django.utils import timezone
 
 from netbox_librenms_plugin.tests.conftest import make_device
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     SERVER_KEY,
     _mixed_device,
@@ -25,6 +26,7 @@ from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     _virtual_machine,
 )
 from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
+from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
 
 pytestmark = pytest.mark.django_db
 
@@ -138,6 +140,27 @@ def test_a_tab_whose_snapshot_the_status_withholds_answers_with_its_empty_state(
     html = response.content.decode()
     assert not _rows(html)
     assert 'data-filter-snapshot="false"' in html
+
+
+@pytest.mark.parametrize("route", ["sync_tab_filter", "sync_cache_fragment"])
+def test_the_vlans_of_a_server_that_left_the_configuration_do_not_show(client, settings, route):
+    """Redis keeps the snapshot of a removed server until it expires, and an open page can still name that server."""
+    client = _superuser_client(client, settings, f"tab-filter-removed-{route}")
+    device = make_device(f"tab-filter-removed-{route}")
+    vlans = [{"vlan_vlan": 431, "vlan_name": "removed-server-vlan", "vlan_state": 1}]
+    for server in (SERVER_KEY, "removed"):
+        seed_mapping(device, server, own=71)
+        cache.set(SyncVLANsView().get_cache_key(device, "vlans", server), vlans, timeout=300)
+        cache.set(SyncVLANsView().get_last_fetched_key(device, "vlans", server), timezone.now(), timeout=300)
+    url = reverse(
+        f"plugins:netbox_librenms_plugin:{route}", kwargs={"object_type": "device", "pk": device.pk, "tab": "vlans"}
+    )
+
+    shown, removed = (client.get(url, {"tab": "vlans", "server_key": server}) for server in (SERVER_KEY, "removed"))
+
+    assert (shown.status_code, removed.status_code) == (200, 200)
+    assert "removed-server-vlan" in shown.content.decode()
+    assert "removed-server-vlan" not in removed.content.decode()
 
 
 def test_the_modules_tab_has_no_filter(client, settings):
