@@ -9,6 +9,7 @@
                     <li>Primary IP DNS name (FQDN)</li>
                     <li>Device name</li>
                 </ul>
+                A name of only digits is not looked up, because LibreNMS reads it as a device ID. Use manual matching for it.
             </li>
             <li><strong>Manual matching:</strong> Set the <code>librenms_id</code> custom field with the device ID from LibreNMS</li>
         </ul>
