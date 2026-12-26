@@ -723,13 +723,14 @@ def validate_search_row(
     serial_rules,
     serial_discoveries,
     chassis_models: Callable[[int], list[str] | None] | None = None,
+    cached_vc_only: bool = False,
 ) -> dict:
     """
     Validate one row of an import search against the current NetBox state.
 
     A search and the completed-job page call it for every row. The NetBox matches are read fresh; the LibreNMS
     data and the NetBox role, cluster and rack choices come from the cache. *chassis_models* gives the chassis
-    model texts of a device in place of a LibreNMS read.
+    model texts of a device in place of a LibreNMS read. With *cached_vc_only*, no row starts a stack detection.
     """
     validation = validate_device_for_import(
         device,
@@ -737,6 +738,7 @@ def validate_search_row(
         declared=PRESELECTED_DECLARED,
         include_vc_detection=vc_detection_enabled,
         force_vc_refresh=False,
+        cached_vc_only=cached_vc_only,
         server_key=api.server_key,
         use_sysname=use_sysname,
         strip_domain=strip_domain,
