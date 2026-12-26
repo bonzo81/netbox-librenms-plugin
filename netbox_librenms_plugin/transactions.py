@@ -368,7 +368,8 @@ def atomic_with_events():
     events in a queue of its own. They join the enclosing queue when the block commits (outermost) or
     releases its savepoint. They are dropped on any exception, a failed commit included, and when a
     caught error left the block marked for rollback. A commit callback that fails after the commit
-    does not drop them, as in ``run_transaction``. Pending payloads, also those of the enclosing queue
+    does not drop them, as in ``run_transaction``. A plain ``transaction.atomic()`` around the block drops
+    nothing: when it rolls back after the block released its savepoint, the events stay. Pending payloads, also those of the enclosing queue
     and of a commit callback, are serialized before nested work and before they leave the open blocks
     (NetBox 4.5.7 and later), while their instances hold the saved state.
 
