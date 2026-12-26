@@ -51,7 +51,7 @@ def librenms_device(device_id, hostname):
         "os": "linux",
         "type": "server",
         "serial": "",
-        "ip": None,
+        "ip": "192.0.2.200",
         "disabled": 0,
         "status": 1,
     }

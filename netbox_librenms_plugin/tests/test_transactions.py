@@ -11,8 +11,13 @@ from django.db.transaction import TransactionManagementError
 from utilities.exceptions import AbortRequest
 
 from netbox_librenms_plugin.tests.conftest import make_superuser, transactional_db_with_all_apps
-from netbox_librenms_plugin.tests.mapping_fixtures import mapping_from_change_record, seed_stored_mapping_row
+from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapping_from_change_record,
+    own_id_change,
+    seed_stored_mapping_row,
+)
 from netbox_librenms_plugin.tests.lock_conflict_helpers import (
+    commit_row_change,
     failing_statement,
     hold_port_claim,
     lock_row,
@@ -28,6 +33,7 @@ from netbox_librenms_plugin.transactions import (
     CommittedFollowUpError,
     ConcurrentRowChange,
     TransactionConflict,
+    _refreshes_payload,
     classify_conflict,
     database_error_sqlstate,
     run_transaction,
@@ -43,6 +49,48 @@ from netbox_librenms_plugin.utils import DATABASE_ERROR_MESSAGE, exception_text_
 
 # Long enough for a blocked statement to be a real lock wait, short enough for two attempts.
 LOCK_TIMEOUT_MS = 200
+
+
+def _lazy_payloads_are_refreshed():
+    from extras import events
+
+    event_context = getattr(events, "EventContext", None)
+    return event_context is None or _refreshes_payload(event_context)
+
+
+# NetBox 4.5.2 to 4.5.6 do not refresh a lazy payload after a later save, so the plugin does not freeze it there.
+needs_payload_refresh = pytest.mark.skipif(
+    not _lazy_payloads_are_refreshed(), reason="NetBox does not refresh a lazy event payload in this version"
+)
+
+
+def _payloads_are_frozen():
+    from extras import events
+
+    return _refreshes_payload(getattr(events, "EventContext", None))
+
+
+# The plugin freezes a payload only where NetBox serializes it lazily and refreshes it after a later save.
+needs_payload_freeze = pytest.mark.skipif(
+    not _payloads_are_frozen(), reason="The plugin freezes no event payload in this NetBox version"
+)
+
+
+def test_the_payload_refresh_check_matches_the_installed_netbox_release():
+    """The check gates the freeze and skips its tests, so it must follow the release that has the refresh."""
+    import re
+
+    from django.conf import settings
+    from extras import events
+
+    release = tuple(int(part) for part in re.match(r"(\d+)\.(\d+)\.(\d+)", settings.RELEASE.version).groups())
+    event_context = getattr(events, "EventContext", None)
+
+    # NetBox 4.5.2 added the lazy EventContext, and NetBox 4.5.7 added its refresh after a later save.
+    assert (event_context is not None) is (release >= (4, 5, 2))
+    assert _lazy_payloads_are_refreshed() is (release >= (4, 5, 7) or release < (4, 5, 2))
+    if event_context is not None:
+        assert _refreshes_payload(event_context) is (release >= (4, 5, 7))
 
 
 def _context_sqlstates(exc):
@@ -288,6 +336,522 @@ def test_a_saved_row_is_in_scope_only_while_its_saved_state_meets_the_grant_cons
 
 
 @pytest.mark.django_db
+def test_a_row_savepoint_keeps_the_events_of_a_block_that_succeeds_and_drops_those_of_one_that_fails():
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import row_savepoint
+
+    class _Refused(Exception):
+        pass
+
+    with _netbox_request_context():
+        with row_savepoint():
+            kept = _site("row-savepoint-kept")
+        with pytest.raises(_Refused), row_savepoint():
+            _site("row-savepoint-dropped")
+            raise _Refused()
+
+        assert [event["object_id"] for event in _queued_events().values()] == [kept.pk]
+    assert list(Site.objects.filter(slug__startswith="row-savepoint-").values_list("slug", flat=True)) == [
+        "row-savepoint-kept"
+    ]
+
+
+@pytest.mark.django_db
+def test_an_atomic_block_marked_for_rollback_drops_its_events():
+    """A caught error leaves the block marked for rollback: Django rolls it back with no exception."""
+    from dcim.models import Site
+    from django.db import transaction
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    with _netbox_request_context():
+        with atomic_with_events():
+            _site("rollback-only-dropped")
+            transaction.set_rollback(True)
+
+        assert _queued_events() == {}
+    assert not Site.objects.filter(slug="rollback-only-dropped").exists()
+
+
+@transactional_db_with_all_apps()
+def test_an_outermost_atomic_block_keeps_its_events_when_a_commit_callback_fails():
+    """The block committed, so its events stay; the failure of the callback still propagates."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _CallbackFailed(Exception):
+        pass
+
+    def fail():
+        raise _CallbackFailed()
+
+    with _netbox_request_context():
+        with pytest.raises(_CallbackFailed), atomic_with_events():
+            site = _site("commit-callback-failed")
+            transaction.on_commit(fail)
+
+        assert [event["object_id"] for event in _queued_events().values()] == [site.pk]
+    assert Site.objects.filter(pk=site.pk).exists()
+
+
+def _write_site(site, description):
+    site.snapshot()
+    site.description = description
+    site.save()
+
+
+def _the_one_event(site):
+    """Return the one queued event; NetBox queues one event per object in a request."""
+    events = list(_queued_events().values())
+    assert [(event["object_type"].model, event["object_id"]) for event in events] == [("site", site.pk)]
+    return events[0]
+
+
+@pytest.mark.django_db
+def test_an_object_that_two_blocks_change_sends_one_event_with_the_first_prechange_and_the_last_postchange():
+    from core.events import OBJECT_UPDATED
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    site = _site("coalesced-update")
+    with _netbox_request_context():
+        with atomic_with_events():
+            _write_site(site, "first")
+            with atomic_with_events():
+                _write_site(site, "second")
+
+        event = _the_one_event(site)
+    assert event["event_type"] == OBJECT_UPDATED
+    assert event["snapshots"]["prechange"]["description"] == ""
+    assert event["snapshots"]["postchange"]["description"] == "second"
+
+
+@pytest.mark.django_db
+def test_an_object_that_one_block_creates_and_the_next_changes_sends_one_created_event():
+    from core.events import OBJECT_CREATED
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    with _netbox_request_context():
+        with atomic_with_events():
+            site = _site("coalesced-create")
+        with atomic_with_events():
+            _write_site(site, "changed after the create")
+
+        event = _the_one_event(site)
+    assert event["event_type"] == OBJECT_CREATED
+    assert event["snapshots"]["prechange"] is None
+    assert event["snapshots"]["postchange"]["description"] == "changed after the create"
+
+
+@pytest.mark.django_db
+def test_an_object_that_one_block_changes_and_the_next_deletes_sends_one_deleted_event():
+    from core.events import OBJECT_DELETED
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    site = _site("coalesced-delete")
+    site_pk = site.pk
+    with _netbox_request_context():
+        with atomic_with_events():
+            _write_site(site, "changed before the delete")
+        with atomic_with_events():
+            site.delete()
+        site.pk = site_pk
+
+        event = _the_one_event(site)
+    assert event["event_type"] == OBJECT_DELETED
+    assert event["snapshots"]["prechange"]["description"] == ""
+    assert event["snapshots"]["postchange"] is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("change_ids", "second_fails", "expected"),
+    [
+        (([101], [102]), False, [101, 102]),
+        (([101, 102], [102, 103]), False, [101, 102, 103]),
+        (([101], [102]), True, [101]),
+        ((None, None), False, None),
+    ],
+    ids=["merged", "no-duplicates", "rolled-back", "no-key"],
+)
+def test_two_row_savepoints_of_one_object_keep_the_change_ids_of_each_kept_block(change_ids, second_fails, expected):
+    """NetBox 4.7.5 lists each ObjectChange of a coalesced event in object_change_ids; NetBox 4.7.0 has no such key."""
+    from contextlib import nullcontext
+
+    from netbox.context import events_queue
+
+    from netbox_librenms_plugin.transactions import atomic_with_events, row_savepoint
+
+    class _Refused(Exception):
+        pass
+
+    site = _site(f"change-ids-{len(change_ids[0] or [])}-{int(second_fails)}-{int(expected is None)}")
+
+    def write(description, ids):
+        _write_site(site, description)
+        (event,) = events_queue.get().values()
+        # NetBox 4.7.5 queues the key itself, so the no-key case removes it.
+        if ids is None:
+            event.pop("object_change_ids", None)
+        else:
+            event["object_change_ids"] = list(ids)
+
+    with _netbox_request_context():
+        with atomic_with_events():
+            with row_savepoint():
+                write("first", change_ids[0])
+            with pytest.raises(_Refused) if second_fails else nullcontext(), row_savepoint():
+                write("second", change_ids[1])
+                if second_fails:
+                    raise _Refused()
+
+        event = _the_one_event(site)
+        assert event.get("object_change_ids") == expected
+        assert ("object_change_ids" in event) is (expected is not None)
+
+
+def _run_site_steps(name, steps, *, in_blocks, separate=False):
+    """Run *steps* on one Site in one request, each in its own block or all in NetBox's queue; return its one event."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    state = {}
+    if steps[0] != "create":
+        state["site"] = _site(name)
+
+    written = []
+
+    def run(step, number):
+        if step == "create":
+            state["site"] = Site.objects.create(pk=state.get("pk"), name=name, slug=name, description=f"step {number}")
+        else:
+            if separate:
+                state["site"] = Site.objects.get(pk=state["site"].pk)
+            if step == "update":
+                _write_site(state["site"], f"step {number}")
+            else:
+                state["pk"] = state["site"].pk
+                state["site"].delete()
+        written.append(state["site"])
+
+    with _netbox_request_context():
+        for number, step in enumerate(steps):
+            if in_blocks:
+                with atomic_with_events():
+                    run(step, number)
+            else:
+                run(step, number)
+        events = list(_queued_events().values())
+        assert len(events) == 1
+        event = events[0]
+        payload = event["data"]
+    prechange, postchange = event["snapshots"]["prechange"], event["snapshots"]["postchange"]
+    # NetBox 4.4 queues plain dicts without the public object; the production code reads it by the same gate.
+    carries_object = hasattr(event, "refresh_serialization_source") or "object" in event
+    return (
+        event["event_type"],
+        prechange and prechange["description"],
+        postchange and postchange["description"],
+        payload["description"],
+        [index for index, site in enumerate(written) if site is event["object"]] if carries_object else None,
+    )
+
+
+@needs_payload_refresh
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "steps",
+    [("create", "update"), ("create", "delete"), ("update", "update"), ("update", "delete"), ("delete", "create")],
+)
+@pytest.mark.parametrize("separate", [False, True], ids=["one-instance", "separate-instances"])
+def test_two_blocks_that_write_one_object_coalesce_its_events_as_netbox_does_in_one_queue(steps, separate):
+    name = f"{'-'.join(steps)}-{int(separate)}"
+    netbox = _run_site_steps(f"netbox-{name}", steps, in_blocks=False, separate=separate)
+
+    assert _run_site_steps(f"blocks-{name}", steps, in_blocks=True, separate=separate) == netbox
+
+
+@needs_payload_refresh
+@pytest.mark.django_db
+@pytest.mark.parametrize("nested", [False, True], ids=["next-block", "inside-a-committed-block"])
+def test_a_dropped_block_leaves_the_earlier_event_of_its_object_unchanged(nested):
+    from contextlib import nullcontext
+
+    from core.events import OBJECT_UPDATED
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _Refused(Exception):
+        pass
+
+    site = _site("coalesced-dropped")
+    with _netbox_request_context():
+        with atomic_with_events():
+            _write_site(site, "kept")
+        with atomic_with_events() if nested else nullcontext():
+            with pytest.raises(_Refused), atomic_with_events():
+                _write_site(site, "rolled back")
+                raise _Refused()
+
+        event = _the_one_event(site)
+        # NetBox reads the payload from the saved instance when a consumer first reads it.
+        payload = event["data"]
+    assert event["event_type"] == OBJECT_UPDATED
+    assert event["snapshots"]["prechange"]["description"] == ""
+    assert event["snapshots"]["postchange"]["description"] == "kept"
+    assert (Site.objects.get(pk=site.pk).description, payload["description"]) == ("kept", "kept")
+
+
+@needs_payload_refresh
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner"])
+def test_a_dropped_block_leaves_the_event_of_an_earlier_direct_save_unchanged(entry):
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _Refused(Exception):
+        pass
+
+    def write_and_refuse():
+        _write_site(site, "rolled back")
+        raise _Refused()
+
+    site = _site("direct-save-then-block")
+    with _netbox_request_context():
+        _write_site(site, "kept")
+        with pytest.raises(_Refused):
+            if entry == "runner":
+                run_transaction(write_and_refuse)
+            else:
+                with atomic_with_events():
+                    write_and_refuse()
+
+        payload = _the_one_event(site)["data"]
+    assert (Site.objects.get(pk=site.pk).description, payload["description"]) == ("kept", "kept")
+
+
+@needs_payload_refresh
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner", "inside-a-block"])
+def test_an_unsaved_change_before_a_dropped_block_stays_out_of_the_event_of_an_earlier_save(entry):
+    """The caller changes a saved instance without a save, a block drops, the caller reloads it, a later block drops."""
+    from contextlib import nullcontext
+
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _Refused(Exception):
+        pass
+
+    def refuse():
+        raise _Refused()
+
+    def write_and_refuse():
+        _write_site(site, "rolled back")
+        raise _Refused()
+
+    def dropped(work):
+        with pytest.raises(_Refused):
+            if entry == "runner":
+                run_transaction(work)
+            else:
+                with atomic_with_events():
+                    work()
+
+    site = _site("save-then-unsaved-change")
+    with _netbox_request_context():
+        with atomic_with_events() if entry == "inside-a-block" else nullcontext():
+            _write_site(site, "kept")
+            site.description = "unsaved"
+            dropped(refuse)
+            site.refresh_from_db()
+            dropped(write_and_refuse)
+
+        payload = _the_one_event(site)["data"]
+    assert (Site.objects.get(pk=site.pk).description, payload["description"]) == ("kept", "kept")
+
+
+@needs_payload_refresh
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner", "inside-a-block"])
+@pytest.mark.parametrize("outcome", ["dropped", "committed"])
+def test_an_unsaved_change_keeps_the_saved_payload_when_the_same_instance_is_written_in_a_later_block(entry, outcome):
+    """The caller changes a saved instance without a save, then a later block writes that instance."""
+    from contextlib import nullcontext
+
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _Refused(Exception):
+        pass
+
+    def write():
+        _write_site(site, "later")
+        if outcome == "dropped":
+            raise _Refused()
+
+    site = _site("save-then-dirty-write")
+    with _netbox_request_context():
+        with atomic_with_events() if entry == "inside-a-block" else nullcontext():
+            _write_site(site, "kept")
+            site.description = "unsaved"
+            with pytest.raises(_Refused) if outcome == "dropped" else nullcontext():
+                if entry == "runner":
+                    run_transaction(write)
+                else:
+                    with atomic_with_events():
+                        write()
+
+        payload = _the_one_event(site)["data"]
+    expected = "kept" if outcome == "dropped" else "later"
+    assert (Site.objects.get(pk=site.pk).description, payload["description"]) == (expected, expected)
+
+
+@needs_payload_refresh
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("instance", ["same", "separate"])
+def test_a_dropped_block_keeps_another_sessions_later_values_out_of_a_committed_event(instance):
+    """The first block commits; another session changes the row; a later block writes it and rolls back."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _Refused(Exception):
+        pass
+
+    site = _site("committed-then-changed")
+    with _netbox_request_context():
+        with atomic_with_events():
+            _write_site(site, "kept")
+        with second_connection() as other:
+            commit_row_change(other, Site, site.pk, {"description": "other session"})
+        written = site if instance == "same" else Site.objects.get(pk=site.pk)
+        with pytest.raises(_Refused), atomic_with_events():
+            _write_site(written, "rolled back")
+            raise _Refused()
+
+        payload = _the_one_event(site)["data"]
+    # The committed event describes the first request's write, not the other session's values.
+    assert payload["description"] == "kept"
+
+
+@needs_payload_refresh
+@pytest.mark.django_db
+def test_a_block_that_drops_inside_the_open_writer_keeps_the_writers_payload():
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _Refused(Exception):
+        pass
+
+    site = _site("open-writer-reload")
+    with _netbox_request_context():
+        with atomic_with_events():
+            _write_site(site, "kept")
+            with pytest.raises(_Refused), atomic_with_events():
+                _write_site(site, "rolled back")
+                raise _Refused()
+
+        payload = _the_one_event(site)["data"]
+    assert payload["description"] == "kept"
+
+
+@needs_payload_refresh
+@pytest.mark.django_db
+@pytest.mark.parametrize("later_save", [False, True], ids=["outer-save", "successful-inner-save"])
+def test_a_failed_savepoint_without_events_keeps_the_last_saved_payload(later_save):
+    from django.core.exceptions import ValidationError
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    site = _site("failed-savepoint-no-events")
+    with _netbox_request_context():
+        with atomic_with_events():
+            _write_site(site, "kept")
+            expected = "kept"
+            if later_save:
+                with atomic_with_events():
+                    _write_site(site, "superseded")
+                expected = "superseded"
+            with pytest.raises(ValidationError), atomic_with_events():
+                site.description = "rejected"
+                site.name = ""
+                site.full_clean()
+
+        event = _the_one_event(site)
+        assert event["snapshots"]["prechange"]["description"] == ""
+        assert event["snapshots"]["postchange"]["description"] == expected
+        assert event["data"]["description"] == expected
+    site.refresh_from_db()
+    assert site.description == expected
+
+
+@pytest.mark.django_db
+def test_row_savepoints_do_not_recheck_earlier_frozen_batch_events():
+    from sys import getprofile, setprofile
+
+    from extras import events as netbox_events
+
+    from netbox_librenms_plugin.transactions import atomic_with_events, row_savepoint
+
+    event_context = getattr(netbox_events, "EventContext", None)
+    if event_context is None:
+        pytest.skip("NetBox eagerly serializes plain-dict events in this version")
+
+    sites = [_site(f"batch-site-{index}") for index in range(12)]
+    payload_checks = 0
+
+    def count_payload_checks(frame, event, _arg):
+        nonlocal payload_checks
+        if event == "call" and frame.f_code is event_context.__contains__.__code__ and frame.f_locals["key"] == "data":
+            payload_checks += 1
+
+    with _netbox_request_context():
+        with atomic_with_events():
+            previous_profile = getprofile()
+            setprofile(count_payload_checks)
+            try:
+                for site in sites:
+                    with row_savepoint():
+                        _write_site(site, "installed")
+            finally:
+                setprofile(previous_profile)
+
+        events = _queued_events().values()
+        assert {event["object_id"] for event in events} == {site.pk for site in sites}
+        assert {event["data"]["description"] for event in events} == {"installed"}
+        assert payload_checks <= 2 * len(sites)
+
+
+@pytest.mark.django_db
+def test_a_direct_save_refreshes_an_already_frozen_event_in_the_same_queue():
+    from netbox_librenms_plugin.transactions import atomic_with_events, row_savepoint
+
+    site = _site("updated-frozen-event")
+    with _netbox_request_context():
+        with atomic_with_events():
+            _write_site(site, "first")
+            with row_savepoint():
+                pass
+            # The savepoint froze the first payload, so the second save must refresh a frozen payload.
+            assert ("data" in _the_one_event(site)) is _lazy_payloads_are_refreshed()
+            _write_site(site, "second")
+
+        event = _the_one_event(site)
+        # The plugin freezes a payload only where NetBox refreshes it after a later save.
+        assert ("data" in event) is _lazy_payloads_are_refreshed()
+        assert event["data"]["description"] == "second"
+
+
+@pytest.mark.django_db
 def test_a_saved_row_is_out_of_scope_for_an_action_the_user_lacks():
     from dcim.models import Site
 
@@ -346,6 +910,24 @@ def test_a_write_that_fails_validation_leaves_the_row_and_the_change_log_unchang
 
 
 @pytest.mark.django_db
+def test_a_write_that_fails_validation_drops_the_event_of_a_row_that_apply_created():
+    from dcim.models import Site
+
+    site = _site("existing-row-related")
+
+    def apply(row):
+        _site("existing-row-related-new")
+        row.slug = "not a slug"
+
+    with _netbox_request_context():
+        with pytest.raises(ValidationError):
+            update_existing_row(Site.objects.filter(pk=site.pk), apply)
+
+        assert _queued_events() == {}
+    assert not Site.objects.filter(slug="existing-row-related-new").exists()
+
+
+@pytest.mark.django_db
 def test_a_row_that_already_holds_the_values_is_neither_validated_nor_saved():
     from dcim.models import Site
 
@@ -374,14 +956,14 @@ def _device_updates(device):
 def test_a_mapping_change_saves_with_the_other_fields_in_one_validated_save():
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import assign_own, read_mapping
+    from netbox_librenms_plugin.server_mappings import read_mapping
     from netbox_librenms_plugin.tests.conftest import make_device
 
     device = make_device("existing-row-mapping")
 
     def apply(row):
         row.description = "linked"
-        return assign_own(row, "default", 7401)
+        return own_id_change(row, "default", 7401)
 
     with _netbox_request_context():
         update_existing_row(Device.objects.filter(pk=device.pk), apply)
@@ -397,14 +979,14 @@ def test_a_mapping_change_saves_with_the_other_fields_in_one_validated_save():
 def test_a_mapping_change_on_an_invalid_row_saves_nothing():
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import assign_own, read_mapping
+    from netbox_librenms_plugin.server_mappings import read_mapping
     from netbox_librenms_plugin.tests.conftest import make_device
 
     device = make_device("existing-row-mapping-invalid")
 
     def apply(row):
         row.status = "not-a-status"
-        return assign_own(row, "default", 7402)
+        return own_id_change(row, "default", 7402)
 
     with _netbox_request_context(), pytest.raises(ValidationError):
         update_existing_row(Device.objects.filter(pk=device.pk), apply)
@@ -673,7 +1255,7 @@ def test_a_busy_device_identity_claim_that_work_swallowed_is_still_retried():
     """A held device identity claim records itself, so a broad handler cannot commit the attempt."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import assign_own, persist_mapping
+    from netbox_librenms_plugin.server_mappings import persist_mapping
     from netbox_librenms_plugin.tests.claim_race_helpers import device_claim_key
     from netbox_librenms_plugin.tests.conftest import make_device
 
@@ -694,7 +1276,7 @@ def test_a_busy_device_identity_claim_that_work_swallowed_is_still_retried():
                 other.rollback()
             row = Device.objects.select_for_update().get(pk=device.pk)
             try:
-                persist_mapping(row, assign_own(row, "default", 9402), write=write)
+                persist_mapping(row, own_id_change(row, "default", 9402), write=write)
             except Exception:
                 return "swallowed"
             return "claimed"
@@ -709,7 +1291,7 @@ def test_a_stale_mapping_that_work_swallowed_is_still_retried():
     """A mapping that changed after the read records its conflict, so a broad handler cannot commit the attempt."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import assign_own, persist_mapping, read_mapping
+    from netbox_librenms_plugin.server_mappings import persist_mapping, read_mapping
     from netbox_librenms_plugin.tests.conftest import make_device
 
     device = make_device(f"runner-stale-{uuid4().hex[:8]}")
@@ -721,7 +1303,7 @@ def test_a_stale_mapping_that_work_swallowed_is_still_retried():
 
     def work():
         calls.append(len(calls) + 1)
-        change = assign_own(Device.objects.get(pk=device.pk), "default", 9403)
+        change = own_id_change(Device.objects.get(pk=device.pk), "default", 9403)
         if len(calls) == 1:
             seed_stored_mapping_row(device, {"default": 9404})
         row = Device.objects.select_for_update().get(pk=device.pk)
@@ -743,7 +1325,8 @@ def test_a_stale_merge_side_that_work_swallowed_is_still_retried():
     """A merge side that changed after the build records its conflict, so a broad handler cannot commit the attempt."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import merge_links, persist_mapping, persist_merge, read_mapping
+    from netbox_librenms_plugin.server_mappings import persist_mapping, persist_merge, read_mapping
+    from netbox_librenms_plugin.tests.mapping_fixtures import merge_change
     from netbox_librenms_plugin.tests.conftest import make_device
 
     suffix = uuid4().hex[:8]
@@ -754,7 +1337,7 @@ def test_a_stale_merge_side_that_work_swallowed_is_still_retried():
     def work():
         calls.append(len(calls) + 1)
         rows = [Device.objects.get(pk=winner.pk), Device.objects.get(pk=donor.pk)]
-        merge = merge_links(*rows, "default")
+        merge = merge_change(*rows, "default")
         if len(calls) == 1:
             seed_stored_mapping_row(donor, {"default": {"id": 9407}})
 
@@ -840,6 +1423,24 @@ def test_the_runner_refuses_manual_transaction_management():
 
 
 @transactional_db_with_all_apps()
+def test_the_event_block_refuses_manual_transaction_management():
+    """Without autocommit, the block cannot tell when its writes commit, so it would drop their events."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    transaction.set_autocommit(False)
+    try:
+        with pytest.raises(TransactionManagementError), atomic_with_events():
+            _site("manual-transaction-refused")
+    finally:
+        connection.rollback()
+        transaction.set_autocommit(True)
+
+    assert not Site.objects.filter(slug="manual-transaction-refused").exists()
+
+
+@transactional_db_with_all_apps()
 def test_the_runner_retries_and_commits_without_a_request():
     """A job has no request and no messages; the runner needs neither."""
     from dcim.models import Site
@@ -920,19 +1521,241 @@ def test_a_failing_commit_callback_is_not_retried_and_keeps_the_committed_events
     assert queued == {f"dcim.site:{site.pk}"}, "a committed attempt keeps its events"
 
 
+@needs_payload_refresh
 @transactional_db_with_all_apps()
-def test_a_committed_event_for_an_object_the_request_already_queued_is_kept_as_well():
-    """Two committed transactions of one request can change the same object; both events stay."""
+def test_a_committed_attempt_keeps_its_payload_when_the_instance_changes_after_the_commit():
+    """An unsaved change after run_transaction returns must not reach the payload of the committed event."""
+    with _netbox_request_context():
+        site = _site("runner-frozen-payload")
+        run_transaction(lambda: _write_site(site, "committed"))
+        site.description = "not saved"
+
+        payload = _the_one_event(site)["data"]
+    assert payload["description"] == "committed"
+
+
+@needs_payload_refresh
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner"])
+@pytest.mark.parametrize("callback", ["returns", "raises"])
+def test_a_save_in_a_commit_callback_keeps_its_payload_when_the_instance_changes_later(entry, callback):
+    """A commit callback saves the instance after the commit; a later unsaved change must not reach its payload."""
+    from contextlib import nullcontext
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _CallbackFailed(Exception):
+        pass
+
+    def save_after_commit():
+        _write_site(site, "callback")
+        if callback == "raises":
+            raise _CallbackFailed()
+
+    def work():
+        _write_site(site, "block")
+        transaction.on_commit(save_after_commit)
+
+    site = _site(f"callback-save-{entry}-{callback}")
+    failure = CommittedFollowUpError if entry == "runner" else _CallbackFailed
+    with _netbox_request_context():
+        with pytest.raises(failure) if callback == "raises" else nullcontext():
+            if entry == "runner":
+                run_transaction(work)
+            else:
+                with atomic_with_events():
+                    work()
+        site.description = "not saved"
+
+        payload = _the_one_event(site)["data"]
+    assert payload["description"] == "callback"
+
+
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["runner", "event-block"])
+def test_a_failed_freeze_after_the_commit_keeps_the_events_and_never_runs_the_work_again(monkeypatch, entry):
+    """A lock conflict while the committed events are read is a follow-up failure, not a conflict to retry."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin import transactions
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    freeze = transactions._EventQueue.freeze
+
+    def fail_after_the_commit(queue):
+        if not connection.in_atomic_block:
+            raise wrapped_database_error("55P03")
+        freeze(queue)
+
+    monkeypatch.setattr(transactions._EventQueue, "freeze", fail_after_the_commit)
+    calls = []
+
+    def work():
+        calls.append(len(calls) + 1)
+        _site(f"freeze-failed-{entry}")
+
+    with _netbox_request_context():
+        with pytest.raises(CommittedFollowUpError) as caught:
+            if entry == "runner":
+                run_transaction(work)
+            else:
+                with atomic_with_events():
+                    work()
+        queued = set(_queued_events())
+
+    site = Site.objects.get(name=f"freeze-failed-{entry}")
+    assert database_error_sqlstate(caught.value.__cause__) == "55P03"
+    assert calls == [1]
+    assert queued == {f"dcim.site:{site.pk}"}
+
+
+@needs_payload_freeze
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner"])
+def test_a_callback_event_that_neither_the_instance_nor_the_row_holds_is_a_follow_up_failure(entry):
+    """A commit callback saves, then the instance and the row change; the last freeze cannot read the saved payload."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    def save_after_commit():
+        _write_site(site, "callback")
+        site.description = "not saved"
+        # Another session changes the row after the save of the callback.
+        Site.objects.filter(pk=site.pk).update(description="another session")
+
+    def work():
+        _write_site(site, "block")
+        transaction.on_commit(save_after_commit)
+
+    site = _site(f"callback-unfrozen-{entry}")
+    with _netbox_request_context():
+        with pytest.raises(CommittedFollowUpError):
+            if entry == "runner":
+                run_transaction(work)
+            else:
+                with atomic_with_events():
+                    work()
+        event = _the_one_event(site)
+
+    assert event["snapshots"]["postchange"]["description"] == "callback"
+
+
+@needs_payload_freeze
+@pytest.mark.django_db
+def test_a_block_released_into_an_untracked_block_refuses_an_event_that_neither_the_instance_nor_the_row_holds():
+    """The test's own atomic block is plain, so the release is the last freeze; an unreadable payload rolls back."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    site = _site("released-unfrozen")
+    with _netbox_request_context():
+        with pytest.raises(RuntimeError), atomic_with_events():
+            _write_site(site, "saved")
+            site.description = "unsaved"
+            Site.objects.filter(pk=site.pk).update(description="other")
+
+        assert _queued_events() == {}
+    assert Site.objects.get(pk=site.pk).description == ""
+
+
+@needs_payload_freeze
+@transactional_db_with_all_apps()
+def test_a_count_that_the_instance_takes_from_the_row_after_the_save_keeps_the_event_frozen():
+    """NetBox counts the bays in the row only; an import copies the count to the instance after its save."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import _sync_module_bay_counter
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    found = {}
+
+    def work():
+        device = make_device_with_module_bays("counted-bays", ["Slot 1", "Slot 2"])
+        device.snapshot()
+        device.description = "saved"
+        device.save(update_fields=["description", "last_updated"])
+        _sync_module_bay_counter(device)
+        found["device"] = device
+
+    with _netbox_request_context():
+        run_transaction(work)
+        payload = _queued_events()[f"dcim.device:{found['device'].pk}"]["data"]
+
+    assert (found["device"].module_bay_count, payload["description"]) == (2, "saved")
+
+
+def _queued_device_payload(device):
+    return _queued_events()[f"dcim.device:{device.pk}"]["data"]
+
+
+@needs_payload_freeze
+@pytest.mark.django_db
+@pytest.mark.parametrize("read_in_block", [False, True], ids=["lazy", "read-in-the-block"])
+@pytest.mark.parametrize("shape", [dict, tuple, list], ids=["dict", "dict-in-a-tuple", "dict-in-a-list"])
+@pytest.mark.parametrize("change_in_block", [False, True], ids=["change-after-the-block", "change-in-the-block"])
+def test_a_frozen_payload_keeps_a_mutable_value_that_the_instance_changes_in_place(
+    read_in_block, shape, change_in_block
+):
+    """The serializer returns the instance's own JSON value, so the frozen payload must not share it."""
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    def change_without_a_save():
+        held = device.local_context_data["x"]
+        (held if shape is dict else held[0])["state"] = "not saved"
+
+    device = make_device(f"frozen-context-{read_in_block}-{shape.__name__}-{change_in_block}")
+    with _netbox_request_context():
+        with atomic_with_events():
+            device.snapshot()
+            state = {"state": "kept"}
+            device.local_context_data = {"x": state if shape is dict else shape([state])}
+            device.save()
+            if read_in_block:
+                _queued_device_payload(device)
+            if change_in_block:
+                change_without_a_save()
+        if not change_in_block:
+            change_without_a_save()
+
+        payload = _queued_device_payload(device)
+    frozen = payload["local_context_data"]["x"]
+    assert (frozen if shape is dict else frozen[0]) == {"state": "kept"}
+
+
+@needs_payload_freeze
+@pytest.mark.django_db
+@pytest.mark.parametrize("later", ["direct", "event-block"])
+def test_a_later_save_still_replaces_a_frozen_payload(later):
+    from contextlib import nullcontext
+
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    device = make_device(f"refrozen-context-{later}")
+    with _netbox_request_context():
+        with atomic_with_events():
+            device.snapshot()
+            device.local_context_data = {"x": "kept"}
+            device.save()
+        with atomic_with_events() if later == "event-block" else nullcontext():
+            device.snapshot()
+            device.local_context_data["x"] = "later"
+            device.save()
+
+        payload = _queued_device_payload(device)
+    assert payload["local_context_data"] == {"x": "later"}
+
+
+@transactional_db_with_all_apps()
+def test_a_committed_attempt_coalesces_its_event_with_the_event_that_the_request_already_queued():
+    """The object was created before the runner and changed in it: the request sends one created event."""
+    from core.events import OBJECT_CREATED
+
     with _netbox_request_context():
         site = _site("runner-two-transactions")
+        run_transaction(lambda: _write_site(site, "changed in the runner"))
 
-        def work():
-            site.snapshot()
-            site.description = "changed in the runner"
-            site.save()
-
-        run_transaction(work)
-        events = list(_queued_events().values())
-
-    assert len(events) == 2
-    assert events[0] is not events[1]
+        event = _the_one_event(site)
+    assert event["event_type"] == OBJECT_CREATED
+    assert event["snapshots"]["postchange"]["description"] == "changed in the runner"

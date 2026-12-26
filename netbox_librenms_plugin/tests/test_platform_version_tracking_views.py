@@ -20,7 +20,9 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
+from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    with_shown,
     assert_update_logged,
     grant,
     make_user_with_perms,
@@ -861,7 +863,7 @@ def _import_linked(name, server, device_id, *, os="junos", version=VERSION):
     """A device that the import page matches to LibreNMS device *device_id*."""
     device = make_device(name, librenms_cf={SERVER_KEY: device_id})
     server.device_info_response(
-        device_id=device_id, hostname=name, hardware=device.device_type.model, os=os, version=version, ip=""
+        device_id=device_id, hostname=name, hardware=device.device_type.model, os=os, version=version
     )
     server.vc_inventory_callable(device_id, [], {})
     return device
@@ -869,7 +871,7 @@ def _import_linked(name, server, device_id, *, os="junos", version=VERSION):
 
 def _import_post(client, device, device_id, data):
     url = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", kwargs={"device_id": device_id})
-    return client.post(url, {"server_key": SERVER_KEY, "device_pk": str(device.pk), **data}, HTTP_HX_REQUEST="true")
+    return client.post(url, with_shown(client, device_id, {"server_key": SERVER_KEY, **data}), HTTP_HX_REQUEST="true")
 
 
 def _import_error(response):
@@ -904,7 +906,7 @@ class TestImportCreatePlatformModal:
             client,
             device,
             7401,
-            {"platform_name": "Juniper Junos", "librenms_os": "junos", "manufacturer": str(manufacturer.pk)},
+            {"platform_name": "Juniper Junos", "manufacturer": str(manufacturer.pk)},
         )
 
         created = Platform.objects.get(name="Juniper Junos")
@@ -924,7 +926,7 @@ class TestImportCreatePlatformModal:
             client,
             device,
             7402,
-            {"platform_name": "华为", "librenms_os": "junos", "manufacturer": str(manufacturer.pk)},
+            {"platform_name": "华为", "manufacturer": str(manufacturer.pk)},
         )
 
         created = Platform.objects.get(name="华为")
@@ -943,7 +945,7 @@ class TestImportCreatePlatformModal:
             )
         )
 
-        response = _import_post(client, device, 7402, {"platform_name": "Juniper Junos", "librenms_os": "junos"})
+        response = _import_post(client, device, 7402, {"platform_name": "Juniper Junos"})
 
         device.refresh_from_db()
         assert "You do not have permission to add platforms, so 'Juniper Junos' cannot be created." in _import_error(
@@ -960,7 +962,7 @@ class TestImportCreatePlatformModal:
         existing = Platform.objects.create(name="Juniper Junos", slug="juniper-junos")
         client.force_login(_import_actor("import-reuse", ("view", Platform, None)))
 
-        response = _import_post(client, device, 7403, {"platform_name": "juniper junos", "librenms_os": "junos"})
+        response = _import_post(client, device, 7403, {"platform_name": "juniper junos"})
 
         device.refresh_from_db()
         assert response.status_code == 200
@@ -982,7 +984,7 @@ class TestImportCreatePlatformModal:
             client,
             device,
             7405,
-            {"platform_name": "Juniper Junos", "librenms_os": "junos", "manufacturer": str(other.pk)},
+            {"platform_name": "Juniper Junos", "manufacturer": str(other.pk)},
         )
 
         device.refresh_from_db()
@@ -994,28 +996,25 @@ class TestImportCreatePlatformModal:
         from dcim.models import Platform
 
         _tracking(True)
-        device = _import_linked("import-stale", librenms_server, 7406, version="22.1R1")
+        device = _import_linked("import-stale", librenms_server, 7406)
         client.force_login(make_superuser("import-stale-su"))
+        form = with_shown(client, 7406, {"server_key": SERVER_KEY, "platform_name": "Juniper Junos"})
         count = Platform.objects.count()
-
-        response = _import_post(
-            client,
-            device,
-            7406,
-            {"platform_name": "Juniper Junos", "librenms_os": "junos", "librenms_version": VERSION},
+        librenms_server.device_info_response(
+            device_id=7406, hostname=device.name, hardware=device.device_type.model, os="junos", version="22.1R1"
         )
 
+        response = _import_post(client, device, 7406, form)
+
         device.refresh_from_db()
-        assert "now reports version '22.1R1'" in _import_error(response)
+        assert SHOWN_CHANGED in _import_error(response)
         assert device.platform is None
         assert Platform.objects.count() == count
 
     @staticmethod
     def _cache_import_row(device, device_id):
         """Seed the import row cache with the device as LibreNMS reported it when the page loaded."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows
 
         cached_row = {
             "device_id": device_id,
@@ -1027,34 +1026,21 @@ class TestImportCreatePlatformModal:
             "serial": "SN123",
             "ip": "",
         }
-        cache.set(get_import_device_cache_key(device_id, SERVER_KEY), cached_row, timeout=300)
+        store_device_rows([cached_row], fetch_time(), SERVER_KEY, 300)
 
-    def test_a_version_changed_behind_the_cached_import_row_creates_nothing(self, client, librenms_server):
-        """The import row comes from a cache; the create reads LibreNMS live, as Create & Sync does."""
-        from dcim.models import Platform
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
-
+    def test_the_modal_shows_the_live_version_and_not_the_cached_import_row(self, client, librenms_server):
         _tracking(True)
         device = _import_linked("import-stale-cached", librenms_server, 7407, version="22.1R1")
         self._cache_import_row(device, 7407)
         client.force_login(make_superuser("import-stale-cached-su"))
-        count = Platform.objects.count()
 
-        response = _import_post(
-            client,
-            device,
-            7407,
-            {"platform_name": "Juniper Junos", "librenms_os": "junos", "librenms_version": VERSION},
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:create_platform_from_import", kwargs={"device_id": 7407}),
+            with_shown(client, 7407, {"server_key": SERVER_KEY}),
         )
 
-        device.refresh_from_db()
-        assert "now reports version '22.1R1'" in _import_error(response)
-        assert device.platform is None
-        assert Platform.objects.count() == count
-        # The refusal asks for a refresh, so the modal must not read the stale row again.
-        assert cache.get(get_import_device_cache_key(7407, SERVER_KEY)) is None
+        content = response.content.decode()
+        assert ("22.1R1" in content, VERSION in content) == (True, False)
 
     def test_a_same_named_platform_of_another_manufacturer_needs_no_view_permission(self, client, librenms_server):
         from dcim.models import Manufacturer, Platform
@@ -1072,7 +1058,7 @@ class TestImportCreatePlatformModal:
             client,
             device,
             7409,
-            {"platform_name": "Juniper Junos", "librenms_os": "junos", "manufacturer": str(vendor.pk)},
+            {"platform_name": "Juniper Junos", "manufacturer": str(vendor.pk)},
         )
 
         device.refresh_from_db()
@@ -1088,7 +1074,7 @@ class TestImportCreatePlatformModal:
         client.force_login(make_superuser("import-gone-cached-su"))
         count = Platform.objects.count()
 
-        response = _import_post(client, device, 7408, {"platform_name": "Juniper Junos", "librenms_os": "junos"})
+        response = _import_post(client, device, 7408, {"platform_name": "Juniper Junos"})
 
         device.refresh_from_db()
         assert "Device not found in LibreNMS." in _import_error(response)
@@ -1106,7 +1092,7 @@ class TestImportCreatePlatformModal:
         librenms_server.register("/api/v0/devices/7410", {"status": "error"}, status=404)
         client.force_login(_import_actor("import-no-platform-perm"))
 
-        response = _import_post(client, device, 7410, {"platform_name": "Juniper Junos", "librenms_os": "junos"})
+        response = _import_post(client, device, 7410, {"platform_name": "Juniper Junos"})
 
         device.refresh_from_db()
         assert device.platform is None
@@ -1127,7 +1113,9 @@ class TestImportPlatformSyncAction:
 
         response = client.post(
             url,
-            {"server_key": SERVER_KEY, "action": "sync_platform", "existing_device_id": device.pk},
+            with_shown(
+                client, 7420, {"server_key": SERVER_KEY, "action": "sync_platform", "existing_device_id": device.pk}
+            ),
             HTTP_HX_REQUEST="true",
         )
 
@@ -1194,27 +1182,23 @@ def test_both_create_platform_modals_report_the_mapping_alike(client, librenms_s
     assert not PlatformMapping.objects.filter(librenms_os="eos").exists()
 
 
-@pytest.mark.parametrize("endpoint", ["sync", "import"])
 @pytest.mark.parametrize("posted_os", ["junos", None], ids=["changed-os", "missing-os"])
-def test_an_os_that_differs_from_the_form_creates_and_maps_nothing(client, librenms_server, endpoint, posted_os):
+def test_an_os_that_differs_from_the_form_creates_and_maps_nothing(client, librenms_server, posted_os):
     """LibreNMS now reports eos; the form showed junos, or posted no OS."""
     from dcim.models import Platform
 
     from netbox_librenms_plugin.models import PlatformMapping
 
     _tracking(False)
-    device = _import_linked(f"os-changed-{endpoint}-{posted_os}", librenms_server, 7411, os="eos")
-    client.force_login(make_superuser(f"os-changed-{endpoint}-{posted_os}"))
+    device = _import_linked(f"os-changed-{posted_os}", librenms_server, 7411, os="eos")
+    client.force_login(make_superuser(f"os-changed-{posted_os}"))
     data = {"platform_name": "Juniper Junos", "create_mapping": "1"}
     if posted_os is not None:
         data["librenms_os"] = posted_os
     count = Platform.objects.count()
 
-    if endpoint == "sync":
-        response = _post(client, "create_and_assign_platform", device, data)
-        errors = " ".join(message_texts(response.wsgi_request, "error"))
-    else:
-        errors = _import_error(_import_post(client, device, 7411, data))
+    response = _post(client, "create_and_assign_platform", device, data)
+    errors = " ".join(message_texts(response.wsgi_request, "error"))
 
     device.refresh_from_db()
     assert "LibreNMS now reports OS 'eos', not the OS the page showed." in errors
@@ -1251,19 +1235,16 @@ def test_a_device_without_a_librenms_os_gets_no_named_platform(client, librenms_
     assert not PlatformMapping.objects.exists()
 
 
-@pytest.mark.parametrize("posted_os", ["junos", None], ids=["posted-os", "no-posted-os"])
-def test_a_device_gone_from_librenms_creates_no_platform(client, librenms_server, posted_os):
+def test_a_device_gone_from_librenms_creates_no_platform(client, librenms_server):
     """The import row names a LibreNMS device that LibreNMS no longer has."""
     from dcim.models import Platform
 
     from netbox_librenms_plugin.models import PlatformMapping
 
     _tracking(False)
-    device = make_device(f"gone-{posted_os}")
-    client.force_login(make_superuser(f"gone-{posted_os}"))
+    device = make_device("gone-device")
+    client.force_login(make_superuser("gone-device"))
     data = {"platform_name": "Juniper Junos", "create_mapping": "1"}
-    if posted_os is not None:
-        data["librenms_os"] = posted_os
     count = Platform.objects.count()
 
     errors = _import_error(_import_post(client, device, 7421, data))
@@ -1406,7 +1387,8 @@ class TestARefusedPlatformCreateLeavesNoEvent:
 
     def _post_unmatched(self, client, device_id, data):
         url = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", kwargs={"device_id": device_id})
-        return client.post(url, {"server_key": SERVER_KEY, **data}, HTTP_HX_REQUEST="true")
+        data = with_shown(client, device_id, {"server_key": SERVER_KEY, **data})
+        return client.post(url, data, HTTP_HX_REQUEST="true")
 
     def test_an_import_create_outside_the_add_grant_leaves_no_platform_and_no_event(
         self, client, librenms_server, flushed_events
@@ -1418,7 +1400,7 @@ class TestARefusedPlatformCreateLeavesNoEvent:
         actor = make_user_with_perms("import-unmatched-denied", [("view", Platform)])
         client.force_login(grant(actor, "add", Platform, constraints={"name": "some other platform"}))
 
-        response = self._post_unmatched(client, 7480, {"platform_name": "Juniper Junos", "librenms_os": "junos"})
+        response = self._post_unmatched(client, 7480, {"platform_name": "Juniper Junos"})
 
         assert "You do not have permission to add platforms" in _import_error(response)
         assert not Platform.objects.filter(name="Juniper Junos").exists()
@@ -1439,7 +1421,7 @@ class TestARefusedPlatformCreateLeavesNoEvent:
         settings.CUSTOM_VALIDATORS = {"dcim.platform": [Refuses()]}
         client.force_login(make_superuser("import-unmatched-invalid-su"))
 
-        response = self._post_unmatched(client, 7481, {"platform_name": "Juniper Junos", "librenms_os": "junos"})
+        response = self._post_unmatched(client, 7481, {"platform_name": "Juniper Junos"})
 
         assert "could not be created" in _import_error(response)
         assert not Platform.objects.filter(name="Juniper Junos").exists()

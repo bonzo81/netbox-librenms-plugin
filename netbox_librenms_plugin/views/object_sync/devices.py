@@ -9,6 +9,7 @@ from utilities.permissions import get_permission_for_model
 from utilities.views import ViewTab, register_model_view
 
 from netbox_librenms_plugin.constants import PERM_VIEW_PLUGIN, is_supported_interface_name_field
+from netbox_librenms_plugin.inventory_tree import entity_index
 from netbox_librenms_plugin.interface_rules import interface_rules_for_request
 from netbox_librenms_plugin.interface_relationships import (
     build_candidate_relationship_context,
@@ -18,6 +19,7 @@ from netbox_librenms_plugin.interface_relationships import (
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, GrantRefusal, GrantRefused, read_module_grant
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+from netbox_librenms_plugin.sync_query import SyncQuery
 from netbox_librenms_plugin.tables.cables import (
     LibreNMSCableTable,
     VCCableTable,
@@ -110,7 +112,7 @@ class DeviceInterfaceTableView(BaseInterfaceTableView):
 
     def get_table(self, data, obj, interface_name_field, vlan_groups=None):
         """Return the appropriate interface table, selecting VC variant if needed."""
-        server_key = self.librenms_api.server_key
+        server_key = self._render_server_key()
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
             table = VCInterfaceTable(
                 data,
@@ -129,7 +131,6 @@ class DeviceInterfaceTableView(BaseInterfaceTableView):
                 server_key=server_key,
                 user=self.request.user,
             )
-        table.htmx_url = f"{self.request.path}?tab=interfaces" + (f"&server_key={server_key}" if server_key else "")
         return table
 
 
@@ -290,6 +291,8 @@ class SingleInterfaceVerifyView(
                 table.migrated_to_marker = bool(
                     build_migrated_context(origin_device, server_key).get("migrated_to_marker")
                 )
+                # The verify request carries the page query, so a repainted Rebind posts back to the same view.
+                table.sync_query = SyncQuery.from_request(request)
                 raw_port_id = port_data.get("port_id")
                 port_id = normalize_librenms_port_id(raw_port_id)
                 if port_id is not None:
@@ -469,6 +472,9 @@ class SingleModuleVerifyView(
         )
         if (rule_error := context.get("inventory_rule_error")) is not None:
             return JsonResponse({"status": "error", "message": rule_error.public_message}, status=409)
+        # The snapshot exists, but the stack refuses it: the refusal is the answer, not a cache miss.
+        if numbering_error := context.get("vc_numbering_error"):
+            return JsonResponse({"status": "error", "message": numbering_error}, status=409)
         if context.get("table") is None:
             return JsonResponse({"status": "error", "message": "No cached inventory data"}, status=404)
         if context.get("inventory_index_ambiguous"):
@@ -489,9 +495,8 @@ class SingleModuleVerifyView(
             return JsonResponse({"status": "error", "message": "No page device ID provided"}, status=400)
         if ent_physical_index in (None, ""):
             return JsonResponse({"status": "error", "message": "No entPhysicalIndex provided"}, status=400)
-        try:
-            ent_physical_index = int(ent_physical_index)
-        except (TypeError, ValueError):
+        ent_physical_index = entity_index(ent_physical_index)
+        if ent_physical_index is None:
             return JsonResponse({"status": "error", "message": "Invalid entPhysicalIndex"}, status=400)
         try:
             row_depth = int(data.get("depth", 0))
@@ -530,8 +535,7 @@ class SingleModuleVerifyView(
             "branch_rows": [entry for entry in row.get("branch_rows", []) if entry[0] in page_rows],
             "verify_rows": page_rows,
         }
-        if not any(index != ent_physical_index for index, _target in row["branch_rows"]):
-            row["has_installable_children"] = False
+        BaseModuleTableView._mark_install_branch_offers([row], table.data)
         if row.get("selectable") and table.selection_allowed:
             row["selection_grant"] = table.selection_override(row)
         formatted_row = table.format_module_data(row)
@@ -871,10 +875,21 @@ class DeviceModuleTableView(BaseModuleTableView):
 
     def get_table(self, data, obj):
         """Return the module sync table."""
-        from ..sync.modules import module_interface_type_preview_permissions
+        from ..base.modules_view import (
+            holds_permissions,
+            install_permissions,
+            mismatch_preview_permissions,
+            module_serial_permissions,
+            move_permissions,
+        )
+        from ..sync.modules import module_interface_type_preview_permissions, replace_permissions
 
         user = self.request.user
         has_write_permission = self.has_write_permission()
+
+        def may(permissions):
+            return has_write_permission and holds_permissions(user, permissions)
+
         server_key = getattr(self, "_active_server_key", None) or self.librenms_api.server_key
         table_class, member_kwargs = LibreNMSModuleTable, {}
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
@@ -890,8 +905,7 @@ class DeviceModuleTableView(BaseModuleTableView):
             **member_kwargs,
             server_key=server_key,
             has_write_permission=has_write_permission,
-            can_add_module=has_write_permission and user.has_perm("dcim.add_module"),
-            can_change_module=has_write_permission and user.has_perm("dcim.change_module"),
+            can_install_module=may(install_permissions()),
             can_change_interface=has_write_permission and user.has_perm("dcim.change_interface"),
             can_review_interface_types=(
                 has_write_permission
@@ -901,7 +915,10 @@ class DeviceModuleTableView(BaseModuleTableView):
                     for action, model in module_interface_type_preview_permissions()
                 )
             ),
-            can_delete_module=has_write_permission and user.has_perm("dcim.delete_module"),
+            can_open_comparison=may(mismatch_preview_permissions()),
+            can_replace_module=may(replace_permissions()),
+            can_move_module=may(move_permissions()),
+            can_update_module_serial=may(module_serial_permissions()),
             can_add_module_bay_template=(has_write_permission and user.has_perm("dcim.add_modulebaytemplate")),
             can_add_module_type=(has_write_permission and user.has_perm("dcim.add_moduletype")),
             can_add_carrier_rule=(
@@ -927,5 +944,4 @@ class DeviceModuleTableView(BaseModuleTableView):
                 has_write_permission and user.has_perm("netbox_librenms_plugin.change_inventoryignorerule")
             ),
         )
-        table.htmx_url = f"{self.request.path}?tab=modules" + (f"&server_key={server_key}" if server_key else "")
         return table

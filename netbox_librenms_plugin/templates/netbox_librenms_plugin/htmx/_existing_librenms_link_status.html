@@ -1,9 +1,8 @@
 {% comment %}
-Existing-device LibreNMS link-status suffix, shared by the hostname-match and serial-match
-branches of device_validation_details.html so the two copies can't drift. Renders the trailing
-", currently linked to LibreNMS device #… / OOB #… / not linked to LibreNMS." clause from
-``validation.existing_librenms_link`` (host_id / oob_id / oob_type). Expects that context key.
-{% endcomment %}{% if validation.existing_librenms_link.host_id %},
-currently linked to LibreNMS device #{{ validation.existing_librenms_link.host_id }}{% if validation.existing_librenms_link.oob_id %} (OOB #{{ validation.existing_librenms_link.oob_id }}{% if validation.existing_librenms_link.oob_type %}, {{ validation.existing_librenms_link.oob_type }}{% endif %}){% endif %}.{% elif validation.existing_librenms_link.oob_id %},
-currently linked to LibreNMS as OOB #{{ validation.existing_librenms_link.oob_id }}{% if validation.existing_librenms_link.oob_type %} ({{ validation.existing_librenms_link.oob_type }}){% endif %}.{% else %},
-not linked to LibreNMS.{% endif %}
+LibreNMS link of a NetBox object, as the end of a sentence of device_validation_details.html. A member of a virtual
+chassis shows the link of its chassis. Expects: link (see DeviceValidationDetailsView._shown_link).
+{% endcomment %}{% if link.host_id %},
+currently linked to LibreNMS device #{{ link.host_id }}{% if link.oob_id %} (OOB #{{ link.oob_id }}{% if link.oob_type %}, {{ link.oob_type }}{% endif %}){% endif %}{% elif link.oob_id %},
+currently linked to LibreNMS as OOB #{{ link.oob_id }}{% if link.oob_type %} ({{ link.oob_type }}){% endif %}{% elif link.held_elsewhere %},
+linked to LibreNMS through another member of its virtual chassis{% else %},
+not linked to LibreNMS{% endif %}{% if link.through %} through <a href="{{ link.through.get_absolute_url }}" target="_blank" rel="noopener noreferrer">{{ link.through.name }}</a>{% endif %}.

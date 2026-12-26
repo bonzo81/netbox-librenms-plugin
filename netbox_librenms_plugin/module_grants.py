@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from django.core import signing
 
+from netbox_librenms_plugin.inventory_tree import entity_index
 from netbox_librenms_plugin.utils import coerce_positive_int
 
 _SALT = "netbox_librenms_plugin.module_write_grant"
@@ -30,15 +31,19 @@ ACTION_INSTALL_SELECTED_ROW = "install_selected_row"
 ACTION_UPDATE_SERIAL = "update_module_serial"
 ACTION_UPDATE_INTERFACE = "update_module_interface"
 ACTION_REPLACE_MODULE = "replace_module"
+ACTION_MOVE_MODULE = "move_module"
 ACTION_MISMATCH_PREVIEW = "mismatch_preview"
 ACTION_VERIFY_MODULE = "verify_module"
 ACTION_MARK_BUILT_IN = "mark_built_in"
 
-# The batch rows each action signs: a branch entry is [index, target]; a manifest entry adds "selectable".
-# A verify entry is [index] of a row the page table shows in the verified row's subtree.
+# A row column that holds a pk or None.
+_OPTIONAL_PK = "optional pk"
+_PLACEMENT_COLUMNS = (("bay", _OPTIONAL_PK), ("provider", _OPTIONAL_PK), ("parent", _OPTIONAL_PK))
+# The batch rows each action signs: a branch entry is [index, target, bay, provider, parent]; a manifest entry adds
+# "selectable" after the target. A verify entry is [index] of a row the page table shows in the verified row's subtree.
 _ROW_SHAPES = {
-    ACTION_INSTALL_BRANCH: (("index", int), ("target", int)),
-    ACTION_INSTALL_SELECTED: (("index", int), ("target", int), ("selectable", bool)),
+    ACTION_INSTALL_BRANCH: (("index", int), ("target", int), *_PLACEMENT_COLUMNS),
+    ACTION_INSTALL_SELECTED: (("index", int), ("target", int), ("selectable", bool), *_PLACEMENT_COLUMNS),
     ACTION_VERIFY_MODULE: (("index", int),),
 }
 # The actions that act on no single row and so sign no index.
@@ -52,6 +57,7 @@ _ACTIONS = frozenset(
         ACTION_UPDATE_SERIAL,
         ACTION_UPDATE_INTERFACE,
         ACTION_REPLACE_MODULE,
+        ACTION_MOVE_MODULE,
         ACTION_MISMATCH_PREVIEW,
         ACTION_VERIFY_MODULE,
         ACTION_MARK_BUILT_IN,
@@ -86,7 +92,7 @@ class GrantRefusal(enum.Enum):
     DESTINATION = "Inventory destination changed. Refresh Modules and try again."
     CACHE_MISSING = "No cached inventory data. Please refresh modules first."
     RULE_ERROR = (
-        "An Inventory Rule or a serial Normalization Rule stores an invalid regex or replacement, "
+        "A rule that the Modules tab applies stores an invalid regex or replacement, "
         "so nothing was changed. Fix the rule that the Modules tab names."
     )
 
@@ -114,10 +120,60 @@ def module_inventory_snapshot_digest(inventory) -> str:
 
 def duplicate_inventory_indices(inventory) -> frozenset:
     """Return each positive entPhysicalIndex that more than one inventory row reports."""
-    counts = Counter(
-        index for item in inventory if (index := coerce_positive_int(item.get("entPhysicalIndex"))) is not None
-    )
+    counts = Counter(index for item in inventory if (index := entity_index(item.get("entPhysicalIndex"))) is not None)
     return frozenset(index for index, count in counts.items() if count > 1)
+
+
+@dataclass(frozen=True)
+class Placement:
+    """
+    Where the table places an install row: the module bay that it matched, or the rows whose modules bring the bay.
+
+    A row without a matched bay names the provider, the row whose matched empty bay starts the chain, and the
+    parent, the nearest row above it whose module holds its bay. A row whose matched bay is in the installed module
+    of a row above names that row as the parent. The table decides it once; a selected, branch or verified install
+    writes the row only there.
+    """
+
+    bay_id: int | None = None
+    provider_index: int | None = None
+    parent_index: int | None = None
+
+    @classmethod
+    def of(cls, row) -> "Placement":
+        """Return the placement of the table *row*; a matched bay wins over the rows that would bring one."""
+        bay_id = coerce_positive_int(row.get("module_bay_id"))
+        if bay_id:
+            return cls(bay_id, None, coerce_positive_int(row.get("_bay_holder")))
+        provider = coerce_positive_int(row.get("_bay_provider"))
+        parent = coerce_positive_int(row.get("_parent_row"))
+        if not (provider and parent):
+            return cls()
+        return cls(None, provider, parent)
+
+    @classmethod
+    def from_target(cls, action_target) -> "Placement":
+        """Return the placement that a verified row's action target signs."""
+        return cls(
+            action_target.get("module_bay_id"), action_target.get("provider_index"), action_target.get("parent_index")
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.bay_id or self.provider_index)
+
+    @property
+    def columns(self) -> list:
+        """Return the placement columns of a signed batch row."""
+        return [self.bay_id, self.provider_index, self.parent_index]
+
+    @property
+    def action_target(self) -> dict:
+        """Return the placement as the action target of a verified row."""
+        if self.bay_id:
+            return {"module_bay_id": self.bay_id, **({"parent_index": self.parent_index} if self.parent_index else {})}
+        if self.provider_index:
+            return {"provider_index": self.provider_index, "parent_index": self.parent_index}
+        return {}
 
 
 @dataclass(frozen=True)
@@ -146,6 +202,17 @@ class ModuleGrant:
         return self
 
     @property
+    def placements(self) -> dict:
+        """Return the signed placement of each batch row, keyed by its index."""
+        columns = [name for name, _kind in _ROW_SHAPES.get(self.action, ())]
+        if "bay" not in columns:
+            return {}
+        return {
+            row[0]: Placement(row[columns.index("bay")], row[columns.index("provider")], row[columns.index("parent")])
+            for row in self.rows or ()
+        }
+
+    @property
     def row_targets(self) -> tuple:
         """Return the target device of each signed row; a row shape without a target column has none."""
         columns = [name for name, _kind in _ROW_SHAPES.get(self.action, ())]
@@ -167,9 +234,16 @@ class ModuleGrant:
         return self
 
 
-def installed_module_target(module_id, module_bay_id) -> dict:
-    """Return the action target of a write to an installed module: the module and the bay the row matched."""
-    return {"module_id": module_id, "module_bay_id": module_bay_id}
+def signed_device_id(row, page_device_id) -> int:
+    """Return the device that a grant of the table *row* signs: its member, or the page device for a hidden member."""
+    if row.get("member_withheld"):
+        return page_device_id
+    return row.get("selected_device_id") or page_device_id
+
+
+def installed_module_target(module_id, module_bay_id, parent_index=None) -> dict:
+    """Return the action target of a write to an installed module: the module, its bay and the row of the bay's holder."""
+    return {"module_id": module_id, **Placement(module_bay_id, None, parent_index).action_target}
 
 
 def _canonical_target(action_target) -> dict:
@@ -239,9 +313,17 @@ def _valid_row(row, shape) -> bool:
         if kind is bool:
             if not isinstance(value, bool):
                 return False
+        elif kind == _OPTIONAL_PK:
+            if value is not None and not _is_pk(value):
+                return False
         elif not _is_pk(value):
             return False
-    return True
+    columns = [name for name, _kind in shape]
+    if "bay" not in columns:
+        return True
+    bay, provider, parent = (row[columns.index(name)] for name in ("bay", "provider", "parent"))
+    # A row has a matched bay, or a provider with its parent row, never both; a matched bay can name its parent.
+    return not (bay and provider) and (bool(bay) or (provider is None) == (parent is None))
 
 
 def _payload_shape_error(payload):

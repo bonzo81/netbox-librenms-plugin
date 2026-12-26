@@ -30,14 +30,36 @@ _ACKNOWLEDGED_REVISIONS_SESSION_KEY = "librenms_sync_cache_acknowledged_revision
 _MAX_ACKNOWLEDGED_REVISIONS = 200
 
 
-def module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id) -> dict:
+def module_snapshot_serial_context(policy, sync_device):
     """
-    Return the cached module inventory payload.
+    Return the serial context of the module snapshot that *sync_device* owns; every member that shares it reads it.
+
+    The owner and the master come from the Devices that *policy* loaded, so the stamp and the signed policy read
+    one observation. A chassis without a master gives the owner's own context, as ``SerialRules.for_device`` does.
+
+    Raises:
+        Device.DoesNotExist: *sync_device* is not a device of *policy*.
+
+    """
+    owner = policy.member(sync_device.pk)
+    if owner is None:
+        from dcim.models import Device
+
+        raise Device.DoesNotExist(f"Device {sync_device.pk} is not a device of the Modules policy")
+    if policy.master_id is None:
+        return policy.serial_identity_rules.for_module_target(owner)
+    return policy.chassis_serial_context()
+
+
+def module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, *, serial_context) -> dict:
+    """
+    Return the cached module inventory payload, stamped with its serial context.
 
     Args:
         inventory (list[dict]): The merged inventory rows.
         librenms_id (int): The LibreNMS device ID the rows came from.
         oob_librenms_id (int | None): The linked OOB controller ID, or None.
+        serial_context (SerialContext): The chassis context that the transceiver merge grouped serials under.
 
     Returns:
         dict: The payload to cache.
@@ -47,6 +69,7 @@ def module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id) -> d
         "inventory": inventory,
         "librenms_id": librenms_id,
         "oob_librenms_id": oob_librenms_id,
+        "serial_context": serial_context.fingerprint,
     }
 
 
@@ -506,8 +529,9 @@ class SyncCacheConsistency:
         )
 
     def mark_refresh_outcome(self, tab, server_key, *, actor_id=None):
-        """Publish READY when the tab's snapshot exists, else record a failed refresh; return whether it exists."""
-        if cache.has_key(self.snapshot_key(tab, server_key)):
+        """Publish READY when the tab's snapshot is readable, else record a failed refresh; return whether it is."""
+        # A rule edit during a Modules refresh leaves a snapshot under the old serial context, which no reader accepts.
+        if self._snapshot_readable(tab, server_key):
             self.mark_refresh_success(tab, server_key, actor_id=actor_id)
             return True
         self.mark_refresh_failure(tab, server_key, actor_id=actor_id)
@@ -766,11 +790,30 @@ class SyncCacheConsistency:
         """Return whether the tab's snapshot exists in a form its reader accepts."""
         key = self.snapshot_key(tab, server_key)
         if tab == SyncTab.MODULES:
+            from dcim.models import Device
+
+            from netbox_librenms_plugin.inventory_policy import read_inventory_policy
+            from netbox_librenms_plugin.models import RuleConfigurationError
+
             payload = cache.get(key)
             owner = self._primary_owner(tab, server_key)
-            return cached_module_inventory(payload) is not None and module_inventory_snapshot_matches(
+            if cached_module_inventory(payload) is None or not module_inventory_snapshot_matches(
                 payload, owner, server_key, module_snapshot_host_id(owner, server_key)
-            )
+            ):
+                return False
+            try:
+                policy = read_inventory_policy(self.subject.pk)
+                # The snapshot holds LibreNMS facts: the tab names a broken rule over it, whatever its serial stamp,
+                # and shows no row, so the status must keep that tab.
+                if policy.rule_error is not None:
+                    return True
+                context = module_snapshot_serial_context(policy, owner)
+            except Device.DoesNotExist:
+                return False
+            except RuleConfigurationError:
+                return True
+            # The table refuses every row under an Unavailable context, so the status offers no snapshot.
+            return not context.unavailable and payload["serial_context"] == context.fingerprint
         return cache.has_key(key)
 
     def status(self, server_key, *, actor_id=None):

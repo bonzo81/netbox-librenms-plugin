@@ -14,15 +14,18 @@ from django.core.cache import cache
 from django.urls import reverse
 from ipam.models import IPAddress
 
+from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
 from netbox_librenms_plugin.sync_cache import TAB_SPECS, SyncTab, sync_snapshot_key
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
     make_device,
     make_interface,
+    make_serial_device,
+    make_serial_row,
     make_superuser,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping, stored_mapping_for_test
 
 ABSENT_DEVICE_ID = 4041
 ERRORING_DEVICE_ID = 1255
@@ -160,6 +163,205 @@ def test_the_sync_page_reports_a_discovered_id_conflict(client, librenms_server,
     assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in body
 
 
+def _vm_whose_cached_id_a_device_claims(settings, librenms_server, tag, *, warm_id=True):
+    """Return a VM that cannot store a mapping, whose discovered ID a Device linked as its OOB controller later."""
+    from django.contrib.contenttypes.models import ContentType
+    from extras.models import CustomField
+    from virtualization.models import VirtualMachine
+
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+    from netbox_librenms_plugin.server_mappings import can_store_device_mapping
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    mapping_field = CustomField.objects.get(name="librenms_id")
+    mapping_field.object_types.remove(ContentType.objects.get_for_model(VirtualMachine))
+    vm = make_vm(f"{tag}.example.com")
+    assert not can_store_device_mapping(vm)
+    if warm_id:
+        cache.set(librenms_id_cache_key(vm, server_key), CONFLICTING_DEVICE_ID, timeout=300)
+    oob_link = {server_key: {"oob": {"id": CONFLICTING_DEVICE_ID, "type": "idrac"}}}
+    owner = make_device(f"{tag}-oob-owner", librenms_cf=oob_link)
+    librenms_server.register(
+        f"/api/v0/devices/{vm.name}",
+        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
+        method="GET",
+    )
+    return vm, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
+
+
+def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=make_device):
+    """Return a Device that cannot store a mapping, whose discovered ID a VM linked later, and the text of the refusal."""
+    from dcim.models import Device
+    from django.contrib.contenttypes.models import ContentType
+    from extras.models import CustomField
+
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    mapping_field = CustomField.objects.get(name="librenms_id")
+    mapping_field.object_types.remove(ContentType.objects.get_for_model(Device))
+    made = make(name)
+    device = Device.objects.get(name=name)
+    cache.set(librenms_id_cache_key(device, server_key), CONFLICTING_DEVICE_ID, timeout=300)
+    owner = seed_stored_mapping(make_vm(f"{name}-owner"), {server_key: {"id": CONFLICTING_DEVICE_ID}}, save=True)
+    return made, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to VM '{owner.name}'"
+
+
+@pytest.mark.django_db
+def test_the_vlan_sync_refuses_the_vlans_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
+    from ipam.models import VLAN
+
+    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
+
+    device, conflict = _device_whose_cached_id_a_vm_claims(settings, librenms_server, "claimed-vlans")
+    snapshot = [{"vlan_vlan": 3091, "vlan_name": "Application"}]
+    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), snapshot, timeout=300)
+    client.force_login(make_superuser("librenms-claimed-vlans-user"))
+    url = reverse(
+        "plugins:netbox_librenms_plugin:sync_selected_vlans", kwargs={"object_type": "device", "object_id": device.pk}
+    )
+    row = {"select": "3091", "vlan_group_3091": "", "expected_vlan_name_3091": "Application"}
+
+    response = client.post(url, {"server_key": "default", "action": "create_vlans", **row})
+
+    assert response.status_code == 302
+    assert not VLAN.objects.filter(vid=3091).exists()
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+
+
+@pytest.mark.django_db
+def test_the_cable_writers_refuse_the_links_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
+    from netbox_librenms_plugin.views.sync.cables import SyncCablesView
+
+    (local, (server_port,), _), conflict = _device_whose_cached_id_a_vm_claims(
+        settings, librenms_server, "claimed-cables", make=lambda name: make_serial_device(name, csp_names=["ttyS1"])
+    )
+    remote, _, (console,) = make_serial_device("claimed-cables-remote", cp_names=["console"])
+    row = make_serial_row(server_port, remote.name, local)
+    row_id = row["local_port_id"]
+    cache.set(SyncCablesView().get_cache_key(local, "links", "default"), {"links": [row]}, timeout=300)
+    client.force_login(make_superuser("librenms-claimed-cables-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:sync_device_cables", args=[local.pk]),
+        {
+            "server_key": "default",
+            "sync_one": row_id,
+            f"expected_local_id_{row_id}": server_port.pk,
+            f"expected_local_device_id_{row_id}": local.pk,
+            f"expected_remote_id_{row_id}": console.pk,
+            f"expected_remote_device_id_{row_id}": remote.pk,
+        },
+    )
+
+    assert response.status_code == 302
+    server_port.refresh_from_db()
+    assert server_port.cable_id is None
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+
+    created = client.post(
+        reverse("plugins:netbox_librenms_plugin:cable_remote_create", args=[local.pk]),
+        {"server_key": "default", "row_id": row_id, "expected_local_id": server_port.pk},
+    )
+
+    assert (created.status_code, created.content.decode()) == (409, conflict)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("warm_id", [True, False], ids=["warm-id-cache", "cold-id-cache"])
+def test_the_vm_interface_sync_refuses_the_ports_of_an_id_that_a_device_claims_later(
+    client, librenms_server, settings, warm_id
+):
+    """The VM cached its ports before a Device linked their ID as its OOB controller; the sync must write nothing."""
+    from virtualization.models import VMInterface
+
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
+
+    vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-ports", warm_id=warm_id)
+    seed_ports(vm, [sync_port(7, "mgmt0")])
+    client.force_login(make_superuser("librenms-vm-ports-user"))
+
+    response = post_interface_sync(client, vm, [7], htmx=False)
+
+    assert response.status_code == 302
+    assert not VMInterface.objects.filter(virtual_machine=vm).exists()
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+
+
+@pytest.mark.django_db
+def test_the_vm_parent_link_refuses_the_ports_of_an_id_that_a_device_claims_later(client, librenms_server, settings):
+    """The inline parent link reads the same port snapshot, so it must refuse it the same way."""
+    from virtualization.models import VMInterface
+
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, seed_ports, sync_port
+
+    vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-parent")
+    source = VMInterface(virtual_machine=vm, name="eth1.100")
+    seed_mapping(source, SERVER_KEY, own=11, save=False)
+    source.save()
+    parent = VMInterface(virtual_machine=vm, name="eth1")
+    seed_mapping(parent, SERVER_KEY, own=10, save=False)
+    parent.save()
+    seed_ports(vm, [sync_port(11, "eth1.100"), sync_port(10, "eth1")], sub_interfaces={11: 10})
+    client.force_login(make_superuser("librenms-vm-parent-user"))
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_interface_parent",
+            kwargs={"object_type": "virtualmachine", "object_id": vm.pk},
+        ),
+        {"port_id": "11", "parent_port_id": "10", "server_key": SERVER_KEY},
+    )
+    source.refresh_from_db()
+
+    assert response.status_code == 409
+    assert response.json() == {"error": conflict}
+    assert source.parent_id is None
+
+
+@pytest.mark.django_db
+def test_the_vm_ip_sync_refuses_the_addresses_of_an_id_that_a_device_claims_later(client, librenms_server, settings):
+    """The IP snapshot of the VM came from the same ID, so the IP sync must refuse it the same way."""
+    from virtualization.models import VMInterface
+
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY
+    from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
+
+    vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-ips")
+    interface = VMInterface(virtual_machine=vm, name="eth0")
+    seed_mapping(interface, SERVER_KEY, own=8351, save=False)
+    interface.save()
+    row_id = "198.18.125.10/24"
+    snapshot = {
+        "ip_addresses": [
+            {
+                "ip_address": "198.18.125.10",
+                "prefix_length": 24,
+                "ip_with_mask": row_id,
+                "port_id": 8351,
+                "interface_name": interface.name,
+            }
+        ],
+        "mgmt_ip": "",
+        "ports_by_id": {8351: {"port_id": 8351, "ifName": "eth0", "ifDescr": "eth0", "ifType": "ethernetCsmacd"}},
+        "interface_name_field": "ifName",
+    }
+    cache.set(SyncIPAddressesView().get_cache_key(vm, "ip_addresses", SERVER_KEY), snapshot, timeout=300)
+    client.force_login(make_superuser("librenms-vm-ips-user"))
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
+            kwargs={"object_type": "virtualmachine", "pk": vm.pk},
+        ),
+        {"server_key": SERVER_KEY, "select": row_id, f"vrf_{row_id}": ""},
+    )
+
+    assert response.status_code == 302
+    assert not IPAddress.objects.filter(address=row_id).exists()
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     "url_name",
@@ -223,7 +425,8 @@ def test_the_device_field_handlers_withhold_an_owner_outside_the_view_scope(
     rendered_messages = " ".join(str(message) for message in get_messages(response.wsgi_request))
 
     assert owner.name not in rendered_messages
-    assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned" in rendered_messages
+    assert LIBRENMS_ID_OWNED_MESSAGE in rendered_messages
+    assert str(CONFLICTING_DEVICE_ID) not in rendered_messages
 
 
 @pytest.mark.django_db
@@ -250,7 +453,7 @@ def test_a_conflict_owner_outside_the_view_scope_is_not_named(client, librenms_s
 
     assert response.status_code == 200
     assert owner.name not in body, "the conflict named an object this user may not view"
-    assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned" in body
+    assert LIBRENMS_ID_OWNED_MESSAGE in body
 
 
 @pytest.mark.django_db
@@ -273,7 +476,7 @@ def test_the_sync_page_reports_an_ambiguous_id_claim(client, librenms_server, se
     body = unescape(response.content.decode())
 
     assert response.status_code == 200
-    assert f"LibreNMS ID {AMBIGUOUS_DEVICE_ID} is claimed by more than one NetBox object." in body
+    assert LIBRENMS_ID_OWNED_MESSAGE in body
     # The ambiguity text names the competing owners by pk and the search that produced them is
     # unrestricted, so it belongs in the log, never in the response.
     assert "matches multiple Device host records" not in body
@@ -333,29 +536,42 @@ def test_location_update_reports_a_discovered_id_conflict(client, librenms_serve
 
 
 @pytest.mark.django_db
-def test_location_update_answers_a_busy_identity_claim(client, librenms_server, settings):
-    """An identity claim that another transaction holds gives the try-again redirect and no LibreNMS write."""
+def test_a_name_sync_answers_a_busy_identity_claim(client, librenms_server, settings):
+    """A claim of the discovered ID that another transaction holds gives the try-again redirect and no write."""
     from netbox_librenms_plugin.middleware import TRY_AGAIN_MESSAGE
     from netbox_librenms_plugin.tests.claim_race_helpers import held_device_claim
 
     server_key = _point_plugin_at(settings, librenms_server.url)
     target = make_device("librenms-busy-claim-target.example.com", librenms_cf={server_key: None})
-    librenms_server.register(
-        f"/api/v0/devices/{target.name}",
-        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
-        method="GET",
-    )
+    librenms_server.register_device_row(target.name, CONFLICTING_DEVICE_ID)
     client.force_login(make_superuser("librenms-busy-claim-user"))
 
     with held_device_claim(server_key, CONFLICTING_DEVICE_ID):
         response = client.post(
-            reverse("plugins:netbox_librenms_plugin:update_device_location", args=[target.pk]),
+            reverse("plugins:netbox_librenms_plugin:update_device_name", args=[target.pk]),
             {"server_key": server_key},
         )
 
     assert response.status_code == 302
     assert [str(message) for message in get_messages(response.wsgi_request)] == [TRY_AGAIN_MESSAGE]
-    assert {request["method"] for request in librenms_server.requests} == {"GET"}, librenms_server.requests
+    before = (target.name, stored_mapping_for_test(target))
+    target.refresh_from_db()
+    assert (target.name, stored_mapping_for_test(target)) == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("matches", [False, True])
+def test_the_device_status_list_answers_with_a_server_that_has_no_api_token(client, settings, matches):
+    """A configured server without an API token does not turn the filtered Device Status page into a 500."""
+    configure_librenms_servers(settings, {"default": {"librenms_url": "https://librenms.invalid", "api_token": ""}})
+    device = make_device("status-no-token")
+    client.force_login(make_superuser())
+
+    query = device.name if matches else "no-such-device-name"
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_status_list"), {"q": query})
+
+    assert response.status_code == 200
+    assert (device.name in response.content.decode()) is matches
 
 
 @pytest.mark.django_db
@@ -423,23 +639,22 @@ def test_status_lists_report_each_discovery_conflict_once(
 
     response = client.get(reverse(f"plugins:netbox_librenms_plugin:{url_name}"), {"q": prefix})
     rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
-    expected = "A discovered LibreNMS ID is already assigned to another NetBox object. Open the object to resolve the conflict."
 
     assert response.status_code == 200
-    assert rendered_messages.count(expected) == 1
+    assert rendered_messages.count(LIBRENMS_ID_OWNED_MESSAGE) == 1
     assert not [message for message in rendered_messages if owner.name in message], rendered_messages
 
 
 @pytest.mark.django_db
-def test_cable_refresh_fails_closed_when_host_discovery_conflicts(
+def test_cable_refresh_keeps_the_oob_rows_and_reports_a_host_discovery_conflict(
     client,
     librenms_server,
     settings,
 ):
-    """Valid OOB rows must not hide an unresolved host identity."""
+    """Another object holds the found host ID: no host rows, the linked controller's rows stay, and a message says why."""
     oob_id = 1277
     server_key = _point_plugin_at(settings, librenms_server.url)
-    make_device("cable-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
+    owner = make_device("cable-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
     target = make_device(
         "cable-conflict-target.example.test",
         librenms_cf={server_key: {"oob": {"id": oob_id, "type": "bmc"}}},
@@ -481,9 +696,89 @@ def test_cable_refresh_fails_closed_when_host_discovery_conflicts(
     rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
 
     assert response.status_code == 200
-    assert "Cable refresh was incomplete. No cable rows were loaded. Refresh Cables to try again." in rendered_messages
-    assert "Cable data refreshed successfully." not in rendered_messages
-    assert cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].data_type, server_key)) is None
+    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].data_type, server_key))
+    assert [link["local_port"] for link in snapshot["links"]] == ["console0"]
+    assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in rendered_messages
+
+
+@pytest.mark.django_db
+def test_cable_refresh_reports_a_host_discovery_conflict_and_a_controller_failure(client, librenms_server, settings):
+    """Another object holds the found host ID and the controller fails: the user gets both causes."""
+    oob_id = 1277
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    owner = make_device("cable-both-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
+    target = make_device(
+        "cable-both-target.example.test",
+        librenms_cf={server_key: {"oob": {"id": oob_id, "type": "bmc"}}},
+    )
+    librenms_server.register(
+        f"/api/v0/devices/{target.name}",
+        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
+        method="GET",
+    )
+    librenms_server.register(f"/api/v0/devices/{oob_id}/links", {"status": "error"}, method="GET", status=500)
+    client.force_login(make_superuser("cable-both-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[target.pk]),
+        {"server_key": server_key},
+        headers={"HX-Request": "true"},
+    )
+    rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
+
+    assert [message for message in rendered_messages if owner.name in message], rendered_messages
+    assert [message for message in rendered_messages if "controller" in message], rendered_messages
+
+
+@pytest.mark.django_db
+def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_controller(
+    client, librenms_server, settings
+):
+    """The hostname of an OOB-only device resolves to its own controller: no host ID, and the OOB rows stay."""
+    from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
+
+    oob_id = 1288
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
+    target = make_device("cable-own-controller.example.test", librenms_cf=oob_link)
+    librenms_server.register_device_row(target.name, oob_id)
+    librenms_server.register(
+        f"/api/v0/devices/{oob_id}/links",
+        {
+            "status": "ok",
+            "links": [
+                {
+                    "local_port_id": 81,
+                    "local_port": "bmc0",
+                    "remote_port": "ge-0/0/9",
+                    "remote_hostname": "oob-switch.example.test",
+                    "remote_port_id": 82,
+                    "remote_device_id": 1289,
+                }
+            ],
+        },
+        method="GET",
+    )
+    librenms_server.register(
+        f"/api/v0/devices/{oob_id}/ports",
+        {"status": "ok", "ports": [{"port_id": 81, "ifName": "bmc0", "ifDescr": "bmc0"}]},
+        method="GET",
+    )
+    client.force_login(make_superuser("cable-own-controller-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[target.pk]),
+        {"server_key": server_key},
+        headers={"HX-Request": "true"},
+    )
+
+    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].data_type, server_key))
+    target.refresh_from_db()
+    assert response.status_code == 200
+    assert [link["local_port"] for link in snapshot["links"]] == ["bmc0"]
+    assert "oob-switch.example.test" in response.content.decode()
+    assert REFUSALS[Reason.OWN_CONTROLLER_ID] in [str(message) for message in get_messages(response.wsgi_request)]
+    assert stored_mapping_for_test(target) == oob_link
 
 
 @pytest.mark.django_db

@@ -8,6 +8,7 @@ Companion to ``test_coverage_bulk_import.py`` (the primary home for
 
 import logging
 import operator
+import re
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -200,7 +201,7 @@ class TestCollisionScanCancellation:
         )
 
         assert collisions == []
-        assert unresolved == [201, 202, 203]
+        assert list(unresolved) == [201, 202, 203]
         assert live_librenms.server.requests == []
 
     def test_a_mid_scan_stop_marks_every_unscanned_id_unresolved(self, live_librenms, rq_job):
@@ -219,7 +220,7 @@ class TestCollisionScanCancellation:
         )
 
         assert collisions == []
-        assert unresolved == device_ids[4:]
+        assert list(unresolved) == device_ids[4:]
         # Four scanned rows, each costing a device lookup plus the stack-identity inventory read.
         # The remaining three ids are never requested, which is what proves the scan stopped.
         assert len(live_librenms.server.requests) == 8
@@ -230,7 +231,10 @@ class TestCollisionScanFetchFailure:
 
     def test_an_unreachable_server_marks_the_row_unresolved(self, settings):
         """A real client against a closed port: get_device_info reports the failure, it does not raise."""
-        from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            LIBRENMS_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
         from netbox_librenms_plugin.librenms_api import LibreNMSAPI
         from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
 
@@ -251,13 +255,16 @@ class TestCollisionScanFetchFailure:
         )
 
         assert collisions == []
-        assert unresolved == [301]
+        assert unresolved == {301: LIBRENMS_ROW_UNREADABLE}
 
     def test_a_cache_backend_failure_mid_lookup_marks_the_row_unresolved(self, live_librenms, caplog):
         """get_device_info writes its result to Redis; a real Redis outage raises out of the client."""
         from django.test import override_settings
 
-        from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            LIBRENMS_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
 
         live_librenms.server.register(
             "/api/v0/devices/302", {"status": "ok", "devices": [_libre_device(302, "cache-down")]}
@@ -267,16 +274,54 @@ class TestCollisionScanFetchFailure:
             collisions, unresolved = detect_collisions_for_device_ids([302], live_librenms.api, libre_devices_cache={})
 
         assert collisions == []
-        assert unresolved == [302]
+        assert unresolved == {302: LIBRENMS_ROW_UNREADABLE}
         assert any(
             "Collision pre-check couldn't fetch device 302" in message
             for message in _messages_from(caplog, _MODULE_LOGGER)
         )
 
+    def test_a_database_error_in_the_merge_peer_lookup_of_one_row_validates_the_other_rows(self, live_librenms):
+        """The matcher looks up the serial peer of a hostname match; a failed read refuses only its row."""
+        from django.db import connection, transaction
+
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            NETBOX_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
+
+        host = make_device("scan-peer-host")
+        live_librenms.server.register(
+            "/api/v0/devices/321",
+            {"status": "ok", "devices": [_libre_device(321, host.name, serial="SCAN-PEER-SN")]},
+        )
+        live_librenms.server.register(
+            "/api/v0/devices/322", {"status": "ok", "devices": [_libre_device(322, "scan-peer-other")]}
+        )
+        failed = []
+
+        def fail_the_merge_peer_lookup(execute, sql, params, many, context):
+            flat = [item for param in params or () for item in (param if isinstance(param, (list, tuple)) else [param])]
+            # Only the merge-peer lookup reads the serial holders without the hostname match.
+            if '"dcim_device"' in sql and "NOT" in sql and host.pk in flat and any("SCAN" in str(p) for p in flat):
+                failed.append(sql)
+                # PostgreSQL rejects this statement, so an open transaction is aborted as a server-side failure leaves it.
+                return execute("SELECT 1 / 0", (), many, context)
+            return execute(sql, params, many, context)
+
+        with transaction.atomic(), connection.execute_wrapper(fail_the_merge_peer_lookup):
+            _collisions, unresolved = detect_collisions_for_device_ids([321, 322], live_librenms.api, {})
+
+        assert len(failed) == 1
+        # Row 322 is not unresolved, so its NetBox reads ran in a transaction that the failed read did not abort.
+        assert unresolved == {321: NETBOX_ROW_UNREADABLE}
+
     def test_the_job_logger_receives_the_same_report(self, live_librenms, rq_job, caplog):
         from django.test import override_settings
 
-        from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            LIBRENMS_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
 
         live_librenms.server.register(
             "/api/v0/devices/303", {"status": "ok", "devices": [_libre_device(303, "cache-down-job")]}
@@ -288,7 +333,7 @@ class TestCollisionScanFetchFailure:
                 [303], live_librenms.api, libre_devices_cache={}, job=job
             )
 
-        assert unresolved == [303]
+        assert unresolved == {303: LIBRENMS_ROW_UNREADABLE}
         assert any(
             "Collision pre-check couldn't fetch device 303" in message
             for message in _messages_from(caplog, "collision-scan-job")
@@ -498,7 +543,7 @@ class TestStackImportPermission:
     """A stack row is refused before import when the user cannot create a virtual chassis."""
 
     def _import_without_vc_permission(self, live_librenms, device_id, job=None):
-        from dcim.models import Device
+        from dcim.models import Device, DeviceRole
 
         from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
@@ -508,18 +553,18 @@ class TestStackImportPermission:
             device_id,
             f"stack-noperm-{device_id}",
             hardware=prerequisites["hardware"],
-            serial="SN-NP-A",
+            serial="SN-NP-A01",
             location=prerequisites["location"],
         )
         _register_stack(
             live_librenms,
             device_id,
             row,
-            [_chassis(100, "SN-NP-A", position=1), _chassis(200, "SN-NP-B", position=2)],
+            [_chassis(100, "SN-NP-A01", position=1), _chassis(200, "SN-NP-B01", position=2)],
         )
         user = make_user_with_perms(
             f"stack-noperm-user-{device_id}",
-            [("add", Device), ("change", Device)],
+            [("add", Device), ("change", Device), ("view", DeviceRole)],
             plugin_write=False,
         )
 
@@ -539,16 +584,9 @@ class TestStackImportPermission:
             result = self._import_without_vc_permission(live_librenms, 401)
 
         assert result["success"] == []
-        assert result["failed"] == [
-            {
-                "device_id": 401,
-                "error": "Cannot import stack device 401: missing permission dcim.add_virtualchassis",
-            }
-        ]
-        assert any(
-            "missing permission dcim.add_virtualchassis" in message
-            for message in _messages_from(caplog, _MODULE_LOGGER)
-        )
+        refusal = "You do not have the permissions that the import needs (missing: dcim.add_virtualchassis)."
+        assert result["failed"] == [{"device_id": 401, "error": refusal}]
+        assert any(refusal in message for message in _messages_from(caplog, _MODULE_LOGGER))
         assert not Device.objects.filter(name="stack-noperm-401").exists()
 
     def test_a_job_logger_receives_the_refusal(self, live_librenms, rq_job, caplog):
@@ -559,8 +597,7 @@ class TestStackImportPermission:
 
         assert result["failed"][0]["device_id"] == 402
         assert any(
-            "missing permission dcim.add_virtualchassis" in message
-            for message in _messages_from(caplog, "stack-perm-job")
+            "(missing: dcim.add_virtualchassis)" in message for message in _messages_from(caplog, "stack-perm-job")
         )
         assert not _messages_from(caplog, _MODULE_LOGGER)
 
@@ -598,7 +635,7 @@ class TestStackImportCreatesTheVirtualChassis:
     def test_member_serials_key_the_chassis_and_the_members_are_created(self, live_librenms, caplog):
         from dcim.models import Device, VirtualChassis
 
-        members = [_chassis(100, "SN-VC-A", position=1), _chassis(200, "SN-VC-B", position=2)]
+        members = [_chassis(100, "SN-VC-A01", position=1), _chassis(200, "SN-VC-B01", position=2)]
 
         with caplog.at_level("INFO", logger=_MODULE_LOGGER):
             result = self._import(live_librenms, {411: members}, tag="stack-ok")
@@ -609,7 +646,7 @@ class TestStackImportCreatesTheVirtualChassis:
         chassis = VirtualChassis.objects.get(domain="librenms-default-411")
         members_in_netbox = Device.objects.filter(virtual_chassis=chassis)
         # The imported device is member A, so only member B is created beside it.
-        assert sorted(members_in_netbox.values_list("serial", flat=True)) == ["SN-VC-A", "SN-VC-B"]
+        assert sorted(members_in_netbox.values_list("serial", flat=True)) == ["SN-VC-A01", "SN-VC-B01"]
 
     def test_one_serial_set_under_two_different_member_labels_creates_one_chassis(self, live_librenms):
         """The dedup key is the member SERIAL set, not the member names, models or positions."""
@@ -643,6 +680,71 @@ class TestStackImportCreatesTheVirtualChassis:
         assert result["virtual_chassis_created"] == 0
         assert len(result["warnings"]) == 2
         assert not VirtualChassis.objects.filter(domain__startswith="librenms-default-43").exists()
+
+    @pytest.mark.parametrize(
+        ("member_serials", "refused_positions"),
+        [(("12", "34"), [2, 3]), (("", "SN-SHORT-C"), [2]), (("SN-SHORT-B", "SN-SHORT-C"), [])],
+        ids=["short-serials", "blank-serial", "identity-serials"],
+    )
+    def test_a_member_serial_that_gives_no_name_under_a_serial_pattern_refuses_the_stack(
+        self, live_librenms, member_serials, refused_positions
+    ):
+        """A serial without an identity gives no ``{serial}`` name, so the preview and the import refuse the stack."""
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+        from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+        from netbox_librenms_plugin.models import LibreNMSSettings
+
+        settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
+        settings_row.vc_member_name_pattern = "-{serial}"
+        settings_row.save()
+        prerequisites = _prerequisites("stack-short")
+        members = [
+            _chassis(100, "MASTER123", position=1),
+            _chassis(200, member_serials[0], position=2),
+            _chassis(300, member_serials[1], position=3),
+        ]
+        row = _libre_device(
+            461,
+            "stack-short-461",
+            hardware=prerequisites["hardware"],
+            serial="MASTER123",
+            location=prerequisites["location"],
+        )
+        _register_stack(live_librenms, 461, row, members)
+        preview = validate_device_for_import(row, api=live_librenms.api, server_key="default", force_vc_refresh=True)
+
+        result = bulk_import_devices_shared(
+            [461],
+            server_key="default",
+            manual_mappings_per_device={461: prerequisites},
+            libre_devices_cache={461: row},
+            user=make_superuser("stack-short-user"),
+        )
+
+        # The preview needs a role picked before import in every case; one stack issue names each refused member.
+        stack_issues = [issue for issue in preview["issues"] if issue.startswith("Stack member ")]
+        assert len(stack_issues) == (1 if refused_positions else 0)
+        assert [
+            int(position) for position in re.findall(r"Stack member (\d+):", " ".join(stack_issues))
+        ] == refused_positions
+        previewed = {member["position"]: member["suggested_name"] for member in preview["virtual_chassis"]["members"]}
+        # The preview suggests no name for a member that the pattern gives none.
+        assert [position for position, name in previewed.items() if not name] == refused_positions
+        if refused_positions:
+            assert [entry["device_id"] for entry in result["failed"]] == [461]
+            # The import refuses with the text that the preview shows.
+            assert result["failed"][0]["error"] == stack_issues[0]
+            assert not Device.objects.filter(name__startswith="stack-short-461").exists()
+            assert not VirtualChassis.objects.filter(domain="librenms-default-461").exists()
+            return
+        assert result["failed"] == []
+        assert result["virtual_chassis_created"] == 1
+        chassis = VirtualChassis.objects.get(domain="librenms-default-461")
+        created = dict(Device.objects.filter(virtual_chassis=chassis).values_list("vc_position", "name"))
+        assert sorted(created) == [1, 2, 3]
+        assert previewed == created
 
     def test_the_job_logger_reports_the_created_chassis(self, live_librenms, rq_job, caplog):
         job = _JobContext(rq_job(), stop_after=99, logger=logging.getLogger("stack-create-job"))

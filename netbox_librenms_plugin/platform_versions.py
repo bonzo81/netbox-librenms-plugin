@@ -19,6 +19,7 @@ from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Q
 from django.utils.text import slugify
 
+from netbox_librenms_plugin.identity_rule import log_refusal, recheck
 from netbox_librenms_plugin.models import LibreNMSSettings, PlatformMapping
 from netbox_librenms_plugin.transactions import (
     TransactionConflict,
@@ -65,6 +66,7 @@ class PlatformReason(StrEnum):
     OS_CHANGED = "os_changed"
     CHASSIS_MEMBER_DENIED = "chassis_member_denied"
     CHASSIS_CHANGED = "chassis_changed"
+    IDENTITY_REFUSED = "identity_refused"
 
 
 class PlatformOperation(StrEnum):
@@ -105,9 +107,8 @@ class PlatformFacts:
 
 @dataclass(frozen=True)
 class FactsSource:
-    """The object whose LibreNMS facts were read (``source_pk``), and the virtual chassis of the subject at that read."""
+    """The virtual chassis of the subject when its LibreNMS facts were read; the checked row names their source."""
 
-    source_pk: int
     chassis_id: int | None
 
 
@@ -160,7 +161,8 @@ class PlatformOutcome:
     ``platform`` is the platform written (or attempted, for a failure). ``error`` and
     ``error_model`` hold the refused write of a failure, so an adapter can describe it. A
     virtual chassis application holds the pks of its ``members``, the pks of the members it
-    ``changed``, and the ``member`` whose write failed.
+    ``changed``, and the ``member`` whose write failed. ``refusal`` is the text of the identity
+    rule that refused the LibreNMS row.
     """
 
     status: OutcomeStatus
@@ -174,6 +176,7 @@ class PlatformOutcome:
     members: tuple = ()
     changed: tuple = ()
     member: object = None
+    refusal: str = ""
 
 
 @dataclass(frozen=True)
@@ -548,9 +551,9 @@ def members_to_change(assessment, members):
     ]
 
 
-def _lock_chassis(model, pk, actor, source):
+def _lock_chassis(model, pk, actor, source, checked):
     """
-    Lock the members of the virtual chassis of *source* in pk order, and return their pks.
+    Lock the members of the virtual chassis of *source* in pk order, and return them.
 
     The binding holds while the subject *pk* and the device whose facts were read are both
     members. The locks keep it until the transaction ends.
@@ -560,13 +563,31 @@ def _lock_chassis(model, pk, actor, source):
 
     """
     # Pk order, so two chassis applications take the member locks in the same order.
-    members = model.objects.filter(virtual_chassis_id=source.chassis_id).order_by("pk").select_for_update()
-    pks = tuple(members.values_list("pk", flat=True))
-    if pk not in pks or source.source_pk not in pks:
+    members = list(
+        model.objects.filter(virtual_chassis_id=source.chassis_id).order_by("pk").select_for_update(of=("self",))
+    )
+    pks = {member.pk for member in members}
+    if pk not in pks or checked.source_pk not in pks:
         raise _Stop(PlatformOutcome(OutcomeStatus.STALE, PlatformReason.CHASSIS_CHANGED))
     if model.objects.restrict(actor, "change").filter(pk__in=pks).count() != len(pks):
         raise _Stop(PlatformOutcome(OutcomeStatus.BLOCKED, PlatformReason.CHASSIS_MEMBER_DENIED))
-    return pks
+    return members
+
+
+def _require_host_row(checked, locked_source, destinations, values=None):
+    """
+    Decide again, on locked rows, that the checked LibreNMS row may write its platform to *destinations*.
+
+    *values* are what the write gives *locked_source*.
+
+    Raises:
+        _Stop: The identity rule refuses the row.
+
+    """
+    verdict = recheck(checked, locked_source, destinations=destinations, values=values)
+    if not verdict.allowed:
+        log_refusal(verdict)
+        raise _Stop(PlatformOutcome(OutcomeStatus.BLOCKED, PlatformReason.IDENTITY_REFUSED, refusal=verdict.refusal))
 
 
 def _decide(row, seen, facts, *, tracking, actor, new_os_platform):
@@ -600,7 +621,7 @@ def _decide(row, seen, facts, *, tracking, actor, new_os_platform):
     return platform
 
 
-def apply_platform(model, pk, facts, *, tracking, actor, new_os_platform=None, source=None):
+def apply_platform(model, pk, facts, *, checked, tracking, actor, new_os_platform=None, source=None):
     """
     Assess the subject again under its row lock, create the platforms it needs, and write it.
 
@@ -612,17 +633,19 @@ def apply_platform(model, pk, facts, *, tracking, actor, new_os_platform=None, s
         model: Device or VirtualMachine.
         pk: The subject's primary key.
         facts (PlatformFacts): The LibreNMS OS and version.
+        checked (CheckedRow): The LibreNMS row of *facts*, checked for the object that it was read
+            for. The identity rule decides it again on the locked rows; a refusal writes nothing.
         tracking (bool): Whether platform version tracking is on.
         actor: The synchronization actor; the write needs ``change`` on the subject, and every
             create needs ``add`` on Platform.
         new_os_platform (NewOSPlatform | None): The OS platform the actor names when none matches
             the LibreNMS OS. A platform with that name is used as it is. When a platform or a
             Platform Mapping now matches the OS, or the OS or the version changed, the outcome is stale.
-        source (FactsSource | None): Where *facts* came from. With a virtual chassis, the platform
-            goes to every member in pk order: the first member decides it, and each other member
-            gets it unless it has it. The actor needs ``change`` on every member, or no member
-            changes. When the chassis of the subject or of the source device changed after the
-            read, the outcome is stale. None applies to the subject alone, without that check.
+        source (FactsSource | None): The chassis of the subject at the read of *facts*. With a virtual
+            chassis, the platform goes to every member in pk order: the first member decides it, and
+            each other member gets it unless it has it. The actor needs ``change`` on every member, or
+            no member changes. When the chassis of the subject or of the row's source changed after
+            the read, the outcome is stale. None applies to the subject alone, without that check.
 
     Returns:
         PlatformOutcome: The outcome. A lock conflict on both attempts is raised, not returned.
@@ -641,6 +664,7 @@ def apply_platform(model, pk, facts, *, tracking, actor, new_os_platform=None, s
         "model": model,
         "pk": pk,
         "facts": facts,
+        "checked": checked,
         "tracking": tracking,
         "actor": actor,
         "new_os_platform": new_os_platform,
@@ -660,7 +684,7 @@ def apply_platform(model, pk, facts, *, tracking, actor, new_os_platform=None, s
         return _failed_outcome(exc, seen, model)
 
 
-def _apply_once(seen, model, pk, facts, *, tracking, actor, new_os_platform, named, source):
+def _apply_once(seen, model, pk, facts, *, checked, tracking, actor, new_os_platform, named, source):
     """
     Run one attempt of ``apply_platform``, and record its state in *seen* for a refused write.
 
@@ -678,6 +702,8 @@ def _apply_once(seen, model, pk, facts, *, tracking, actor, new_os_platform, nam
         assessment, target = seen["assessment"], seen["target"]
         if target is None or _holds(row.platform_id, target, assessment.os_platform, assessment.tracks_version):
             return False
+        if row.pk == checked.source_pk:
+            _require_host_row(checked, row, [row], {"platform": target})
         seen["platform"] = target
         seen["writing"] = model
         seen["member"] = row
@@ -690,12 +716,16 @@ def _apply_once(seen, model, pk, facts, *, tracking, actor, new_os_platform, nam
             if source is not None and getattr(row, "virtual_chassis_id", None) != source.chassis_id:
                 raise _Stop(PlatformOutcome(OutcomeStatus.STALE, PlatformReason.CHASSIS_CHANGED))
             seen["previous"] = row.platform
+        if not seen["members"]:
+            _require_host_row(checked, row, [row])
         if "target" not in seen:
             seen["target"] = _decide(row, seen, facts, tracking=tracking, actor=actor, new_os_platform=new_os_platform)
         return write(row)
 
     if source is not None and source.chassis_id is not None:
-        seen["members"] = _lock_chassis(model, pk, actor, source)
+        members = _lock_chassis(model, pk, actor, source, checked)
+        _require_host_row(checked, next(row for row in members if row.pk == checked.source_pk), members)
+        seen["members"] = tuple(member.pk for member in members)
     for member_pk in seen["members"] or (pk,):
         update_existing_row(model.objects.restrict(actor, "change").filter(pk=member_pk), apply)
     return _written_outcome(seen)
@@ -1024,6 +1054,8 @@ def platform_reports(outcome, model, viewer, *, named=False):
         return (Report(message_levels.ERROR, write_failure_message(outcome.error, action, "platform", model, viewer)),)
     if outcome.reason is PlatformReason.SUBJECT_UNAVAILABLE:
         return (Report(message_levels.ERROR, f"{model._meta.verbose_name.capitalize()} no longer exists."),)
+    if outcome.reason is PlatformReason.IDENTITY_REFUSED:
+        return (Report(message_levels.ERROR, outcome.refusal),)
     if outcome.status in (OutcomeStatus.BLOCKED, OutcomeStatus.STALE):
         text = reason_text(outcome.reason, outcome.assessment, viewer)
         if outcome.reason is PlatformReason.OS_PLATFORM_MISSING:

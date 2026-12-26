@@ -1,7 +1,6 @@
 import logging
 from dataclasses import dataclass, field
 from functools import partial
-from urllib.parse import quote_plus
 
 from dcim.models import Device, Interface, VirtualChassis
 from django.contrib import messages
@@ -49,7 +48,7 @@ from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     LibreNMSPortBindingConflict,
-    assign_own,
+    assign_port,
     claim_librenms_port_binding,
     find_port_owner,
     name_match_may_be_port,
@@ -64,6 +63,7 @@ from netbox_librenms_plugin.sync_cache import (
     apply_transition_to_response,
     schedule_request_cache_mutation,
 )
+from netbox_librenms_plugin.sync_query import page_query_url
 from netbox_librenms_plugin.transactions import CommittedFollowUpError, classify_conflict, run_transaction
 from netbox_librenms_plugin.utils import (
     build_migrated_context,
@@ -500,10 +500,11 @@ class SyncInterfacesView(
         """
         Return the interfaces tab after a sync or rebind POST.
 
-        An htmx submit gets the ``#interface-sync-content`` fragment in place, so the page, the page
-        size and the scroll position survive. A plain submit gets a redirect to the tab. The tab is
-        rendered from ``self.object``: the page object as the sync locked and decided it, so the
-        render reads the platform the writer read.
+        The action URL carries the page query, so both answers keep the tab's filters, page and page
+        size. An htmx submit gets the ``#interface-sync-content`` fragment in place, so the scroll
+        position survives too. A plain submit gets a redirect to the tab. The tab is rendered from
+        ``self.object``: the page object as the sync locked and decided it, so the render reads the
+        platform the writer read.
 
         Args:
             request (HttpRequest): The sync or rebind request.
@@ -522,12 +523,8 @@ class SyncInterfacesView(
                 if object_type == "device"
                 else "plugins:netbox_librenms_plugin:vm_librenms_sync"
             )
-            # quote_plus the request-supplied values so they cannot inject extra query parameters.
-            return redirect(
-                reverse(url_name, kwargs={"pk": obj.pk})
-                + f"?tab=interfaces&interface_name_field={quote_plus(interface_name_field)}"
-                + (f"&server_key={quote_plus(server_key)}" if server_key else "")
-            )
+            changes = {"tab": "interfaces", "interface_name_field": interface_name_field, "server_key": server_key}
+            return redirect(page_query_url(request, reverse(url_name, kwargs={"pk": obj.pk}), changes))
 
         # Imported here: the object_sync views import this module's view stack.
         from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
@@ -587,6 +584,11 @@ class SyncInterfacesView(
         # while a sibling holds the preferred explicit per-server mapping: the refresh
         # then caches under the sibling and this reader misses forever.
         cache_obj = get_librenms_sync_device(obj, server_key=server_key) or obj
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(cache_obj)) is not None:
+            self._cached_ports_payload = None
+            messages.error(request, refusal)
+            return None
         cached_data = cache.get(self.get_cache_key(cache_obj, "ports", server_key))
         # No cached entry at all (or a non-dict one) → ask the user to refresh before syncing.
         if not isinstance(cached_data, dict):
@@ -2192,7 +2194,7 @@ class RebindInterfacePortView(SyncInterfacesView):
             port_is_bound = True
         if port_is_bound:
             raise _RebindRefusedError(f"LibreNMS port {port_id} is already bound to a NetBox interface.")
-        change = assign_own(interface, server_key, port_id)
+        change = assign_port(interface, server_key, port_id)
         if change.after.own_id(server_key) != port_id:
             raise _RebindRefusedError(
                 f"NetBox interface '{owner.name}' stores its LibreNMS ID in the legacy format. Convert it first."
@@ -2815,6 +2817,9 @@ class _BaseRelationshipSyncView(
         if not port_id or not related_port_id:
             return JsonResponse({"error": f"port_id and {self.related_port_param} are required"}, status=400)
 
+        snapshot_subject = get_librenms_sync_device(obj, server_key=server_key) or obj
+        if (refusal := self.snapshot_subject_refusal(snapshot_subject)) is not None:
+            return JsonResponse({"error": refusal}, status=409)
         current_edge = self._get_current_edge(obj, server_key, request, port_id, related_port_id)
         if current_edge is None:
             return JsonResponse(

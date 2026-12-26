@@ -110,6 +110,8 @@ Each server configuration supports the following options:
 
 The `_preferred_server` key is reserved for object metadata. Do not use it as a configured server key. `LibreNMSSyncConfig` rejects a configuration that uses this key during plugin startup.
 
+A server key must not contain `__` and must not end with `_`, because the plugin uses the key in database lookups that split at `__`. Plugin startup rejects such a key.
+
 Cable-sync provenance (tag, color, and description) applies to all servers. It is not a `PLUGINS_CONFIG` option. Manage it in the UI on the plugin **Settings → Cable Sync** tab. The [Cable Sync Guide](../device_sync/cable_sync.md) describes these settings. Serial console sensor types are also not a plugin setting. Manage them as database rows under the Rules & Patterns tables.
 
 ## Migration from Single to Multi-Server

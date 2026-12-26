@@ -515,14 +515,14 @@ class TestLibreNMSAPIDeviceLookup:
         """Returns ID when already stored in cf['librenms_id']."""
         device = self._device(stored_id=42)
 
-        result = mock_librenms_api.get_librenms_id(device)
+        result = mock_librenms_api.get_librenms_id(device, store=True)
         assert result == 42
 
     def test_get_librenms_id_normalizes_string_to_int(self, mock_librenms_api):
         """Returns int for string-stored librenms_id; read path uses auto_save=False so no write-back."""
         device = self._device(stored_id="42")
 
-        result = mock_librenms_api.get_librenms_id(device)
+        result = mock_librenms_api.get_librenms_id(device, store=True)
         assert result == 42
         assert stored_mapping_for_test(device) == "42"
 
@@ -536,11 +536,12 @@ class TestLibreNMSAPIDeviceLookup:
         path = "/api/v0/devices/test-device"
         librenms_server.register(path, {"status": "ok", "devices": []}, method="GET")
 
-        result = local_librenms_api.get_librenms_id(device)
+        result = local_librenms_api.get_librenms_id(device, store=True)
 
         assert result is None
         assert [request["path"] for request in librenms_server.requests] == [path]
 
+    @pytest.mark.django_db
     def test_get_librenms_id_from_cache(self, mock_librenms_api):
         """Returns ID from Django cache when not in custom field."""
         from django.core.cache import cache
@@ -548,7 +549,7 @@ class TestLibreNMSAPIDeviceLookup:
         device = self._device()
         cache.set(mock_librenms_api._get_cache_key(device), 99)
 
-        result = mock_librenms_api.get_librenms_id(device)
+        result = mock_librenms_api.get_librenms_id(device, store=True)
         assert result == 99
 
     def test_get_librenms_id_handles_objects_without_device_identity_attrs(self, mock_librenms_api):
@@ -557,7 +558,7 @@ class TestLibreNMSAPIDeviceLookup:
 
         interface = Interface()
 
-        result = mock_librenms_api.get_librenms_id(interface)
+        result = mock_librenms_api.get_librenms_id(interface, store=True)
 
         assert result is None
 
@@ -572,6 +573,22 @@ class TestLibreNMSAPIDeviceLookup:
         assert result is None
         assert librenms_server.requests == []
 
+    def test_the_cached_port_id_of_an_interface_gets_no_device_identity_check(self, local_librenms_api):
+        """The identity rule is for a Device or VM, so the ID of an interface is returned as cached."""
+        from dcim.models import Interface
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+        interface = Interface(pk=987654321, name="GigabitEthernet1/0/1")
+        key = librenms_id_cache_key(interface, local_librenms_api.server_key)
+        cache.set(key, 10)
+        try:
+            assert local_librenms_api.get_stored_librenms_id(interface) == 10
+            assert local_librenms_api.get_librenms_id(interface, store=False) == 10
+        finally:
+            cache.delete(key)
+
     def test_get_librenms_id_by_ip_lookup(self, local_librenms_api, librenms_server):
         """Performs IP lookup and caches result."""
         from django.core.cache import cache
@@ -584,7 +601,7 @@ class TestLibreNMSAPIDeviceLookup:
             method="GET",
         )
 
-        result = local_librenms_api.get_librenms_id(device)
+        result = local_librenms_api.get_librenms_id(device, store=True)
 
         assert result == 55
         assert cache.get(local_librenms_api._get_cache_key(device)) == 55
@@ -598,11 +615,11 @@ class TestLibreNMSAPIDeviceLookup:
         librenms_server.register(ip_path, {"status": "ok", "devices": []}, method="GET")
         librenms_server.register(
             hostname_path,
-            {"status": "ok", "devices": [{"device_id": 77}]},
+            {"status": "ok", "devices": [{"device_id": 77, "ip": "192.0.2.77"}]},
             method="GET",
         )
 
-        result = local_librenms_api.get_librenms_id(device)
+        result = local_librenms_api.get_librenms_id(device, store=True)
 
         assert result == 77
         assert [request["path"] for request in librenms_server.requests] == [ip_path, hostname_path]
@@ -613,7 +630,7 @@ class TestLibreNMSAPIDeviceLookup:
         self, local_librenms_api, librenms_server, owner_kind, label
     ):
         """The claim search is unrestricted, so the generic text names neither the owner nor its model."""
-        from netbox_librenms_plugin.librenms_api import LibreNMSIDConflictError
+        from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSIDConflictError
         from netbox_librenms_plugin.tests.conftest import make_device, make_vm
 
         if owner_kind == "vm":
@@ -628,31 +645,11 @@ class TestLibreNMSAPIDeviceLookup:
         )
 
         with pytest.raises(LibreNMSIDConflictError) as excinfo:
-            local_librenms_api.get_librenms_id(target)
+            local_librenms_api.get_librenms_id(target, store=True)
 
-        assert str(excinfo.value) == "LibreNMS ID 4242 is already assigned to another NetBox object."
+        assert str(excinfo.value) == LIBRENMS_ID_OWNED_MESSAGE
         # Only a permission-checked caller shows this one.
         assert excinfo.value.named_message == f"LibreNMS ID 4242 is already assigned to {label} '{owner.name}'"
-
-    def test_get_device_id_by_ip_not_found(self, local_librenms_api, librenms_server):
-        """Returns None when IP not found in LibreNMS."""
-        path = "/api/v0/devices/192.0.2.99"
-        librenms_server.register(path, {"status": "ok", "devices": []}, method="GET")
-
-        result = local_librenms_api.get_device_id_by_ip("192.0.2.99")
-
-        assert result is None
-        assert librenms_server.requests[-1]["method"] == "GET"
-
-    def test_get_device_id_by_hostname_not_found(self, local_librenms_api, librenms_server):
-        """Returns None when hostname not found."""
-        path = "/api/v0/devices/nonexistent.example.com"
-        librenms_server.register(path, {"status": "ok", "devices": []}, method="GET")
-
-        result = local_librenms_api.get_device_id_by_hostname("nonexistent.example.com")
-
-        assert result is None
-        assert librenms_server.requests[-1]["method"] == "GET"
 
 
 # =============================================================================
@@ -796,12 +793,8 @@ class TestLibreNMSAPIDeviceOperations:
         assert device_data["device_id"] == 123
 
     def test_get_device_info_not_found(self, local_librenms_api, librenms_server):
-        """Empty devices list returns (False, None) without raising."""
-        librenms_server.register(
-            "/api/v0/devices/1",
-            {"status": "ok", "devices": []},
-            method="GET",
-        )
+        """A 404 is the one answer that says the device is absent."""
+        librenms_server.register("/api/v0/devices/1", {"status": "error"}, status=404, method="GET")
 
         success, result = local_librenms_api.get_device_info(1)
         assert success is False
@@ -821,6 +814,27 @@ class TestLibreNMSAPIDeviceOperations:
 
         assert first == second == (True, {"device_id": 7777, "hostname": "cached-device"})
         assert [request["path"] for request in librenms_server.requests] == [path]
+
+    @pytest.mark.parametrize("answered", [{"device_id": 7781}, {}], ids=["another device", "no device ID"])
+    def test_get_device_info_refuses_the_row_of_another_device(self, local_librenms_api, librenms_server, answered):
+        """The client caches nothing, and the next caller reads LibreNMS again."""
+        from netbox_librenms_plugin.librenms_api import ANOTHER_DEVICE_ROW, LibreNMSLookupError
+
+        path = "/api/v0/devices/7780"
+        other = {**answered, "hostname": "other-device"}
+        librenms_server.register(path, {"status": "ok", "devices": [other]}, method="GET")
+
+        assert local_librenms_api.get_device_info(device_id=7780) == (
+            False,
+            LibreNMSLookupError(ANOTHER_DEVICE_ROW, status_code=200),
+        )
+
+        requested = {"device_id": "7780", "hostname": "requested-device"}
+        librenms_server.register(path, {"status": "ok", "devices": [requested]}, method="GET")
+
+        assert local_librenms_api.get_device_info(device_id=7780) == (True, requested)
+        assert local_librenms_api.get_device_info(device_id=7780) == (True, requested)
+        assert [request["path"] for request in librenms_server.requests] == [path, path]
 
     def test_get_device_info_does_not_cache_failure(self, local_librenms_api, librenms_server):
         """Failures are never cached, so a transient error doesn't persist for the cache window."""
@@ -1380,13 +1394,15 @@ class TestLibreNMSAPIErrorHandling:
         assert result.status_code is None
 
     def test_invalid_json_response(self, local_librenms_api, librenms_server):
-        """Verify handling of invalid JSON responses — ValueError is now caught gracefully."""
+        """A 2xx body that is not JSON says nothing about the device, so it is unavailable, not absent."""
+        from netbox_librenms_plugin.librenms_api import LibreNMSLookupError
+
         librenms_server.register_raw(self.DEVICE_PATH, "not-json", method="GET")
 
-        # ValueError is now caught, returning (False, None) instead of propagating
         success, result = local_librenms_api.get_device_info(device_id=123, use_cache=False)
         assert success is False
-        assert result is None
+        assert isinstance(result, LibreNMSLookupError)
+        assert result.status_code == 200
 
     def test_http_500_error_handling(self, local_librenms_api, librenms_server):
         """Verify that direct status handling classifies a 500 as server failure, not a missing device or malformed payload."""
@@ -1440,7 +1456,7 @@ class TestGetLibreNMSIdIntGuard:
     """Tests for the int conversion guard in get_librenms_id."""
 
     def test_non_integer_string_from_ip_returns_none(self, local_librenms_api, librenms_server):
-        """When get_device_id_by_ip returns a non-int string, _store_librenms_id must not be called."""
+        """A row whose device ID is no integer names no device."""
         from django.core.cache import cache
 
         obj = TestLibreNMSAPIDeviceLookup._device(ip_address="192.0.2.1")
@@ -1453,14 +1469,14 @@ class TestGetLibreNMSIdIntGuard:
         )
         librenms_server.register(hostname_path, {"status": "ok", "devices": []}, method="GET")
 
-        result = local_librenms_api.get_librenms_id(obj)
+        result = local_librenms_api.get_librenms_id(obj, store=True)
 
         assert result is None
         assert cache.get(local_librenms_api._get_cache_key(obj)) is None
         assert [request["path"] for request in librenms_server.requests] == [ip_path, hostname_path]
 
     def test_valid_integer_string_stores_and_returns(self, local_librenms_api, librenms_server):
-        """When get_device_id_by_ip returns a valid int string, it should be stored and returned."""
+        """A device ID that LibreNMS sends as a numeric string is stored and returned as an integer."""
         from django.core.cache import cache
 
         obj = TestLibreNMSAPIDeviceLookup._device(ip_address="192.0.2.1")
@@ -1471,7 +1487,7 @@ class TestGetLibreNMSIdIntGuard:
             method="GET",
         )
 
-        result = local_librenms_api.get_librenms_id(obj)
+        result = local_librenms_api.get_librenms_id(obj, store=True)
 
         assert result == 42
         assert cache.get(local_librenms_api._get_cache_key(obj)) == 42
@@ -1539,27 +1555,39 @@ def local_librenms_api(mock_librenms_api, librenms_server):
 class TestGetDeviceInfoResponseShape:
     """Cover response-shape branches in get_device_info()."""
 
-    def test_non_dict_device_entry_returns_failure(self, local_librenms_api, librenms_server):
-        """A non-dict entry in the devices list must not propagate as truthy data."""
-        librenms_server.register(
-            "/api/v0/devices/1",
+    @pytest.mark.parametrize(
+        "body",
+        [
             {"status": "ok", "devices": ["not-a-dict"]},
-            method="GET",
-        )
+            {"status": "ok"},
+            {"status": "error", "message": "database unavailable"},
+            {"status": "ok", "devices": {"device_id": 1}},
+        ],
+        ids=["non-dict-row", "missing-devices", "error-body", "non-list-devices"],
+    )
+    def test_a_body_without_a_device_row_is_unavailable_not_absent(self, local_librenms_api, librenms_server, body):
+        """A 2xx body without the device row says nothing about the device; only an HTTP 404 says it is absent."""
+        from netbox_librenms_plugin.librenms_api import LibreNMSLookupError
+
+        librenms_server.register("/api/v0/devices/1", body, method="GET")
 
         success, data = local_librenms_api.get_device_info(device_id=1)
 
         assert success is False
-        assert data is None
+        assert isinstance(data, LibreNMSLookupError)
+        assert data.status_code == 200
 
-    def test_missing_devices_key_returns_failure(self, local_librenms_api, librenms_server):
-        """KeyError on missing 'devices' must be caught and return (False, None)."""
-        librenms_server.register("/api/v0/devices/1", {"status": "ok"}, method="GET")
+    @pytest.mark.parametrize("status", ["ok", "error"])
+    def test_an_empty_device_list_is_unavailable_not_absent(self, local_librenms_api, librenms_server, status):
+        """LibreNMS answers a missing device with a 404, so an empty list on a 200 confirms nothing."""
+        from netbox_librenms_plugin.librenms_api import LibreNMSLookupError
+
+        librenms_server.register("/api/v0/devices/1", {"status": status, "devices": []}, method="GET")
 
         success, data = local_librenms_api.get_device_info(device_id=1)
 
         assert success is False
-        assert data is None
+        assert isinstance(data, LibreNMSLookupError)
 
 
 class TestGetDeviceTransceiversResponseShape:

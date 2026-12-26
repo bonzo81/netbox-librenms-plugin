@@ -1,24 +1,43 @@
 import json
-from urllib.parse import quote_plus
+from dataclasses import replace
+from functools import cached_property
+from urllib.parse import quote_plus, urlencode
 
 import django_tables2 as tables
 from dcim.models import Device
 from dcim.tables import DeviceTable
+from django.forms.utils import flatatt
 from django.urls import reverse
-from django.utils.html import escape, format_html
+from django.utils.html import escape, format_html, format_html_join
 from django.utils.safestring import mark_safe
 from django_tables2 import Column
 from netbox.tables.columns import ToggleColumn
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.import_plan import ImportObjectType, VMPlacementMethod, import_row_hx_include
-from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures, visible_pks
+from netbox_librenms_plugin.identity_rule import lacks_address
+from netbox_librenms_plugin.import_plan import (
+    IMPORT_NAMING_INCLUDE,
+    DECLARED_LABELS,
+    PRESELECTED_DECLARED,
+    ImportObjectType,
+    ImportRowIntent,
+    VMPlacementMethod,
+    import_row_fields,
+    import_row_hx_include,
+)
+from netbox_librenms_plugin.import_utils.disclosure import ViewerScope, scope_validation_disclosures
 from netbox_librenms_plugin.import_utils.naming import import_name_variants
+from netbox_librenms_plugin.import_validation_helpers import shows_vm_setup
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.serial_identity import display
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
 
-_IMPORT_NAMING_INCLUDE = "#use-sysname-toggle, #strip-domain-toggle"
+
+def _has_declared_control(record: dict) -> bool:
+    """Return whether the import row has the choice between a host and a controller."""
+    match_type = record.get("_validation", {}).get("existing_match_type")
+    return lacks_address(record) and match_type not in ("librenms_id", "librenms_oob")
 
 
 class DeviceStatusTable(DeviceTable):
@@ -31,10 +50,14 @@ class DeviceStatusTable(DeviceTable):
         orderable=False,
     )
 
+    @cached_property
+    def _viewer_scope(self) -> ViewerScope:
+        """Return the scope of the viewer, which reads each sync member once for all rows of the table."""
+        return ViewerScope(self.request.user)
+
     def _viewer_may_see(self, device) -> bool:
         """Return whether the viewer of this table may see *device*; a table without a request names nothing."""
-        request = getattr(self, "request", None)
-        return request is not None and device.pk in visible_pks(Device, [device.pk], request.user)
+        return getattr(self, "request", None) is not None and self._viewer_scope.can_see("device", device.pk)
 
     def render_librenms_status(self, value, record):
         """Render LibreNMS sync status with link to sync page."""
@@ -148,24 +171,6 @@ class DeviceImportTable(tables.Table):
         # Since we're working with dictionaries, not QuerySets, we handle sorting manually
         if self.order_by:
             self._sort_data()
-
-    def _server_key_hx_vals(self):
-        """
-        hx-vals attribute carrying the import page's server_key on row-update posts.
-
-        The role/cluster/rack selects hx-post to DeviceRole/Cluster/RackUpdateView, which
-        rebind to the POSTed server_key before re-fetching/re-validating the row. Without
-        this value the rebind falls back to the global selected server. With overlapping
-        device_ids across servers that live-fetches and caches the WRONG server's device.
-
-        Returns:
-            str: The escaped hx-vals attribute, or an empty string when no server key is set.
-
-        """
-        server_key = getattr(self, "server_key", None)
-        if not server_key:
-            return ""
-        return f"hx-vals='{escape(json.dumps({'server_key': str(server_key)}))}' "
 
     def _sort_data(self):
         """Sort table data based on order_by parameter."""
@@ -372,13 +377,13 @@ class DeviceImportTable(tables.Table):
         validation = record.get("_validation", {})
         existing = validation.get("existing_device")
         if existing:
-            return mark_safe(
+            return format_html(
                 '<span class="badge bg-yellow-lt">Review existing match</span>'
-                '<div class="small text-secondary">Import setup is not applicable</div>'
+                '<div class="small text-secondary">Import setup is not applicable</div>{}',
+                self.render_declared(None, record),
             )
 
-        intent = validation.get("_import_intent")
-        is_vm = intent.is_vm if intent is not None else validation.get("import_as_vm", False)
+        is_vm = shows_vm_setup(validation)
         device_id = record.get("device_id")
         if is_vm:
             placement = validation.get("vm_placement", {})
@@ -470,21 +475,58 @@ class DeviceImportTable(tables.Table):
                 primary_label,
             )
         return format_html(
-            '{}<div class="d-flex gap-1 align-items-center">{}{}</div>',
+            '{}<div class="d-flex gap-1 align-items-center">{}{}</div>{}',
             primary_heading,
             primary_control,
             options_html,
+            self.render_declared(None, record),
         )
 
-    def _row_update_url(self, device_id, validation):
-        """Return the shared row-update URL with virtual-chassis state."""
+    def render_declared(self, value, record):
+        """Render the choice between a host and a controller for a row without an address and without a stored link."""
+        validation = record.get("_validation", {})
+        if not _has_declared_control(record):
+            return ""
+        device_id = record.get("device_id")
+        selected = getattr(validation.get("_import_intent"), "declared", None) or PRESELECTED_DECLARED
+        options = format_html_join(
+            "",
+            '<option value="{}"{}>{}</option>',
+            (
+                (declared.value, " selected" if declared is selected else "", label)
+                for declared, label in DECLARED_LABELS.items()
+            ),
+        )
+        return format_html(
+            '<label class="import-source-label text-secondary mt-1" for="declared_{id}" '
+            'title="LibreNMS reports no IP address for this device">No IP address, import as</label>'
+            '<select class="form-select form-select-sm import-setup-select" id="declared_{id}" name="declared_{id}"'
+            "{attrs}>{options}</select>",
+            id=device_id,
+            attrs=flatatt(self._row_update_attrs(device_id, validation)),
+            options=options,
+        )
+
+    def _row_update_attrs(self, device_id, validation):
+        """Return the HTMX attributes of a control that posts its import row to the row update view."""
         update_url = reverse(
             "plugins:netbox_librenms_plugin:device_import_plan_update",
             kwargs={"device_id": device_id},
         )
         if validation.get("_vc_detection_enabled"):
-            return f"{update_url}?enable_vc_detection=true"
-        return update_url
+            update_url = f"{update_url}?enable_vc_detection=true"
+        attrs = {
+            "hx-post": update_url,
+            "hx-trigger": "change",
+            # The response replaces the row with all its controls, so only the last request of the row may answer.
+            "hx-sync": "closest tr:replace",
+            "hx-swap": "none",
+            "hx-include": import_row_hx_include(device_id),
+        }
+        if self.server_key:
+            # Without the key, the view cannot tell which LibreNMS server the row comes from.
+            attrs["hx-vals"] = json.dumps({"server_key": str(self.server_key)})
+        return attrs
 
     def render_object_type(self, value, record):
         """Render the explicit NetBox object-type selector."""
@@ -507,9 +549,8 @@ class DeviceImportTable(tables.Table):
             options.append(f'<option value="{object_type.value}"{selected}>{label}</option>')
         return mark_safe(
             f'<select class="form-select form-select-sm import-option-select" '
-            f'id="object_type_{device_id}" name="object_type_{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" hx-trigger="change" hx-swap="none" '
-            f'{self._server_key_hx_vals()}hx-include="{import_row_hx_include(device_id)}">'
+            f'id="object_type_{device_id}" name="object_type_{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}</select>"
         )
 
@@ -539,9 +580,8 @@ class DeviceImportTable(tables.Table):
             options.append(f'<option value="{option.value}"{selected}>{escape(label)}</option>')
         return mark_safe(
             f'<select class="form-select form-select-sm import-option-select" '
-            f'id="vm_placement_{device_id}" name="vm_placement_{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" hx-trigger="change" hx-swap="none" '
-            f'{self._server_key_hx_vals()}hx-include="{import_row_hx_include(device_id)}">'
+            f'id="vm_placement_{device_id}" name="vm_placement_{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}</select>"
         )
 
@@ -594,12 +634,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm cluster-select import-setup-select" '
             f'id="cluster_{device_id}" name="cluster_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )
@@ -626,14 +662,9 @@ class DeviceImportTable(tables.Table):
             {
                 "id": field_name,
                 "class": "api-select form-select form-select-sm import-setup-select",
-                "hx-post": self._row_update_url(device_id, validation),
-                "hx-trigger": "change",
-                "hx-swap": "none",
-                "hx-include": import_row_hx_include(device_id),
+                **self._row_update_attrs(device_id, validation),
             }
         )
-        if self.server_key:
-            field.widget.attrs["hx-vals"] = json.dumps({"server_key": str(self.server_key)})
         form.fields[field_name] = field
         if selected_host is not None:
             form.initial[field_name] = selected_host.pk
@@ -696,12 +727,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm device-role-select import-setup-select" '
             f'id="role_{device_id}" name="role_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )
@@ -766,12 +793,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm rack-select import-option-select" '
             f'id="rack_{device_id}" name="rack_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )
@@ -798,10 +821,10 @@ class DeviceImportTable(tables.Table):
         is_ready = validation.get("is_ready", False)
         can_import = validation.get("can_import", False)
         existing = validation.get("existing_device")
-        intent = validation.get("_import_intent")
-        is_vm = intent.is_vm if intent is not None else validation.get("import_as_vm", False)
+        is_vm = shows_vm_setup(validation)
 
         vc_attributes = self._build_vc_attributes(validation, record)
+        details_attrs = self._details_button_attrs(record)
 
         buttons = []
 
@@ -821,14 +844,11 @@ class DeviceImportTable(tables.Table):
             )
 
             # Add details/conflict button for conflict resolution actions
-            details_url = self._build_validation_details_url(device_id, validation)
             match_type = validation.get("existing_match_type", "")
             serial_action = validation.get("serial_action")
             has_mismatch = validation.get("device_type_mismatch", False)
             is_oob_candidate = serial_action == "oob_candidate"
-            # 'oob_already_linked' is informational (re-import just updates the existing OOB
-            # entry), not an actionable conflict — exclude it like 'oob_candidate' so a correctly
-            # OOB-linked row doesn't render the warning "Conflict" button.
+            # The row offers no action for 'oob_already_linked', so it renders no "Conflict" button.
             is_oob_already_linked = serial_action == "oob_already_linked"
             is_oob_linked = match_type == "librenms_oob"
             has_actions = match_type == "hostname" or (
@@ -930,17 +950,11 @@ class DeviceImportTable(tables.Table):
                 f'<button type="button" '
                 f'class="btn btn-sm {btn_class}" '
                 f"{aria_attr}"
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="{btn_title}">'
+                f'title="{btn_title}"{details_attrs}>'
                 f'<i class="mdi {btn_icon}"></i><span class="device-import-action-label">{btn_label}</span></button>'
             )
         elif is_ready:
             # Ready to import - show Import and Details buttons
-            details_url = self._build_validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-success device-import-btn device-ready" '
@@ -953,31 +967,19 @@ class DeviceImportTable(tables.Table):
                 f'<button type="button" '
                 f'class="btn btn-sm btn-outline-primary" '
                 f'aria-label="View details" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="View details">'
+                f'title="View details"{details_attrs}>'
                 f'<i class="mdi mdi-information-outline"></i><span class="device-import-action-label visually-hidden"> Details</span></button>'
             )
         elif can_import:
             # Has warnings - show Review button with Details
-            details_url = self._build_validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-warning" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="Review and import">'
+                f'title="Review and import"{details_attrs}>'
                 f'<i class="mdi mdi-alert"></i><span class="device-import-action-label"> Review</span></button>'
             )
         else:
             # Cannot import (usually missing role) - show Import button (disabled until role selected) and Details
-            details_url = self._build_validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-success device-import-btn" '
@@ -989,11 +991,7 @@ class DeviceImportTable(tables.Table):
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-outline-danger" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="View validation details">'
+                f'title="View validation details"{details_attrs}>'
                 f'<i class="mdi mdi-alert-circle"></i><span class="device-import-action-label"> Details</span></button>'
             )
 
@@ -1018,37 +1016,63 @@ class DeviceImportTable(tables.Table):
             kwargs={"device_id": device_id},
         )
         server_key = getattr(self, "server_key", None)
-        if server_key:
-            vc_url += f"?server_key={quote_plus(str(server_key))}"
+        params = {"server_key": server_key} if server_key else {}
+        # The live naming controls win over these values; the values stay for a page without the controls.
+        naming = validation.get("naming_criteria") or {}
+        params.update({key: str(bool(naming[key])).lower() for key in ("use_sysname", "strip_domain") if key in naming})
+        if params:
+            vc_url += "?" + "&".join(f"{key}={quote_plus(str(value))}" for key, value in params.items())
 
         # Show error button if detection failed
         if vc_data.get("detection_failed") or vc_data.get("detection_error"):
             return format_html(
                 '<button type="button" class="badge bg-yellow-lt border-0" '
-                'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+                'hx-get="{}" hx-include="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+                'hx-sync="#htmx-modal-content:replace" '
                 'title="View virtual chassis error details">'
                 '<i class="mdi mdi-alert"></i> Stack Error</button>',
                 vc_url,
+                IMPORT_NAMING_INCLUDE,
             )
 
         # Show member count button for valid multi-member stacks
         member_count = vc_data.get("member_count", 0)
         return format_html(
             '<button type="button" class="badge bg-cyan-lt border-0" '
-            'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+            'hx-get="{}" hx-include="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+            'hx-sync="#htmx-modal-content:replace" '
             'title="View virtual chassis details">'
             '<i class="mdi mdi-server-network"></i> Stack, {}</button>',
             vc_url,
+            IMPORT_NAMING_INCLUDE,
             member_count,
         )
 
-    def _build_validation_details_url(self, device_id: int, validation: dict) -> str:
+    def _details_button_attrs(self, record) -> str:
+        """Return the HTMX attributes of a button that opens the dialog with the present choices of its row."""
+        device_id = record.get("device_id")
+        validation = record.get("_validation", {})
+        # The parser refuses a field that it gets twice, so the URL has only the fields without a control in the row.
+        fields = {}
+        if validation.get("existing_device"):
+            intent = self._details_intent(device_id, validation)
+            fields = import_row_fields(replace(intent, declared=None) if _has_declared_control(record) else intent)
+        return flatatt(
+            {
+                "hx-get": self._details_url(device_id, validation, fields),
+                "hx-include": import_row_hx_include(device_id),
+                "hx-target": "#htmx-modal-content",
+                "hx-swap": "innerHTML",
+                "hx-sync": "#htmx-modal-content:replace",
+            }
+        )
+
+    def validation_details_url(self, device_id: int, validation: dict) -> str:
         """
         Build a validation-details URL that preserves the complete import intent.
 
-        The modal can open without access to the row's live controls, such as for an
-        existing match whose setup controls are hidden. Carry the same field names as
-        the import form so the details request cannot lose its model or placement.
+        A control of the open dialog asks for the dialog again without access to the import row. The URL
+        has the same field names as the import form, so the request cannot lose its model or placement.
 
         Args:
             device_id: LibreNMS device ID.
@@ -1058,12 +1082,16 @@ class DeviceImportTable(tables.Table):
             str: Complete URL with query parameters.
 
         """
+        return self._details_url(device_id, validation, import_row_fields(self._details_intent(device_id, validation)))
+
+    def _details_url(self, device_id: int, validation: dict, fields: dict[str, str]) -> str:
+        """Return the URL of the validation dialog with *fields* of the import row."""
         details_url = reverse(
             "plugins:netbox_librenms_plugin:device_validation_details",
             kwargs={"device_id": device_id},
         )
 
-        params = []
+        params = {}
 
         # Scope the modal to the server the import page was rendered for, so the modal-open GET
         # (which reaches DeviceValidationDetailsView via its own URL, with no parent handler to
@@ -1071,60 +1099,53 @@ class DeviceImportTable(tables.Table):
         # LibreNMSSettings.selected_server (which may have drifted).
         server_key = getattr(self, "server_key", None)
         if server_key:
-            params.append(f"server_key={quote_plus(str(server_key))}")
+            params["server_key"] = server_key
 
-        intent = validation.get("_import_intent")
-        existing = validation.get("existing_device")
-        is_vm = (
-            intent.is_vm
-            if intent is not None
-            else validation.get("import_as_vm", False) or isinstance(existing, VirtualMachine)
-        )
-        object_type = ImportObjectType.VIRTUAL_MACHINE if is_vm else ImportObjectType.DEVICE
-        params.append(f"object_type_{device_id}={object_type.value}")
-
-        role = validation.get("device_role", {}).get("role")
-        role_id = intent.role_id if intent is not None else getattr(role, "pk", None)
-        if role_id is not None:
-            params.append(f"role_{device_id}={role_id}")
-
-        if is_vm:
-            placement = validation.get("vm_placement", {})
-            placement_method = intent.vm_placement_method if intent is not None else placement.get("method")
-            if placement_method is None:
-                if getattr(existing, "device_id", None) or placement.get("host_device") is not None:
-                    placement_method = VMPlacementMethod.HOST
-                elif getattr(existing, "cluster_id", None) or validation.get("cluster", {}).get("cluster") is not None:
-                    placement_method = VMPlacementMethod.CLUSTER
-                else:
-                    placement_method = VMPlacementMethod.SITE
-            placement_method = VMPlacementMethod(placement_method)
-            params.append(f"vm_placement_{device_id}={placement_method.value}")
-
-            if placement_method is VMPlacementMethod.CLUSTER:
-                cluster = validation.get("cluster", {}).get("cluster")
-                cluster_id = intent.cluster_id if intent is not None else getattr(cluster, "pk", None)
-                if cluster_id is not None:
-                    params.append(f"cluster_{device_id}={cluster_id}")
-            elif placement_method is VMPlacementMethod.HOST:
-                host_device = placement.get("host_device") or getattr(existing, "device", None)
-                host_device_id = intent.host_device_id if intent is not None else getattr(host_device, "pk", None)
-                if host_device_id is not None:
-                    params.append(f"host_device_{device_id}={host_device_id}")
-        else:
-            rack = validation.get("rack", {}).get("rack")
-            rack_id = intent.rack_id if intent is not None else getattr(rack, "pk", None)
-            if rack_id is not None:
-                params.append(f"rack_{device_id}={rack_id}")
+        params |= fields
 
         # Add VC detection flag if it was enabled during initial load
         if validation.get("_vc_detection_enabled"):
-            params.append("enable_vc_detection=true")
+            params["enable_vc_detection"] = "true"
 
-        if params:
-            details_url += "?" + "&".join(params)
+        return f"{details_url}?{urlencode(params)}"
 
-        return details_url
+    @staticmethod
+    def _details_intent(device_id: int, validation: dict) -> ImportRowIntent:
+        """Return the row intent of *validation*, or the one that its match and its placement give."""
+        intent = validation.get("_import_intent")
+        existing = validation.get("existing_device")
+        placement = validation.get("vm_placement", {})
+        host_device = placement.get("host_device") or getattr(existing, "device", None)
+        cluster = validation.get("cluster", {}).get("cluster")
+        if intent is None:
+            is_vm = validation.get("import_as_vm", False) or isinstance(existing, VirtualMachine)
+            intent = ImportRowIntent(
+                source_device_id=device_id,
+                object_type=ImportObjectType.VIRTUAL_MACHINE if is_vm else ImportObjectType.DEVICE,
+                role_id=getattr(validation.get("device_role", {}).get("role"), "pk", None),
+                rack_id=getattr(validation.get("rack", {}).get("rack"), "pk", None),
+                vm_placement_method=VMPlacementMethod(placement["method"]) if placement.get("method") else None,
+                cluster_id=getattr(cluster, "pk", None),
+                host_device_id=getattr(host_device, "pk", None),
+            )
+        if not intent.is_vm:
+            return replace(intent, vm_placement_method=None, cluster_id=None, host_device_id=None)
+
+        method = intent.vm_placement_method
+        if method is None:
+            if getattr(existing, "device_id", None) or placement.get("host_device") is not None:
+                method = VMPlacementMethod.HOST
+            elif getattr(existing, "cluster_id", None) or cluster is not None:
+                method = VMPlacementMethod.CLUSTER
+            else:
+                method = VMPlacementMethod.SITE
+        return replace(
+            intent,
+            vm_placement_method=method,
+            rack_id=None,
+            cluster_id=intent.cluster_id if method is VMPlacementMethod.CLUSTER else None,
+            host_device_id=intent.host_device_id if method is VMPlacementMethod.HOST else None,
+        )
 
     @staticmethod
     def _build_vc_attributes(validation: dict, record: dict) -> str:
@@ -1137,7 +1158,7 @@ class DeviceImportTable(tables.Table):
             members_payload.append(
                 {
                     "position": member.get("position"),
-                    "serial": member.get("serial"),
+                    "serial": display(member.get("serial")),
                     "suggested_name": member.get("suggested_name"),
                 }
             )
