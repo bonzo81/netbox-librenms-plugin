@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from functools import cached_property
 from urllib.parse import quote_plus, urlencode
 
 import django_tables2 as tables
@@ -23,7 +24,7 @@ from netbox_librenms_plugin.import_plan import (
     import_row_fields,
     import_row_hx_include,
 )
-from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures, visible_pks
+from netbox_librenms_plugin.import_utils.disclosure import ViewerScope, scope_validation_disclosures
 from netbox_librenms_plugin.import_utils.naming import import_name_variants
 from netbox_librenms_plugin.import_validation_helpers import shows_vm_setup
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
@@ -48,10 +49,14 @@ class DeviceStatusTable(DeviceTable):
         orderable=False,
     )
 
+    @cached_property
+    def _viewer_scope(self) -> ViewerScope:
+        """Return the scope of the viewer, which reads each sync member once for all rows of the table."""
+        return ViewerScope(self.request.user)
+
     def _viewer_may_see(self, device) -> bool:
         """Return whether the viewer of this table may see *device*; a table without a request names nothing."""
-        request = getattr(self, "request", None)
-        return request is not None and device.pk in visible_pks(Device, [device.pk], request.user)
+        return getattr(self, "request", None) is not None and self._viewer_scope.can_see("device", device.pk)
 
     def render_librenms_status(self, value, record):
         """Render LibreNMS sync status with link to sync page."""
