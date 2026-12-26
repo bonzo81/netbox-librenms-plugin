@@ -765,9 +765,11 @@ def _share_locked_master_id(chassis_id, *, wait=True):
 
 def lock_chassis_of(device_pk) -> None:
     """
-    Take ``FOR SHARE`` on the chassis row of the Device *device_pk*; a writer calls it before the device row lock.
+    Take ``FOR SHARE`` on the chassis row of the Device *device_pk*; a writer calls it before it locks that row.
 
-    NetBox's chassis edit locks the chassis row before the member rows, so a writer takes the same order.
+    NetBox's chassis edit locks the chassis row before the member rows, and a writer of one member takes the same
+    order. An OOB attach that matched another member than the link holder locks the matched member first. PostgreSQL
+    then can end one of the two transactions as a deadlock, which saves nothing, and the user tries again.
     """
     from dcim.models import Device
 
