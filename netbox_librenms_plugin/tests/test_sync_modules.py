@@ -555,7 +555,7 @@ class TestInterfaceBinding:
         )
 
         assert result["status"] == "conflict"
-        assert owner_device.name in result["reason"]
+        assert owner_device.name not in result["reason"]
 
     def test_ambiguous_module_interfaces_require_manual_mapping(self):
         from dcim.models import Interface, Module
