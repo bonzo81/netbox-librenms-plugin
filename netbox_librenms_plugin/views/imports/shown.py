@@ -48,7 +48,8 @@ def shown_digest(request, row, validation, server_key) -> str:
     """
     device_type, platform = validation["device_type"]["device_type"], validation["platform"]["platform"]
     shown = [
-        [str(row.get(fact) or "").strip() for fact in SHOWN_FACTS],
+        # Only None is a missing fact: LibreNMS sends an all-digit serial as a JSON number, also 0.
+        ["" if (value := row.get(fact)) is None else str(value).strip() for fact in SHOWN_FACTS],
         _shown_states(validation, server_key),
         # The name also names a version platform that a request creates.
         [obj and [obj.pk, str(obj)] for obj in (device_type, platform)],
