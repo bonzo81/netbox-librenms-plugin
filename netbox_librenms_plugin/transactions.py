@@ -257,7 +257,9 @@ def savepoint_with_events():
     try:
         with transaction.atomic():
             yield
-        kept = True
+            # Django also rolls back without an exception, after a caught database error or set_rollback(True).
+            rolls_back = transaction.get_rollback()
+        kept = not rolls_back
     finally:
         block_events = events_queue.get()
         events_queue.reset(queue_token)

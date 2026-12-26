@@ -1,6 +1,6 @@
 """The transaction runner and the lock-conflict classifier, driven by real PostgreSQL lock conflicts."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from uuid import uuid4
 
 import pytest
@@ -950,8 +950,8 @@ def test_a_committed_event_for_an_object_the_request_already_queued_is_kept_as_w
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("refused", [True, False])
-def test_a_savepoint_that_rolls_back_drops_the_events_of_its_block(refused):
+@pytest.mark.parametrize("end", ["kept", "exception", "caught-database-error"])
+def test_a_savepoint_that_rolls_back_drops_the_events_of_its_block(end):
     from dcim.models import Site
 
     with _netbox_request_context():
@@ -959,11 +959,15 @@ def test_a_savepoint_that_rolls_back_drops_the_events_of_its_block(refused):
         try:
             with savepoint_with_events():
                 inside = _site("in-the-block")
-                if refused:
+                if end == "exception":
                     raise LookupError
+                if end == "caught-database-error":
+                    # Model.save() marks the savepoint for rollback, and the block ends without an exception.
+                    with suppress(IntegrityError):
+                        Site(name=inside.name, slug="same-name").save()
         except LookupError:
             pass
         queued = set(_queued_events())
 
-    assert queued == {f"dcim.site:{before.pk}"} | (set() if refused else {f"dcim.site:{inside.pk}"})
-    assert Site.objects.filter(name="in-the-block").exists() is (not refused)
+    assert queued == {f"dcim.site:{before.pk}"} | ({f"dcim.site:{inside.pk}"} if end == "kept" else set())
+    assert Site.objects.filter(name="in-the-block").exists() is (end == "kept")
