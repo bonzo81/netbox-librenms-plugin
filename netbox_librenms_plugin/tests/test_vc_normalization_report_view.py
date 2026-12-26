@@ -121,3 +121,21 @@ class TestVCNormalizationReportView:
         assert response.status_code == 200
         assert module.module_type.model in response.context["report_markdown"]
         assert not _messages(response)
+
+    @pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "other-bay-view"])
+    def test_the_report_names_only_a_bay_in_the_view_scope(self, client, bay_view):
+        """A view on another bay of the device does not show the bay of the module; the report shows a placeholder."""
+        from dcim.models import Device, Module, ModuleBay
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        device, module = _vc_member_with_module(f"bay-scope-{bay_view}")
+        other = ModuleBay.objects.create(device=device, name="Bay 1")
+        user = make_user_with_perms(f"vc-report-bay-{bay_view}", [("view", Device), ("view", Module)])
+        user = grant(user, "view", ModuleBay, constraints={"pk": (module.module_bay if bay_view else other).pk})
+        client.force_login(user)
+
+        response = client.get(_url(device), {"module_id": str(module.pk)})
+
+        assert response.status_code == 200
+        assert (b"Bay 0" in response.content) is bay_view

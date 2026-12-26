@@ -22,7 +22,7 @@ from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     MappingChange,
-    assign_own,
+    assign_port,
     claim_librenms_port_binding,
     find_port_owner,
     name_match_may_be_port,
@@ -443,7 +443,7 @@ def update_interface_from_port(  # noqa: C901
                 value = synced_name if netbox_key == "name" else librenms_interface.get(librenms_key)
                 setattr(row, netbox_key, value)
 
-        mapping_change = assign_own(row, server_key, port_id) if port_id is not None else None
+        mapping_change = assign_port(row, server_key, port_id) if port_id is not None else None
 
         if "enabled" not in exclude_columns:
             row.enabled = interface_enabled_from_port(librenms_interface)

@@ -9,7 +9,13 @@ import logging
 
 import pytest
 
-from netbox_librenms_plugin.tests.conftest import configure_librenms_servers, make_device
+from netbox_librenms_plugin.tests.conftest import (
+    _shared_infra,
+    configure_librenms_servers,
+    create_prepared_stack,
+    make_device,
+    prepared_stack,
+)
 
 
 class _FailingCache:
@@ -40,6 +46,9 @@ class _FailingCache:
 
     def delete(self, *args, **kwargs):
         return self._cache.delete(*args, **kwargs)
+
+    def delete_pattern(self, *args, **kwargs):
+        return self._cache.delete_pattern(*args, **kwargs)
 
 
 def _chassis(index, serial, position=None):
@@ -88,9 +97,9 @@ def _api(settings, server, server_key):
     return LibreNMSAPI(server_key=server_key)
 
 
-def _seed_stack(server, device_id, serials=("SN-A", "SN-B")):
+def _seed_stack(server, device_id, serials=("SN-A", "SN-B"), *, hardware="WS-C3560X-24T-S"):
     """Register a two-member stack for *device_id* on the loopback server."""
-    server.device_info_response(device_id=device_id, hostname=f"sw-{device_id}", serial=serials[0])
+    server.device_info_response(device_id=device_id, hostname=f"sw-{device_id}", hardware=hardware, serial=serials[0])
     server.vc_inventory_callable(
         device_id,
         [_stack_root(index=1)],
@@ -171,8 +180,8 @@ class TestStackDetectionCarriesItsMembers:
         from netbox_librenms_plugin.import_utils.virtual_chassis import (
             detect_virtual_chassis_from_inventory,
             identify_vc_master,
-            vc_serial_key,
         )
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
         _seed_stack(librenms_server, 902, serials=("", ""))
         api = _api(settings, librenms_server, "default")
@@ -182,7 +191,7 @@ class TestStackDetectionCarriesItsMembers:
         assert detected["is_stack"] is True
         assert [m["serial"] for m in detected["members"]] == ["", ""]
         assert len(detected["members"]) == 2
-        assert identify_vc_master(detected["members"], "", vc_serial_key()) is None
+        assert identify_vc_master(detected["members"], "", SerialRules.load().context(None)) is None
 
 
 @pytest.mark.django_db
@@ -251,6 +260,7 @@ class TestPrefetchVcData:
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
         from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
         from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
         api = _api(settings, librenms_server, f"vc_batch_rules_{entry}")
         device_ids = [7401, 7402, 7403]
@@ -258,12 +268,14 @@ class TestPrefetchVcData:
             _seed_stack(librenms_server, device_id)
         rows = {device_id: {"device_id": device_id, "hostname": f"sw-{device_id}"} for device_id in device_ids}
         table = f'"{NormalizationRule._meta.db_table}"'
+        current_rules = SerialRules.load()
+        cache_keys = [vc_module._vc_cache_key(api, device_id, current_rules) for device_id in device_ids]
 
         def run_batch():
             if entry == "prefetch":
                 vc_module.prefetch_vc_data_for_devices(api, device_ids, force_refresh=True)
                 return
-            cache.delete_many([vc_module._vc_cache_key(api, device_id) for device_id in device_ids])
+            cache.delete_many(cache_keys)
             detect_collisions_for_device_ids(device_ids, api, libre_devices_cache=dict(rows))
 
         def rule_reads(call):
@@ -271,9 +283,16 @@ class TestPrefetchVcData:
                 call()
             return [query for query in queries.captured_queries if table in query["sql"]]
 
-        one_key_set = rule_reads(vc_module.candidate_vc_serial_keys)
-        for _batch in range(2):
-            assert len(rule_reads(run_batch)) == len(one_key_set)
+        reads = [len(rule_reads(run_batch))]
+        # A rule change between the batches: the next batch must read the new rules.
+        NormalizationRule.objects.create(scope="serial", match_pattern=r"^TAG-(.+)$", replacement=r"\1")
+        reads.append(len(rule_reads(run_batch)))
+
+        assert reads == [1, 1]
+        new_rules = SerialRules.load()
+        assert new_rules.digest != current_rules.digest
+        # The second batch cached each detection under the digest of the new rules.
+        assert all(cache.get(vc_module._vc_cache_key(api, device_id, new_rules)) for device_id in device_ids)
         assert all(vc_module.get_virtual_chassis_data(api, device_id)["is_stack"] for device_id in device_ids)
 
     @pytest.mark.parametrize("entry", ["confirm", "bulk-import", "filters"])
@@ -340,7 +359,10 @@ class TestDetectVirtualChassisFailures:
         from redis.exceptions import ConnectionError as RedisConnectionError
 
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.bulk_import import (
+            LIBRENMS_ROW_UNREADABLE,
+            detect_collisions_for_device_ids,
+        )
 
         api = _api(settings, librenms_server, f"vc_precheck_cache_{failing_op}")
         device_ids = [7501, 7502]
@@ -354,7 +376,7 @@ class TestDetectVirtualChassisFailures:
 
         _collisions, unresolved = detect_collisions_for_device_ids(device_ids, api, libre_devices_cache=rows)
 
-        assert unresolved == [7501]
+        assert unresolved == {7501: LIBRENMS_ROW_UNREADABLE}
         assert vc_module.get_virtual_chassis_data(api, 7502)["is_stack"] is True
 
     def test_a_failed_member_lookup_reports_detection_failure(self, settings, librenms_server, caplog):
@@ -399,28 +421,31 @@ class TestDetectVirtualChassisFailures:
             "sw-positions-M2",
         ]
 
-    def test_a_detection_payload_cached_before_this_shape_is_not_trusted(self, settings, librenms_server):
-        """A v3 payload stored a master decision; reading it now would import a stack standalone for good."""
-        from django.core.cache import cache
+    @pytest.mark.parametrize("pattern", ["-M{position}", "-{serial}"], ids=["position", "serial"])
+    def test_import_validation_checks_serial_rules_only_for_serial_names(self, settings, librenms_server, pattern):
+        from netbox_librenms_plugin.import_utils.device_operations import (
+            get_librenms_device_by_id,
+            validate_device_for_import,
+        )
+        from netbox_librenms_plugin.models import NormalizationRule
 
-        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
+        api = _api(settings, librenms_server, "vc_detect_blank_serials")
+        device_id = 7307
+        _name_pattern(pattern)
+        device_type = _shared_infra()[2]
+        _seed_stack(librenms_server, device_id, serials=("", ""), hardware=device_type.model)
+        rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)$", replacement=r"\1")
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
 
-        api = _api(settings, librenms_server, "vc_detect_version")
-        device_id = 7304
-        _seed_stack(librenms_server, device_id, serials=("SN-V-A", "SN-V-B"))
-        stale = {
-            "is_stack": True,
-            "member_count": 2,
-            "members": [{"serial": "SN-V-A", "position": 1, "is_master": False}],
-            "master_identified": False,
-            "detection_failed": False,
-            "detection_error": None,
-        }
-        cache.set(f"librenms_vc_detection_v3_{api.server_key}_{device_id}", stale, timeout=300)
+        device = get_librenms_device_by_id(api, device_id, use_cache=False)
+        validation = validate_device_for_import(device, api=api, server_key=api.server_key, force_vc_refresh=True)
 
-        result = vc_module.get_virtual_chassis_data(api, device_id)
-
-        assert [member["serial"] for member in result["members"]] == ["SN-V-A", "SN-V-B"]
+        result = validation["virtual_chassis"]
+        assert result["detection_failed"] is (pattern == "-{serial}")
+        if pattern == "-M{position}":
+            assert result["is_stack"] is True
+            assert result["device_type_id"] == device_type.pk
+            assert [member["suggested_name"] for member in result["members"]] == ["sw-7307-M1", "sw-7307-M2"]
 
     def test_a_cache_outage_during_detection_is_contained(self, settings, librenms_server, monkeypatch, caplog):
         from netbox_librenms_plugin import librenms_api as api_module
@@ -445,33 +470,11 @@ class TestDetectVirtualChassisFailures:
 
 
 @pytest.mark.django_db
-class TestUpdateVcMemberSuggestedNames:
-    def test_an_unparseable_stored_position_falls_back_to_the_member_order(self):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import update_vc_member_suggested_names
-
-        _name_pattern()
-        vc_data = {
-            "is_stack": True,
-            "member_count": 2,
-            "members": [
-                {"serial": "SN-A", "position": "not-a-number"},
-                {"serial": "SN-B", "position": None},
-            ],
-        }
-
-        result = update_vc_member_suggested_names(vc_data, "sw1")
-
-        assert [member["position"] for member in result["members"]] == [1, 2]
-        assert [member["suggested_name"] for member in result["members"]] == ["sw1-M1", "sw1-M2"]
-
-
-@pytest.mark.django_db
 class TestCreateVirtualChassisWithMembers:
     def test_a_taken_master_name_keeps_the_original_name(self, caplog):
         from dcim.models import Device
 
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
 
         _name_pattern()
         master = make_device("vc-keep-name", serial="MASTER1")
@@ -479,7 +482,7 @@ class TestCreateVirtualChassisWithMembers:
 
         with caplog.at_level(logging.WARNING, logger=vc_module.__name__):
             members = [{"serial": "MASTER1", "position": 1}]
-            vc = create_virtual_chassis_with_members(master, members, {"device_id": 8001}, master_member=members[0])
+            vc = create_prepared_stack(master, members, {"device_id": 8001})
 
         master.refresh_from_db()
         assert master.name == "vc-keep-name"
@@ -497,8 +500,6 @@ class TestCreateVirtualChassisWithMembers:
         )
         from dcim.models import Device
 
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
-
         _name_pattern()
         master = make_device("vc-marker", serial="BCFB9793")
         members = [
@@ -506,7 +507,7 @@ class TestCreateVirtualChassisWithMembers:
             {"serial": "S/N BCFB9751", "position": 2, "name": "FPC1"},
         ]
 
-        create_virtual_chassis_with_members(master, members, {"device_id": 8101}, master_member=members[0])
+        create_prepared_stack(master, members, {"device_id": 8101})
 
         created = Device.objects.get(virtual_chassis__name="vc-marker", vc_position=2)
         assert created.serial == "S/N BCFB9751"
@@ -521,12 +522,11 @@ class TestCreateVirtualChassisWithMembers:
         from dcim.models import Device
 
         from netbox_librenms_plugin.import_utils.virtual_chassis import (
-            create_virtual_chassis_with_members,
             detect_virtual_chassis_from_inventory,
             identify_vc_master,
-            vc_serial_key,
         )
         from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import SerialRules
 
         _name_pattern()
         NormalizationRule.objects.get_or_create(
@@ -542,10 +542,8 @@ class TestCreateVirtualChassisWithMembers:
 
         detected = detect_virtual_chassis_from_inventory(api, 8103)
         master = make_device("vc-master-pos", serial="BCFB9793")
-        master_member = identify_vc_master(detected["members"], "BCFB9793", vc_serial_key())
-        vc = create_virtual_chassis_with_members(
-            master, detected["members"], {"device_id": 8103}, master_member=master_member
-        )
+        master_member = identify_vc_master(detected["members"], "BCFB9793", SerialRules.load().context(None))
+        vc = create_prepared_stack(master, detected["members"], {"device_id": 8103}, master_index=1)
 
         assert master_member is detected["members"][1]
         master.refresh_from_db()
@@ -561,8 +559,6 @@ class TestCreateVirtualChassisWithMembers:
         """
         from dcim.models import Device
 
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
-
         _name_pattern()
         master = make_device("vc-master-marker", serial="BCFB9793")
         members = [
@@ -570,7 +566,7 @@ class TestCreateVirtualChassisWithMembers:
             {"serial": "S/N BCFB9751", "position": 2, "name": "FPC1"},
         ]
 
-        vc = create_virtual_chassis_with_members(master, members, {"device_id": 8102}, master_member=members[0])
+        vc = create_prepared_stack(master, members, {"device_id": 8102})
 
         assert Device.objects.filter(virtual_chassis=vc, serial="BCFB9793").count() == 1
         assert Device.objects.filter(virtual_chassis=vc).count() == 2
@@ -588,8 +584,12 @@ class TestCreateVirtualChassisWithMembers:
             {"serial": "COPY2", "position": 2, "name": "Switch 2"},
         ]
 
-        with pytest.raises(ValueError, match="master_member must be one of the members_info entries"):
-            create_virtual_chassis_with_members(master, members, {"device_id": 8105}, master_member=dict(members[0]))
+        prepared, master_member = prepared_stack(master, members)
+
+        with pytest.raises(ValueError, match="master_member must be one of the prepared members"):
+            create_virtual_chassis_with_members(
+                master, prepared, {"device_id": 8105}, master_member=dict(master_member)
+            )
 
         master.refresh_from_db()
         assert master.name == "vc-master-copy"
@@ -601,7 +601,6 @@ class TestCreateVirtualChassisWithMembers:
         from dcim.models import Device
 
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
 
         _name_pattern()
         master = make_device("vc-dup-serial", serial="MASTER2")
@@ -612,9 +611,7 @@ class TestCreateVirtualChassisWithMembers:
         ]
 
         with caplog.at_level(logging.WARNING, logger=vc_module.__name__):
-            vc = create_virtual_chassis_with_members(
-                master, members_info, {"device_id": 8002}, master_member=members_info[0]
-            )
+            vc = create_prepared_stack(master, members_info, {"device_id": 8002})
 
         assert sorted(vc.members.values_list("name", flat=True)) == ["vc-dup-serial-M1"]
         assert Device.objects.filter(serial="TAKEN2").count() == 1
@@ -626,7 +623,6 @@ class TestCreateVirtualChassisWithMembers:
         from dcim.models import Device
 
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
 
         _name_pattern()
         master = make_device("vc-padded-serial", serial="MASTER-PADDED")
@@ -638,9 +634,7 @@ class TestCreateVirtualChassisWithMembers:
         ]
 
         with caplog.at_level(logging.WARNING, logger=vc_module.__name__):
-            vc = create_virtual_chassis_with_members(
-                master, members_info, {"device_id": 8004}, master_member=members_info[0]
-            )
+            vc = create_prepared_stack(master, members_info, {"device_id": 8004})
 
         assert sorted(vc.members.values_list("name", flat=True)) == ["vc-padded-serial-M1"]
         assert not Device.objects.filter(serial="PADDED-MEMBER").exists()
@@ -650,15 +644,13 @@ class TestCreateVirtualChassisWithMembers:
         """A member stored as "ABC" by an earlier release still blocks an incoming "S/N ABC"."""
         from dcim.models import Device
 
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
-
         _seeded_serial_rule()
         _name_pattern()
         master = make_device("vc-legacy-keyed", serial="MASTER-LK")
         make_device("vc-legacy-keyed-elsewhere", serial="ABC-LK")
         members = [{"serial": "MASTER-LK", "position": 1}, {"serial": "S/N ABC-LK", "position": 2}]
 
-        vc = create_virtual_chassis_with_members(master, members, {"device_id": 8006}, master_member=members[0])
+        vc = create_prepared_stack(master, members, {"device_id": 8006})
 
         assert vc.members.count() == 1
         assert not Device.objects.filter(serial="S/N ABC-LK").exists()
@@ -666,21 +658,25 @@ class TestCreateVirtualChassisWithMembers:
     def test_a_member_stored_raw_by_an_earlier_import_blocks_the_same_serial(self):
         from dcim.models import Device
 
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
-
         _seeded_serial_rule()
         _name_pattern()
         master = make_device("vc-earlier-raw", serial="MASTER-ER")
         make_device("vc-earlier-raw-elsewhere", serial="S/N ABC-ER")
         members = [{"serial": "MASTER-ER", "position": 1}, {"serial": "S/N ABC-ER", "position": 2}]
 
-        vc = create_virtual_chassis_with_members(master, members, {"device_id": 8007}, master_member=members[0])
+        vc = create_prepared_stack(master, members, {"device_id": 8007})
 
         assert vc.members.count() == 1
         assert Device.objects.filter(serial="S/N ABC-ER").count() == 1
 
-    def test_one_batch_creates_one_member_for_two_forms_of_one_serial(self):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+    def test_two_forms_of_one_serial_in_one_batch_refuse_the_stack(self):
+        """The writer cannot create both members, so it creates neither; a skip would drop a physical member."""
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            StackRefused,
+            member_serial_twin_refusal,
+        )
 
         _seeded_serial_rule()
         _name_pattern()
@@ -691,43 +687,56 @@ class TestCreateVirtualChassisWithMembers:
             {"serial": "ABC-BF", "position": 3},
         ]
 
-        vc = create_virtual_chassis_with_members(master, members, {"device_id": 8008}, master_member=members[0])
+        with pytest.raises(StackRefused) as refused:
+            create_prepared_stack(master, members, {"device_id": 8008})
 
-        assert sorted(vc.members.exclude(pk=master.pk).values_list("serial", flat=True)) == ["S/N ABC-BF"]
+        assert str(refused.value) == member_serial_twin_refusal(3, "ABC-BF", 2)
+        assert not VirtualChassis.objects.filter(domain="librenms-8008").exists()
+        assert not Device.objects.filter(serial__in=["S/N ABC-BF", "ABC-BF"]).exists()
 
     @pytest.mark.parametrize("earlier", ["batch", "legacy"])
-    def test_an_unconfirmed_key_match_skips_the_member_and_names_the_candidate(self, caplog, earlier):
-        """Under ^X(.+)$ the stored "X123" keys to "123", so an incoming "XX123" cannot be told apart from it."""
-        from dcim.models import Device
+    def test_a_rule_that_matches_its_own_output_keeps_two_serials_apart_and_the_report_lists_them(self, earlier):
+        """
+        Under ^X(.+)$ a stored "X123" keys to "123" and "XX123" to "X123": two identities, a documented limit.
 
-        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+        One batch creates both. A device that already stores "X123" can be an earlier keyed member,
+        so the import refuses the stack.
+        """
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused
         from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import report_rows
 
         NormalizationRule.objects.create(scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1")
         _name_pattern()
-        master = make_device(f"vc-unconfirmed-{earlier}", serial="MASTER-UC")
+        master = make_device(f"vc-rematch-{earlier}", serial="MASTER-UC")
         members = [{"serial": "MASTER-UC", "position": 1}]
         if earlier == "batch":
             members.append({"serial": "X123", "position": 2})
         else:
-            make_device(f"vc-unconfirmed-{earlier}-elsewhere", serial="X123")
+            make_device(f"vc-rematch-{earlier}-elsewhere", serial="X123")
         members.append({"serial": "XX123", "position": 3})
 
-        with caplog.at_level(logging.WARNING, logger=vc_module.__name__):
-            vc = create_virtual_chassis_with_members(master, members, {"device_id": 8009}, master_member=members[0])
+        if earlier == "batch":
+            vc = create_prepared_stack(master, members, {"device_id": 8009})
+            assert vc.members.count() == 3
+        else:
+            with pytest.raises(StackRefused, match="can be the same member"):
+                create_prepared_stack(master, members, {"device_id": 8009})
+            assert not VirtualChassis.objects.filter(domain="librenms-8009").exists()
+        assert Device.objects.filter(serial="XX123").exists() is (earlier == "batch")
+        reported = {stored for _row, stored, _key, _reason in report_rows()}
+        assert "X123" in reported
+        assert ("XX123" in reported) is (earlier == "batch")
 
-        candidate = Device.objects.get(serial="X123")
-        assert not Device.objects.filter(serial="XX123").exists()
-        assert vc.members.count() == (2 if earlier == "batch" else 1)
-        (warning,) = [record.getMessage() for record in caplog.records if "XX123" in record.getMessage()]
-        assert candidate.name in warning
+    def test_a_member_name_already_in_netbox_refuses_the_stack(self):
+        from dcim.models import Device, VirtualChassis
 
-    def test_a_member_name_already_in_netbox_is_skipped(self, caplog):
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            StackRefused,
+            member_name_taken_refusal,
+        )
 
         _name_pattern()
         master = make_device("vc-dup-name", serial="MASTER3")
@@ -737,21 +746,33 @@ class TestCreateVirtualChassisWithMembers:
             {"serial": "FREE3", "position": 2, "name": "Switch 2"},
         ]
 
-        with caplog.at_level(logging.WARNING, logger=vc_module.__name__):
-            vc = create_virtual_chassis_with_members(
-                master, members_info, {"device_id": 8003}, master_member=members_info[0]
-            )
+        with pytest.raises(StackRefused) as refused:
+            create_prepared_stack(master, members_info, {"device_id": 8003})
 
-        assert sorted(vc.members.values_list("name", flat=True)) == ["vc-dup-name-M1"]
+        assert str(refused.value) == member_name_taken_refusal(2)
+        assert not VirtualChassis.objects.filter(domain="librenms-8003").exists()
         assert not Device.objects.filter(serial="FREE3").exists()
-        assert "Device with name 'vc-dup-name-M2' already exists" in caplog.text
+        master.refresh_from_db()
+        assert master.name == "vc-dup-name"
+
+    def test_the_master_keeps_its_name_when_a_device_has_the_new_name_in_another_case(self):
+        """NetBox compares device names without case, so the rename would duplicate the other device's name."""
+        from dcim.models import Device
+
+        _name_pattern()
+        master = make_device("vc-cased-master", serial="MASTER-CM")
+        make_device("vc-cased-master-m1")
+        members = [{"serial": "MASTER-CM", "position": 1}]
+
+        vc = create_prepared_stack(master, members, {"device_id": 8010})
+
+        assert vc.master == master
+        assert Device.objects.get(pk=master.pk).name == "vc-cased-master"
 
     def test_a_failed_creation_restores_the_master_and_reraises(self):
         from dcim.models import Device, VirtualChassis
         from django.core.exceptions import ValidationError
         from django.db import DatabaseError
-
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
 
         _name_pattern()
         # 63 characters: the "-M1" suffix pushes the renamed master past Device.name's 64.
@@ -760,7 +781,7 @@ class TestCreateVirtualChassisWithMembers:
 
         with pytest.raises((DatabaseError, ValidationError)):
             members = [{"serial": "MASTER4", "position": 1}]
-            create_virtual_chassis_with_members(master, members, {"device_id": 8004}, master_member=members[0])
+            create_prepared_stack(master, members, {"device_id": 8004})
 
         assert master.name == original_name
         assert master.virtual_chassis is None
@@ -777,48 +798,146 @@ def test_placeholder_stack_detection_and_creation_preserve_distinct_members(sett
     from netbox_librenms_plugin.import_utils.virtual_chassis import (
         detect_virtual_chassis_from_inventory,
         identify_vc_master,
-        vc_serial_key,
     )
-    from netbox_librenms_plugin.utils import normalize_serial
+    from netbox_librenms_plugin.serial_identity import SerialRules, display
 
     api = _api(settings, librenms_server, "placeholder-stack")
     _seed_stack(librenms_server, 981, serials=(serial, serial, serial))
     detected = detect_virtual_chassis_from_inventory(api, 981)
     assert detected["member_count"] == 3
     # A placeholder names no master, so the import creates no chassis.
-    assert identify_vc_master(detected["members"], serial, vc_serial_key()) is None
-    assert normalize_serial(serial) == serial.strip()
+    assert identify_vc_master(detected["members"], serial, SerialRules.load().context(None)) is None
+    assert display(serial) == ""
 
 
 @pytest.mark.django_db
-def test_zero_stack_serial_remains_identity_evidence(settings, librenms_server):
+@pytest.mark.parametrize("malformed", [True, ["SECOND-CARD"]], ids=["boolean", "list"])
+def test_a_malformed_member_serial_is_never_the_stack_master(malformed):
+    """The device stores the text "True"; a member that reports JSON `true` has that text but no identity."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import identify_vc_master
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    members = [{"serial": malformed, "position": 1}, {"serial": "SECOND-CARD", "position": 2}]
+
+    assert identify_vc_master(members, str(malformed), SerialRules.load().context(None)) is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("text_holder", [False, True], ids=["no-holder", "holder-of-the-text"])
+def test_a_malformed_member_serial_refuses_the_stack_whatever_device_stores_its_text(text_holder):
+    """A member that reports JSON `true` has no serial to store, also when a device stores the text "True"."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, create_virtual_chassis_with_members
+    from netbox_librenms_plugin.serial_identity import MALFORMED_SERIAL
+
+    _name_pattern()
+    master = make_device("malformed-member-master", serial="MALFORMED-MEMBER-MASTER")
+    if text_holder:
+        make_device("malformed-member-text-holder", serial="True")
+    members = [{"serial": master.serial, "position": 1}, {"serial": True, "position": 2}]
+    prepared, master_member = prepared_stack(master, members)
+
+    with pytest.raises(StackRefused, match=MALFORMED_SERIAL):
+        create_virtual_chassis_with_members(master, prepared, {"device_id": 8020}, master_member=master_member)
+
+    assert not VirtualChassis.objects.exists()
+    assert Device.objects.get(pk=master.pk).virtual_chassis_id is None
+
+
+def _text_lock_statements(text):
+    """Return the advisory lock statements that a Device writer of the serial *text* takes."""
+    from dcim.models import Device
+    from django.db import connection, transaction
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.serial_identity import SerialRules, assignment_lock
+
+    with transaction.atomic(), CaptureQueriesContext(connection) as captured:
+        assignment_lock([text], model=Device, rules=SerialRules.load())
+    statements = {query["sql"] for query in captured.captured_queries if "pg_advisory_xact_lock" in query["sql"]}
+    assert statements
+    return statements
+
+
+@pytest.mark.django_db
+def test_a_malformed_member_serial_takes_no_identity_lock_of_its_text():
+    """A member that reports JSON `true` has no identity, so the stack writer waits for no writer of "True"."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, create_virtual_chassis_with_members
+
+    _name_pattern()
+    master = make_device("malformed-member-lock-master", serial="MALFORMED-LOCK-MASTER")
+    prepared, master_member = prepared_stack(
+        master, [{"serial": master.serial, "position": 1}, {"serial": True, "position": 2}]
+    )
+    text_locks = _text_lock_statements("True")
+
+    with CaptureQueriesContext(connection) as captured, pytest.raises(StackRefused):
+        create_virtual_chassis_with_members(master, prepared, {"device_id": 8021}, master_member=master_member)
+
+    assert text_locks.isdisjoint(query["sql"] for query in captured.captured_queries)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("held", [True, False], ids=["held", "created"])
+def test_only_a_member_that_the_create_writes_refuses_a_serial_that_does_not_fit(held):
+    """The "S/N " rule keys the 51-character serial to a 47-character one; a held member is skipped, not written."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, create_virtual_chassis_with_members
+
+    _seeded_serial_rule()
+    _name_pattern()
+    master = make_device("long-member-master", serial="LONG-MEMBER-MASTER")
+    if held:
+        holder = make_device("long-member-holder", serial="N" * 47)
+    members = [
+        {"serial": master.serial, "position": 1},
+        {"serial": f"S/N {'N' * 47}", "position": 2},
+        {"serial": "LONG-MEMBER-THIRD", "position": 3},
+    ]
+    prepared, master_member = prepared_stack(master, members)
+
+    if not held:
+        with pytest.raises(StackRefused, match="Stack member 2: The LibreNMS serial has 51 characters"):
+            create_virtual_chassis_with_members(master, prepared, {"device_id": 8021}, master_member=master_member)
+        assert not VirtualChassis.objects.exists()
+        return
+    vc = create_virtual_chassis_with_members(master, prepared, {"device_id": 8021}, master_member=master_member)
+
+    assert sorted(vc.members.values_list("serial", flat=True)) == ["LONG-MEMBER-MASTER", "LONG-MEMBER-THIRD"]
+    assert Device.objects.get(pk=holder.pk).virtual_chassis_id is None
+
+
+@pytest.mark.django_db
+def test_a_serial_shorter_than_three_letters_or_digits_is_no_stack_identity(settings, librenms_server):
+    """A one-digit member serial names no master, so the stack imports as one device; the members keep their text."""
     from netbox_librenms_plugin.import_utils.bulk_import import stack_key
     from netbox_librenms_plugin.import_utils.virtual_chassis import (
-        create_virtual_chassis_with_members,
         detect_virtual_chassis_from_inventory,
         identify_vc_master,
-        vc_serial_key,
     )
-    from netbox_librenms_plugin.utils import normalize_serial
+    from netbox_librenms_plugin.serial_identity import SerialRules
 
     api = _api(settings, librenms_server, "zero-stack")
     _seed_stack(librenms_server, 982, serials=(0, "REAL-MEMBER"))
     detected = detect_virtual_chassis_from_inventory(api, 982)
-    master_member = identify_vc_master(detected["members"], "0", vc_serial_key())
-    assert master_member is detected["members"][0]
-    assert stack_key(detected, 982) == "librenms-stack-0,REAL-MEMBER"
-    master = make_device("zero-stack-master", serial="0")
-    vc = create_virtual_chassis_with_members(
-        master, detected["members"], {"device_id": 982}, master_member=master_member
-    )
+    context = SerialRules.load().context(None)
+    assert identify_vc_master(detected["members"], "0", context) is None
+    assert identify_vc_master(detected["members"], "REAL-MEMBER", context) is detected["members"][1]
+    # The stack key counts only the member that has an identity.
+    assert stack_key(detected, 982, context) == stack_key({"members": [{"serial": "REAL-MEMBER"}]}, 1, context)
+    master = make_device("zero-stack-master", serial="REAL-MEMBER")
+    vc = create_prepared_stack(master, detected["members"], {"device_id": 982}, master_index=1)
     assert sorted(vc.members.values_list("serial", flat=True)) == ["0", "REAL-MEMBER"]
-    assert normalize_serial(0) == "0"
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("use_manufacturer_rule", [False, True])
 def test_placeholder_members_do_not_match_an_unrelated_device(use_manufacturer_rule):
-    from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
     from netbox_librenms_plugin.models import NormalizationRule
 
     master = make_device("placeholder-members-master", serial="REAL-MASTER")
@@ -826,18 +945,19 @@ def test_placeholder_members_do_not_match_an_unrelated_device(use_manufacturer_r
     serial = "unknown"
     if use_manufacturer_rule:
         serial = "VENDOR-PLACEHOLDER"
+        # The group takes no part in the match, so the rule leaves no identity.
         NormalizationRule.objects.create(
             scope="serial",
             manufacturer=master.device_type.manufacturer,
-            match_pattern="^VENDOR-PLACEHOLDER$",
-            replacement="N/A",
+            match_pattern="^VENDOR-PLACEHOLDER(X)?$",
+            replacement=r"\1",
         )
     members = [
         {"serial": master.serial, "position": 1},
         {"serial": serial, "position": 2},
         {"serial": serial, "position": 3},
     ]
-    vc = create_virtual_chassis_with_members(master, members, {"device_id": 983}, master_member=members[0])
+    vc = create_prepared_stack(master, members, {"device_id": 983})
     assert sorted(vc.members.values_list("vc_position", flat=True)) == [1, 2, 3]
     # A rule that blanks a real raw serial only stops comparisons; the member keeps the raw value.
     stored = "VENDOR-PLACEHOLDER" if use_manufacturer_rule else ""
@@ -845,65 +965,141 @@ def test_placeholder_members_do_not_match_an_unrelated_device(use_manufacturer_r
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("rule", [False, True])
 @pytest.mark.parametrize(
-    ("stored", "incoming", "matches"),
-    [
-        ("0", 0, True),
-        ("0", "0", True),
-        ("", None, False),
-        ("  ", "  ", False),
-        ("-", "-", False),
-        ("unknown", "unknown", False),
-        ("N/A", " n/a ", False),
-        ("ABC", None, False),
-    ],
+    ("patterns", "legacy", "incoming"),
+    [([r"^0(.+)$"], "0ABC12", "00ABC12"), ([r"^ABC-(.+)$", r"^RAW-(.+)$"], "ABC-123", "RAW-ABC-123")],
+    ids=["rule-matches-its-output", "later-rule-feeds-an-earlier-one"],
 )
-def test_serials_match_keys_both_sides_and_never_matches_a_missing_serial(rule, stored, incoming, matches):
-    """A rule that adds a prefix cannot turn a missing serial into a real one."""
-    from netbox_librenms_plugin.import_utils.virtual_chassis import serials_match, vc_serial_key
+def test_a_member_is_not_created_beside_a_legacy_row_that_stores_its_rule_output(patterns, legacy, incoming):
+    """The rules key the legacy row again, so it does not match; it can still be the member, so the stack is refused."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused
     from netbox_librenms_plugin.models import NormalizationRule
 
-    if rule:
-        NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)$", replacement=r"X\1")
-    key = vc_serial_key()
+    for priority, pattern in enumerate(patterns, start=1):
+        NormalizationRule.objects.create(scope="serial", match_pattern=pattern, replacement=r"\1", priority=priority)
+    master = make_device("legacy-output-master", serial="MASTER-LEGACY-OUTPUT")
+    make_device("legacy-output-member", serial=legacy)
+    members = [{"serial": master.serial, "position": 1}, {"serial": incoming, "position": 2}]
 
-    assert serials_match(stored, incoming, key) is matches
-    assert (key(incoming) == "") == (not matches)
+    with pytest.raises(StackRefused, match="can be the same member"):
+        create_prepared_stack(master, members, {"device_id": 985})
+
+    master.refresh_from_db()
+    assert master.virtual_chassis_id is None
+    assert not Device.objects.filter(serial=incoming).exists()
 
 
 @pytest.mark.django_db
-def test_a_serial_lookup_stops_reading_devices_at_its_limit():
-    """Devices that share one serial past the limit add no queries."""
+def test_the_new_stack_master_is_no_legacy_row_for_another_member():
+    """Under ^X(.+)$ the master "X123" keys to "123" and the member "XX123" to "X123": the master holds its own serial."""
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    NormalizationRule.objects.create(scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1")
+    _name_pattern()
+    master = make_device("vc-raw-master", serial="X123")
+    members = [{"serial": "X123", "position": 1}, {"serial": "XX123", "position": 2}]
+
+    vc = create_prepared_stack(master, members, {"device_id": 8018})
+
+    assert sorted(vc.members.values_list("serial", flat=True)) == ["X123", "XX123"]
+
+
+@pytest.mark.django_db
+def test_a_member_serial_that_only_the_master_rules_blank_is_not_created_beside_its_holder():
+    """The master's maker blanks "VENDOR-PLACEHOLDER", but a device of another maker holds it as its serial."""
+    from dcim.models import Device, DeviceType, Manufacturer
+
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    master = make_device("blanked-member-master", serial="REAL-MASTER-BLANKED")
+    NormalizationRule.objects.create(
+        scope="serial",
+        manufacturer=master.device_type.manufacturer,
+        match_pattern="^VENDOR-PLACEHOLDER(X)?$",
+        replacement=r"\1",
+    )
+    holder = make_device("blanked-member-holder", serial="VENDOR-PLACEHOLDER")
+    other_maker = Manufacturer.objects.create(name="Blanked member other maker", slug="blanked-member-other-maker")
+    holder.device_type = DeviceType.objects.create(
+        manufacturer=other_maker, model="Blanked member other model", slug="blanked-member-other-model"
+    )
+    holder.save()
+    members = [{"serial": master.serial, "position": 1}, {"serial": "VENDOR-PLACEHOLDER", "position": 2}]
+
+    vc = create_prepared_stack(master, members, {"device_id": 8019})
+
+    assert list(vc.members.values_list("pk", flat=True)) == [master.pk]
+    assert list(Device.objects.filter(serial="VENDOR-PLACEHOLDER").values_list("pk", flat=True)) == [holder.pk]
+
+
+@pytest.mark.django_db
+def test_a_serial_lookup_keeps_two_matches_and_adds_no_queries_past_them():
+    """Devices that share one serial past two add no queries, and every count is Ambiguous."""
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
-    from netbox_librenms_plugin.import_utils.virtual_chassis import devices_with_serial
+    from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
+
+    found = {}
 
     def queries_for(serial, count):
-        devices = [make_device(f"{serial.lower()}-{n}", serial=serial) for n in range(count)]
+        for n in range(count):
+            make_device(f"{serial.lower()}-{n}", serial=serial)
         with CaptureQueriesContext(connection) as queries:
-            assert devices_with_serial(serial, limit=1) == devices[:1]
+            found[serial] = resolve_device(serial)
+            assert found[serial].kind is ResolutionKind.AMBIGUOUS
         return len(queries)
 
     assert queries_for("FEW-SN", 2) == queries_for("MANY-SN", 6)
+    # One query reads every candidate row; the resolver stops comparing rows at the second match.
+    assert (len(found["MANY-SN"].matches), found["MANY-SN"].complete) == (2, False)
+
+
+@pytest.mark.django_db
+def test_a_batch_write_lookup_compares_no_rows_beside_many_duplicate_holders(monkeypatch):
+    """Thirty holders of one serial and a serial without a holder: the read goes on, and records two holders only."""
+    from django.db.models import Model
+
+    from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, resolve_devices_write
+
+    for n in range(30):
+        make_device(f"duplicate-holder-{n}", serial="DUP-HOLDER-SN")
+    rules = SerialRules.load()
+    compare_rows = Model.__eq__
+    comparisons = []
+
+    def counted(row, other):
+        comparisons.append(row.pk)
+        return compare_rows(row, other)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Model, "__eq__", counted)
+        found = resolve_devices_write(["DUP-HOLDER-SN", "NO-HOLDER-SN"], rules.context(None), rules=rules)
+
+    # Two holders make the serial Ambiguous, so the lookup records no third one.
+    assert found["DUP-HOLDER-SN"].kind is ResolutionKind.AMBIGUOUS
+    assert (len(found["DUP-HOLDER-SN"].matches), found["DUP-HOLDER-SN"].complete) == (2, False)
+    assert found["NO-HOLDER-SN"].kind is ResolutionKind.NO_MATCH
+    # A list scan per row compares each new holder with every earlier one: 435 comparisons for 30 rows.
+    assert len(comparisons) < 30
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(("stored", "incoming"), [("S/N ABC-LOOKUP", "ABC-LOOKUP"), ("ABC-LOOKUP", "S/N ABC-LOOKUP")])
 def test_serial_lookup_finds_raw_and_keyed_values_before_limiting(stored, incoming):
-    from netbox_librenms_plugin.import_utils.virtual_chassis import devices_with_serial
+    from netbox_librenms_plugin.serial_identity import resolve_device
 
     _seeded_serial_rule()
     holder = make_device("decorated-lookup-holder", serial=stored)
-    assert [row.pk for row in devices_with_serial(incoming, limit=1)] == [holder.pk]
-    assert devices_with_serial(incoming, exclude_pk=holder.pk, limit=1) == []
+    assert [row.pk for row in resolve_device(incoming).matches] == [holder.pk]
+    assert resolve_device(incoming, exclude_pks=(holder.pk,)).matches == ()
 
 
 @pytest.mark.django_db
 def test_a_decorated_stored_member_blocks_a_keyed_incoming_member():
     from dcim.models import Device
-    from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
 
     _seeded_serial_rule()
     _name_pattern()
@@ -911,7 +1107,7 @@ def test_a_decorated_stored_member_blocks_a_keyed_incoming_member():
     holder = make_device("decorated-holder-existing", serial="S/N ABC-DHL")
     members = [{"serial": "MASTER-DHL", "position": 1}, {"serial": "ABC-DHL", "position": 2}]
 
-    vc = create_virtual_chassis_with_members(master, members, {"device_id": 8017}, master_member=members[0])
+    vc = create_prepared_stack(master, members, {"device_id": 8017})
 
     assert vc.members.count() == 1
     assert not Device.objects.filter(serial="ABC-DHL").exists()
@@ -919,20 +1115,15 @@ def test_a_decorated_stored_member_blocks_a_keyed_incoming_member():
 
 
 @pytest.mark.django_db
-def test_serial_lookup_applies_noninvertible_rewrite_rules_without_per_device_queries():
-    from django.db import connection
-    from django.test.utils import CaptureQueriesContext
-    from netbox_librenms_plugin.models import NormalizationRule
-    from netbox_librenms_plugin.import_utils.virtual_chassis import devices_with_serial
+def test_serial_lookup_refuses_a_legacy_nonextracting_replacement():
+    from netbox_librenms_plugin.models import NormalizationRule, RuleConfigurationError
+    from netbox_librenms_plugin.serial_identity import resolve_device
 
     NormalizationRule.objects.filter(scope="serial").delete()
-    NormalizationRule.objects.create(scope="serial", match_pattern=r"^PREFIX(.+)$", replacement=r"KEY-\1")
-    for number in range(4):
-        make_device(f"serial-candidate-unrelated-{number}", serial=f"OTHER-{number}")
-    holder = make_device("serial-candidate-rewrite-holder", serial="PREFIXABC")
+    rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^PREFIX(.+)$", replacement=r"\1")
+    make_device("serial-candidate-rewrite-holder", serial="PREFIXABC")
+    # A legacy stored rule must fail closed instead of using the former general rewrite contract.
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"KEY-\1")
 
-    with CaptureQueriesContext(connection) as queries:
-        matches = devices_with_serial("KEY-ABC", limit=1)
-
-    assert [row.pk for row in matches] == [holder.pk]
-    assert len(queries) == 2
+    with pytest.raises(RuleConfigurationError):
+        resolve_device("KEY-ABC")

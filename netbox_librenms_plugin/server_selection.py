@@ -24,7 +24,8 @@ class ServerMapping:
     server_key: str
     display_name: str
     librenms_url: str | None
-    device_id: int
+    # None where a page must not show the ID.
+    device_id: int | None
     device_url: str | None
     is_configured: bool
     is_selectable: bool
@@ -198,7 +199,7 @@ def get_librenms_sync_device(device, server_key: str | None = None):  # noqa: C9
     Priority order for selecting the sync device:
     1. Any member with librenms_id custom field set for *server_key* (highest priority).
        When *server_key* is None, matches any member that has any librenms_id set.
-    2. Master device with primary IP (if master is designated)
+    2. Master device with primary IP (if master is designated and is a member)
     3. Any member with primary IP (fallback when no master or master lacks IP)
     4. Member with lowest vc_position (for error messages when no IPs configured)
 
@@ -255,8 +256,8 @@ def get_librenms_sync_device(device, server_key: str | None = None):  # noqa: C9
             if any(entry.oob_id is not None for entry in mapping.servers):
                 return member
 
-    # Priority 2: Use master device if it has primary IP
-    if vc.master and vc.master.primary_ip:
+    # Priority 2: the master with a primary IP, when it is a member; a link to an outside device names no owner.
+    if vc.master and vc.master.virtual_chassis_id == vc.pk and vc.master.primary_ip:
         return vc.master
 
     # Priority 3: Find any member with primary IP
@@ -271,19 +272,25 @@ def get_librenms_sync_device(device, server_key: str | None = None):  # noqa: C9
         return None
 
 
+def mapping_owner(page_object):
+    """Return the object whose server mappings the Sync page of *page_object* shows, reads and changes."""
+    # A mapping on any server counts: the owner decides the active server, so it cannot depend on it.
+    return get_librenms_sync_device(page_object, server_key=None) or page_object
+
+
 def resolve_object_server(page_object, requested_key=None, installation_default_key=None) -> ObjectServerSelection:  # noqa: C901
     """Resolve the active server for an object page without contacting LibreNMS."""
     requested_key = requested_key.strip() if isinstance(requested_key, str) else None
     requested_key = requested_key or None
-    mapping_owner = get_librenms_sync_device(page_object, server_key=None) or page_object
+    owner = mapping_owner(page_object)
     installation_default_key = installation_default_key or installation_default_server_key()
     available_servers = LibreNMSAPI.get_available_servers()
     if requested_key == "default" and requested_key not in available_servers and installation_default_key:
         requested_key = installation_default_key
-    mappings = build_server_mappings(mapping_owner)
+    mappings = build_server_mappings(owner)
     mappings_by_key = {mapping.server_key: mapping for mapping in mappings}
     selectable = tuple(mapping for mapping in mappings if mapping.is_selectable)
-    owner_mapping = read_mapping(mapping_owner)
+    owner_mapping = read_mapping(owner)
     legacy_mapping = owner_mapping.legacy.is_legacy
     selectable_keys = {mapping.server_key for mapping in selectable}
     preference_is_stored = owner_mapping.preference.status is not PreferenceStatus.ABSENT
@@ -327,8 +334,8 @@ def resolve_object_server(page_object, requested_key=None, installation_default_
                 active_key=requested_key,
                 requested_key=requested_key,
                 installation_default_key=installation_default_key,
-                mapping_owner=mapping_owner,
-                mappings=build_server_mappings(mapping_owner, requested_key),
+                mapping_owner=owner,
+                mappings=build_server_mappings(owner, requested_key),
                 error=f"LibreNMS server '{requested_key}' is not an available mapping for this object.",
                 warning=warning,
                 preferred_key=preferred_key,
@@ -349,7 +356,7 @@ def resolve_object_server(page_object, requested_key=None, installation_default_
                 active_key=None,
                 requested_key=None,
                 installation_default_key=installation_default_key,
-                mapping_owner=mapping_owner,
+                mapping_owner=owner,
                 mappings=mappings,
                 error="Select a LibreNMS server to continue.",
                 warning=warning,
@@ -361,8 +368,8 @@ def resolve_object_server(page_object, requested_key=None, installation_default_
         active_key=active_key,
         requested_key=requested_key,
         installation_default_key=installation_default_key,
-        mapping_owner=mapping_owner,
-        mappings=build_server_mappings(mapping_owner, active_key),
+        mapping_owner=owner,
+        mappings=build_server_mappings(owner, active_key),
         warning=warning,
         preferred_key=preferred_key,
     )

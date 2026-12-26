@@ -1,12 +1,15 @@
+import json
 import logging
+import operator
 import re
-from collections import Counter
-from collections.abc import Callable
+from collections import ChainMap, Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property, reduce
 
 from django.contrib import messages
 from django.core.cache import cache
 from django.utils import timezone
+from django.utils.crypto import salted_hmac
 from django.views import View
 
 from netbox_librenms_plugin.constants import (
@@ -15,9 +18,25 @@ from netbox_librenms_plugin.constants import (
     OOB_INVENTORY_SOURCE,
     is_librenms_placeholder,
 )
-from netbox_librenms_plugin.import_utils.virtual_chassis import attribute_inventory, serials_match, vc_serial_key
-from netbox_librenms_plugin.inventory_policy import load_inventory_policy
-from netbox_librenms_plugin.inventory_tree import DANGLING_PARENT_KEY, REPORTED_PARENT_KEY, repair_dangling_parents
+from netbox_librenms_plugin.import_utils.virtual_chassis import (
+    UNATTRIBUTED_SOURCE,
+    VC_NUMBERING_UNRECOGNIZED,
+    VCNumberingError,
+    attribute_inventory,
+    inventory_parents,
+    inventory_row_key,
+    numbering_refusal_text,
+    presentation_copy,
+)
+from netbox_librenms_plugin.inventory_policy import load_inventory_policy, read_inventory_policy
+from netbox_librenms_plugin.inventory_tree import (
+    DANGLING_PARENT_KEY,
+    entity_index,
+    entity_number,
+    REPORTED_PARENT_KEY,
+    TRANSCEIVER_API_ROW_KEY,
+    repair_dangling_parents,
+)
 from netbox_librenms_plugin.librenms_ids import (
     normalize_librenms_port_id,
 )
@@ -25,10 +44,33 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_INSTALL_SELECTED,
     RENDER_ATTRIBUTED,
     RENDER_PINNED,
+    Placement,
     duplicate_inventory_indices,
     module_inventory_snapshot_digest,
     sign_module_grant,
+    signed_device_id,
 )
+from netbox_librenms_plugin.serial_identity import (
+    RELOCATION_HELD,
+    Comparison,
+    ResolutionKind,
+    SerialContext,
+    compare,
+    display,
+    is_identity,
+    is_serial_value,
+    HolderQuery,
+    held_on_devices,
+    module_move_identity,
+    plain_context,
+    module_subtrees,
+    relocations_held,
+    resolve_modules,
+    stored_form_differs,
+    stored_form_refusal,
+    assignment_fit_refusal,
+)
+from netbox_librenms_plugin.serial_identity import group as group_serials
 from netbox_librenms_plugin.server_mappings import (
     name_match_may_be_port,
     port_holders,
@@ -42,6 +84,7 @@ from netbox_librenms_plugin.sync_cache import (
     module_inventory_cache_payload,
     module_inventory_snapshot_matches,
     module_snapshot_host_id,
+    module_snapshot_serial_context,
     request_actor_id,
 )
 from netbox_librenms_plugin.utils import (
@@ -52,11 +95,11 @@ from netbox_librenms_plugin.utils import (
     is_valid_ports_payload,
     load_module_type_bay_types,
     is_vc_position,
+    librenms_text,
     module_bay_fits,
     module_bay_type_fit,
     module_type_bay_type_ids,
-    normalize_serial,
-    normalize_stack_serial,
+    netbox_relocates_module_subtree,
     prefetch_module_bay_types,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -82,6 +125,8 @@ _POSITION_UNCOUNTED_CLASSES = {"sensor", "backplane", "stack"}
 
 # Marks a top-level row that an include rule names by entPhysicalDescr.
 _PREFER_DESCRIPTION = "_prefer_description"
+# The inventory row that a table row shows; a walk from the table row starts here, not at an index lookup.
+_INVENTORY_ROW = "_inventory_row"
 
 # Bay name prefixes per hardware class: "<prefix><slot>" names the bay for that slot.
 _CLASS_BAY_PREFIXES = {
@@ -103,14 +148,14 @@ def _reserved_bay_class(bay_name):
 
 def _normalize_librenms_text(value) -> str:
     """Coerce a LibreNMS text value to a trimmed string without changing placeholder semantics."""
-    return normalize_serial(value)
+    return librenms_text(value)
 
 
 def _clean_librenms_value(value) -> str:
     """
     Return a LibreNMS model/serial/type value trimmed, with placeholders blanked.
 
-    Coerces through ``normalize_serial`` because all-digit values arrive as JSON
+    Coerces through ``librenms_text`` because all-digit values arrive as JSON
     numbers, which a bare ``.strip()`` would crash on (and ``or ""`` would drop 0).
 
     Args:
@@ -124,20 +169,41 @@ def _clean_librenms_value(value) -> str:
     return "" if is_librenms_placeholder(text) else text
 
 
-def _names_another_part(item: dict, transceiver: dict, serial_key) -> bool:
-    """Return whether an entity and a transceiver both have a real serial and the serials differ."""
-    item_serial = serial_key(item.get("entPhysicalSerialNum"))
-    transceiver_serial = serial_key(transceiver.get("serial"))
-    return bool(item_serial and transceiver_serial and item_serial != transceiver_serial)
+def _serials_not_one_part(item: dict, transceiver: dict, context: SerialContext) -> bool:
+    """Return whether an entity and a transceiver both report a serial and the serials do not prove one part."""
+    entity_serial, optic_serial = item.get("entPhysicalSerialNum"), transceiver.get("serial")
+    # Equal text of a serial without an identity proves no part, so only the SAME identity keeps the merge.
+    return (
+        bool(display(entity_serial))
+        and bool(display(optic_serial))
+        and compare(entity_serial, optic_serial, context) is not Comparison.SAME
+    )
 
 
-def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, serial_key) -> bool:
-    """Return whether an entity matched only by port ifIndex has the optic's serial, or neither model nor serial."""
-    if _names_another_part(item, transceiver, serial_key):
+# ENTITY-MIB classes of hardware that never holds a port or an optic.
+_NO_PORT_HOLDER_CLASSES = frozenset({"cpu", "fan", "powerSupply", "sensor"})
+# ENTITY-MIB classes of hardware that is never an optic; a port, module, container or other entity can be.
+_NON_OPTIC_CLASSES = _NO_PORT_HOLDER_CLASSES | {"backplane", "chassis", "stack"}
+
+
+def _never_an_optic(item: dict) -> bool:
+    """Return whether an entity is never a transceiver: its class names other hardware, or its serial is a bool."""
+    # A serial field that holds no serial (a JSON bool) proves no part, so the entity takes no optic data.
+    return _normalize_librenms_text(item.get("entPhysicalClass")) in _NON_OPTIC_CLASSES or not is_serial_value(
+        item.get("entPhysicalSerialNum")
+    )
+
+
+def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialContext) -> bool:
+    """Return whether an entity matched only by port ifIndex has the optic serial identity, or no model or serial."""
+    if _never_an_optic(item) or _serials_not_one_part(item, transceiver, context):
         return False
-    item_serial = serial_key(item.get("entPhysicalSerialNum"))
-    if item_serial:
-        return item_serial == serial_key(transceiver.get("serial"))
+    serial = item.get("entPhysicalSerialNum")
+    if is_identity(serial, context):
+        return compare(serial, transceiver.get("serial"), context) is Comparison.SAME
+    # Equal text of a serial without an identity names no part, so it does not link by ifIndex.
+    if display(serial):
+        return False
     return not _clean_librenms_value(item.get("entPhysicalModelName"))
 
 
@@ -163,14 +229,120 @@ def _is_holder(item) -> bool:
 
     """
     model = _normalize_librenms_text(item.get("entPhysicalModelName")).lower()
-    has_serial = bool(_clean_librenms_value(item.get("entPhysicalSerialNum")))
+    has_serial = bool(display(item.get("entPhysicalSerialNum")))
     if model in GENERIC_CONTAINER_MODELS and (model or not has_serial):
         return True
     return (
         _normalize_librenms_text(item.get("entPhysicalClass")) in _SERIAL_HOLDER_CLASSES
-        and not item.get("_from_transceiver_api")
+        and not item.get(TRANSCEIVER_API_ROW_KEY)
         and not item.get(_TRANSCEIVER_API_MATCH)
         and not has_serial
+    )
+
+
+UNLINKED_OPTIC_REFUSAL = (
+    "This serial has no hardware identity, so the plugin cannot tell if another row already shows this optic."
+)
+# The refusals of an install; the table offers no Install, Install Branch or selection that one refuses.
+INSTALL_NO_TYPE = "no matching type"
+INSTALL_NO_BAY = "no matching bay"
+INSTALL_HELD = "Serial '{serial}' is already installed on this device. Nothing was installed."
+INSTALL_OCCUPANT_OTHER = "The bay holds another module: its type or serial is not the type and serial of this row."
+# No write acts on a bay of a module that is not the parent row's module.
+BAY_HOLDER_OTHER = "The bay is in another module: its type or serial is not the type and serial of the parent row."
+# Update Interface binds a port only to the row's own module.
+INTERFACE_MODULE_OTHER = "The installed module is not this row's module: its type or serial is not the row's."
+
+
+def is_row_module(module, type_id, incoming, context) -> bool:
+    """Return whether *module* is the module of an inventory row of type *type_id* and serial *incoming*."""
+    # A serial without an identity proves nothing, so it never names the row's module.
+    return module.module_type_id == type_id and compare(module.serial, incoming, context) is Comparison.SAME
+
+
+def install_permissions():
+    """Return the object permissions of Install, Install Branch and Install Selected; the table offers them by them."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+    return [
+        ("view", Device),
+        ("view", ModuleBay),
+        ("view", ModuleType),
+        ("add", Module),
+        ("add", Interface),
+        ("change", Interface),
+        ("delete", Interface),
+    ]
+
+
+def install_refusal(
+    *,
+    never_installable,
+    unlinked_optic,
+    type_usable,
+    bay_found,
+    occupant_other,
+    holder_other,
+    fit_refusal,
+    held,
+    serial,
+) -> str:
+    """
+    Return why an install of one inventory row writes nothing, else "".
+
+    The table and ``InstallModuleView`` and ``InstallBranchView._install_single`` call it; Install Branch and Install
+    Selected install each row through ``_install_single``. *never_installable* is why the row can never install, or
+    "". *type_usable* and *bay_found* say that the row resolves to a module type that the user may use and to a
+    bay. *occupant_other* says that the bay holds a module that ``is_row_module`` does not accept for the row, and
+    *holder_other* that the bay of a new module is in a module that it does not accept for the parent row. *held*
+    says that another Module on the device can be the same part as the incoming *serial*.
+    """
+    if never_installable:
+        return never_installable
+    if unlinked_optic:
+        return UNLINKED_OPTIC_REFUSAL
+    if not type_usable:
+        return INSTALL_NO_TYPE
+    if not bay_found:
+        return INSTALL_NO_BAY
+    if occupant_other:
+        return INSTALL_OCCUPANT_OTHER
+    if holder_other:
+        return BAY_HOLDER_OTHER
+    if fit_refusal:
+        return fit_refusal
+    if held:
+        return INSTALL_HELD.format(serial=serial)
+    return ""
+
+
+def _unlinked_optic_refusal(item, serial, context) -> str:
+    """Return why the table offers no install of a transceiver row that no entity links to, or ""."""
+    # The merge links an optic only by index or ifIndex, and a serial without an identity can be another row's text.
+    if item.get(TRANSCEIVER_API_ROW_KEY) and serial and not is_identity(serial, context):
+        return UNLINKED_OPTIC_REFUSAL
+    return ""
+
+
+def _install_refused(row) -> bool:
+    """
+    Return whether a selected or branch install refuses the row by ``install_refusal``.
+
+    Such an install writes the row only where the table placed it: its matched bay, or a bay of the module that
+    it installs for the row's provider. It resolves the type again, so only a resolved type that the user may
+    not use refuses, and a matched bay counts only in the view scope. Before the holders are read, the row reads
+    as not held.
+    """
+    facts = row.get("_install")
+    if facts is None:
+        return False
+    return bool(
+        install_refusal(
+            **facts,
+            type_usable=row.get("_install_type_usable", True),
+            bay_found=bool(Placement.of(row)) and row.get("_install_bay_usable", True),
+            held=row.get("install_held", False),
+        )
     )
 
 
@@ -220,7 +392,7 @@ def _own_ignore_action(item, index_map, ignore_contexts, default_rules, default_
     )
     if not rules:
         return None
-    parent = index_map.get(item.get("entPhysicalContainedIn")) if index_map else None
+    parent = index_map.get(entity_index(item.get("entPhysicalContainedIn"))) if index_map else None
     return _check_ignore_rules(item, parent, rules, index_map, identity)
 
 
@@ -246,17 +418,6 @@ def _inventory_item_offsettable(item: dict) -> bool:
     return idx_ok and parent_ok
 
 
-def _inventory_item_key(item: dict):
-    """
-    Return the key an item's attributed ignore context is stored under.
-
-    The LibreNMS index is the item's identity everywhere else in this view, and it survives the
-    presentation copies _collect_top_items() makes, which object identity does not.
-    """
-    index = item.get("entPhysicalIndex")
-    return ("index", index) if index is not None else ("object", id(item))
-
-
 def _admitting_rules(item: dict, rules: list) -> list:
     """
     Return the include rules that admit an inventory item to the Modules table.
@@ -275,6 +436,388 @@ def _admitting_rules(item: dict, rules: list) -> list:
     return [rule for rule in rules if rule.matches_inventory_item(item)]
 
 
+def keyed_token(value):
+    """Return a positive int that a grant or form signs for *value*, so it carries no pk the viewer may not see."""
+    payload = json.dumps(value, separators=(",", ":"))
+    # Keyed by SECRET_KEY: the client can read the grant, so a plain hash would let it test a guess about pks.
+    digest = salted_hmac("netbox_librenms_plugin.module_grant_token", payload, algorithm="sha256").digest()
+    return int.from_bytes(digest[:7], "big") + 1
+
+
+def move_offer_token(source, target_bay_id, occupant_tree, incoming, policy_fingerprint) -> int:
+    """
+    Return the token of one Move offer.
+
+    It signs the *source* module's row, place and serial, the bay, the pks, serials and module types of the occupant
+    tree, the *incoming* LibreNMS serial that the offer compared with the source's serial, and the fingerprint of the
+    inventory policy it compared under.
+    """
+    place = [source.pk, source.device_id, source.module_bay_id, source.serial]
+    # A serial or type edit after the preview is not the occupant that the offer showed.
+    occupants = [list(node) for node in occupant_tree]
+    return keyed_token(["move-offer", *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
+
+
+# NetBox's edit form shows an object to a change holder, so a view or a change grant lets the user see it.
+DISPLAY_ACTIONS = ("view", "change")
+
+
+def displayable(view, model):
+    """Return the objects of *model* that the user of *view* may see: one queryset of the view and change scopes."""
+    return reduce(operator.or_, (view.restricted_queryset(model, action) for action in DISPLAY_ACTIONS))
+
+
+def displayable_modules(view):
+    """Return the Modules whose location the user of *view* may see; only a display reads it, never a writer."""
+    from dcim.models import Device, Module
+
+    return displayable(view, Module).filter(device__in=displayable(view, Device))
+
+
+def viewable_modules(view):
+    """Return the Modules that a writer of *view* may name: the Module, its Device and its bay are in view scope."""
+    from dcim.models import Device, Module, ModuleBay
+
+    return view.restricted_queryset(Module).filter(
+        device__in=view.restricted_queryset(Device), module_bay__in=view.restricted_queryset(ModuleBay)
+    )
+
+
+def authorized_modules(view, action):
+    """Return the Modules that a writer of *view* may *action*: in the Module *action* scope, on a viewable Device."""
+    from dcim.models import Device, Module
+
+    return view.restricted_queryset(Module, action).filter(device__in=view.restricted_queryset(Device))
+
+
+def replace_removable_holders(view):
+    """Return the serial holders that Replace may delete: in the Module view and delete scopes, on a viewable Device."""
+    from dcim.models import Module
+
+    return authorized_modules(view, "delete").filter(pk__in=view.restricted_queryset(Module).values("pk"))
+
+
+class WriteScope:
+    """The bays, module types and modules that the writers accept: the view scope, never the display rule."""
+
+    def __init__(self, view, table_data):
+        from dcim.models import Module, ModuleBay, ModuleType
+
+        options = [option for row in table_data for option in row.get("carrier_install_options", ())]
+        bay_ids = {row.get("module_bay_id") for row in table_data} | {option["bay_id"] for option in options}
+        type_ids = {row.get("module_type_id") for row in table_data} | {option["module_type_id"] for option in options}
+        self._bays = set(
+            view.restricted_queryset(ModuleBay).filter(pk__in=bay_ids - {None}).values_list("pk", flat=True)
+        )
+        self._types = set(
+            view.restricted_queryset(ModuleType).filter(pk__in=type_ids - {None}).values_list("pk", flat=True)
+        )
+        # The interface writers and the comparison dialog read an installed module in its view scope.
+        module_ids = {row.get("installed_module_id") for row in table_data} - {None}
+        self._modules = (
+            set(view.restricted_queryset(Module).filter(pk__in=module_ids).values_list("pk", flat=True))
+            if module_ids
+            else set()
+        )
+
+    def accepts_bay(self, pk) -> bool:
+        """Return True when a writer may write into the bay *pk*."""
+        return pk in self._bays
+
+    def accepts_type(self, pk) -> bool:
+        """Return True when a writer may write a module of the type *pk*."""
+        return pk in self._types
+
+    def accepts_module(self, pk) -> bool:
+        """Return True when the interface writers and the comparison dialog may read the installed module *pk*."""
+        return pk in self._modules
+
+
+# A bay, a module type or a device type that the user cannot see shows this text in place of its name, and no link.
+RESTRICTED_BAY_LABEL = "restricted module bay"
+RESTRICTED_TYPE_LABEL = "restricted module type"
+RESTRICTED_DEVICE_TYPE_LABEL = "restricted device type"
+
+
+class ModuleDisplay:
+    """
+    Name and link a bay, a module type or a device type, and send a Module or Manufacturer pk, only when shown.
+
+    The bay match and the writers read every bay and type, so a hidden object still blocks a write. Only the
+    display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
+    """
+
+    # kind -> (model name, name field, label); a Module or a Manufacturer has no label, so only ``shows`` reads it.
+    _KINDS = {
+        "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
+        "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
+        "device_type": ("DeviceType", "model", RESTRICTED_DEVICE_TYPE_LABEL),
+        "module": ("Module", "pk", None),
+        "manufacturer": ("Manufacturer", "name", None),
+    }
+
+    def __init__(self, view, **pks):
+        self._view = view
+        self._asked = {kind: set() for kind in self._KINDS}
+        self._names = {kind: {} for kind in self._KINDS}
+        self.prefetch(**pks)
+
+    def prefetch(self, *, bay_ids=(), type_ids=(), device_type_ids=(), module_ids=(), manufacturer_ids=()):
+        """Read the objects of each kind in the given pks that the user may see; one query for each kind."""
+        from dcim import models
+
+        asked = (
+            ("bay", bay_ids),
+            ("type", type_ids),
+            ("device_type", device_type_ids),
+            ("module", module_ids),
+            ("manufacturer", manufacturer_ids),
+        )
+        for kind, pks in asked:
+            missing = {pk for pk in pks if pk is not None} - self._asked[kind]
+            if missing:
+                self._asked[kind] |= missing
+                model_name, field_name, _label = self._KINDS[kind]
+                # A Module shows with its location, so its Device must show too.
+                scope = (
+                    displayable_modules(self._view)
+                    if kind == "module"
+                    else displayable(self._view, getattr(models, model_name))
+                )
+                self._names[kind].update(scope.filter(pk__in=missing).values_list("pk", field_name))
+
+    def shows(self, kind, pk) -> bool:
+        """Return True when the user may see the object *pk* of *kind* (a key of ``_KINDS``)."""
+        if pk is None:
+            return False
+        self.prefetch(**{f"{kind}_ids": [pk]})
+        return pk in self._names[kind]
+
+    def name(self, kind, pk) -> str:
+        """Return the name of the object *pk* of *kind*, or the restricted label."""
+        return self._names[kind][pk] if self.shows(kind, pk) else self._KINDS[kind][2]
+
+    def url(self, kind, pk) -> str:
+        """Return the URL of the object *pk* of *kind*, or an empty string."""
+        from django.urls import reverse
+
+        return reverse(f"dcim:{self._KINDS[kind][0].lower()}", args=[pk]) if self.shows(kind, pk) else ""
+
+
+def tree_holds(tree, module_pk) -> bool:
+    """Return True when the ``TreeModule`` *tree* holds the Module *module_pk*."""
+    return module_pk is not None and any(node.pk == module_pk for node in tree)
+
+
+def subtree_owns_bay(tree, bay_module_id) -> bool:
+    """Return True when the ``TreeModule`` *tree* holds *bay_module_id*, the module that owns a bay."""
+    return tree_holds(tree, bay_module_id)
+
+
+def trees_in_scope(scope, trees) -> set:
+    """Return the keys of *trees* whose ``TreeModule`` modules are all in the queryset *scope*; one read."""
+    pks = {node.pk for tree in trees.values() for node in tree}
+    held = set(scope.filter(pk__in=pks).values_list("pk", flat=True)) if pks else set()
+    return {key for key, tree in trees.items() if all(node.pk in held for node in tree)}
+
+
+def all_trees_in_scope(scope, trees) -> bool:
+    """Return True when the queryset *scope* holds every module of the ``TreeModule`` *trees*."""
+    return len(trees_in_scope(scope, dict(enumerate(trees)))) == len(trees)
+
+
+# The refusals of Move; the table and the mismatch dialog offer no Move that one of them refuses.
+MODULE_MOVE_REQUIRES_NETBOX_MESSAGE = "Moving a module needs NetBox 4.7 or later. Earlier releases move only the module itself and leave its interfaces, its module bays and any modules installed in them on the original device."
+MOVE_NO_IDENTITY = "The module serial has no identity at the destination."
+# A row whose matched bay name, or bay position, more than one bay carries gets one of these warnings and no bay.
+AMBIGUOUS_BAY_NAME_WARNING = (
+    "More than one module bay carries the bay name that this row matches, and nothing in the row tells them "
+    "apart, so no install places it. When a Module Bay Mapping already gives the row this name, edit that mapping "
+    "to name one bay that fits. Otherwise add a Module Bay Mapping, or rename one of the bays."
+)
+AMBIGUOUS_BAY_POSITION_WARNING = (
+    "More than one module bay has the position that this row matches, and nothing in the row tells them apart, "
+    "so no install places it. Add a Module Bay Mapping, or change the position of one of the bays."
+)
+
+
+@dataclass(frozen=True)
+class BayDecision:
+    """The bay decision of one inventory row: the bay it goes into, or what the bays it matched share."""
+
+    bay: object = None
+    # "name" or "position" when more than one bay carries what the row matched.
+    shared: str = ""
+
+    @property
+    def ambiguous(self) -> bool:
+        """Return whether more than one bay carries what the row matched."""
+        return bool(self.shared)
+
+
+# A row below a row whose bay is ambiguous gets this warning and no bay.
+AMBIGUOUS_PARENT_WARNING = (
+    "The row above this row has an ambiguous bay, so this row has no bay either. Resolve the row above first."
+)
+
+_NO_BAY = BayDecision()
+_SHARED_NAME = BayDecision(shared="name")
+_SHARED_POSITION = BayDecision(shared="position")
+
+
+def _scope_maps(scope) -> list:
+    """Return the name maps of a bay *scope*: each map of a ChainMap, else the one map."""
+    return scope.maps if hasattr(scope, "maps") else [scope]
+
+
+def _bays_named(scope, name):
+    """Return every bay of *scope* named *name*; a ChainMap scope keeps the bays of each map, duplicates included."""
+    return [scope_map[name] for scope_map in _scope_maps(scope) if name in scope_map]
+
+
+def _empty_lone_bays(scope) -> list:
+    """Return ``(name, bay)`` of each empty bay of *scope* whose name no other bay carries; a shared name places nothing."""
+    # The first map holds every name of the scope once, in bay order.
+    return [
+        (name, bays[0])
+        for name in _scope_maps(scope)[0]
+        if len(bays := _bays_named(scope, name)) == 1 and not getattr(bays[0], "installed_module", None)
+    ]
+
+
+MOVE_SERIAL_DIFFERS = "The module serial and the LibreNMS serial name different hardware at the destination."
+MOVE_INTO_OWN_SUBTREE = "The destination bay belongs to the module or to a module below it. Nothing was moved."
+MOVE_OUTSIDE_CHANGE_SCOPE = "A module that Move would change is outside your change permission. Nothing was moved."
+MOVE_OCCUPANT_HOLDS_MODULE = "The module in the destination bay contains the module to move. Nothing was moved."
+MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE = (
+    "A module that Move would delete from the destination bay is outside your delete permission. Nothing was moved."
+)
+
+
+# The refusals of the module serial update; the table and the dialog offer no update that one refuses, and the dialog
+# shows them, so they do not say that nothing changed.
+MODULE_SERIAL_TYPE_DIFFERS = "The LibreNMS model is not the type of the installed module, so only Replace can write it."
+NO_INCOMING_SERIAL_MESSAGE = "LibreNMS reports no serial for this module."
+MODULE_SERIAL_NO_IDENTITY = "The LibreNMS serial '{serial}' identifies no hardware."
+MODULE_SERIAL_UNCHANGED = "The module serial already matches LibreNMS. No change was needed."
+MODULE_SERIAL_HELD = "Serial '{serial}' is already installed on this device."
+
+
+def mismatch_preview_permissions():
+    """Return the object permissions of the comparison dialog; the table offers the dialog only with them."""
+    from dcim.models import Device, Module, ModuleBay
+
+    # The dialog names the bay of the installed module.
+    return [("view", Device), ("view", Module), ("view", ModuleBay)]
+
+
+def module_serial_permissions():
+    """Return the object permissions of the module serial update; the table and the dialog offer it by them."""
+    from dcim.models import Device, Module
+
+    return [("view", Device), ("change", Module)]
+
+
+def module_serial_refusal(
+    *, permission_refusal, serial, type_matches, holder_other, incoming_identity, fit_refusal, changes, held
+) -> str:
+    """
+    Return why the module serial update writes nothing, else "".
+
+    The table, the mismatch dialog and ``UpdateModuleSerialView`` call it. *type_matches* says that the LibreNMS
+    model resolves to the installed module's type, *holder_other* that the module's bay is in a module that
+    ``is_row_module`` does not accept for the parent row, *incoming_identity* that the incoming *serial* has an
+    identity under the device's rules, *changes* that the module stores another text, and *held* that another Module
+    on the device can be the same part. :data:`MODULE_SERIAL_UNCHANGED` is a state, not an error.
+    """
+    if permission_refusal:
+        return permission_refusal
+    if not type_matches:
+        return MODULE_SERIAL_TYPE_DIFFERS
+    if holder_other:
+        return BAY_HOLDER_OTHER
+    if not incoming_identity:
+        return MODULE_SERIAL_NO_IDENTITY.format(serial=serial) if serial else NO_INCOMING_SERIAL_MESSAGE
+    if fit_refusal:
+        return fit_refusal
+    if not changes:
+        return MODULE_SERIAL_UNCHANGED
+    if held:
+        return MODULE_SERIAL_HELD.format(serial=serial)
+    return ""
+
+
+def holds_permissions(user, permissions) -> bool:
+    """Return whether *user* holds every ``(action, model)`` object permission of *permissions*."""
+    from utilities.permissions import get_permission_for_model
+
+    return all(user.has_perm(get_permission_for_model(model, action)) for action, model in permissions)
+
+
+# The writers refuse a user without these permissions before any decision; the comparison dialog shows this text.
+MODULE_ACTION_NOT_PERMITTED = "You do not have every object permission that this action needs."
+
+
+def permission_refusal(user, permissions, *, in_scope=True) -> str:
+    """Return :data:`MODULE_ACTION_NOT_PERMITTED` when *user* lacks one of *permissions* or the object, else ""."""
+    return "" if in_scope and holds_permissions(user, permissions) else MODULE_ACTION_NOT_PERMITTED
+
+
+def move_permissions():
+    """Return the object permissions of Move; the table and the mismatch dialog offer Move by them."""
+    from dcim.models import Device, Module, ModuleBay
+
+    return [("view", Device), ("view", ModuleBay), ("change", Module), ("delete", Module)]
+
+
+def move_refusal(
+    *,
+    permission_refusal,
+    relocates,
+    holder_other,
+    identity,
+    into_own_subtree,
+    tree_movable,
+    occupant_holds_module,
+    occupant_deletable,
+    relocation_held,
+) -> str:
+    """
+    Return why Move writes nothing, else ""; the table, the mismatch dialog and ``MoveModuleView`` call it.
+
+    *relocates* says that NetBox moves a module's subtree, and *holder_other* that the destination bay is in a
+    module that ``is_row_module`` does not accept for the parent row. *identity* is ``module_move_identity`` under the
+    destination rules, *into_own_subtree* that the destination bay belongs to the moved tree, and
+    *tree_movable* that the user may change every module of it. The occupant facts describe the module that Move
+    deletes from the destination bay first, and *relocation_held* that the destination holds a moved identity.
+    """
+    if permission_refusal:
+        return permission_refusal
+    if not relocates:
+        return MODULE_MOVE_REQUIRES_NETBOX_MESSAGE
+    if holder_other:
+        return BAY_HOLDER_OTHER
+    if identity is Comparison.DIFFERENT:
+        return MOVE_SERIAL_DIFFERS
+    if identity is not Comparison.SAME:
+        return MOVE_NO_IDENTITY
+    if into_own_subtree:
+        return MOVE_INTO_OWN_SUBTREE
+    if not tree_movable:
+        return MOVE_OUTSIDE_CHANGE_SCOPE
+    if occupant_holds_module:
+        return MOVE_OCCUPANT_HOLDS_MODULE
+    if not occupant_deletable:
+        return MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE
+    if relocation_held:
+        return RELOCATION_HELD
+    return ""
+
+
+class _StaleInventorySnapshot(Exception):
+    """A cached inventory snapshot grouped serials under a serial context that changed since."""
+
+
 @dataclass(frozen=True)
 class DeviceIdentity:
     """The target device facts that the pattern-less ignore rules compare an inventory item with."""
@@ -282,23 +825,26 @@ class DeviceIdentity:
     serial: str = ""
     # Casefolded DeviceType model and part number, without blanks.
     type_models: frozenset = frozenset()
-    # The key that compares the stored serial with an inventory serial.
-    serial_key: Callable[[object], str] = field(kw_only=True)
+    # The serial context that compares the stored serial with an inventory serial.
+    serial_context: SerialContext = field(kw_only=True)
+    # The serial context of a Module on the device, which compares two inventory serials.
+    module_serial_context: SerialContext = field(kw_only=True)
 
     @classmethod
-    def of(cls, device, serial_key) -> "DeviceIdentity":
-        """Return the serial of *device* under *serial_key*, and the model and part number of its device type."""
+    def of(cls, device, serial_context, module_serial_context) -> "DeviceIdentity":
+        """Return the serial of *device*, its two serial contexts, and the model and part number of its device type."""
         device_type = device.device_type
         names = (device_type.model, device_type.part_number)
         return cls(
             serial=(device.serial or "").strip(),
             type_models=frozenset(folded for name in names if (folded := (name or "").strip().casefold())),
-            serial_key=serial_key,
+            serial_context=serial_context,
+            module_serial_context=module_serial_context,
         )
 
 
-# No device means no serial, so this key never decides a match.
-NO_DEVICE_IDENTITY = DeviceIdentity(serial_key=normalize_stack_serial)
+# No device means no serial, so this identity never decides a serial match.
+NO_DEVICE_IDENTITY = DeviceIdentity(serial_context=plain_context(), module_serial_context=plain_context())
 
 
 def _is_built_in_unit(item: dict, device_identity: DeviceIdentity) -> bool:
@@ -333,7 +879,7 @@ def _sits_at_chassis_level(item: dict, parent_item: dict | None, index_map: dict
         if index_map is None or index in seen:
             return False
         seen.add(index)
-        current = index_map.get(current.get("entPhysicalContainedIn"))
+        current = index_map.get(entity_index(current.get("entPhysicalContainedIn")))
     if current is None:
         # Only a top-level item may skip the chassis; a chain of passed ancestors must end at one.
         return not seen
@@ -360,7 +906,10 @@ def _matches_target_device(
         # A line card that shares the device serial is a real FRU, so the serial rule takes direct chassis children.
         if not _sits_at_chassis_level(item, parent_item, index_map):
             return False
-        return serials_match(device_identity.serial, item.get("entPhysicalSerialNum"), device_identity.serial_key)
+        return (
+            compare(device_identity.serial, item.get("entPhysicalSerialNum"), device_identity.serial_context)
+            is Comparison.SAME
+        )
     if rule.match_type == rule.MATCH_MODEL_DEVICE_TYPE:
         # A real line card never carries the chassis PID, so the walk passes slot containers and other built-ins.
         passes = _passes_to_the_chassis(device_identity)
@@ -406,12 +955,12 @@ def built_in_candidate(item: dict, index_map: dict, device_identity: DeviceIdent
     if has_bay or item.get("_source", MAIN_INVENTORY_SOURCE) != MAIN_INVENTORY_SOURCE:
         return None
     # A row that the transceiver API created or confirmed is an optic, never a chassis part.
-    if item.get("_from_transceiver_api") or item.get(_TRANSCEIVER_API_MATCH):
+    if item.get(TRANSCEIVER_API_ROW_KEY) or item.get(_TRANSCEIVER_API_MATCH):
         return None
     if _normalize_librenms_text(item.get("entPhysicalClass")) not in _BUILT_IN_CANDIDATE_CLASSES:
         return None
     model = _clean_librenms_value(item.get("entPhysicalModelName"))
-    parent = index_map.get(item.get("entPhysicalContainedIn"))
+    parent = index_map.get(entity_index(item.get("entPhysicalContainedIn")))
     records_part_number = model.casefold() not in device_identity.type_models
     # Below a built-in unit the device type already names the chassis, so another model is no chassis part number.
     passes = _passes_through_slot_containers if records_part_number else _passes_to_the_chassis(device_identity)
@@ -471,8 +1020,9 @@ def _check_ignore_rules(
     **Name-based types** (ends_with / starts_with / contains / regex):
         Matches on ``entPhysicalName``.  When ``require_serial_match_parent``
         is True the item is only matched if its serial number is non-empty and
-        equals **any ancestor's** serial in the ENTITY-MIB hierarchy (walking
-        up from the direct parent).
+        names the same hardware as the first ancestor that reports a serial in the
+        ENTITY-MIB hierarchy (walking up from the direct parent): the module serial
+        rules must give both serials the same identity, and equal text alone does not match.
 
     **class_is**
         Matches on ``entPhysicalClass``, ignoring case, with the same serial
@@ -499,7 +1049,6 @@ def _check_ignore_rules(
         str | None: The matched rule action, or None if no rule matches.
 
     """
-    item_serial = _clean_librenms_value(item.get("entPhysicalSerialNum"))
     name = (item.get("entPhysicalName") or "").strip()
 
     for rule in rules:
@@ -515,15 +1064,16 @@ def _check_ignore_rules(
             continue
         if not (rule.serial_guard_applies and rule.require_serial_match_parent):
             return rule.action
-        if _serial_matches_an_ancestor(item_serial, parent_item, index_map):
+        if _serial_matches_an_ancestor(item, parent_item, index_map, device_identity.module_serial_context):
             return rule.action
     return None
 
 
-def _serial_matches_an_ancestor(item_serial: str, parent_item: dict | None, index_map: dict | None) -> bool:
-    """Return True when the first ancestor that reports a serial reports *item_serial*."""
+def _serial_matches_an_ancestor(item: dict, parent_item: dict | None, index_map: dict | None, context) -> bool:
+    """Return True when the first ancestor that reports a serial has the serial identity of *item* (``Comparison.SAME``)."""
+    item_serial = item.get("entPhysicalSerialNum")
     # Without a parent or an own serial the guard can not be satisfied, so the rule does not apply.
-    if parent_item is None or not item_serial:
+    if parent_item is None or not display(item_serial):
         return False
     current = parent_item
     visited: set = set()
@@ -533,9 +1083,11 @@ def _serial_matches_an_ancestor(item_serial: str, parent_item: dict | None, inde
             if current_idx in visited:
                 return False
             visited.add(current_idx)
-        ancestor_serial = _clean_librenms_value(current.get("entPhysicalSerialNum"))
-        if ancestor_serial:
-            return ancestor_serial == item_serial
+        ancestor_serial = current.get("entPhysicalSerialNum")
+        # A reported serial without an identity still stops the walk; only a blank ancestor is passed.
+        if display(ancestor_serial):
+            # Serials fail closed: equal text without an identity names no shared hardware.
+            return compare(ancestor_serial, item_serial, context) is Comparison.SAME
         if index_map is None:
             return False
         next_idx = current.get("entPhysicalContainedIn")
@@ -819,10 +1371,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     def _attribute_to_members(obj, inventory_data, vc_members, policy):
         """Return ``{item key: (Device, source)}`` for the main inventory, with *obj* for an unowned row."""
         rows = [item for item in inventory_data if item.get("_source") != OOB_INVENTORY_SOURCE]
-        # Without members every row stays on the page, so the serial rules are not read.
-        owners = attribute_inventory(rows, vc_members, policy.chassis_serial_key() if vc_members else None)
+        # Without members every row stays on the page, so the serial and numbering rules are not read.
+        owners = attribute_inventory(
+            rows,
+            vc_members,
+            policy.chassis_serial_context() if vc_members else None,
+            policy.chassis_numbering_mode() if vc_members else None,
+            member_context=policy.device_serial_context,
+        )
         return {
-            _inventory_item_key(item): (member or obj, source)
+            inventory_row_key(item): (member or obj, source)
             for item, (member, source) in zip(rows, owners, strict=True)
         }
 
@@ -923,13 +1481,21 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # are counted in main_max_idx.  Vendors like Nokia expose SFPs in the
         # transceiver API with indices that are absent from ENTITY-MIB; without
         # this reordering those high indices could fall inside the OOB namespace.
+        from dcim.models import Device
+
         from netbox_librenms_plugin.models import RuleConfigurationError
 
         try:
+            # One policy read: the merge groups serials under the snapshot owner's context, the snapshot records
+            # that context, and the table uses the policy. The snapshot holds LibreNMS facts, so only a rule of
+            # that context stops it; the table names any other rule that does not work.
+            policy = read_inventory_policy(obj.pk)
+            serial_context = module_snapshot_serial_context(policy, sync_device)
             inventory_data, txr_error = self._merge_transceiver_data(
-                inventory_data, ports_data=ports_data, manufacturer=sync_device.device_type.manufacturer
+                inventory_data, ports_data=ports_data, serial_context=serial_context
             )
-        except RuleConfigurationError as exc:
+        except Device.DoesNotExist as exc:
+            # The page device changed while the policy was read: no table and no snapshot.
             cache.delete(self.get_cache_key(sync_device, "inventory", server_key=server_key))
             SyncCacheConsistency(obj).mark_refresh_failure(
                 SyncTab.MODULES,
@@ -941,16 +1507,20 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 request,
                 obj,
                 server_key,
-                {
-                    "module_sync": {
-                        "object": obj,
-                        "table": None,
-                        "cache_expiry": None,
-                        "server_key": server_key,
-                        "inventory_rule_error": exc.shown_to(request.user),
-                    }
-                },
+                {"module_sync": {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}},
             )
+        except RuleConfigurationError as exc:
+            # No context to group the serials under: the earlier snapshot and its state stay, and the tab names it.
+            logger.error("Module table for %s not built: %s", obj, exc)
+            module_sync = {
+                "object": obj,
+                "table": None,
+                "cache_expiry": None,
+                "server_key": server_key,
+                # The rule that a page load names, so a refresh and a reload name the same rule.
+                "inventory_rule_error": (policy.rule_error or exc).shown_to(request.user),
+            }
+            return self.render_sync_partial(request, obj, server_key, {"module_sync": module_sync})
         for item in inventory_data:
             item.setdefault("_source", MAIN_INVENTORY_SOURCE)
         # Enrich port rows with stable LibreNMS port_id using ports data so
@@ -985,12 +1555,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # entPhysicalIndex/entPhysicalContainedIn: a numeric string would crash the offset
             # loop below (TypeError on "5" + offset), so fail closed to a host-only snapshot.
             if oob_success and all(_inventory_item_offsettable(item) for item in oob_inventory):
+                # The offset clears every main index and every main parent index, so a parent
+                # lookup of a main row never reaches a controller row, and the reverse.
                 main_max_idx = max(
-                    (idx for item in inventory_data if (idx := item.get("entPhysicalIndex")) is not None),
+                    (
+                        value
+                        for item in inventory_data
+                        for value in (item.get("entPhysicalIndex"), item.get("entPhysicalContainedIn"))
+                        if value is not None
+                    ),
                     default=0,
                 )
-                # Round up to the next 1000-boundary for a clean namespace. Both ranges are
-                # non-negative, so the offset clears every main index.
+                # Round up to the next 1000-boundary for a clean namespace. Both ranges are non-negative.
                 _OOB_OFFSET = ((main_max_idx // 1000) + 1) * 1000
                 repair_dangling_parents(oob_inventory)
                 for item in oob_inventory:
@@ -1017,22 +1593,31 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Persisting any of these would let get_context_data() accept the incomplete
         # snapshot as complete (it only fingerprints librenms_id/oob_librenms_id), silently
         # serving a degraded module list and hiding the warning until TTL/manual refresh.
-        if oob_failed or txr_error or ports_error:
+        refresh_incomplete = bool(oob_failed or txr_error or ports_error)
+        # A broken rule decides first, as when no serial context can be built: the earlier snapshot and state stay.
+        keeps_earlier = refresh_incomplete and policy.rule_error is not None
+        if refresh_incomplete and not keeps_earlier:
             cache.delete(self.get_cache_key(sync_device, "inventory", server_key=server_key))
-        else:
+        elif not refresh_incomplete:
             cache.set(
                 self.get_cache_key(sync_device, "inventory", server_key=server_key),
-                module_inventory_cache_payload(inventory_data, self.librenms_id, oob_id),
+                module_inventory_cache_payload(inventory_data, self.librenms_id, oob_id, serial_context=serial_context),
                 timeout=self.librenms_api.cache_timeout,
             )
 
-        refresh_incomplete = bool(oob_failed or txr_error or ports_error)
-        context = (
-            {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}
-            if refresh_incomplete
-            else self._build_context(request, obj, inventory_data, server_key=server_key, sync_device=sync_device)
-        )
-        refresh_incomplete = refresh_incomplete or context.get("table") is None
+        if refresh_incomplete:
+            context = {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}
+            if keeps_earlier:
+                # A retry does not fix the rule, so the tab names it beside the retry message.
+                context["inventory_rule_error"] = policy.rule_error.shown_to(request.user)
+        else:
+            context = self._build_context(
+                request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
+            )
+        # A stack or rule refusal comes after a complete read: the snapshot and the ready state stay, and each render
+        # refuses again.
+        refused = bool(context.get("vc_numbering_error") or context.get("inventory_rule_error"))
+        refresh_incomplete = refresh_incomplete or (context.get("table") is None and not refused)
         if ports_error:
             logger.warning("Port metadata fetch failed for device %s: %s", self.librenms_id, ports_error)
             messages.warning(
@@ -1062,14 +1647,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 server_key,
                 actor_id=request_actor_id(request),
             ):
-                messages.success(request, "Inventory data refreshed successfully.")
+                if not refused:
+                    messages.success(request, "Inventory data refreshed successfully.")
             else:
                 messages.error(
                     request,
                     "Inventory data could not be cached. The rows shown come from this refresh only "
                     "and will not survive a reload. Refresh again before syncing; see server logs for details.",
                 )
-        else:
+        elif not keeps_earlier:
             SyncCacheConsistency(obj).mark_refresh_failure(
                 SyncTab.MODULES,
                 server_key,
@@ -1084,7 +1670,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     def _read_render_inventory(self, request, obj, server_key=None):
         """
-        Return ``(server key, sync device, cached inventory, None)``, or an empty context as the last item.
+        Return ``(server key, sync device, cached payload, None)``, or an empty context as the last item.
 
         The read is scoped to the active server from the request (GET query), the server post() rebinds
         to and caches under. A cached snapshot for another LibreNMS device or OOB link is discarded.
@@ -1113,7 +1699,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         cached_payload = cache.get(cache_key)
         cached_inventory = cached_module_inventory(cached_payload)
         if cached_inventory is None:
-            cache.delete(cache_key)
             return None, None, None, empty
         # Validate that the cached inventory was built for the same LibreNMS device.
         # If the object has been remapped to a different device, discard stale inventory.
@@ -1121,27 +1706,43 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Python, serving a snapshot post() would fail closed on) and rejects a string-backed
         # id ("10" != 10, emptying the table until a manual refresh). None (unlinked or
         # uncoercible) never matches — post() can't cache without a valid id.
-        if getattr(self, "cache_only", False):
-            # The tab status reads the same host ID, so both reach one verdict.
-            current_librenms_id = module_snapshot_host_id(sync_device, scoped_server)
-        else:
-            current_librenms_id, lookup_error = self.resolve_librenms_id(sync_device)
-            if lookup_error is not None:
-                messages.error(request, self.scoped_lookup_message(lookup_error))
+        # The tab status reads the same host ID, so both reach one verdict.
+        current_librenms_id = module_snapshot_host_id(sync_device, scoped_server)
         # The linked OOB controller must match too: merged inventory built for another link is stale.
         if not module_inventory_snapshot_matches(cached_payload, sync_device, scoped_server, current_librenms_id):
-            cache.delete(cache_key)
             return None, None, None, empty
-        return scoped_server, sync_device, cached_inventory, None
+        return scoped_server, sync_device, cached_payload, None
 
     def get_context_data(self, request, obj, server_key=None):
         """Get context from cache (used on initial page load and by the module actions' in-place re-render)."""
-        scoped_server, sync_device, inventory, empty = self._read_render_inventory(request, obj, server_key)
+        scoped_server, sync_device, payload, empty = self._read_render_inventory(request, obj, server_key)
         if empty is not None:
-            return empty
+            return self._empty_context(request, obj, empty)
         # Pass the resolved server explicitly (like post() does) so _active_server_key keys on it
         # rather than falling back to self.librenms_api.server_key.
-        return self._build_context(request, obj, inventory, server_key=scoped_server, sync_device=sync_device)
+        return self._build_context(
+            request,
+            obj,
+            payload["inventory"],
+            server_key=scoped_server,
+            sync_device=sync_device,
+            snapshot_serial_context=payload["serial_context"],
+        )
+
+    @staticmethod
+    def _empty_context(request, obj, empty):
+        """Return the context of a tab without a snapshot; it still names a rule that does not work."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.models import RuleConfigurationError
+
+        try:
+            load_inventory_policy(obj.pk)
+        except RuleConfigurationError as exc:
+            return {**empty, "inventory_rule_error": exc.shown_to(request.user)}
+        except Device.DoesNotExist:
+            return empty
+        return empty
 
     def get_verify_context_data(self, request, page_device, member, server_key=None):
         """
@@ -1153,9 +1754,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         from netbox_librenms_plugin.models import RuleConfigurationError
 
-        scoped_server, sync_device, inventory, empty = self._read_render_inventory(request, page_device, server_key)
+        scoped_server, sync_device, payload, empty = self._read_render_inventory(request, page_device, server_key)
         if empty is not None:
-            return empty
+            return self._empty_context(request, page_device, empty)
         try:
             policy = load_inventory_policy(page_device.pk)
         except Device.DoesNotExist:
@@ -1178,11 +1779,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return self._build_context(
             request,
             page_device,
-            inventory,
+            payload["inventory"],
             server_key=scoped_server,
             sync_device=sync_device,
             policy=policy,
             pin_to=member,
+            snapshot_serial_context=payload["serial_context"],
         )
 
     def _build_context(
@@ -1195,6 +1797,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         *,
         policy=None,
         pin_to=None,
+        snapshot_serial_context=None,
     ):
         """
         Build context with matched inventory items and table.
@@ -1207,6 +1810,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sync_device (Device | None): The device that owns the cached snapshot.
             policy (InventoryPolicy | None): The policy inputs of *obj*, loaded here when None.
             pin_to (Device | None): A member that every row is attributed to, as the verify view renders it.
+            snapshot_serial_context (str | None): The serial context fingerprint of a cached snapshot; None for fresh rows.
 
         Returns:
             dict: The module sync context.
@@ -1223,7 +1827,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         from netbox_librenms_plugin.models import RuleConfigurationError
 
         try:
-            return self._build_table_context(request, obj, inventory_data, sync_device, policy=policy, pin_to=pin_to)
+            return self._build_table_context(
+                request,
+                obj,
+                inventory_data,
+                sync_device,
+                policy=policy,
+                pin_to=pin_to,
+                snapshot_serial_context=snapshot_serial_context,
+            )
+        except _StaleInventorySnapshot:
+            # No delete: another request can have stored a fresh snapshot under the key since the read.
+            return {"table": None, "object": obj, "cache_expiry": None, "server_key": self._active_server_key}
         except Device.DoesNotExist:
             return {
                 "table": None,
@@ -1241,27 +1856,46 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "server_key": self._active_server_key,
                 "inventory_rule_error": exc.shown_to(request.user),
             }
+        except VCNumberingError as exc:
+            # A row whose member is unknown would land on the page device, so the tab shows no rows.
+            logger.warning("Module table for %s not built: %s", obj, exc)
+            return {
+                "table": None,
+                "object": obj,
+                "cache_expiry": None,
+                "server_key": self._active_server_key,
+                "vc_numbering_error": numbering_refusal_text(exc),
+            }
 
-    def _build_table_context(self, request, obj, inventory_data, sync_device, *, policy, pin_to):
+    def _build_table_context(
+        self, request, obj, inventory_data, sync_device, *, policy, pin_to, snapshot_serial_context=None
+    ):
         """Build the module table context of ``_build_context``; raise RuleConfigurationError for a broken rule."""
-        if policy is None:
-            policy = load_inventory_policy(obj.pk)
+        policy = load_inventory_policy(obj.pk) if policy is None else policy.checked()
+        # The refresh grouped transceiver serials under the owner's context; another context makes the snapshot stale.
+        if (
+            snapshot_serial_context is not None
+            and snapshot_serial_context != module_snapshot_serial_context(policy, sync_device).fingerprint
+        ):
+            raise _StaleInventorySnapshot()
+        if policy.vc_members and (unavailable := policy.chassis_serial_context().unavailable):
+            # Without member serials a row has no owner, and the page device must not take it.
+            messages.warning(request, f"{unavailable} The Modules tab shows no rows and runs no module action.")
+            return {"table": None, "object": obj, "cache_expiry": None, "server_key": self._active_server_key}
         # The collector reads devices from the policy load, so the fingerprint covers what it read.
         self._inventory_policy = policy
         owner = policy.page_device if pin_to is None else policy.member(pin_to.pk)
         inventory_snapshot_digest = module_inventory_snapshot_digest(inventory_data)
         # One index on two rows makes every indexed action ambiguous, so the table issues no grant.
         index_ambiguous = bool(duplicate_inventory_indices(inventory_data))
-        # Build a lookup of all inventory items by index for parent resolution
-        # Skip items with missing entPhysicalIndex to avoid KeyError on malformed data.
-        index_map = {idx: item for item in inventory_data if (idx := item.get("entPhysicalIndex")) is not None}
+        # On a virtual chassis such a row, a controller row too, can also hide the member of another row.
+        if index_ambiguous and policy.vc_members:
+            raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
+        # The rows that can hold another row, keyed by index: the one parent lookup of every walk in this table.
+        index_map = inventory_parents(inventory_data)
 
-        # Precompute parent→children map once so _get_sub_components runs in O(n) total.
-        children_by_parent: dict = {}
-        for item in inventory_data:
-            p = item.get("entPhysicalContainedIn")
-            if p is not None:
-                children_by_parent.setdefault(p, []).append(item)
+        # The rows below each parent, so _get_sub_components runs in O(n) total.
+        children_by_parent = index_map.children
 
         # Preload all ModuleBayMapping rows once to avoid N+1 queries in _match_module_bay.
         from netbox_librenms_plugin.utils import load_bay_mappings, preload_normalization_rules
@@ -1283,17 +1917,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Preload NormalizationRule rows once to avoid N+1 queries inside the
         # _match_module_bay and resolve_module_type loops.
-        self._norm_rules_bay = preload_normalization_rules("module_bay")
+        self._norm_rules_bay = preload_normalization_rules("module_bay", manufacturer=manufacturer)
         self._norm_rules_type = preload_normalization_rules("module_type", manufacturer=manufacturer)
-        self._norm_rules_serial = policy.serial_rule_sets
+        self._serial_rules = policy.serial_identity_rules
         # Pre-compute ignore rule results once to avoid calling _check_ignore_rules
         # twice per item (once in _find_transparent_indices, once in _collect_top_items).
         ignore_cache = {}
         for item in inventory_data:
-            idx = item.get("entPhysicalIndex")
-            if idx is None:
-                continue
-            ignore_cache[idx] = _own_ignore_action(item, index_map, item_ignore_contexts, ignore_rules, device_identity)
+            ignore_cache[inventory_row_key(item)] = _own_ignore_action(
+                item, index_map, item_ignore_contexts, ignore_rules, device_identity
+            )
 
         module_types = self._get_module_types()
         self._module_type_ambiguities = self._get_module_type_ambiguities()
@@ -1326,7 +1959,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         table_data = self._group_children_under_parents(table_data)
 
         # Bulk-detect serial conflicts for rows that can be replaced/installed
-        self._detect_serial_conflicts(table_data, index_map, obj=owner)
+        self._detect_serial_conflicts(table_data, index_map, serial_rules=policy.serial_identity_rules)
+        shown = self._module_display(table_data)
+        writable = WriteScope(self, table_data)
+        self._decide_installs(table_data, writable)
+        self._show_viewable_objects(table_data, shown, writable)
         self._mark_grant_rows(table_data, grants_enabled=not index_ambiguous)
         if pin_to is None:
             self._mark_verify_rows(table_data)
@@ -1374,8 +2011,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
         from dcim.models import Device
 
-        from netbox_librenms_plugin.import_utils.disclosure import visible_pks
-
         # A VC row follows the rules of the member it targets, so each policy that a row uses counts.
         policies = {
             context["selected_device"].pk: (context["selected_device"], context["ignore_rules"])
@@ -1386,9 +2021,110 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             for device, rules in policies.values()
             if not any(rule.action == rule.ACTION_INCLUDE for rule in rules)
         ]
-        shown_pks = visible_pks(Device, [device.pk for device in refused], self.request.user)
+        shown_pks = set(
+            displayable(self, Device).filter(pk__in=[device.pk for device in refused]).values_list("pk", flat=True)
+        )
         shown = [device for device in refused if device.pk in shown_pks]
         return shown, len(refused) - len(shown)
+
+    @cached_property
+    def _row_display(self):
+        """The ModuleDisplay that the row build reads, so a warning names only objects that the user may see."""
+        return ModuleDisplay(self)
+
+    def _shown_manufacturer_pk(self, manufacturer):
+        """Return the pk of *manufacturer* for a fix link prefill when the user may see it, else None."""
+        pk = getattr(manufacturer, "pk", None)
+        return pk if self._row_display.shows("manufacturer", pk) else None
+
+    def _bay_shown(self, scope):
+        """Return a check of the bays of *scope* that the user may see; one read for the bays not read yet."""
+        maps = _scope_maps(scope) if scope else []
+        self._row_display.prefetch(bay_ids=[bay.pk for scope_map in maps for bay in scope_map.values()])
+        return lambda bay: self._row_display.shows("bay", bay.pk)
+
+    def _module_display(self, table_data):
+        """Return the ModuleDisplay of the bays, types and modules of *table_data*: one query for each model."""
+        options = [option for row in table_data for option in row.get("carrier_install_options", ())]
+        bay_ids = [row.get("module_bay_id") for row in table_data] + [option["bay_id"] for option in options]
+        bay_ids += [
+            row["serial_conflict_module"].module_bay_id for row in table_data if row.get("serial_conflict_visible")
+        ]
+        type_ids = [row.get("module_type_id") for row in table_data] + [option["module_type_id"] for option in options]
+        type_ids += [row.get("model_incomplete_target_pk") for row in table_data]
+        device_type_ids = [row.get("device_type_incomplete_target_pk") for row in table_data]
+        module_ids = [row.get("installed_module_id") for row in table_data]
+        return ModuleDisplay(
+            self, bay_ids=bay_ids, type_ids=type_ids, device_type_ids=device_type_ids, module_ids=module_ids
+        )
+
+    def _show_viewable_objects(self, table_data, shown, writable):
+        """Name and link the bays and types of *table_data* that the user may view; drop the module pks it may not see."""
+        for row in table_data:
+            hidden = bool(row.get("installed_module_id")) and not shown.shows("module", row["installed_module_id"])
+            if hidden:
+                # Each control of an installed module sends its pk, so a module that the user cannot see has none.
+                del row["installed_module_id"]
+            # The interface writers, the comparison dialog and the selected installs read the module in the view
+            # scope, not by a change grant.
+            row["module_outside_view"] = hidden or (
+                bool(row.get("installed_module_id")) and not writable.accepts_module(row["installed_module_id"])
+            )
+            if (bay_id := row.get("module_bay_id")) is not None:
+                row["module_bay"] = shown.name("bay", bay_id)
+                row["module_bay_url"] = shown.url("bay", bay_id)
+                if not writable.accepts_bay(bay_id):
+                    # The Move form posts the bay pk, and the Move refuses a bay outside the view scope.
+                    row["can_move_from"] = False
+                if not shown.shows("bay", bay_id):
+                    if suggestion := row.get("type_suggestion"):
+                        item = {"entPhysicalModelName": row["model"], "entPhysicalDescr": row["description"]}
+                        suggestion["description"] = self._suggest_type_mapping(item, None)["description"]
+            if (type_id := row.get("module_type_id")) is not None:
+                row["module_type"] = shown.name("type", type_id)
+                row["module_type_url"] = shown.url("type", type_id)
+            if row.get("model_incomplete") and not shown.shows("type", row["model_incomplete_target_pk"]):
+                # The Fix Model badge names the installed type and posts its pk.
+                for key in [key for key in row if key.startswith("model_incomplete")]:
+                    del row[key]
+            if row.get("device_type_incomplete") and not shown.shows(
+                "device_type", row["device_type_incomplete_target_pk"]
+            ):
+                # The Fix Device Type badge names the device type and posts its pk.
+                for key in [key for key in row if key.startswith("device_type_incomplete")]:
+                    del row[key]
+            if row.get("serial_conflict_visible"):
+                row["serial_conflict_bay_name"] = shown.name("bay", row["serial_conflict_module"].module_bay_id)
+
+    def _decide_installs(self, table_data, usable):
+        """Offer the Install of each row that ``install_refusal`` allows, and the carriers that *usable* accepts."""
+        for row in table_data:
+            if "carrier_install_options" in row:
+                options = [
+                    option
+                    for option in row["carrier_install_options"]
+                    if usable.accepts_type(option["module_type_id"]) and usable.accepts_bay(option["bay_id"])
+                ]
+                if options:
+                    row["carrier_install_options"] = options
+                else:
+                    del row["carrier_install_options"]
+            facts = row.get("_install")
+            if facts is None:
+                continue
+            # A missing type can come before the install, so only a resolved type outside the scope refuses.
+            row["_install_type_usable"] = row.get("module_type_id") is None or usable.accepts_type(
+                row["module_type_id"]
+            )
+            # A provider brings the bay with its module, so only a matched bay outside the scope refuses.
+            row["_install_bay_usable"] = row.get("module_bay_id") is None or usable.accepts_bay(row["module_bay_id"])
+            if row.get("can_install") and install_refusal(
+                **facts,
+                type_usable=row["_install_type_usable"],
+                bay_found=usable.accepts_bay(row.get("module_bay_id")),
+                held=row.get("install_held", False),
+            ):
+                row["can_install"] = False
 
     @staticmethod
     def _mark_grant_rows(table_data, *, grants_enabled):
@@ -1396,13 +2132,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         Mark the rows a selected or branch install may act on, and give each top-level row its branch list.
 
         A row is selectable when it is main inventory with a positive index that one row alone shows, it is
-        not Integrated, and it is not on a member that the user may not view. A branch list holds the
-        top-level row and its sub-rows that are selectable, in table order, each with its write target.
+        not Integrated, and it is not on a member, below a bay or in a bay with a module that the user may not view.
+        A branch list holds the top-level row and its sub-rows that are selectable, in table order, each with its
+        write target. A top-level row offers Install Branch only when its branch list holds an installable sub-row.
         """
         emitted = Counter(coerce_positive_int(row.get("ent_physical_index")) for row in table_data)
         branch = None
+        selectable_by_index = {}
         for row in table_data:
             index = coerce_positive_int(row.get("ent_physical_index"))
+            placement = Placement.of(row)
             row["selectable"] = bool(
                 grants_enabled
                 and index is not None
@@ -1410,11 +2149,41 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 and row.get("_source") != OOB_INVENTORY_SOURCE
                 and row.get("status") != "Integrated"
                 and not row.get("member_withheld")
+                and not row.get("bay_withheld")
+                and not row.get("module_outside_view")
+                and not row.get("member_unattributed")
+                and not _install_refused(row)
+                # The row's bay comes with the modules of the provider and the parent row, so a withheld one withholds it.
+                and (
+                    placement.bay_id is not None
+                    or all(
+                        selectable_by_index.get(index, False)
+                        for index in (placement.provider_index, placement.parent_index)
+                        if index is not None
+                    )
+                )
             )
+            if (index := entity_index(row.get("ent_physical_index"))) is not None:
+                selectable_by_index[index] = row["selectable"]
             if row.get("depth", 0) == 0:
                 branch = row["branch_rows"] = []
+                # The bays of the children of a matched empty bay come with its module, which the holder refuses.
+                if row.get("install_withheld"):
+                    branch = None
             if branch is not None and row["selectable"]:
-                branch.append([index, row["selected_device_id"]])
+                branch.append([index, row["selected_device_id"], *Placement.of(row).columns])
+        BaseModuleTableView._mark_install_branch_offers(
+            [row for row in table_data if row.get("depth", 0) == 0], table_data
+        )
+
+    @staticmethod
+    def _mark_install_branch_offers(top_rows, table_data):
+        """Offer Install Branch on each top-level row whose branch list names a sub-row marked installable."""
+        installable = {
+            coerce_positive_int(row.get("ent_physical_index")) for row in table_data if row.get("_branch_installable")
+        }
+        for top in top_rows:
+            top["has_installable_children"] = any(entry[0] in installable for entry in top.get("branch_rows", []))
 
     @staticmethod
     def _mark_verify_rows(table_data):
@@ -1439,7 +2208,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for row in table_data:
             index = coerce_positive_int(row.get("ent_physical_index"))
             if index is not None:
-                rows.setdefault(index, [index, row["selected_device_id"], row["selectable"]])
+                # A row that the manifest does not authorize signs no placement: its bay can be one the user cannot see.
+                placement = Placement.of(row) if row["selectable"] else Placement()
+                target = signed_device_id(row, table.device.pk)
+                rows.setdefault(index, [index, target, row["selectable"], *placement.columns])
         return sign_module_grant(
             page_device_id=table.device.pk,
             device_id=table.device.pk,
@@ -1456,11 +2228,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """Identify ENTITY-MIB items that should be treated as transparent parents."""
         transparent_indices: set = set()
         for item in inventory_data:
-            idx = item.get("entPhysicalIndex")
-            if idx is None:
-                continue
-            if ignore_cache.get(idx) == "transparent":
-                transparent_indices.add(idx)
+            key = inventory_row_key(item)
+            # Only a row with an index is an ancestor, so only its index is ever looked up here.
+            if key[0] == "index" and ignore_cache.get(key) == "transparent":
+                transparent_indices.add(key[1])
         return transparent_indices
 
     @classmethod
@@ -1486,7 +2257,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
         policy_cache = {}
         owners = cls._attribute_to_members(obj, inventory_data, vc_members, policy)
-        serial_key = policy.chassis_serial_key()
 
         def policy_for(device):
             if device.pk not in policy_cache:
@@ -1494,14 +2264,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 policy_cache[device.pk] = {
                     "manufacturer": manufacturer,
                     "ignore_rules": policy.rules_for(manufacturer),
-                    "device_identity": DeviceIdentity.of(device, serial_key),
+                    "device_identity": DeviceIdentity.of(
+                        device,
+                        policy.device_serial_context(device),
+                        policy.serial_identity_rules.for_module_target(device),
+                    ),
                 }
             return policy_cache[device.pk]
 
         default_context = policy_for(obj)
         item_contexts = {}
         for item in inventory_data:
-            item_key = _inventory_item_key(item)
+            item_key = inventory_row_key(item)
             if item.get("_source") == OOB_INVENTORY_SOURCE:
                 selected_device, resolution_source = obj, OOB_INVENTORY_SOURCE
             else:
@@ -1516,7 +2290,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     @staticmethod
     def _ignore_policy_for_item(item, ignore_contexts, default_rules, default_device_identity):
         """Return one item's attributed policy, or the caller's default policy."""
-        context = ignore_contexts.get(_inventory_item_key(item)) if ignore_contexts is not None else None
+        context = ignore_contexts.get(inventory_row_key(item)) if ignore_contexts is not None else None
         if context is None:
             return default_rules, default_device_identity
         return context["ignore_rules"], context["device_identity"]
@@ -1584,7 +2358,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
 
         def cached_action(ancestor):
-            return ignore_cache.get(ancestor.get("entPhysicalIndex"))
+            return ignore_cache.get(inventory_row_key(ancestor))
 
         top_items = []
         for item in inventory_data:
@@ -1597,14 +2371,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 ignore_rules,
                 device_identity,
             )
-            if item.get("_from_transceiver_api"):
-                idx = item.get("entPhysicalIndex")
+            if item.get(TRANSCEIVER_API_ROW_KEY):
                 action = (
-                    ignore_cache.get(idx)
-                    if idx is not None
+                    ignore_cache[key]
+                    if (key := inventory_row_key(item)) in ignore_cache
                     else _check_ignore_rules(
                         item,
-                        index_map.get(item.get("entPhysicalContainedIn")),
+                        index_map.get(entity_index(item.get("entPhysicalContainedIn"))),
                         item_rules,
                         index_map,
                         item_device_identity,
@@ -1627,13 +2400,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             admitting_rules = _admitting_rules(item, item_rules)
             if not admitting_rules:
                 continue
-            idx = item.get("entPhysicalIndex")
             action = (
-                ignore_cache.get(idx)
-                if idx is not None
+                ignore_cache[key]
+                if (key := inventory_row_key(item)) in ignore_cache
                 else _check_ignore_rules(
                     item,
-                    index_map.get(item.get("entPhysicalContainedIn")),
+                    index_map.get(entity_index(item.get("entPhysicalContainedIn"))),
                     item_rules,
                     index_map,
                     item_device_identity,
@@ -1663,45 +2435,26 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # Mark only rows that reach the table at top level. A Cisco converter is class
             # "other" too, but it hangs under a container and keeps its own name.
             if any(rule.prefer_description for rule in admitting_rules):
-                item = {**item, _PREFER_DESCRIPTION: True}
+                item = presentation_copy(item, **{_PREFER_DESCRIPTION: True})
             top_items.append(item)
         return top_items
 
     @staticmethod
-    def _compute_all_bays(device_bays: dict, module_scoped_bays: dict) -> dict:
+    def _all_bays_scope(device_bays: dict, module_scoped_bays: dict) -> ChainMap:
         """
-        Build a deterministic flat bay lookup from module-scoped and device bays.
+        Return every bay of a device for a row without a parent module: its device bays and its modules' bays.
 
-        Module IDs are sorted so the first-match-wins behaviour is stable across
-        runs (lower PK wins on collision).  Device-level bays are merged last so
-        they always take precedence over module-scoped bays.
-
-        Logs a DEBUG message when the same bay name appears in more than one
-        module scope.
+        The scope keeps two bays of one name apart, so the bay decision can see that a name is ambiguous.
 
         Args:
             device_bays (dict): Device-level bays keyed by name.
             module_scoped_bays (dict): Bay lookups keyed by module ID.
 
         Returns:
-            dict: A flat bay lookup with device-level bays taking precedence.
+            ChainMap: The maps of the device bays, then one map per module in pk order.
 
         """
-        module_bay_flat: dict = {}
-        collision_names: set = set()
-        for mid in sorted(module_scoped_bays):
-            for name, bay in module_scoped_bays[mid].items():
-                if name in module_bay_flat:
-                    collision_names.add(name)
-                else:
-                    module_bay_flat[name] = bay
-        all_bays = {**module_bay_flat, **device_bays}
-        if collision_names:
-            logger.debug(
-                "Module-scoped bay name collisions (first-match by module PK kept): %s",
-                sorted(collision_names),
-            )
-        return all_bays
+        return ChainMap(*_scope_maps(device_bays), *(module_scoped_bays[mid] for mid in sorted(module_scoped_bays)))
 
     def _build_table_rows(
         self,
@@ -1733,24 +2486,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         }
 
         table_data = []
-        owners = None  # read once, only when a row has no attributed context
 
         for item in top_items:
-            ignore_context = ignore_contexts.get(_inventory_item_key(item))
-            if ignore_context is None:
-                if owners is None:
-                    rows = [*index_map.values(), *(row for row in top_items if row.get("entPhysicalIndex") is None)]
-                    owners = self._attribute_to_members(obj, rows, vc_members, self._inventory_policy)
-                target_device, resolution_source = owners[_inventory_item_key(item)]
-                target_ignore_rules = ignore_rules
-                target_device_identity = device_identity
-                target_manufacturer = manufacturer
-            else:
-                target_device = ignore_context["selected_device"]
-                resolution_source = ignore_context["resolution_source"]
-                target_ignore_rules = ignore_context["ignore_rules"]
-                target_device_identity = ignore_context["device_identity"]
-                target_manufacturer = ignore_context["manufacturer"]
+            # Every row has a context, and a presentation copy keeps the key of its row.
+            ignore_context = ignore_contexts[inventory_row_key(item)]
+            target_device = ignore_context["selected_device"]
+            resolution_source = ignore_context["resolution_source"]
+            target_ignore_rules = ignore_context["ignore_rules"]
+            target_device_identity = ignore_context["device_identity"]
+            target_manufacturer = ignore_context["manufacturer"]
             target_context = member_contexts.get(target_device.id) or member_contexts.get(obj.id)
             if target_context is None:
                 continue
@@ -1774,7 +2518,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     def _build_member_contexts(self, obj, vc_members, items):
         """Build per-member bay context data used for row resolution of the inventory *items*."""
-        from dcim.models import Device, Interface
+        from dcim.models import Device, Interface, ModuleBay
 
         server_key = getattr(self, "_active_server_key", None) or self.librenms_api.server_key
         # One lookup for every row: the writer binds a held port only to its one holder.
@@ -1797,6 +2541,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         viewable_member_ids = set(
             self.restricted_queryset(Device).filter(pk__in=member_ids).values_list("pk", flat=True)
         )
+        viewable_bay_ids = set(
+            self.restricted_queryset(ModuleBay).filter(device_id__in=member_ids).values_list("pk", flat=True)
+        )
         for member in context_members:
             # A member the user may not view contributes no bay, module or interface to its rows.
             withheld = member.pk not in viewable_member_ids
@@ -1804,12 +2551,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             interfaces_by_pk, interfaces_by_name, interfaces_by_module = (
                 ({}, {}, {}) if withheld else self._build_interface_indexes(member)
             )
+            all_bays = self._all_bays_scope(device_bays, module_scoped_bays)
             member_contexts[member.id] = {
                 "device": member,
                 "withheld": withheld,
                 "device_bays": device_bays,
+                "hint_bays": self._displayable_lone_empty_bays(device_bays),
+                # A row that matches one of these bays, or sits below such a row, names no bay and offers no action.
+                "hidden_bay_ids": frozenset(
+                    bay.pk for bays in all_bays.maps for bay in bays.values() if bay.pk not in viewable_bay_ids
+                ),
                 "module_scoped_bays": module_scoped_bays,
-                "all_bays": self._compute_all_bays(device_bays, module_scoped_bays),
+                "all_bays": all_bays,
                 "sibling_counts": {mid: len(bays) for mid, bays in module_scoped_bays.items()},
                 "interfaces_by_pk": interfaces_by_pk,
                 "interfaces_by_name": interfaces_by_name,
@@ -1921,6 +2674,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             candidate_module_id not in {None, installed_module_id}
             or current_port_id not in {None, port_id}
             or interface.pk not in target_context["changeable_interface_ids"]
+            or not row.get("_own_module")
         ):
             # The writer refuses this bind, so it skips the template adoption too.
             row.pop("can_update_interface_binding", None)
@@ -1933,23 +2687,37 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         row["can_update_interface_binding"] = True
 
+    def _displayable_lone_empty_bays(self, device_bays) -> dict:
+        """Return ``{name: bay}`` of the empty device bays that the holder hint may name: lone and shown to the user."""
+        from dcim.models import ModuleBay
+
+        lone = dict(_empty_lone_bays(device_bays))
+        if not lone:
+            return {}
+        shown = set(
+            displayable(self, ModuleBay).filter(pk__in=[bay.pk for bay in lone.values()]).values_list("pk", flat=True)
+        )
+        return {name: bay for name, bay in lone.items() if bay.pk in shown}
+
     def _activate_row_context(self, target_context, selected_device):
         """Select the device-specific state used while one inventory row is built."""
         self._current_device_bays = target_context.get("device_bays") or {}
+        self._current_hint_bays = target_context.get("hint_bays") or {}
+        self._current_all_bays = target_context.get("all_bays") or {}
         self._current_foreign_indices = getattr(self, "_foreign_indices_by_device", {}).get(
             selected_device.id, frozenset()
         )
         selected_type = getattr(selected_device, "device_type", None)
         manufacturer = getattr(selected_type, "manufacturer", None)
         self._current_manufacturer = manufacturer
-        self._current_manufacturer_id = getattr(manufacturer, "id", None)
-        self._current_manufacturer_name = getattr(manufacturer, "name", None)
         self._carrier_install_rules = self._carrier_install_rules_for(manufacturer)
 
     @staticmethod
     def _mark_built_in_candidate(row, item, index_map, ignore_rules, device_identity, selected_device):
         """Give a top-level row the facts of its "Mark built-in" action when its unit is a candidate."""
-        candidate = built_in_candidate(item, index_map, device_identity, has_bay=bool(row.get("module_bay_id")))
+        # An ambiguous bay places no install, but it names a bay, so the row is no built-in unit.
+        has_bay = bool(row.get("module_bay_id")) or row.get("status") == "Ambiguous Bay"
+        candidate = built_in_candidate(item, index_map, device_identity, has_bay=has_bay)
         if candidate is None:
             return
         device_type = selected_device.device_type
@@ -1998,12 +2766,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             depth=0,
             manufacturer=manufacturer,
             sibling_counts=target_context["sibling_counts"],
-            normalized_serial=self._normalized_item_serial(item, manufacturer),
         )
+        row[_INVENTORY_ROW] = item
         row["selected_device_id"] = selected_device.id
         row["selected_device_name"] = selected_device.name
         row["member_resolution_source"] = resolution_source
+        row["member_unattributed"] = resolution_source == UNATTRIBUTED_SOURCE
         row["member_withheld"] = target_context["withheld"]
+        row["bay_withheld"] = row.get("module_bay_id") in target_context["hidden_bay_ids"]
+        self._describe_type_fixes_without_page_device(row, item)
         self._apply_carrier_install_rules(row, item, selected_device)
         self._attach_interface_match(row, item, target_context)
         parent_row_idx = len(table_data)
@@ -2015,7 +2786,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # _build_row already ran the same pure _suggest_bay_mapping(item, all_bays,
         # scope_preserved=False) and only omits model_suggestion when it returned nothing, so
         # there is no second suggestion to recover here.
-        if row.get("status") == "No Bay" and "model_suggestion" not in row and not row["member_withheld"]:
+        # The table withholds the fix on an unattributed row (see withheld_actions).
+        if (
+            row.get("status") == "No Bay"
+            and "model_suggestion" not in row
+            and not row.get("bay_suggestion_withheld")
+            and not row["member_withheld"]
+        ):
             device_type = getattr(selected_device, "device_type", None)
             if device_type:
                 row["device_type_incomplete"] = True
@@ -2029,15 +2806,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         parent_module_id = None
         parent_bay_matched_but_uninstalled = False
         parent_installed_module = None
-        if row.get("module_bay_id"):
-            matched_bay = item_bays.get(row["module_bay"])
-            if matched_bay and hasattr(matched_bay, "installed_module") and matched_bay.installed_module:
+        matched_bay = row.get("_module_bay")
+        if matched_bay is not None:
+            if getattr(matched_bay, "installed_module", None):
                 parent_module_id = matched_bay.installed_module.pk
                 parent_installed_module = matched_bay.installed_module
             else:
                 parent_bay_matched_but_uninstalled = True
+        # A row whose bay is ambiguous has no module, so its children find no bay either.
+        parent_ambiguous = row.get("status") == "Ambiguous Bay"
 
-        if parent_bay_matched_but_uninstalled:
+        if parent_bay_matched_but_uninstalled or parent_ambiguous:
             child_bays = {}
         elif parent_module_id:
             child_bays = target_context["module_scoped_bays"].get(parent_module_id, {})
@@ -2054,7 +2833,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Parallel state: was the scope inherited from an unmatched ancestor?
         # Used to suppress mapping suggestions whose target bays would be at
         # the wrong physical level.
-        scope_preserved_init = not (parent_module_id or parent_bay_matched_but_uninstalled)
+        scope_preserved_init = not (parent_module_id or parent_bay_matched_but_uninstalled or parent_ambiguous)
         scope_preserved_by_depth = {0: scope_preserved_init}
         # Parallel state: is the empty scope specifically because an installed
         # module's type has no bay templates defined?  Distinct from
@@ -2063,6 +2842,33 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # unmatched containers so deeply-nested items still show the right hint.
         scope_empty_installed_bays_init = bool(parent_module_id) and not child_bays
         scope_empty_installed_bays_by_depth = {0: scope_empty_installed_bays_init}
+        # Parallel state: is the scope empty because an ancestor row's bay is ambiguous?
+        scope_ambiguous_init = parent_ambiguous
+        scope_ambiguous_by_depth = {0: scope_ambiguous_init}
+        # The row whose module brings the bays of a scope: the nearest ancestor with a matched, empty bay.
+        provider_init = row.get("ent_physical_index") if parent_bay_matched_but_uninstalled else None
+        provider_by_depth = {0: provider_init}
+        # The nearest row above whose module holds the bay; an Integrated row is part of the card above it.
+        parent_row_init = row.get("ent_physical_index")
+        parent_row_by_depth = {0: parent_row_init}
+        # The row whose installed module holds the scope's bays, and whether that module is not the row's own.
+        holder_init = (row.get("ent_physical_index"), not row.get("_own_module")) if parent_module_id else None
+        holder_by_depth = {0: holder_init}
+        # The scope that each row gives its children, so the children of an Integrated row take its card's scope.
+        # Only a valid index is a key here: rows without one are distinct rows that no other row names.
+        child_scopes = {}
+        if (row_index := entity_index(row.get("ent_physical_index"))) is not None:
+            child_scopes[row_index] = (
+                target_context,
+                child_bays,
+                scope_uninstalled_init,
+                scope_preserved_init,
+                scope_empty_installed_bays_init,
+                scope_ambiguous_init,
+                provider_init,
+                parent_row_init,
+                holder_init,
+            )
         parent_ent_idx = item.get("entPhysicalIndex")
         if parent_ent_idx is None:
             return
@@ -2076,8 +2882,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             ignore_contexts=ignore_contexts,
         )
         target_context_by_depth = {0: target_context}
+        # A row below a row whose bay the user may not view depends on that bay, so it is withheld too.
+        withheld_by_depth = {0: row["bay_withheld"]}
         for depth, sub_item in sub_items:
-            sub_policy = ignore_contexts.get(_inventory_item_key(sub_item))
+            sub_policy = ignore_contexts.get(inventory_row_key(sub_item))
             if sub_policy is None:
                 sub_selected_device = selected_device
                 sub_resolution_source = resolution_source
@@ -2100,11 +2908,19 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_empty_installed_bays = scope_empty_installed_bays_by_depth.get(
                     depth, scope_empty_installed_bays_init
                 )
+                scope_ambiguous = scope_ambiguous_by_depth.get(depth, scope_ambiguous_init)
+                provider = provider_by_depth.get(depth, provider_init)
+                parent_row = parent_row_by_depth.get(depth, parent_row_init)
+                holder = holder_by_depth.get(depth, holder_init)
+                above_withheld = withheld_by_depth.get(depth, row["bay_withheld"])
             else:
                 scope_bays = sub_target_context["all_bays"]
                 scope_uninstalled = False
                 scope_preserved = False
                 scope_empty_installed_bays = False
+                scope_ambiguous = False
+                provider = parent_row = holder = None
+                above_withheld = False
             self._activate_row_context(sub_target_context, sub_selected_device)
             sub_row = self._build_row(
                 sub_item,
@@ -2117,39 +2933,64 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_uninstalled=scope_uninstalled,
                 scope_preserved=scope_preserved,
                 scope_empty_installed_bays=scope_empty_installed_bays,
-                normalized_serial=self._normalized_item_serial(sub_item, sub_manufacturer),
+                scope_ambiguous=scope_ambiguous,
+                scope_holder_other=bool(holder and holder[1]),
             )
+            sub_row[_INVENTORY_ROW] = sub_item
             sub_row["selected_device_id"] = sub_selected_device.id
             sub_row["selected_device_name"] = sub_selected_device.name
             sub_row["member_resolution_source"] = sub_resolution_source
+            sub_row["member_unattributed"] = sub_resolution_source == UNATTRIBUTED_SOURCE
             sub_row["member_withheld"] = sub_target_context["withheld"]
+            sub_row["bay_withheld"] = (
+                above_withheld or sub_row.get("module_bay_id") in sub_target_context["hidden_bay_ids"]
+            )
+            withheld_by_depth[depth + 1] = sub_row["bay_withheld"]
+            sub_row["_bay_provider"] = provider
+            sub_row["_parent_row"] = parent_row
+            sub_row["_bay_holder"] = holder[0] if holder else None
+            self._describe_type_fixes_without_page_device(sub_row, sub_item)
             self._apply_carrier_install_rules(sub_row, sub_item, sub_selected_device)
             self._attach_interface_match(sub_row, sub_item, sub_target_context)
             table_data.append(sub_row)
+            parent_row_by_depth[depth + 1] = sub_row.get("ent_physical_index")
 
             # Update bay scope for children of this sub-item.
-            if sub_row.get("module_bay_id"):
-                matched_sub_bay = scope_bays.get(sub_row["module_bay"])
-                if (
-                    matched_sub_bay
-                    and hasattr(matched_sub_bay, "installed_module")
-                    and matched_sub_bay.installed_module
-                ):
+            matched_sub_bay = sub_row.get("_module_bay")
+            if matched_sub_bay is not None:
+                if getattr(matched_sub_bay, "installed_module", None):
                     sub_module_id = matched_sub_bay.installed_module.pk
                     sub_bays = sub_target_context["module_scoped_bays"].get(sub_module_id, {})
                     bays_by_depth[depth + 1] = sub_bays
                     scope_uninstalled_by_depth[depth + 1] = False
                     scope_preserved_by_depth[depth + 1] = False
                     scope_empty_installed_bays_by_depth[depth + 1] = not sub_bays
+                    provider_by_depth[depth + 1] = None
+                    holder_by_depth[depth + 1] = (sub_row.get("ent_physical_index"), not sub_row.get("_own_module"))
                 else:
                     bays_by_depth[depth + 1] = {}
                     scope_uninstalled_by_depth[depth + 1] = True
                     scope_preserved_by_depth[depth + 1] = False
                     scope_empty_installed_bays_by_depth[depth + 1] = False
+                    provider_by_depth[depth + 1] = sub_row.get("ent_physical_index")
+                    holder_by_depth[depth + 1] = None
+                scope_ambiguous_by_depth[depth + 1] = False
+            elif sub_row.get("status") == "Ambiguous Bay":
+                # A row whose bay is ambiguous has no module, so its children find no bay either.
+                bays_by_depth[depth + 1] = {}
+                scope_uninstalled_by_depth[depth + 1] = False
+                scope_preserved_by_depth[depth + 1] = False
+                scope_empty_installed_bays_by_depth[depth + 1] = False
+                scope_ambiguous_by_depth[depth + 1] = True
+                provider_by_depth[depth + 1] = None
+                holder_by_depth[depth + 1] = None
             else:
                 # Preserve parent scope for unmatched intermediate containers
                 bays_by_depth[depth + 1] = scope_bays
                 scope_uninstalled_by_depth[depth + 1] = scope_uninstalled
+                scope_ambiguous_by_depth[depth + 1] = scope_ambiguous
+                provider_by_depth[depth + 1] = provider
+                holder_by_depth[depth + 1] = holder
                 # Integrated children (e.g. Nokia MDA fused into a XIOM) share
                 # the integrating ancestor's bay scope at the correct hierarchical
                 # level, so propagate the parent's scope_preserved flag rather
@@ -2160,28 +3001,66 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 else:
                     scope_preserved_by_depth[depth + 1] = True
                 scope_empty_installed_bays_by_depth[depth + 1] = scope_empty_installed_bays
+            integrated_in = entity_index(sub_row.get("integrated_in_index"))
+            integrating = child_scopes.get(integrated_in) if integrated_in is not None else None
+            if integrating is not None and integrating[0] is sub_target_context:
+                # The Integrated row is part of the card of its integrating row, so its children take that scope.
+                (
+                    _context,
+                    bays_by_depth[depth + 1],
+                    scope_uninstalled_by_depth[depth + 1],
+                    scope_preserved_by_depth[depth + 1],
+                    scope_empty_installed_bays_by_depth[depth + 1],
+                    scope_ambiguous_by_depth[depth + 1],
+                    provider_by_depth[depth + 1],
+                    parent_row_by_depth[depth + 1],
+                    holder_by_depth[depth + 1],
+                ) = integrating
+            if (sub_index := entity_index(sub_row.get("ent_physical_index"))) is not None:
+                child_scopes[sub_index] = (
+                    sub_target_context,
+                    bays_by_depth[depth + 1],
+                    scope_uninstalled_by_depth[depth + 1],
+                    scope_preserved_by_depth[depth + 1],
+                    scope_empty_installed_bays_by_depth[depth + 1],
+                    scope_ambiguous_by_depth[depth + 1],
+                    provider_by_depth[depth + 1],
+                    parent_row_by_depth[depth + 1],
+                    holder_by_depth[depth + 1],
+                )
 
-            if sub_selected_device == selected_device and sub_row.get("can_install"):
-                table_data[parent_row_idx]["has_installable_children"] = True
+            # A child that no member reported can sit on any member, so it installs with no branch.
+            installs_here = (
+                sub_selected_device == selected_device
+                and not sub_row["member_unattributed"]
+                and not sub_row["bay_withheld"]
+            )
+            if installs_here and sub_row.get("can_install"):
+                sub_row["_branch_installable"] = True
             # When parent bay is uninstalled, sub-rows have empty bays so
             # can_install is False, but module_type_id is still resolved.
             # Use it to enable "Install Branch" without a second resolve pass.
             elif (
-                sub_selected_device == selected_device
+                installs_here
                 and parent_bay_matched_but_uninstalled
                 and sub_row.get("module_type_id")
+                and not _install_refused(sub_row)
+                # The bays of such a child come with its parent, so a parent that cannot be created gives none.
+                and not _install_refused(table_data[parent_row_idx])
             ):
-                table_data[parent_row_idx]["has_installable_children"] = True
+                sub_row["_branch_installable"] = True
 
         # If the installed module's type has no bay templates but has LibreNMS
         # sub-items, flag the parent row so the table can render a "Fix Model"
         # badge linking directly to the module type for quick editing.
+        # A child that no member reported gives no suggestion; the table withholds the fix on such a parent.
         if parent_installed_module and not child_bays:
             first_no_bay_child_idx = None
             for i in range(parent_row_idx + 1, len(table_data)):
                 if (
                     table_data[i].get("selected_device_id") == selected_device.id
                     and table_data[i].get("no_bay_reason") == "empty_parent_bays"
+                    and not table_data[i].get("member_unattributed")
                 ):
                     first_no_bay_child_idx = i
                     break
@@ -2203,7 +3082,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     child_item
                 )
 
-    def _merge_transceiver_data(self, inventory_data, ports_data=None, *, manufacturer=None):  # noqa: C901
+    def _merge_transceiver_data(self, inventory_data, ports_data=None, *, serial_context: SerialContext):  # noqa: C901
         """
         Merge transceiver API data with entity inventory.
 
@@ -2214,8 +3093,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         - For transceivers matching existing inventory items: supplement
           entPhysicalModelName if empty. An item matches by entity_physical_index when its
           ifIndex agrees with the transceiver port's ifIndex and it has no other real serial,
-          else by that ifIndex when its serial is the transceiver's or it has neither model
-          nor serial.
+          else by that ifIndex when its serial is an identity of the transceiver's or it has
+          neither model nor serial.
         - For transceivers NOT in inventory: create synthetic inventory items
           so they appear in the modules table
 
@@ -2233,25 +3112,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return inventory_data, None
 
         # LibreNMS may return SNMP entity indices as ints on one endpoint and numeric strings on
-        # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300). Coerce both sides to int
-        # so a matching ENTITY row is found instead of caching a duplicate synthetic transceiver.
-        # Local helper to avoid shadowing/duplicating the module-level _try_int the feature stack
-        # adds with the same semantics.
-        def _coerce_idx(value):
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return None
+        # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300); entity_index reads both.
 
         # Build lookup of existing inventory items by index and serial
         inv_by_index = {
-            idx: item for item in inventory_data if (idx := _coerce_idx(item.get("entPhysicalIndex"))) is not None
+            idx: item for item in inventory_data if (idx := entity_index(item.get("entPhysicalIndex"))) is not None
         }
-        serial_key = vc_serial_key(manufacturer)
-        inv_serials = {s for item in inventory_data if (s := serial_key(item.get("entPhysicalSerialNum")))}
+        inv_serials = group_serials(
+            inventory_data, serial_context, serial=lambda item: item.get("entPhysicalSerialNum")
+        )
         inv_by_ifindex = {}
         for item in inventory_data:
-            if (if_index := _coerce_idx(item.get("ifIndex"))) is not None:
+            if (if_index := entity_index(item.get("ifIndex"))) is not None:
                 inv_by_ifindex[if_index] = None if if_index in inv_by_ifindex else item
 
         # Build port_id → interface label lookup for better synthetic item naming
@@ -2260,39 +3132,35 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Types that are containers, not real transceiver modules
 
         for txr in transceivers:
-            ent_idx = _coerce_idx(txr.get("entity_physical_index"))
-            if ent_idx is None or ent_idx <= 0:
+            ent_idx = entity_index(txr.get("entity_physical_index"))
+            if ent_idx is None:
                 continue
 
-            port_id = txr.get("port_id")
-            try:
-                port_id = int(port_id) if port_id is not None else None
-            except (TypeError, ValueError):
-                port_id = None
+            port_id = normalize_librenms_port_id(txr.get("port_id"))
             port_meta = port_name_map.get(port_id, {}) if port_id else {}
             ifname = (port_meta.get("ifName") or "").strip() or None
             ifdescr = (port_meta.get("ifDescr") or "").strip() or None
-            port_ifindex = _coerce_idx(port_meta.get("ifIndex"))
+            port_ifindex = entity_index(port_meta.get("ifIndex"))
 
             # Junos reports the port's ifIndex as entity_physical_index, which can name an unrelated entity.
             existing = inv_by_index.get(ent_idx)
             index_taken = existing is not None
             if existing is not None and (
-                _names_another_part(existing, txr, serial_key)
-                or (port_ifindex is not None and _coerce_idx(existing.get("ifIndex")) not in {None, port_ifindex})
+                _never_an_optic(existing)
+                or _serials_not_one_part(existing, txr, serial_context)
+                or (port_ifindex is not None and entity_index(existing.get("ifIndex")) not in {None, port_ifindex})
             ):
                 existing = None
             if existing is None and port_ifindex is not None:
                 by_ifindex = inv_by_ifindex.get(port_ifindex)
-                if by_ifindex is not None and _ifindex_entity_is_the_optic(by_ifindex, txr, serial_key):
+                if by_ifindex is not None and _ifindex_entity_is_the_optic(by_ifindex, txr, serial_context):
                     existing = by_ifindex
             if existing is None and index_taken:
                 # A synthetic row would duplicate the unrelated entity's index.
                 continue
 
             model = _clean_librenms_value(txr.get("model"))
-            serial = _clean_librenms_value(txr.get("serial"))
-            serial_identity = serial_key(serial)
+            serial = display(txr.get("serial"))
             txr_type = _clean_librenms_value(txr.get("type"))
 
             # Skip containers and entries with no useful data
@@ -2308,11 +3176,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 existing_model = _clean_librenms_value(existing.get("entPhysicalModelName"))
                 if not existing_model and display_model:
                     existing["entPhysicalModelName"] = display_model
-                existing_serial = _clean_librenms_value(existing.get("entPhysicalSerialNum"))
+                existing_serial = display(existing.get("entPhysicalSerialNum"))
                 if not existing_serial and serial:
                     existing["entPhysicalSerialNum"] = serial
-                    if serial_identity:
-                        inv_serials.add(serial_identity)
+                    inv_serials.add(serial, existing)
                 if port_id:
                     existing["_librenms_port_id"] = port_id
                 if ifname:
@@ -2321,7 +3188,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     existing["_librenms_ifdescr"] = ifdescr
             else:
                 # Skip if serial already exists in ENTITY-MIB data (avoid duplicates)
-                if serial_identity and serial_identity in inv_serials:
+                if inv_serials.contains(serial):
                     continue
                 # Create synthetic inventory item for SFPs not in entity inventory
                 if ifname:
@@ -2341,7 +3208,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     "entPhysicalSerialNum": serial,
                     "entPhysicalDescr": txr_type,
                     "entPhysicalContainedIn": 0,
-                    "_from_transceiver_api": True,
+                    TRANSCEIVER_API_ROW_KEY: True,
                     "_librenms_port_id": port_id,
                     "_librenms_ifname": ifname,
                     "_librenms_ifdescr": ifdescr,
@@ -2349,8 +3216,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 inventory_data.append(synthetic)
                 # Update dedupe maps so subsequent iterations skip this entry
                 inv_by_index[ent_idx] = synthetic
-                if serial_identity:
-                    inv_serials.add(serial_identity)
+                inv_serials.add(serial, synthetic)
 
         # Nest synthetic transceivers under their parent inventory item by
         # matching the leading slash-separated path components of the synthetic
@@ -2374,20 +3240,25 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         (e.g. ``MDA 1/1`` for ``1/1/c1``, or ``XIOM 2/x1`` for ``2/x1/1/c2``
         if the MDA is missing). Items already nested by ENTITY-MIB
         (``entPhysicalContainedIn != 0``) and non-synthetic items are left untouched.
+        A fan, power supply, sensor or CPU holds no optic, so it is never the parent.
 
         Args:
             inventory_data (list): The inventory items to update.
 
         """
-        # Build name → index lookup once
-        name_to_index = {}
-        for it in inventory_data:
-            nm = (it.get("entPhysicalName") or "").strip()
-            if nm:
-                name_to_index.setdefault(nm, it.get("entPhysicalIndex"))
+        # Every named row that can hold an optic counts toward a match, so a row without an index can still make a
+        # name shared.
+        named_rows = [
+            (name, row)
+            for row in inventory_data
+            if _normalize_librenms_text(row.get("entPhysicalClass")) not in _NO_PORT_HOLDER_CLASSES
+            and (name := _normalize_librenms_text(row.get("entPhysicalName")))
+        ]
+        # Only an ENTITY-MIB row with a valid index can hold a row, so another transceiver API row is never a parent.
+        parents = {id(row): index for index, row in inventory_parents(inventory_data).items()}
 
         for it in inventory_data:
-            if not it.get("_from_transceiver_api"):
+            if not it.get(TRANSCEIVER_API_ROW_KEY):
                 continue
             if it.get("entPhysicalContainedIn"):
                 continue
@@ -2398,14 +3269,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # Try the longest prefix first, shortening one component at a time
             for i in range(len(parts) - 1, 0, -1):
                 prefix = "/".join(parts[:i])
-                parent_idx = None
-                for cand_name, cand_idx in name_to_index.items():
-                    if cand_name == prefix or cand_name.endswith(" " + prefix) or cand_name.endswith("/" + prefix):
-                        parent_idx = cand_idx
-                        break
-                if parent_idx and parent_idx != it.get("entPhysicalIndex"):
-                    it["entPhysicalContainedIn"] = parent_idx
-                    break
+                matches = [
+                    row
+                    for name, row in named_rows
+                    if row is not it and (name == prefix or name.endswith(" " + prefix) or name.endswith("/" + prefix))
+                ]
+                if not matches:
+                    continue
+                # Two members of one model both report "MDA 1/1", so a shared name names no parent.
+                if len(matches) == 1 and id(matches[0]) in parents:
+                    it["entPhysicalContainedIn"] = parents[id(matches[0])]
+                break
 
     def _enrich_inventory_port_identity(self, inventory_data, ports_data=None):  # noqa: C901
         """Backfill `_librenms_port_id` / labels for port-class inventory rows from LibreNMS ports data."""
@@ -2427,11 +3301,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for port in ports:
             if not isinstance(port, dict):
                 continue
-            try:
-                port_id = int(port.get("port_id"))
-            except (TypeError, ValueError):
-                continue
-            if port_id <= 0:
+            port_id = normalize_librenms_port_id(port.get("port_id"))
+            if port_id is None:
                 continue
 
             ifname = (port.get("ifName") or "").strip()
@@ -2454,13 +3325,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if _normalize_librenms_text(item.get("entPhysicalClass")).lower() != "port":
                 continue
 
-            port_id = item.get("_librenms_port_id")
-            try:
-                port_id = int(port_id) if port_id is not None else None
-            except (TypeError, ValueError):
-                port_id = None
+            port_id = normalize_librenms_port_id(item.get("_librenms_port_id"))
 
-            if port_id is None or port_id <= 0:
+            if port_id is None:
                 candidates = BaseModuleTableView._interface_name_candidates(item)
 
                 matched_ids = [label_to_port_id[label] for label in candidates if label in label_to_port_id]
@@ -2494,8 +3361,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             dict: Interface labels keyed by normalized port ID.
 
         """
-        port_ids = {txr.get("port_id") for txr in transceivers if txr.get("port_id")}
-        if not port_ids:
+        # Normalize first: a set of raw ids keeps True and drops 1, which True equals.
+        normalized_port_ids = {
+            port_id for txr in transceivers if (port_id := normalize_librenms_port_id(txr.get("port_id"))) is not None
+        }
+        if not normalized_port_ids:
             return {}
 
         if ports_data is None:
@@ -2509,23 +3379,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if not isinstance(ports, list):
             return {}
 
-        normalized_port_ids = set()
-        for raw_port_id in port_ids:
-            try:
-                port_id = int(raw_port_id)
-            except (TypeError, ValueError):
-                continue
-            if port_id > 0:
-                normalized_port_ids.add(port_id)
-
         port_map = {}
         for port in ports:
             if not isinstance(port, dict):
                 continue
-            try:
-                port_id = int(port.get("port_id"))
-            except (TypeError, ValueError):
-                continue
+            port_id = normalize_librenms_port_id(port.get("port_id"))
             if port_id not in normalized_port_ids:
                 continue
             ifname = (port.get("ifName") or "").strip()
@@ -2658,12 +3516,24 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return None
 
     @staticmethod
-    def _match_bay_by_interface_label(item, module_bays, accepted_bay_types):
-        """Infer bay names from interface labels when positional matching is unavailable."""
-        for port_index in BaseModuleTableView._extract_interface_port_indices(item):
-            for pattern in [f"SFP {port_index}", f"Port {port_index}", f"Bay {port_index}", f"Slot {port_index}"]:
-                if pattern in module_bays and module_bay_fits(module_bays[pattern], accepted_bay_types):
-                    return module_bays[pattern]
+    def _decide_bay_by_interface_label(item, scope, accepted_bay_types):
+        """Decide the bay from the port index of an interface label when positional matching is unavailable."""
+        names = [
+            pattern
+            for port_index in BaseModuleTableView._extract_interface_port_indices(item)
+            for pattern in [f"SFP {port_index}", f"Port {port_index}", f"Bay {port_index}", f"Slot {port_index}"]
+        ]
+        return BaseModuleTableView._decide_bay_by_names(names, scope, accepted_bay_types)
+
+    @staticmethod
+    def _decide_bay_by_names(names, scope, accepted_bay_types):
+        """Return the decision of the first name of *names* that names a fitting bay, or None when none does."""
+        for name in names:
+            bays = _bays_named(scope, name)
+            if len(bays) > 1:
+                return _SHARED_NAME
+            if bays and module_bay_fits(bays[0], accepted_bay_types):
+                return BayDecision(bays[0])
         return None
 
     def _get_sub_components(
@@ -2699,7 +3569,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             device_identity=device_identity,
             depth=1,
             results=results,
-            visited={parent_idx},
+            visited={inventory_row_key(parent)} if (parent := index_map.get(parent_idx)) is not None else set(),
             ignore_contexts=ignore_contexts,
         )
         return results
@@ -2721,11 +3591,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             visited = set()
         for child in children_by_parent.get(parent_idx, []):
             child_idx = child.get("entPhysicalIndex")
-            if child_idx is None:
+            # Rows at index 0 or without an index are distinct rows, so the row key tells them apart.
+            if (child_key := inventory_row_key(child)) in visited:
                 continue
-            if child_idx in visited:
-                continue
-            visited.add(child_idx)
+            visited.add(child_key)
             # Apply ignore rules: skip drops the item and its subtree; transparent
             # hides the item but promotes its children to the current depth level.
             parent_item = index_map.get(parent_idx)
@@ -2811,7 +3680,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         Returns:
             tuple: (device_bays, module_bays) where:
-                - device_bays: {name: bay} for device-level bays (module=None)
+                - device_bays: a ChainMap of {name: bay} for device-level bays (module=None); a repeated name
+                  gets a further map
                 - module_bays: {module_id: {name: bay}} for bays created by installed modules
 
         """
@@ -2821,6 +3691,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # prediction (get_module_adoptable_interface_names → naming-plugin rule lookup) reads
         # installed_module.device.device_type/platform, which is otherwise an N+1 per
         # installed-module row (all resolving to the same page device).
+        # Every bay decides a match; the view scope decides only what the table names and offers.
         bays = (
             ModuleBay.objects.filter(device=obj)
             .select_related(
@@ -2835,14 +3706,23 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "installed_module__module_type__interfacetemplates",
             )
         )
-        device_bays = {}
+        return BaseModuleTableView._partition_bays(prefetch_module_bay_types(bays))
+
+    @staticmethod
+    def _partition_bays(bays):
+        """Return ``(device bays keyed by name, {module id: bays keyed by name})`` of the bays of one device."""
+        # NetBox allows two device bays of one name, so each repeat of a name goes to a further map.
+        device_maps = [{}]
         module_scoped_bays = {}
-        for bay in prefetch_module_bay_types(bays):
+        for bay in bays:
             if bay.module_id:
                 module_scoped_bays.setdefault(bay.module_id, {})[bay.name] = bay
-            else:
-                device_bays[bay.name] = bay
-        return device_bays, module_scoped_bays
+                continue
+            free = next((names for names in device_maps if bay.name not in names), None)
+            if free is None:
+                device_maps.append(free := {})
+            free[bay.name] = bay
+        return ChainMap(*device_maps), module_scoped_bays
 
     def _accepted_bay_types(self, module_type):
         """Return the module bay types *module_type* fits, from one load per render."""
@@ -2885,6 +3765,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             rule_cache[manufacturer_id] = self._get_carrier_install_rules(manufacturer)
         return rule_cache[manufacturer_id]
 
+    def _describe_type_fixes_without_page_device(self, row, item):
+        """Leave the page device bay and manufacturer out of the type fixes of a row that no member reported."""
+        if not row["member_unattributed"]:
+            return
+        if row.get("type_suggestion"):
+            row["type_suggestion"] = self._suggest_type_mapping(item, None)
+        if row.get("module_type_create"):
+            row["module_type_create"].pop("manufacturer", None)
+
     def _apply_carrier_install_rules(self, row, item, selected_device):
         """
         Attach carrier_install_options to a No Bay row when configured rules match.
@@ -2908,7 +3797,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             selected_device (Device): The selected NetBox device.
 
         """
-        if row.get("status") != "No Bay":
+        # A carrier fills an empty bay, which does not resolve the ambiguous bay of the row above.
+        if row.get("status") != "No Bay" or row.get("no_bay_reason") == "ambiguous_parent":
             return
         # OOB controller rows are stamped read-only in _build_row; never offer carrier
         # install options on them either (this runs after _build_row, so the central
@@ -2918,12 +3808,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         device_bays = getattr(self, "_current_device_bays", None) or {}
         if not device_bays:
             return
-        empty_bays = [(name, bay) for name, bay in device_bays.items() if not getattr(bay, "installed_module", None)]
+        empty_bays = _empty_lone_bays(device_bays)
         if not empty_bays:
             return
         # Always expose empty bay names on No Bay rows so the table can
         # pre-fill an "Add Carrier Rule" form even when no rule matches.
-        row["device_empty_bay_names"] = [name for name, _ in empty_bays]
+        bay_shown = self._bay_shown(device_bays)
+        row["device_empty_bay_names"] = [name for name, bay in empty_bays if bay_shown(bay)]
+        # A mapping to a name that another bay of the row's scope carries leaves the row ambiguous.
+        all_bays = getattr(self, "_current_all_bays", None) or device_bays
+        row["mappable_bay_names"] = [name for name, _ in empty_bays if len(_bays_named(all_bays, name)) == 1]
 
         rules = getattr(self, "_carrier_install_rules", None) or []
         if not rules:
@@ -2994,19 +3888,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return None
 
     @staticmethod
-    def _build_bay_candidate_names(item, index_map, foreign_indices, include_normalized=False, norm_rules_bay=None):
+    def _build_bay_candidate_names(item, index_map, foreign_indices):
         """
         Build deduplicated candidate names for bay matching.
 
         Candidate order is stable: nearest parent container name first, then
-        interface/item label variants. Optionally appends normalized variants.
+        interface/item label variants.
 
         Args:
             item (dict): The inventory item to describe.
             index_map (dict): Inventory items keyed by physical index.
             foreign_indices (Container[int]): The indices that a device other than the row's target owns.
-            include_normalized (bool): Whether to append normalized name variants.
-            norm_rules_bay (list | None): Preloaded module bay normalization rules.
 
         Returns:
             list[str]: Candidate names in matching order.
@@ -3017,94 +3909,109 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for candidate in BaseModuleTableView._interface_name_candidates(item):
             if candidate not in candidate_names:
                 candidate_names.append(candidate)
-
-        if not include_normalized:
-            return candidate_names
-
-        from netbox_librenms_plugin.utils import apply_normalization_rules
-
-        normalized_extras = []
-        for name in candidate_names:
-            normalized = apply_normalization_rules(name, "module_bay", preloaded_rules=norm_rules_bay)
-            if normalized != name and normalized not in candidate_names and normalized not in normalized_extras:
-                normalized_extras.append(normalized)
-        return candidate_names + normalized_extras
+        return candidate_names
 
     @staticmethod
-    def _match_bay_for_item(
+    def _normalized_bay_aliases(names, norm_rules_bay, manufacturer):
+        """Return the module bay normalization of each of *names* that is new, in order: lookup aliases only."""
+        from netbox_librenms_plugin.utils import apply_normalization_rules
+
+        aliases = []
+        for name in names:
+            normalized = apply_normalization_rules(
+                name, "module_bay", manufacturer=manufacturer, preloaded_rules=norm_rules_bay
+            )
+            if normalized != name and normalized not in names and normalized not in aliases:
+                aliases.append(normalized)
+        return aliases
+
+    @staticmethod
+    def decide_bay(
         item,
         index_map,
-        module_bays,
+        scope,
         *,
         exact_mappings,
         regex_mappings,
-        manufacturer_id,
+        manufacturer,
         norm_rules_bay,
         foreign_indices,
         accepted_bay_types=frozenset(),
-    ):
+    ) -> BayDecision:
         """
-        Match an inventory item to a NetBox ModuleBay; the table and the installer both use this chain.
+        Decide the bay of an inventory row; the table, Install Branch, Install Selected and Mark built-in call it.
 
-        Each method runs over the whole candidate list before the next method starts: exact
-        mappings, then regex mappings, then a bay named like a candidate, then the position.
-        Every method skips a bay whose module bay types refuse the module, so a mapping result
-        that does not fit gives way to the next mapping.
+        Each method runs over the whole candidate list before the next method starts: exact mappings, then regex
+        mappings, then a bay named like a candidate, then the position. A name that more than one bay of *scope*
+        carries makes the row ambiguous, whatever bay types and FPCs the bays have. A locator that the row reports
+        (``@ <fpc>/``; a normalized alias is no locator) only refuses a decided bay of another FPC, also a bay that
+        the position decides. A mapping
+        whose target names a bay of the scope decides: when that bay refuses the module, a later mapping may still
+        place the row, but no name or position does. A bay that refuses the module is never chosen.
 
         Args:
-            item (dict): The inventory item to match.
+            item (dict): The inventory item to place.
             index_map (dict): Inventory items keyed by physical index.
-            module_bays (dict): Available NetBox module bays keyed by name.
+            scope (dict | ChainMap): The bays in scope keyed by name; a ChainMap keeps two bays of one name.
             exact_mappings (list): The exact ModuleBayMapping entries.
             regex_mappings (list): The regex ModuleBayMapping entries.
-            manufacturer_id (int | None): The selected device manufacturer ID.
+            manufacturer (Manufacturer | None): The manufacturer of the device whose bays are matched; its module bay
+                rules apply, and inside each class tier its bay mappings apply before the global ones.
             norm_rules_bay (dict | None): Preloaded module bay normalization rules; None reads them per name.
             foreign_indices (Container[int]): The indices that a device other than the row's target owns.
             accepted_bay_types (frozenset): The module bay types the matched module type fits.
 
         Returns:
-            ModuleBay | None: The matched module bay, or None if no bay matches.
+            BayDecision: The bay, or that the matched name is ambiguous, or neither.
 
         """
         phys_class = _normalize_librenms_text(item.get("entPhysicalClass"))
-        candidates = BaseModuleTableView._build_bay_candidate_names(
-            item,
-            index_map,
-            foreign_indices,
-            include_normalized=True,
-            norm_rules_bay=norm_rules_bay,
-        )
+        reported = BaseModuleTableView._build_bay_candidate_names(item, index_map, foreign_indices)
+        candidates = reported + BaseModuleTableView._normalized_bay_aliases(reported, norm_rules_bay, manufacturer)
+        manufacturer_id = getattr(manufacturer, "pk", None)
+        mapped = False
+
+        def on_row_fpc(bay):
+            # A reported locator only refuses a decided bay; it reads the FPC part only, so it never picks one of two.
+            return all(BaseModuleTableView._fpc_slot_matches(name, bay) for name in reported)
+
+        targets = [
+            *BaseModuleTableView._exact_mapping_targets(candidates, phys_class, exact_mappings, manufacturer_id),
+            *BaseModuleTableView._regex_mapping_targets(candidates, phys_class, regex_mappings, manufacturer_id),
+        ]
+        for _name, target in targets:
+            bays = _bays_named(scope, target)
+            if len(bays) > 1:
+                return _SHARED_NAME
+            if bays:
+                if on_row_fpc(bays[0]) and module_bay_fits(bays[0], accepted_bay_types):
+                    return BayDecision(bays[0])
+                mapped = True
+        if mapped:
+            return _NO_BAY
         for name in candidates:
-            bay = BaseModuleTableView._lookup_exact_bay_mapping(
-                name, phys_class, module_bays, exact_mappings, manufacturer_id, accepted_bay_types=accepted_bay_types
-            )
-            if bay:
-                return bay
-        for name in candidates:
-            bay = BaseModuleTableView._lookup_regex_bay_mapping(
-                name, phys_class, module_bays, regex_mappings, manufacturer_id, accepted_bay_types=accepted_bay_types
-            )
-            if bay:
-                return bay
-        bay = BaseModuleTableView._match_bay_by_name(candidates, module_bays, accepted_bay_types)
-        if bay:
-            return bay
-        return BaseModuleTableView._match_bay_by_position(
-            item, index_map, module_bays, foreign_indices, accepted_bay_types
+            bays = _bays_named(scope, name)
+            if len(bays) > 1:
+                return _SHARED_NAME
+            if bays and on_row_fpc(bays[0]) and module_bay_fits(bays[0], accepted_bay_types):
+                return BayDecision(bays[0])
+        decision = BaseModuleTableView._decide_bay_by_position(
+            item, index_map, scope, foreign_indices, accepted_bay_types
         )
+        return _NO_BAY if decision.bay is not None and not on_row_fpc(decision.bay) else decision
 
     def _match_module_bay(self, item, index_map, module_bays, accepted_bay_types=frozenset()):
         """
-        Match an inventory item to a NetBox ModuleBay with the view's preloaded mappings and rules.
+        Return the bay decision of an inventory item with the view's preloaded mappings and rules.
 
         Args:
             item (dict): The inventory item to match.
             index_map (dict): Inventory items keyed by physical index.
-            module_bays (dict): Available NetBox module bays keyed by name.
+            module_bays (dict | ChainMap): The bays in scope keyed by name.
             accepted_bay_types (frozenset): The module bay types the matched module type fits.
 
         Returns:
-            ModuleBay | None: The matched module bay, or None if no bay matches.
+            BayDecision: The decision of :meth:`decide_bay`.
 
         """
         exact_mappings = getattr(self, "_exact_bay_mappings", None)
@@ -3113,43 +4020,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             from netbox_librenms_plugin.utils import load_bay_mappings
 
             exact_mappings, regex_mappings = load_bay_mappings()
-        return BaseModuleTableView._match_bay_for_item(
+        return BaseModuleTableView.decide_bay(
             item,
             index_map,
             module_bays,
             exact_mappings=exact_mappings,
             regex_mappings=regex_mappings,
-            manufacturer_id=getattr(self, "_current_manufacturer_id", None),
+            manufacturer=getattr(self, "_current_manufacturer", None),
             norm_rules_bay=getattr(self, "_norm_rules_bay", None),
             foreign_indices=getattr(self, "_current_foreign_indices", frozenset()),
             accepted_bay_types=accepted_bay_types,
         )
-
-    @staticmethod
-    def _match_bay_by_name(candidate_names, module_bays, accepted_bay_types):
-        """
-        Return the first bay named like a candidate that passes the FPC-scope check and fits the module.
-
-        Args:
-            candidate_names (list[str]): Candidate bay names in matching order.
-            module_bays (dict): Available NetBox module bays keyed by name.
-            accepted_bay_types (frozenset): The module bay types the matched module type fits.
-
-        Returns:
-            ModuleBay | None: The name-matched module bay, or None if no bay matches.
-
-        """
-        maps = module_bays.maps if hasattr(module_bays, "maps") else [module_bays]
-        for name in candidate_names:
-            for scope_map in maps:
-                bay = scope_map.get(name)
-                if (
-                    bay is not None
-                    and BaseModuleTableView._fpc_slot_matches(name, bay)
-                    and module_bay_fits(bay, accepted_bay_types)
-                ):
-                    return bay
-        return None
 
     @staticmethod
     def _fpc_slot_matches(candidate_name, bay):
@@ -3215,103 +4096,39 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return scoped + global_
 
     @staticmethod
-    def _lookup_exact_bay_mapping(
-        name, phys_class, module_bays, exact_mappings, manufacturer_id, *, accepted_bay_types
-    ):
+    def _exact_mapping_targets(candidates, phys_class, exact_mappings, manufacturer_id):
         """
-        Try exact ModuleBayMapping entries against a candidate name.
+        Yield ``(candidate name, target bay name)`` for each exact ModuleBayMapping of a candidate, in lookup order.
 
-        Checks class-scoped mappings first, then falls back to classless mappings.
-        Within each scope, prefers manufacturer-matched mappings over global ones
-        and skips mappings scoped to a different manufacturer. A mapping whose bay is absent
-        or refuses the module gives way to the next mapping of the same name.
-        Iterates the underlying dict scopes (supports both plain dicts and legacy
-        ChainMap instances) so the returned bay is validated via _fpc_slot_matches
-        and fits the module.
-
-        Args:
-            name (str): The candidate name to match.
-            phys_class (str): The item's physical class.
-            module_bays (dict): Available NetBox module bays keyed by name.
-            exact_mappings (list): The exact ModuleBayMapping entries to check.
-            manufacturer_id (int | None): The selected device manufacturer ID.
-            accepted_bay_types (frozenset): The module bay types the module type fits.
-
-        Returns:
-            ModuleBay | None: The matched module bay, or None if no mapping resolves.
-
+        Class-scoped mappings come before classless ones, and within each tier manufacturer-matched mappings
+        come before global ones; a mapping of another manufacturer is skipped.
         """
-        maps = module_bays.maps if hasattr(module_bays, "maps") else [module_bays]
         scoped_mappings = BaseModuleTableView._filter_mappings_by_manufacturer(exact_mappings, manufacturer_id)
-        # Class-scoped mappings first, then classless; each tier keeps the manufacturer order.
-        for entity_class in (phys_class, "") if phys_class else ("",):
-            for mapping in scoped_mappings:
-                if mapping.librenms_name != name or mapping.librenms_class != entity_class:
-                    continue
-                for scope_map in maps:
-                    bay = scope_map.get(mapping.netbox_bay_name)
-                    if (
-                        bay is not None
-                        and BaseModuleTableView._fpc_slot_matches(name, bay)
-                        and module_bay_fits(bay, accepted_bay_types)
-                    ):
-                        return bay
-        return None
+        for name in candidates:
+            for entity_class in (phys_class, "") if phys_class else ("",):
+                for mapping in scoped_mappings:
+                    if mapping.librenms_name == name and mapping.librenms_class == entity_class:
+                        yield name, mapping.netbox_bay_name
 
     @staticmethod
-    def _lookup_regex_bay_mapping(
-        name, phys_class, module_bays, regex_mappings, manufacturer_id, *, accepted_bay_types
-    ):
+    def _regex_mapping_targets(candidates, phys_class, regex_mappings, manufacturer_id):
         """
-        Try regex ModuleBayMapping patterns against a name.
+        Yield ``(candidate name, expanded target bay name)`` for each regex ModuleBayMapping that fullmatches.
 
-        ``regex_mappings`` is a pre-filtered list of is_regex=True ModuleBayMapping
-        objects (passed in from the caller to avoid per-item DB queries).
-        Manufacturer-scoped mappings (matching the device's manufacturer) take
-        precedence over vendor-agnostic ones; mappings scoped to a different
-        manufacturer are skipped. A resolved bay that does not fit the module gives
-        way to the next mapping.
-
-        Args:
-            name (str): The candidate name to match.
-            phys_class (str): The item's physical class.
-            module_bays (dict): Available NetBox module bays keyed by name.
-            regex_mappings (list): The regex ModuleBayMapping entries to check.
-            manufacturer_id (int | None): The selected device manufacturer ID.
-            accepted_bay_types (frozenset): The module bay types the module type fits.
-
-        Returns:
-            ModuleBay | None: The matched module bay, or None if no mapping resolves.
-
+        Class-scoped mappings come before classless ones, and manufacturer-matched mappings before global ones.
         """
         scoped_mappings = BaseModuleTableView._filter_mappings_by_manufacturer(regex_mappings, manufacturer_id)
-        # Filter preloaded list by class (exact class match, then empty-class fallback)
         if phys_class:
-            exact = [m for m in scoped_mappings if m.librenms_class == phys_class]
-            fallback = [m for m in scoped_mappings if m.librenms_class == ""]
-            candidates = exact + fallback
+            ordered = [m for m in scoped_mappings if m.librenms_class == phys_class]
+            ordered += [m for m in scoped_mappings if m.librenms_class == ""]
         else:
-            candidates = [m for m in scoped_mappings if m.librenms_class == ""]
-
-        for mapping in candidates:
-            compiled = mapping._compiled_pattern
-            # An exact mapping has no pattern.
-            if compiled is None:
-                continue
-            match = compiled.fullmatch(name)
-            if not match:
-                continue
-            resolved_bay = match.expand(mapping.netbox_bay_name)
-            if resolved_bay in module_bays:
-                maps = module_bays.maps if hasattr(module_bays, "maps") else [module_bays]
-                for scope_map in maps:
-                    if resolved_bay in scope_map:
-                        bay = scope_map[resolved_bay]
-                        if BaseModuleTableView._fpc_slot_matches(name, bay) and module_bay_fits(
-                            bay, accepted_bay_types
-                        ):
-                            return bay
-        return None
+            ordered = [m for m in scoped_mappings if m.librenms_class == ""]
+        for name in candidates:
+            for mapping in ordered:
+                # An exact mapping has no pattern.
+                compiled = mapping._compiled_pattern
+                if compiled is not None and (match := compiled.fullmatch(name)):
+                    yield name, match.expand(mapping.netbox_bay_name)
 
     @staticmethod
     def _position_anchor(item, index_map, foreign_indices):
@@ -3351,9 +4168,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return None
 
     @staticmethod
-    def _match_bay_by_position(item, index_map, module_bays, foreign_indices, accepted_bay_types=frozenset()):
+    def _decide_bay_by_position(item, index_map, scope, foreign_indices, accepted_bay_types=frozenset()):
         """
-        Match bay by item's positional order among container siblings.
+        Decide the bay by the item's positional order among container siblings.
 
         When an item is inside a container (no model), find the nearest ancestor
         with a real hardware model, count which container slot the item occupies,
@@ -3362,42 +4179,38 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         Args:
             item (dict): The inventory item to match.
             index_map (dict): Inventory items keyed by physical index.
-            module_bays (dict): Available NetBox module bays keyed by name.
+            scope (dict | ChainMap): The bays in scope keyed by name.
             foreign_indices (Container[int]): The indices that a device other than the row's target owns.
             accepted_bay_types (frozenset): The module bay types the matched module type fits.
 
         Returns:
-            ModuleBay | None: The position-matched module bay, or None if no bay matches.
+            BayDecision: The position-matched bay, or that more than one bay matches, or neither.
 
         """
         anchor = BaseModuleTableView._position_anchor(item, index_map, foreign_indices)
         if anchor is None:
-            return None
+            return _NO_BAY
         parent_with_model_idx, container_idx = anchor
 
         # Determine position: count siblings under the parent, filtering out
         # non-hardware items (sensors, LEDs) that would shift the bay index.
+        # Every row below the parent counts, also one without a valid index of its own.
         siblings = sorted(
             [
                 i
-                for i in index_map.values()
-                if i.get("entPhysicalContainedIn") == parent_with_model_idx
-                and _normalize_librenms_text(i.get("entPhysicalClass")) not in _POSITION_UNCOUNTED_CLASSES
+                for i in index_map.children.get(parent_with_model_idx, [])
+                if _normalize_librenms_text(i.get("entPhysicalClass")) not in _POSITION_UNCOUNTED_CLASSES
             ],
-            key=lambda x: (
-                int(x.get("entPhysicalParentRelPos") or 0)
-                if str(x.get("entPhysicalParentRelPos", "0")).lstrip("-").isdigit()
-                else 0
-            ),
+            key=lambda x: entity_number(x.get("entPhysicalParentRelPos")) or 0,
         )
         slot_num = None
         for i, sib in enumerate(siblings):
-            if sib["entPhysicalIndex"] == container_idx:
+            if entity_index(sib.get("entPhysicalIndex")) == container_idx:
                 slot_num = i + 1
                 break
 
         if slot_num is None:
-            return None
+            return _NO_BAY
 
         # Pick patterns appropriate for the item's hardware class.  Without this,
         # a fan or power-supply lands in a module/line-card "Slot N" bay because
@@ -3411,28 +4224,19 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         elif phys_class in {"module", "port", "iomodule", "cpmmodule", "mdamodule", "fabricmodule", "xiomodule"}:
             patterns = [f"SFP {slot_num}", f"Slot {slot_num}", f"Bay {slot_num}", f"Port {slot_num}"]
         else:
-            return None
+            return _NO_BAY
 
-        for pattern in patterns:
-            if pattern in module_bays and module_bay_fits(module_bays[pattern], accepted_bay_types):
-                return module_bays[pattern]
-
-        bay = BaseModuleTableView._match_bay_by_position_value(module_bays, slot_num, phys_class, accepted_bay_types)
-        if bay:
-            return bay
-
-        # Final fallback for interface-like children: infer bay index from
-        # labels such as Te1/1/1 or TenGigabitEthernet1/1/1.
-        if phys_class == "port":
-            bay = BaseModuleTableView._match_bay_by_interface_label(item, module_bays, accepted_bay_types)
-            if bay:
-                return bay
-
-        return None
+        decision = BaseModuleTableView._decide_bay_by_names(
+            patterns, scope, accepted_bay_types
+        ) or BaseModuleTableView._decide_bay_by_position_value(scope, slot_num, phys_class, accepted_bay_types)
+        if decision is None and phys_class == "port":
+            # Final fallback for interface-like children: infer bay index from labels such as Te1/1/1.
+            decision = BaseModuleTableView._decide_bay_by_interface_label(item, scope, accepted_bay_types)
+        return decision or _NO_BAY
 
     @staticmethod
-    def _match_bay_by_position_value(module_bays, slot_num, phys_class, accepted_bay_types):
-        """Match a bay by its NetBox ``position`` field when the name is inconsistent."""
+    def _decide_bay_by_position_value(scope, slot_num, phys_class, accepted_bay_types):
+        """Decide the bay by its NetBox ``position`` field when the name is inconsistent; None when no bay matches."""
         if not isinstance(slot_num, int) or slot_num < 1:
             return None
 
@@ -3440,7 +4244,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if slot_num <= 26:
             expected_positions.add(chr(ord("A") + slot_num - 1))
 
-        maps = module_bays.maps if hasattr(module_bays, "maps") else [module_bays]
+        maps = scope.maps if hasattr(scope, "maps") else [scope]
         matches = []
         seen = set()
         for scope_map in maps:
@@ -3458,25 +4262,19 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 if type_fit or (type_fit is None and _reserved_bay_class(bay.name) in (None, phys_class)):
                     matches.append(bay)
 
-        if len(matches) == 1:
-            return matches[0]
-        return None
+        if len(matches) > 1:
+            return _SHARED_POSITION
+        return BayDecision(matches[0]) if matches else None
 
-    def _normalized_item_serial(self, item, manufacturer=None):
+    def _row_serial_context(self, manufacturer=None) -> SerialContext:
         """
-        Return the item's serial under the rules of the device the row actually targets.
+        Return the serial context of the device the row actually targets: a Module uses its device's manufacturer.
 
         A virtual-chassis row can resolve to a member whose manufacturer differs from the page
         device's, and serial rules are manufacturer-scoped, so the target's manufacturer decides.
         """
-        from netbox_librenms_plugin.utils import normalize_inventory_serial
-
         target_manufacturer = getattr(self, "_current_manufacturer", None) or manufacturer
-        return normalize_inventory_serial(
-            item.get("entPhysicalSerialNum"),
-            manufacturer=target_manufacturer,
-            preloaded_rules=getattr(self, "_norm_rules_serial", None),
-        )
+        return self._serial_rules.context(getattr(target_manufacturer, "pk", None))
 
     def _build_row(  # noqa: C901
         self,
@@ -3490,7 +4288,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         scope_uninstalled=False,
         scope_preserved=False,
         scope_empty_installed_bays=False,
-        normalized_serial=None,
+        scope_ambiguous=False,
+        scope_holder_other=False,
     ):
         """
         Build a single table row from a LibreNMS inventory item.
@@ -3525,7 +4324,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             scope_preserved (bool): Whether the bay scope came from an unmatched ancestor.
             scope_empty_installed_bays (bool): Whether the installed parent type has
                 no bay templates.
-            normalized_serial (str | None): Serial already normalized for the selected manufacturer.
+            scope_ambiguous (bool): Whether the scope is empty because an ancestor row's bay is ambiguous.
+            scope_holder_other (bool): Whether the scope's bays are in a module that is not its parent row's module.
 
         Returns:
             dict: The table row for the inventory item.
@@ -3538,8 +4338,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
 
         model_name = _normalize_librenms_text(item.get("entPhysicalModelName"))
-        raw_serial = item.get("entPhysicalSerialNum") if normalized_serial is None else normalized_serial
-        serial = _clean_librenms_value(raw_serial)
+        # The row shows the LibreNMS text; serial_identity compares it under the target's rules.
+        serial = display(item.get("entPhysicalSerialNum"))
+        serial_context = self._row_serial_context(manufacturer)
         phys_class = _normalize_librenms_text(item.get("entPhysicalClass"))
         name = item.get("entPhysicalName", "") or "-"
         description = _normalize_librenms_text(item.get("entPhysicalDescr"))
@@ -3590,7 +4391,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # same serial+model).  The child row is informational only — it has
         # no separate bay/type to match — so render it muted with no
         # actions and no warnings.
-        integrating_ancestor = self._find_integrating_ancestor(item, index_map)
+        integrating_ancestor = self._find_integrating_ancestor(item, index_map, serial_context)
         if integrating_ancestor is not None:
             ancestor_name = (integrating_ancestor.get("entPhysicalName") or "").strip() or "parent module"
             return {
@@ -3628,12 +4429,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
 
         # The type comes first because a guessed bay must fit it.
-        matched_bay = self._match_module_bay(item, index_map, module_bays, self._accepted_bay_types(matched_type))
+        decision = self._match_module_bay(item, index_map, module_bays, self._accepted_bay_types(matched_type))
+        matched_bay = decision.bay
 
         # Determine status; override to "Name Conflict" when the matched module
         # type uses {module} in interface templates and has sibling bays (which
         # would produce duplicate interface names on install).
-        status = self._determine_status(matched_bay, matched_type, serial)
+        status = "Ambiguous Bay" if decision.ambiguous else self._determine_status(matched_bay, matched_type, serial)
         name_conflict_reason = ""
         if matched_type and matched_bay:
             name_conflict_reason = has_nested_name_conflict(matched_type, matched_bay, sibling_counts)
@@ -3651,6 +4453,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             "status": status,
             "can_install": False,
             "module_bay_id": matched_bay.pk if matched_bay else None,
+            # The decided bay itself: a later step never looks a bay up again by its name.
+            "_module_bay": matched_bay,
+            # The bay is in a module that is not the parent row's module, so no write acts on it.
+            "_holder_other": bool(scope_holder_other and matched_bay),
             "module_type_id": matched_type.pk if matched_type else None,
             "depth": depth,
             "ent_physical_index": item.get("entPhysicalIndex"),
@@ -3660,6 +4466,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             "librenms_ifdescr": item.get("_librenms_ifdescr"),
             "interface_name_hint": item.get("_librenms_ifname") or item.get("_librenms_ifdescr"),
             "_source": item.get("_source", MAIN_INVENTORY_SOURCE),
+            # The serial rules of the row's target, for the identity checks after the rows are built.
+            "_serial_context": serial_context,
             **parent_report,
         }
         if name_conflict_reason:
@@ -3667,18 +4475,38 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Surface NetBox-model gaps that produced No Bay / No Type so the user
         # can fix the model rather than wonder why nothing matched.
-        if status == "No Bay":
+        if status == "Ambiguous Bay":
+            row["model_warning"] = (
+                AMBIGUOUS_BAY_POSITION_WARNING if decision.shared == "position" else AMBIGUOUS_BAY_NAME_WARNING
+            )
+        elif status == "No Bay" and scope_ambiguous:
+            # No fix of this row helps while the row above it has no single bay.
+            row["no_bay_reason"] = "ambiguous_parent"
+            row["model_warning"] = AMBIGUOUS_PARENT_WARNING
+        elif status == "No Bay":
             candidates = self._build_bay_candidate_names(
                 item, index_map, getattr(self, "_current_foreign_indices", frozenset())
             )
             row["mapping_source_name"] = name if name in candidates else next(iter(candidates), "")
-            suggestion = self._suggest_bay_mapping(item, module_bays, scope_preserved=scope_preserved)
+            bay_shown = self._bay_shown(module_bays)
+            # Every bay decides whether a mapping fixes the row; the display rule decides only what the row names.
+            suggestion = self._suggest_bay_mapping(
+                item,
+                module_bays,
+                scope_preserved=scope_preserved,
+                accepted_bay_types=self._accepted_bay_types(matched_type),
+                bay_shown=lambda _bay: True,
+            )
             holder_hint = None
-            if suggestion is None:
+            if suggestion and not bay_shown(_bays_named(module_bays, suggestion["example_bay"])[0]):
+                # A mapping into a bay that the user may not see is a fix that the row may not name.
+                suggestion = None
+                row["bay_suggestion_withheld"] = True
+            elif suggestion is None:
                 holder_hint = self._build_holder_install_hint(
                     item,
                     phys_class,
-                    getattr(self, "_current_device_bays", None),
+                    getattr(self, "_current_hint_bays", None),
                     scope_uninstalled=scope_uninstalled,
                     scope_empty_installed_bays=scope_empty_installed_bays,
                 )
@@ -3694,12 +4522,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # Pre-fill manufacturer from current device so the new mapping
                 # is auto-scoped to the vendor (the user can clear it in the
                 # form to make it global).
-                mfr_id = getattr(self, "_current_manufacturer_id", None)
-                mfr_name = getattr(self, "_current_manufacturer_name", None)
-                if mfr_id:
-                    suggestion.setdefault("manufacturer", mfr_id)
-                    if mfr_name:
-                        suggestion.setdefault("manufacturer_name", mfr_name)
+                if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                    suggestion["manufacturer"] = mfr_id
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
@@ -3716,33 +4540,30 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             ambiguity_candidates = self._find_ambiguity_candidates(
                 model_name, ambiguities, manufacturer=row_manufacturer, norm_rules=norm_rules_type
             )
-            row["model_warning"] = self._build_no_type_warning(item, ambiguity_candidates=ambiguity_candidates)
-            if ambiguity_candidates:
-                row["module_type_ambiguity"] = [
-                    {
-                        "pk": mt.pk,
-                        "model": mt.model,
-                        "manufacturer": mt.manufacturer.name if getattr(mt, "manufacturer", None) else "",
-                        "url": mt.get_absolute_url() if hasattr(mt, "get_absolute_url") else "",
-                    }
-                    for mt in ambiguity_candidates
-                ]
-                # Don't offer "Add Module Type" or auto-mapping when the user
-                # already has too many — they need to disambiguate first.
-            else:
+            self._row_display.prefetch(
+                type_ids=[mt.pk for mt in ambiguity_candidates],
+                manufacturer_ids=[mt.manufacturer_id for mt in ambiguity_candidates],
+            )
+            row["model_warning"] = self._build_no_type_warning(
+                item,
+                ambiguity_candidates=ambiguity_candidates,
+                type_shown=lambda mt: self._row_display.shows("type", mt.pk),
+                maker_shown=lambda mt: self._row_display.shows("manufacturer", mt.manufacturer_id),
+            )
+            # Don't offer "Add Module Type" or auto-mapping when the user
+            # already has too many; they must disambiguate first.
+            if not ambiguity_candidates:
                 type_suggestion = self._suggest_type_mapping(item, matched_bay)
                 if type_suggestion:
                     # Pre-fill manufacturer from current device so the new
                     # mapping is auto-scoped to the vendor (the user can clear
                     # it in the form to make it global).
-                    mfr_id = getattr(self, "_current_manufacturer_id", None)
-                    mfr_name = getattr(self, "_current_manufacturer_name", None)
-                    if mfr_id:
-                        type_suggestion.setdefault("manufacturer", mfr_id)
-                        if mfr_name:
-                            type_suggestion.setdefault("manufacturer_name", mfr_name)
+                    if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                        type_suggestion["manufacturer"] = mfr_id
                     row["type_suggestion"] = type_suggestion
-                module_type_create = self._suggest_module_type_create(item, manufacturer)
+                module_type_create = self._suggest_module_type_create(
+                    item, manufacturer if self._shown_manufacturer_pk(manufacturer) else None
+                )
                 if module_type_create:
                     row["module_type_create"] = module_type_create
 
@@ -3753,9 +4574,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if hasattr(matched_bay, "installed_module") and matched_bay.installed_module:
                 installed = matched_bay.installed_module
                 row["installed_module"] = installed
-                row["module_url"] = installed.get_absolute_url()
                 row["installed_module_id"] = installed.pk
-                self._apply_installed_status(row, installed, matched_type, serial)
+                row["_own_module"] = is_row_module(installed, getattr(matched_type, "pk", None), serial, serial_context)
+                self._apply_installed_status(row, installed, matched_type, serial, serial_context)
+                # Replace, Move and Update Serial of the comparison dialog all refuse a bay of another module.
+                if row["_holder_other"]:
+                    row["can_replace"] = False
                 if row.get("status") != "Type Mismatch":
                     interface_type_mismatches = self._find_module_interface_type_mismatches(installed)
                     if interface_type_mismatches:
@@ -3763,7 +4587,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                         row["interface_type_mismatch_names"] = [
                             interface.name for interface in interface_type_mismatches[:10]
                         ]
-                if matched_type is not None and installed.module_type_id == matched_type.pk:
+                if row["_own_module"]:
                     adoptable_interface_count = self._count_adoptable_template_interfaces(installed)
                     if adoptable_interface_count:
                         row["can_update_interface_binding"] = True
@@ -3771,6 +4595,34 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             elif matched_type:
                 # Bay exists, type matched, no module installed → can install
                 row["can_install"] = True
+
+        unlinked_optic_refusal = _unlinked_optic_refusal(item, serial, serial_context)
+        # A type or a free bay can come after the render, so such a row is never selectable.
+        row["unlinked_optic"] = bool(unlinked_optic_refusal)
+        from dcim.models import Module
+
+        # An install creates the module with the LibreNMS serial, and the writer refuses one that does not fit.
+        creates = matched_type and not row.get("installed_module_id")
+        # The type scope and the holder on the device are read for every row at once, after the rows are built.
+        row["_install"] = {
+            "never_installable": "",
+            "unlinked_optic": bool(unlinked_optic_refusal),
+            "occupant_other": bool(row.get("installed_module_id")) and not row["_own_module"],
+            # An occupied bay binds the row's own module only; a new module needs the parent row's module as holder.
+            "holder_other": row["_holder_other"] and not row.get("installed_module_id"),
+            "fit_refusal": stored_form_refusal(serial, Module) if creates else "",
+            "serial": display(serial),
+        }
+        row["can_install"] = row["can_install"] and not install_refusal(
+            **row["_install"], type_usable=True, bay_found=True, held=False
+        )
+        if creates:
+            row["serial_fit_refusal"] = row["_install"]["fit_refusal"] or unlinked_optic_refusal
+        elif unlinked_optic_refusal:
+            # A Replace or an interface adoption writes to the occupant, so it refuses as the install does.
+            row["serial_fit_refusal"] = unlinked_optic_refusal
+            row["can_replace"] = False
+            row["can_update_interface_binding"] = False
 
         if matched_type:
             row["module_type_url"] = matched_type.get_absolute_url()
@@ -3787,21 +4639,44 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return row
 
     @staticmethod
-    def _apply_installed_status(row, installed, matched_type, serial):
+    def _apply_installed_status(row, installed, matched_type, serial, serial_context):
         """Set status and action flags when a module is already installed."""
         if matched_type is not None and installed.module_type_id != matched_type.pk:
             row["status"] = "Type Mismatch"
             row["can_replace"] = True
         elif matched_type is not None:
-            # Normalize both serials: treat None, empty, whitespace, and placeholder values as absent
-            nb_serial = _clean_librenms_value(installed.serial)
-            lnms_serial = _clean_librenms_value(serial)
-            if lnms_serial and lnms_serial != nb_serial:
+            from dcim.models import Module
+
+            update_serial = False
+            # A LibreNMS serial without a hardware identity never contradicts the stored one.
+            if is_identity(serial, serial_context) and (
+                compare(installed.serial, serial, serial_context) is not Comparison.SAME
+            ):
                 row["status"] = "Serial Mismatch"
-                row["can_update_serial"] = True
+                update_serial = True
                 row["can_replace"] = True
             else:
                 row["status"] = "Installed"
+                # A legacy stored form names the same hardware; the update action writes the LibreNMS text.
+                if stored_form_differs(installed.serial, serial, serial_context):
+                    row["serial_stored_form_differs"] = True
+                    update_serial = True
+            fit_refusal = assignment_fit_refusal(serial, Module, serial_context)
+            if update_serial:
+                # The writer refuses a serial that does not fit the field, so the row shows why instead of the action.
+                row["serial_fit_refusal"] = fit_refusal
+            # The holder on the device is read for every row at once, after the rows are built.
+            # The table flag gives the control only to a user who holds the update's permissions.
+            row["_serial_update"] = {
+                "permission_refusal": "",
+                "serial": display(serial),
+                "type_matches": True,
+                "holder_other": row["_holder_other"],
+                "incoming_identity": is_identity(serial, serial_context),
+                "fit_refusal": fit_refusal,
+                "changes": update_serial,
+            }
+            row["can_update_serial"] = not module_serial_refusal(**row["_serial_update"], held=False)
         else:
             row["status"] = "No Type"
 
@@ -4018,7 +4893,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return None
         if not device_bays:
             return None
-        empty_names = sorted(name for name, bay in device_bays.items() if not getattr(bay, "installed_module", None))
+        empty_names = sorted(name for name, _bay in _empty_lone_bays(device_bays))
         if not empty_names:
             return None
         # Cap the listed names to keep the message readable on wide chassis.
@@ -4034,7 +4909,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
 
     @staticmethod
-    def _suggest_bay_mapping(item, module_bays, scope_preserved=False):
+    def _suggest_bay_mapping(item, module_bays, scope_preserved=False, accepted_bay_types=frozenset(), *, bay_shown):
         r"""
         Suggest a ModuleBayMapping that would resolve a No Bay row.
 
@@ -4058,6 +4933,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
           Tray/FT named bays; a power supply only to Power Supply / PSU /
           PEM / PM bays.  Module/port classes accept Slot/SFP/Bay/Port.
 
+        A bay that ``bay_shown`` refuses still counts for the uniqueness check, but the
+        suggestion never names it.
+
         Returns a dict with the suggested mapping fields, or None when no
         plausible mapping can be derived.
         """
@@ -4066,6 +4944,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         item_name = (item.get("entPhysicalName") or "").strip()
         if not item_name or not module_bays:
             return None
+        # A mapping targets only a name that one bay of the scope carries and whose bay fits the module, as decide_bay.
+        unique_names = [
+            name
+            for name in module_bays
+            if len(bays := _bays_named(module_bays, name)) == 1
+            and module_bay_fits(bays[0], accepted_bay_types)
+            and bay_shown(bays[0])
+        ]
 
         # Match either trailing digits (e.g. "Slot 1", "0/0") or a trailing
         # alphabetic token (e.g. "Slot A", "CMA-A") so chassis that label
@@ -4082,7 +4968,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # bay named "<CLASS> <slot>" even when the LibreNMS name is just a
         # model number with no positional info. Runs before the class filter
         # so 'container' MICs/PICs/etc. still get a suggestion.
-        descr_suggestion = BaseModuleTableView._suggest_bay_mapping_from_descr(item, module_bays, item_name, item_class)
+        descr_suggestion = BaseModuleTableView._suggest_bay_mapping_from_descr(
+            item, unique_names, item_name, item_class
+        )
 
         # Filter bays by hardware class so transceivers don't propose chassis
         # line-card bays as targets, fans don't propose Slot N, etc.
@@ -4094,9 +4982,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         phys_class = item_class.lower()
         if phys_class in class_keywords:
             keywords = class_keywords[phys_class]
-            candidate_names = [n for n in module_bays if any(k in n.lower() for k in keywords)]
+            candidate_names = [n for n in unique_names if any(k in n.lower() for k in keywords)]
         elif phys_class in module_classes:
-            candidate_names = list(module_bays)
+            candidate_names = unique_names
         else:
             return descr_suggestion
 
@@ -4139,7 +5027,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # human-readable position — e.g. Juniper fan trays where
             # name='JNP10008-FTC2' and descr='Fan Tray Controller 0' should
             # map to bay 'Fan Tray 0'. Mapping evaluation already considers
-            # entPhysicalDescr (see _match_bay_for_item candidates), so a
+            # entPhysicalDescr (see decide_bay candidates), so a
             # descr-anchored regex resolves at lookup time.
             return BaseModuleTableView._suggest_bay_mapping_from_descr_trail(
                 item, candidate_names, item_name, item_class
@@ -4163,7 +5051,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         }
 
     @staticmethod
-    def _suggest_bay_mapping_from_descr(item, module_bays, item_name, item_class):
+    def _suggest_bay_mapping_from_descr(item, bay_names, item_name, item_class):
         r"""
         Derive a ModuleBayMapping suggestion from the item's description.
 
@@ -4173,7 +5061,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         Args:
             item (dict): The LibreNMS inventory item to inspect.
-            module_bays (dict): Available NetBox module bays keyed by name.
+            bay_names (list): The names that one bay of the scope alone carries.
             item_name (str): The item's display name.
             item_class (str): The item's physical class.
 
@@ -4184,7 +5072,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         """
         descr = _normalize_librenms_text(item.get("entPhysicalDescr"))
-        if not descr or not module_bays:
+        if not descr or not bay_names:
             return None
         dm = re.match(r"^([A-Z][A-Za-z0-9_]{0,15}):\s+.*@\s*(\d+)(?:/|\s|$)", descr)
         if not dm:
@@ -4192,7 +5080,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         descr_class = dm.group(1)
         descr_slot = dm.group(2)
         expected_bay = f"{descr_class} {descr_slot}"
-        if expected_bay not in module_bays:
+        if expected_bay not in bay_names:
             return None
         librenms_pattern = "^" + re.escape(descr_class) + r":\s+.*@\s*(\d+)(?:/.*)?$"
         return {
@@ -4219,7 +5107,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         and the human-readable position in entPhysicalDescr (e.g. Juniper
         fan trays: name='JNP10008-FTC2', descr='Fan Tray Controller 0').
         Mapping lookup already considers entPhysicalDescr (see
-        ``_match_bay_for_item`` candidates), so a descr-anchored regex
+        ``decide_bay`` candidates), so a descr-anchored regex
         such as ``^Fan Tray Controller (\\d+)$`` will resolve correctly at
         match time.
 
@@ -4367,7 +5255,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return suggestion
 
     @staticmethod
-    def _build_no_type_warning(item, ambiguity_candidates=None):
+    def _build_no_type_warning(item, ambiguity_candidates=None, *, type_shown, maker_shown):
         """
         Hint when LibreNMS reports a model that NetBox doesn't define.
 
@@ -4375,11 +5263,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         instances, the warning explains that NetBox has *multiple* types
         sharing the same model/part_number string, so the plugin refuses to
         guess.  The message names each conflicting ``manufacturer / model``
-        pair so the user can resolve the data issue in NetBox itself.
+        pair that the user may see, and counts the others as restricted. It
+        leaves out the manufacturer of a shown type that the user may not see.
 
         Args:
             item (dict): The LibreNMS inventory item to describe.
             ambiguity_candidates (list | None): Conflicting NetBox ModuleType instances.
+            type_shown (Callable): Returns True for a ModuleType that the user may see.
+            maker_shown (Callable): Returns True for a ModuleType whose Manufacturer the user may see.
 
         Returns:
             str: The warning for the missing or ambiguous module type.
@@ -4389,14 +5280,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if not model:
             return "LibreNMS did not report a model name for this item; cannot match to a NetBox ModuleType."
         if ambiguity_candidates:
-            names = ", ".join(
-                f"{(mt.manufacturer.name if getattr(mt, 'manufacturer', None) else '?')} / {mt.model}"
-                for mt in ambiguity_candidates
-            )
+            shown = [mt for mt in ambiguity_candidates if type_shown(mt)]
+            names = [f"{mt.manufacturer.name} / {mt.model}" if maker_shown(mt) else mt.model for mt in shown]
+            if hidden := len(ambiguity_candidates) - len(shown):
+                names.append(f"{hidden} {RESTRICTED_TYPE_LABEL}{'s' if hidden > 1 else ''}")
             return (
                 f"Cannot match LibreNMS model '{model}': NetBox has "
                 f"{len(ambiguity_candidates)} ModuleTypes sharing this model or part_number "
-                f"({names}). Resolve the duplicate in NetBox (delete one, "
+                f"({', '.join(names)}). Resolve the duplicate in NetBox (delete one, "
                 "rename, or set distinct part_numbers) so the lookup becomes unambiguous."
             )
         return (
@@ -4438,7 +5329,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return []
 
     @staticmethod
-    def _find_integrating_ancestor(item, index_map):
+    def _find_integrating_ancestor(item, index_map, serial_context):
         """
         Detect the integrated-child SNMP pattern.
 
@@ -4459,6 +5350,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         Args:
             item (dict): The inventory item to inspect.
             index_map (dict): Inventory items keyed by physical index.
+            serial_context (SerialContext): The serial rules of the device the row targets.
 
         Returns:
             dict | None: The ancestor with the same serial and model, or None if no
@@ -4468,8 +5360,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         item_class = _normalize_librenms_text(item.get("entPhysicalClass"))
         if item_class not in _INTEGRATED_MODULE_CLASSES:
             return None
-        item_serial = _clean_librenms_value(item.get("entPhysicalSerialNum"))
-        if not item_serial:
+        item_serial = item.get("entPhysicalSerialNum")
+        item_serial_text = display(item_serial)
+        if not item_serial_text:
             return None
         item_model = _clean_librenms_value(item.get("entPhysicalModelName")).lower()
         if not item_model:
@@ -4487,9 +5380,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if anc_class == "chassis":
                 return None
             if anc_class in _INTEGRATED_MODULE_CLASSES:
-                anc_serial = _clean_librenms_value(ancestor.get("entPhysicalSerialNum"))
+                # Serials fail closed: equal text without an identity names two cards, not one.
+                same_serial = (
+                    compare(ancestor.get("entPhysicalSerialNum"), item_serial, serial_context) is Comparison.SAME
+                )
                 anc_model = _clean_librenms_value(ancestor.get("entPhysicalModelName")).lower()
-                if anc_serial and anc_serial == item_serial and anc_model and anc_model == item_model:
+                if same_serial and anc_model and anc_model == item_model:
                     return ancestor
             current_idx = ancestor.get("entPhysicalContainedIn", 0)
         return None
@@ -4505,13 +5401,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
         if not index_map:
             return False
-        item = index_map.get(row.get("ent_physical_index"))
-        if item is None:
-            return False
-        # Compare raw inventory serials on both sides. The row's own serial is normalized, so a
-        # rule that strips a vendor marker ("S/N ") would otherwise never match a parent's raw value.
-        serial = _clean_librenms_value(item.get("entPhysicalSerialNum")).strip().lower()
-        if not serial:
+        # The start is the row itself; only the steps up read the parent rows of *index_map*.
+        item = row[_INVENTORY_ROW]
+        context = row["_serial_context"]
+        serial = item.get("entPhysicalSerialNum")
+        if not is_identity(serial, context):
             return False
         seen = set()
         while item is not None:
@@ -4522,47 +5416,74 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             item = index_map.get(parent_index)
             if item is None:
                 return False
-            if _clean_librenms_value(item.get("entPhysicalSerialNum")).strip().lower() == serial:
+            if compare(item.get("entPhysicalSerialNum"), serial, context) is Comparison.SAME:
                 return True
         return False
 
     def _identity_candidate_rows(self, table_data, index_map):
         """
-        Group rows that carry usable serial evidence by serial.
+        Return the rows that can carry serial evidence about a separate physical part.
 
         Eligibility is a property of the row's own data, never of what bay matching enabled.
-        Rows with no usable serial, read-only rows, and rows repeating an ancestor's serial
+        Rows with no serial text, read-only rows, and rows repeating an ancestor's serial
         carry no evidence about a separate physical part.
         """
-        serial_rows: dict = {}
+        rows = []
         for row in table_data:
             if row.get("_source") == OOB_INVENTORY_SOURCE or row.get("status") == "Integrated":
                 continue
-            serial = row.get("serial", "")
-            if is_librenms_placeholder(serial):
+            if not display(row.get("serial")):
                 continue
             if self._shares_serial_with_ancestor(row, index_map):
                 continue
-            serial_rows.setdefault(serial, []).append(row)
-        return serial_rows
+            rows.append(row)
+        return rows
 
-    @staticmethod
-    def _identity_scope_device_ids(obj):
-        """
-        Return the device ids an install on this page would target.
+    def _offer_moves(self, move_candidates, serial_rules):
+        """Set ``can_move_from`` on each ``(row, holder, bay owner)`` candidate that ``move_refusal`` allows."""
+        # A Move changes every module of the holder's tree and refuses a bay of that tree; one walk serves all rows.
+        trees = module_subtrees({holder.pk for _row, holder, _owner in move_candidates})
+        movable = trees_in_scope(authorized_modules(self, "change"), trees) if trees else set()
+        # A cross-device Move refuses beside a destination row that holds a moved identity; one read per Device.
+        crossing = defaultdict(list)
+        for row, holder, _owner in move_candidates:
+            if holder.pk in movable and holder.device_id != row.get("selected_device_id"):
+                crossing[row.get("selected_device_id")].append((row, holder))
+        # A refusal holds for one target Device only. A row without a target cannot run the check, so it offers none.
+        held = {(None, holder.pk) for _row, holder in crossing.pop(None, [])}
+        for target_id, pairs in crossing.items():
+            refused = relocations_held(
+                {holder.pk: trees[holder.pk] for _row, holder in pairs},
+                pairs[0][0]["_serial_context"],
+                target_id,
+                rules=serial_rules,
+            )
+            held |= {(target_id, holder_pk) for holder_pk in refused}
+        relocates = netbox_relocates_module_subtree()
+        for row, holder, owner in move_candidates:
+            # Another request can delete the holder after the serial lookup; a deleted holder has no Move.
+            if holder.pk not in trees:
+                continue
+            # The table Move fills an empty bay, so it deletes no occupant.
+            # The table flag gives the control only to a user who holds the Move permissions.
+            refusal = move_refusal(
+                permission_refusal="",
+                relocates=relocates,
+                holder_other=row["_holder_other"],
+                identity=module_move_identity(row["serial"], holder.serial, row["_serial_context"]),
+                into_own_subtree=subtree_owns_bay(trees[holder.pk], owner),
+                tree_movable=holder.pk in movable,
+                occupant_holds_module=False,
+                occupant_deletable=True,
+                relocation_held=(row.get("selected_device_id"), holder.pk) in held,
+            )
+            if not refusal:
+                row["can_move_from"] = True
+                row["move_token"] = move_offer_token(
+                    holder, row.get("module_bay_id"), (), row["serial"], self._inventory_policy.fingerprint
+                )
 
-        Only a match on one of these contradicts an install here. The write guard is device
-        scoped for the same reason: a vendor may reuse one serial across unrelated devices.
-        """
-        if obj is None:
-            return set()
-        scope = {obj.pk}
-        chassis = getattr(obj, "virtual_chassis", None)
-        if chassis is not None:
-            scope.update(chassis.members.values_list("pk", flat=True))
-        return scope
-
-    def _detect_serial_conflicts(self, table_data, index_map=None, obj=None):
+    def _detect_serial_conflicts(self, table_data, index_map=None, *, serial_rules=None):
         """
         Bulk-check whether a row's LibreNMS serial already names a Module in NetBox.
 
@@ -4573,60 +5494,92 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         When a single conflict is found the row gets:
 
           serial_conflict_module: the conflicting Module object (with device/module_bay loaded)
-          can_move_from: True (convenience flag for templates/tests)
+          can_move_from: True if the bay is empty and ``move_refusal`` allows the Move of that module into it
 
-        and ``can_install`` is cleared: a part NetBox already holds must not also be offered as a
-        fresh install. More than one match sets ``serial_conflict_ambiguous`` and picks nothing.
+        More than one match sets ``serial_conflict_ambiguous`` and picks nothing.
+        A holder on the row's target Device clears ``can_install``, also for a row that repeats an ancestor's serial.
 
         Args:
             table_data (list): The table rows to check and update.
-            index_map (dict | None): Inventory items by entPhysicalIndex, for ancestry checks.
-            obj (Device | None): Device whose VC membership bounds valid conflicts.
+            index_map (dict | None): The parent rows by index, for the steps up each row's ancestry.
+            serial_rules (SerialRules | None): The page's serial rules; None reads them.
 
         """
-        from dcim.models import Device, Module
+        rows = self._identity_candidate_rows(table_data, index_map)
+        if rows:
+            self._find_serial_conflicts(rows, serial_rules)
+        # The writers read the holder on the target Device with the same reader, under their locks. A row that repeats
+        # an ancestor's serial is no evidence of a conflict, but the writers still meet the ancestor's module as holder.
+        writes = [
+            row
+            for row in table_data
+            if row.get("selected_device_id") is not None
+            and display(row.get("serial"))
+            and ((row.get("_install") and not row.get("installed_module_id")) or row.get("can_update_serial"))
+        ]
+        queries = [
+            HolderQuery(
+                row["serial"],
+                row["selected_device_id"],
+                row["_serial_context"],
+                (row["installed_module_id"],) if row.get("installed_module_id") else (),
+            )
+            for row in writes
+        ]
+        # The serial update writes the installed module, so the writer's change scope decides its offer; one read.
+        updated = [row["installed_module_id"] for row in writes if row.get("_serial_update")]
+        changeable = (
+            set(authorized_modules(self, "change").filter(pk__in=updated).values_list("pk", flat=True))
+            if updated
+            else set()
+        )
+        for row, held in zip(writes, held_on_devices(queries, rules=serial_rules), strict=True):
+            if row.get("_install") and not row.get("installed_module_id"):
+                row["install_held"] = held is not None
+                # The bays below an empty bay come with its module, so a branch below a held install has none.
+                row["install_withheld"] = held is not None and bool(row.get("can_install"))
+            if row.get("_serial_update"):
+                row["can_update_serial"] = row["installed_module_id"] in changeable and not module_serial_refusal(
+                    **row["_serial_update"], held=held is not None
+                )
 
-        serial_rows = self._identity_candidate_rows(table_data, index_map)
-        if not serial_rows:
-            return
+    def _find_serial_conflicts(self, rows, serial_rules):
+        """Name the one other Module that holds the serial of each row in *rows*, and offer the Moves it allows."""
+        from dcim.models import ModuleBay
 
         # Existence is read unrestricted: a module the operator cannot see still occupies the
         # serial. Which of them may be NAMED is decided separately, below.
-        conflicts = Module.objects.filter(serial__in=serial_rows.keys()).select_related(
-            "module_type", "module_bay", "device"
-        )
+        # One spare read: each row leaves out the module in its own bay below.
+        resolutions = resolve_modules([row["serial"] for row in rows], rules=serial_rules, spare=1)
+        matched_pks = {module.pk for resolution in resolutions.values() for module in resolution.matches}
         # Fail closed when there is no request to scope against: name nothing rather than risk
         # disclosing a module the operator cannot see.
         visible_conflict_pks = set()
-        if getattr(self, "request", None) is not None:
+        scoped = matched_pks and getattr(self, "request", None) is not None
+        if scoped:
             # A module is named only when the user may view it and its device.
             visible_conflict_pks = set(
-                self.restricted_queryset(Module)
-                .filter(serial__in=serial_rows.keys(), device__in=self.restricted_queryset(Device))
-                .values_list("pk", flat=True)
+                displayable_modules(self).filter(pk__in=matched_pks).values_list("pk", flat=True)
             )
-        scope_device_ids = self._identity_scope_device_ids(obj)
+        bay_ids = {row["module_bay_id"] for row in rows if row.get("module_bay_id")}
+        bay_owners = dict(ModuleBay.objects.filter(pk__in=bay_ids).values_list("pk", "module_id")) if bay_ids else {}
+        move_candidates = []
+        for row in rows:
+            serial = row["serial"]
+            resolution = resolutions[serial]
+            installed_id = row.get("installed_module_id")
+            # Exclude the module already in the current bay
+            own_bay = [installed_id] if installed_id else ()
+            found = resolution.excluding(own_bay)
+            if found.kind is ResolutionKind.UNIQUE:
+                conflict = found.object
+                row["serial_conflict_module"] = conflict
+                row["serial_conflict_visible"] = conflict.pk in visible_conflict_pks
+                # The table Move fills an empty bay.
+                if not installed_id:
+                    move_candidates.append((row, conflict, bay_owners.get(row.get("module_bay_id"))))
+            elif found.kind is ResolutionKind.AMBIGUOUS:
+                row["serial_conflict_ambiguous"] = True
 
-        # Group conflict modules by serial
-        conflicts_by_serial: dict = {}
-        for conflict in conflicts:
-            conflicts_by_serial.setdefault(conflict.serial, []).append(conflict)
-
-        for serial, rows in serial_rows.items():
-            modules = conflicts_by_serial.get(serial, [])
-            for row in rows:
-                installed_id = row.get("installed_module_id")
-                # Exclude the module already in the current bay
-                candidates = [m for m in modules if not (installed_id and m.pk == installed_id)]
-                if len(candidates) == 1:
-                    conflict = candidates[0]
-                    row["serial_conflict_module"] = conflict
-                    row["serial_conflict_visible"] = conflict.pk in visible_conflict_pks
-                    row["can_move_from"] = True
-                    # Evidence revokes the offer only where the write path would also refuse it.
-                    if conflict.device_id in scope_device_ids:
-                        row["can_install"] = False
-                elif len(candidates) > 1:
-                    row["serial_conflict_ambiguous"] = True
-                    if any(c.device_id in scope_device_ids for c in candidates):
-                        row["can_install"] = False
+        if scoped:
+            self._offer_moves(move_candidates, serial_rules)

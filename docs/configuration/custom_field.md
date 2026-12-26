@@ -7,7 +7,16 @@ To enhance device identification and synchronization between NetBox and LibreNMS
 !!! info "Automatic Creation"
     The plugin **automatically creates** the `librenms_id` custom field when migrations run. The field is created for Device, Virtual Machine, Interface, and VM Interface objects with JSON type for per-server device tracking.
 
-For the Device and Virtual Machine objects the plugin will automatically populate the LibreNMS ID custom field when opening the LibreNMS Sync page if the device has been found in LibreNMS.
+For Device and Virtual Machine objects without a LibreNMS ID, the LibreNMS Sync page and the status lists look the object up in LibreNMS by its primary IP address, the DNS name of that address, and its name. The plugin stores the ID that it finds only when all of these are true:
+
+- You have the **Change** permission on LibreNMS Settings and on the object. Without them, the plugin stores nothing. The Sync page then says that the object is not linked and shows no sync tabs. If the object has a stored out-of-band controller, the cable tab stays, with only the cables of that controller. The status lists show whether LibreNMS has the device.
+- No other NetBox object has the ID on the same LibreNMS server, and no other member of the same Virtual Chassis has a link to that server. An old ID without a server name counts for every server.
+- LibreNMS reports an IP address for the device, or finds the device by the primary IP address of the object.
+- The LibreNMS device is the object itself, and not an out-of-band controller. The plugin refuses a device that answers at an out-of-band IP address, or that looks like a controller when the NetBox object is not modeled as one. The exception is an out-of-band IP address that is also the primary IP address of its device, when that device belongs to the object. The object itself, the members of its Virtual Chassis, the devices that are merged into it, and the Virtual Chassis of a merged device belong to the object. The out-of-band IP address of any other device is always refused.
+
+A refused device is not stored. The plugin then tries the next lookup value, and the page shows the reason only when no lookup finds an allowed device. The plugin does not look up a name or a DNS name that has only digits, because LibreNMS reads such a value as a device ID.
+
+The plugin also checks a stored ID before each write of a name, serial number, device type, platform or location. If the LibreNMS device is not the object, the plugin writes nothing, and the Sync page shows a banner with the reason. A missing IP address in LibreNMS does not stop these writes.
 
 For Interface and VM Interface objects, the plugin will automatically populate the LibreNMS ID custom field when the interface data is synced from LibreNMS.
 

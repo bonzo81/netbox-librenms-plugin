@@ -9,11 +9,11 @@ Optional:
 {% endcomment %}
 <form hx-post="{% url 'plugins:netbox_librenms_plugin:add_platform_mapping' device_id=libre_device.device_id %}"
       hx-swap="none"
-      hx-include="{{ htmx_include }}"
       class="mt-1"
       id="plat-mapping-form-{{ libre_device.device_id }}">
   {% csrf_token %}
   {% if server_key %}<input type="hidden" name="server_key" value="{{ server_key }}">{% endif %}
+  {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
   <div class="position-relative">
     <label for="plat-search-{{ libre_device.device_id }}" class="visually-hidden">
       Search platforms

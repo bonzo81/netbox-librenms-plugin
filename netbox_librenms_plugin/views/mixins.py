@@ -13,9 +13,26 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from utilities.permissions import get_permission_for_model
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
+from netbox_librenms_plugin.identity_rule import (
+    REFUSALS,
+    Reason,
+    Signal,
+    can_store,
+    checked_host_row,
+    discovery_for,
+    log_refusal,
+)
+from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.interface_sync import ApplicationResult, write_interface_row
-from netbox_librenms_plugin.librenms_api import LibreNMSAPI, LibreNMSIDConflictError, LibreNMSLookupError
+from netbox_librenms_plugin.librenms_api import (
+    LibreNMSAPI,
+    LibreNMSIDConflictError,
+    LibreNMSLookupError,
+    refused_row_error,
+    stored_librenms_id,
+)
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.server_mappings import MappingRole, can_store_device_mapping, chassis_links
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode, is_list_of_dicts
 
 logger = logging.getLogger(__name__)
@@ -545,6 +562,15 @@ class NetBoxObjectPermissionMixin:
         return self.require_object_permissions_json(method)
 
 
+NOT_LINKED_MESSAGE = (
+    "This object is not linked to a LibreNMS device. A user who may change it must open its LibreNMS Sync page first."
+)
+
+
+class NotLinkedError(LibreNMSLookupError):
+    """The object holds no LibreNMS ID, and this user may not store one."""
+
+
 class LibreNMSAPIMixin:
     """
     A mixin class that provides access to the LibreNMS API.
@@ -584,32 +610,89 @@ class LibreNMSAPIMixin:
             self._librenms_api = LibreNMSAPI()
         return self._librenms_api
 
-    def resolve_librenms_id(self, obj):
-        """Return a normalized LibreNMS ID or a user-facing assignment error."""
+    def resolve_librenms_id(self, obj, *, store=None, merged=None):
+        """
+        Return ``(LibreNMS ID, None)``, or ``(None, lookup error)`` when *obj* has none that this request can use.
+
+        A discovery stores the ID. A user who may not store it gets no discovery and a :class:`NotLinkedError`.
+        A caller that only shows the ID passes *store* False to discover it without a write. A list passes *merged*,
+        whether a merge retired *obj*, from one query (``merged_pks``).
+        """
+        if store is None:
+            store = can_store(self.request.user, obj)
+            if not store:
+                librenms_id = coerce_librenms_id(stored_librenms_id(obj, self.librenms_api.server_key))
+                return librenms_id, NotLinkedError(NOT_LINKED_MESSAGE) if librenms_id is None else None
         try:
-            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj)), None
+            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj, store=store, merged=merged)), None
         except LibreNMSIDConflictError as exc:
-            return None, LibreNMSLookupError(
-                str(exc),
-                conflict=getattr(exc, "conflict", None),
-                named_message=getattr(exc, "named_message", None),
-            )
+            return None, LibreNMSLookupError(str(exc), conflict=exc.conflict, named_message=exc.named_message)
+
+    def snapshot_subject_refusal(self, obj):
+        """Return why a writer cannot use the cached snapshot of *obj*, or None; it resolves the ID as a refresh does."""
+        # The claim of a stored ID refuses another owner; only a cached ID can get one after the refresh.
+        if can_store_device_mapping(obj):
+            return None
+        librenms_id, lookup_error = self.resolve_librenms_id(obj)
+        if librenms_id is not None:
+            return None
+        return self.scoped_lookup_message(lookup_error) if lookup_error else "Device not found in LibreNMS."
+
+    def live_host_row(self, obj, *, discovery=None):
+        """
+        Return the LibreNMS row of *obj*, read live and checked, for a write from that row.
+
+        *discovery* is by default what this user may do: store a discovered ID on *obj*, or only read it.
+        """
+        if discovery is None:
+            discovery = discovery_for(self.request.user, obj)
+        return checked_host_row(self.librenms_api, obj, live=True, discovery=discovery)
+
+    def host_row_refusal(self, obj, checked):
+        """Return why a write cannot use *checked*, the host or controller row of *obj*, or None."""
+        if checked.allowed:
+            return None
+        if checked.verdict is not None:
+            # A refused discovery is logged where it is refused.
+            if checked.device_id is not None:
+                log_refusal(checked.verdict)
+            # The named text has the ID of the link, so it needs a user who may see *obj* too.
+            if not visible_pks(type(obj), [obj.pk], self.request.user):
+                return checked.message
+            return self.scoped_lookup_message(refused_row_error(obj, checked))
+        if checked.message is not None:
+            return checked.message
+        if checked.signal is Signal.NEW:
+            return "Device not found in LibreNMS"
+        return "Failed to retrieve device info from LibreNMS"
+
+    def identity_banners(self, holder, read_rows) -> list[dict]:
+        """
+        Return the banners for the stored links of *holder*: one for each refused row that *read_rows* gives.
+
+        A chassis with links on several members gets one banner, for all of them. The database alone decides that,
+        so it needs no answer of LibreNMS.
+        """
+        if chassis_links(holder, self.librenms_api.server_key).is_split:
+            split = Reason.CHASSIS_SPLIT
+            return [{"role": "chassis", "reason": split.value, "text": REFUSALS[split]}]
+        return [
+            {
+                "role": "controller" if row.role is MappingRole.OOB else "host",
+                "reason": row.verdict.reason.value,
+                "text": self.host_row_refusal(holder, row),
+            }
+            for row in read_rows()
+            if row.verdict is not None and not row.verdict.allowed
+        ]
 
     def scoped_lookup_message(self, error):
-        """Return a lookup message, naming a conflicting object only when this user may view it."""
+        """Return a lookup message; it names the owner of a LibreNMS ID only to a user who may see that object."""
         message = getattr(error, "message", None) or str(error)
         conflict = getattr(error, "conflict", None)
-        named = getattr(error, "named_message", None)
-        scope = getattr(self, "restricted_queryset", None)
-        if conflict is None or not named or scope is None:
+        if conflict is None or not visible_pks(type(conflict), [conflict.pk], self.request.user):
             return message
-        # Fail closed: without a readable row the generic message stands, so a view that cannot
-        # scope never discloses the owner.
-        try:
-            visible = scope(type(conflict), "view").filter(pk=conflict.pk).exists()
-        except (AttributeError, TypeError, ValueError):
-            return message
-        return named if visible else message
+        return error.named_message
 
     def _render_server_key(self):
         """
@@ -713,10 +796,9 @@ class LibreNMSAPIMixin:
         """
         Fetch LIVE LibreNMS device info for a write path (``use_cache=False``).
 
-        Device-mutating actions (name/serial/type/platform update, legacy-id convert, OOB IP
-        resolution) must persist current LibreNMS values, not the possibly-stale sync-tab render
-        snapshot cached for up to ``DEVICE_INFO_CACHE_TIMEOUT``. Centralizing this here keeps every
-        write path opting out of the cache the same way instead of repeating the rationale inline.
+        The primary IP and OOB IP writes must persist current LibreNMS values, not the snapshot that a page
+        render cached for up to ``DEVICE_INFO_CACHE_TIMEOUT``. A write from the host row uses
+        :meth:`live_host_row`, which also checks that the row is the object.
 
         Args:
             librenms_id: The device's LibreNMS id.

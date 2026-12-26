@@ -114,6 +114,8 @@ When the plugin lists, reads, creates, or modifies NetBox objects (including dev
 | Sync device fields | `dcim.change_device` |
 | Create platform | `dcim.add_platform` |
 
+The import confirmation and the LibreNMS Sync page check the same permissions as the action. The import confirmation leaves out a row that you may not import and tells you which permissions are missing. It also leaves out a Device row that NetBox already holds. A VM row that NetBox already holds stays in the confirmation, and the import skips that VM. To place a VM on the site that matches its LibreNMS location, you also need the `view` permission on that site. Without it, the import confirmation leaves out the row and says that no NetBox site matches. On the LibreNMS Sync page, the name, device type and serial rows and the **VC Serials** dialog show why you cannot sync, in place of the sync button, when you do not have the plugin write permission or the change permission on the device.
+
 
 ### Why LibreNMS Settings Permissions?
 
@@ -130,7 +132,7 @@ While using a settings model for access control may seem unconventional, it prov
 
 ### Cached LibreNMS Data and NetBox Objects
 
-LibreNMS API responses and validation data are cached plugin data rather than NetBox database models, so NetBox cannot apply queryset-based object permissions directly to those cache entries. The LibreNMS Settings permissions therefore gate access to the integration and its cached data.
+LibreNMS API responses are cached plugin data rather than NetBox database models, so NetBox cannot apply queryset-based object permissions directly to those cache entries. The LibreNMS Settings permissions therefore gate access to the integration and its cached data.
 
 When a page also reads or presents NetBox objects, both permission tiers apply. For example, the import page requires plugin View and `dcim.view_device`; Device and VM status pages require plugin View plus `dcim.view_device` or `virtualization.view_virtualmachine`. This preserves the integration gate without allowing a cached-data feature to bypass the user's NetBox object scope.
 

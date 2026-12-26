@@ -1,0 +1,8 @@
+{% comment %}
+What the open dialog shows, posted by each of its forms: the digest that the request compares with the live data,
+and the choices that the dialog was validated with.
+Expects: shown_fields.
+{% endcomment %}
+{% for name, value in shown_fields.items %}
+<input type="hidden" name="{{ name }}" value="{{ value }}">
+{% endfor %}

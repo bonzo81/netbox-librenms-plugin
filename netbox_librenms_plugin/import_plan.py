@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+from netbox_librenms_plugin.identity_rule import Declared
 from netbox_librenms_plugin.utils import coerce_model_pk, coerce_positive_int
 
 _IMPORT_ROW_CONTROL_PREFIXES = (
@@ -12,15 +13,21 @@ _IMPORT_ROW_CONTROL_PREFIXES = (
     "rack",
     "cluster",
     "host_device",
+    "declared",
 )
-_IMPORT_NAMING_CONTROL_SELECTORS = ("#use-sysname-toggle", "#strip-domain-toggle")
+# A page shows and checks a row without an address with this choice; a write needs the posted one.
+PRESELECTED_DECLARED = Declared.HOST
+DECLARED_LABELS = {Declared.HOST: "Host", Declared.CONTROLLER: "Out-of-band controller"}
+IMPORT_NAMING_INCLUDE = "#use-sysname-toggle, #strip-domain-toggle"
 
 
 def import_row_hx_include(source_device_id: int) -> str:
     """Return the complete selector list for one import row's HTMX requests."""
     source_device_id = coerce_positive_int(source_device_id)
-    selectors = [f"[name={prefix}_{source_device_id}]" for prefix in _IMPORT_ROW_CONTROL_PREFIXES]
-    return ", ".join((*selectors, *_IMPORT_NAMING_CONTROL_SELECTORS))
+    # The modal can hold a control with the same name, so the row is the scope.
+    row = f"#device-row-{source_device_id}"
+    selectors = [f"{row} [name={prefix}_{source_device_id}]" for prefix in _IMPORT_ROW_CONTROL_PREFIXES]
+    return ", ".join((*selectors, IMPORT_NAMING_INCLUDE))
 
 
 class ImportObjectType(StrEnum):
@@ -53,6 +60,7 @@ class ImportRowIntent:
     vm_placement_method: VMPlacementMethod | None = None
     cluster_id: int | None = None
     host_device_id: int | None = None
+    declared: Declared | None = None
 
     @property
     def is_vm(self) -> bool:
@@ -107,6 +115,8 @@ class ImportRowPlan:
 
     source_device_id: int
     target: ImportTarget
+    # What the user says a row without an address is; the identity rule ignores it for a row with one.
+    declared: Declared | None = None
 
     @property
     def is_vm(self) -> bool:
@@ -136,6 +146,16 @@ def _optional_pk(data, field_name: str) -> int | None:
     if value is None:
         raise InvalidImportIntent(f"Invalid selection for {field_name}.")
     return value
+
+
+def _optional_declared(raw_value) -> Declared | None:
+    """Read what the user says the LibreNMS row is; a missing value stays missing, so that the rule refuses it."""
+    if raw_value is None:
+        return None
+    try:
+        return Declared(raw_value)
+    except ValueError:
+        raise InvalidImportIntent("Invalid selection for a LibreNMS device without an IP address.") from None
 
 
 def parse_import_row_intent(
@@ -176,7 +196,22 @@ def parse_import_row_intent(
         vm_placement_method=placement_method,
         cluster_id=_optional_pk(data, f"cluster_{source_device_id}"),
         host_device_id=_optional_pk(data, f"host_device_{source_device_id}"),
+        declared=_optional_declared(_single_value(data, f"declared_{source_device_id}")),
     )
+
+
+def import_row_fields(intent: ImportRowIntent) -> dict[str, str]:
+    """Return the form fields that ``parse_import_row_intent`` reads as *intent*."""
+    values = {
+        "object_type": intent.object_type,
+        "vm_placement": intent.vm_placement_method,
+        "role": intent.role_id,
+        "rack": intent.rack_id,
+        "cluster": intent.cluster_id,
+        "host_device": intent.host_device_id,
+        "declared": intent.declared,
+    }
+    return {f"{name}_{intent.source_device_id}": str(value) for name, value in values.items() if value is not None}
 
 
 def compile_import_row_plan(intent: ImportRowIntent) -> ImportRowPlan:
@@ -187,6 +222,7 @@ def compile_import_row_plan(intent: ImportRowIntent) -> ImportRowPlan:
         return ImportRowPlan(
             source_device_id=intent.source_device_id,
             target=DeviceTarget(role_id=intent.role_id, rack_id=intent.rack_id),
+            declared=intent.declared,
         )
 
     if intent.rack_id is not None:
@@ -210,6 +246,7 @@ def compile_import_row_plan(intent: ImportRowIntent) -> ImportRowPlan:
     return ImportRowPlan(
         source_device_id=intent.source_device_id,
         target=VirtualMachineTarget(placement=placement, role_id=intent.role_id),
+        declared=intent.declared,
     )
 
 
@@ -240,10 +277,12 @@ def serialize_import_plans(plans: list[ImportRowPlan]) -> list[dict]:
     """Serialize executable row plans to primitive background-job data."""
     payload = []
     for plan in plans:
+        declared = plan.declared.value if plan.declared is not None else None
         if isinstance(plan.target, DeviceTarget):
             payload.append(
                 {
                     "source_device_id": plan.source_device_id,
+                    "declared": declared,
                     "object_type": ImportObjectType.DEVICE.value,
                     "role_id": plan.target.role_id,
                     "rack_id": plan.target.rack_id,
@@ -260,6 +299,7 @@ def serialize_import_plans(plans: list[ImportRowPlan]) -> list[dict]:
         payload.append(
             {
                 "source_device_id": plan.source_device_id,
+                "declared": declared,
                 "object_type": ImportObjectType.VIRTUAL_MACHINE.value,
                 "placement": placement,
                 "role_id": plan.target.role_id,
@@ -305,12 +345,12 @@ def _deserialize_import_target(entry: dict, object_type: ImportObjectType) -> Im
     """Deserialize the model-specific target from one import-plan entry."""
     role_id = _payload_optional_pk(entry.get("role_id"), "role_id")
     if object_type is ImportObjectType.DEVICE:
-        if set(entry) - {"source_device_id", "object_type", "role_id", "rack_id"}:
+        if set(entry) - {"source_device_id", "declared", "object_type", "role_id", "rack_id"}:
             raise InvalidImportIntent("Device import plan contains unsupported fields.")
         rack_id = _payload_optional_pk(entry.get("rack_id"), "rack_id")
         return DeviceTarget(role_id=role_id, rack_id=rack_id)
 
-    if set(entry) - {"source_device_id", "object_type", "role_id", "placement"}:
+    if set(entry) - {"source_device_id", "declared", "object_type", "role_id", "placement"}:
         raise InvalidImportIntent("Virtual-machine import plan contains unsupported fields.")
     return VirtualMachineTarget(
         placement=_deserialize_vm_placement(entry.get("placement")),
@@ -337,7 +377,8 @@ def deserialize_import_plans(payload) -> list[ImportRowPlan]:
         except (TypeError, ValueError):
             raise InvalidImportIntent("Import plan has an invalid object type.") from None
         target = _deserialize_import_target(entry, object_type)
-        plans.append(ImportRowPlan(source_device_id=source_device_id, target=target))
+        declared = _optional_declared(entry.get("declared"))
+        plans.append(ImportRowPlan(source_device_id=source_device_id, target=target, declared=declared))
     return plans
 
 
@@ -359,11 +400,11 @@ def partition_import_plans(
     device_mappings = {}
     vm_mappings = {}
     for plan in plans:
+        mapping = {"declared": plan.declared} if plan.declared is not None else {}
         if isinstance(plan.target, VirtualMachineTarget):
-            vm_mappings[plan.source_device_id] = vm_target_mapping(plan.target)
+            vm_mappings[plan.source_device_id] = mapping | vm_target_mapping(plan.target)
             continue
         device_ids.append(plan.source_device_id)
-        mapping = {}
         if plan.target.role_id is not None:
             mapping["device_role_id"] = plan.target.role_id
         if plan.target.rack_id is not None:

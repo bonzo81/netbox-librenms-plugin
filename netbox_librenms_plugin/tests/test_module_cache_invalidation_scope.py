@@ -13,6 +13,7 @@ from netbox_librenms_plugin.tests.cache_test_helpers import (
 )
 from netbox_librenms_plugin.tests.view_test_helpers import make_request, make_view, rendered_modal_form
 from netbox_librenms_plugin.tests.view_test_helpers import post as _post
+from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
 
 
 def _rendered_replace(page_device, inventory, user):
@@ -118,6 +119,7 @@ class TestModuleActionsInvalidateEveryChangedDevice:
                 "conflict_module_id": str(moving.pk),
                 "target_bay_id": str(target_bay.pk),
                 "server_key": "default",
+                **move_offer_fields(None, moving, target_bay.pk),
             },
             user=user,
         )

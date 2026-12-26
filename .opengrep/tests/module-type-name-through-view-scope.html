@@ -1,0 +1,32 @@
+<!-- ruleid: module-type-name-through-view-scope -->
+<a href="{{ installed_module.module_type.get_absolute_url }}">x</a>
+<!-- ruleid: module-type-name-through-view-scope -->
+<td>{{ installed_module.module_type.model }}</td>
+<!-- ruleid: module-type-name-through-view-scope -->
+<strong>{{ module.module_type.model }}</strong>
+<!-- ruleid: module-type-name-through-view-scope -->
+<i role="img" title="Recognised as {{ installed_module.module_type.model }}" aria-label="type"></i>
+<!-- ruleid: module-type-name-through-view-scope -->
+<button data-type-id="{{ row.installed.module_type.pk }}"></button>
+<!-- ruleid: module-type-name-through-view-scope -->
+{{ module.module_type }}
+<!-- ruleid: module-type-name-through-view-scope -->
+{{ module.module_type|default:"-" }}
+<!-- ruleid: module-type-name-through-view-scope -->
+{% with mt=installed_module.module_type %}{{ mt.model }}{% endwith %}
+<!-- ruleid: module-type-name-through-view-scope -->
+<!-- {{ module.module_type.model }} -->
+<!-- ok: module-type-name-through-view-scope -->
+{% if installed_type %}<a href="{{ installed_type.get_absolute_url }}">{{ installed_type.model }}</a>{% endif %}
+<!-- ok: module-type-name-through-view-scope -->
+<strong>{{ module_type.model }}</strong>
+<!-- ok: module-type-name-through-view-scope -->
+{% if installed_module.module_type_id == replacement_type_id %}same{% endif %}
+<!-- ok: module-type-name-through-view-scope -->
+<input type="hidden" name="module_id" value="{{ installed_module.pk }}">
+<!-- ok: module-type-name-through-view-scope -->
+<td>{{ object.netbox_module_type }}</td>
+<!-- ok: module-type-name-through-view-scope -->
+<p>The installed module.module_type is not named here.</p>
+<!-- ok: module-type-name-through-view-scope -->
+{# The old read was installed_module.module_type.model. #}

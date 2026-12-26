@@ -250,7 +250,7 @@ class TestGetLibreNMSIdDictServerKey:
         device = make_device("mapped-device", librenms_cf={"primary": "23", "secondary": 47})
         api = api_for(settings, librenms_server.url, key="primary")
 
-        assert api.get_librenms_id(device) == 23
+        assert api.get_librenms_id(device, store=True) == 23
         device.refresh_from_db()
         assert stored_mapping_for_test(device)["primary"] == "23"
 
@@ -261,13 +261,9 @@ class TestGetLibreNMSIdDictServerKey:
         from netbox_librenms_plugin.tests.conftest import make_device
 
         device = make_device("stored-zero-device", librenms_cf={"default": 0})
-        librenms_server.register(
-            "/api/v0/devices/stored-zero-device",
-            {"status": "ok", "devices": [{"device_id": 31}]},
-            method="GET",
-        )
+        librenms_server.register_device_row(device.name, 31)
 
-        result = api_for(settings, librenms_server.url).get_librenms_id(device)
+        result = api_for(settings, librenms_server.url).get_librenms_id(device, store=True)
 
         assert result == 31
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk))["default"] == 31
@@ -279,13 +275,9 @@ class TestGetLibreNMSIdDictServerKey:
         from netbox_librenms_plugin.tests.conftest import make_device
 
         device = make_device("hostname-device", librenms_cf={"default": 11, "primary": None})
-        librenms_server.register(
-            "/api/v0/devices/hostname-device",
-            {"status": "ok", "devices": [{"device_id": 42}]},
-            method="GET",
-        )
+        librenms_server.register_device_row(device.name, 42)
 
-        result = api_for(settings, librenms_server.url, key="primary").get_librenms_id(device)
+        result = api_for(settings, librenms_server.url, key="primary").get_librenms_id(device, store=True)
 
         assert result == 42
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == {
@@ -893,79 +885,15 @@ class TestUpdateDeviceFieldErrors:
         assert msg
 
 
-class TestGetDeviceIdByIPErrors:
-    """get_device_id_by_ip handles real lookup and failure responses."""
-
-    IP = "198.18.0.10"
-    ROUTE = f"/api/v0/devices/{IP}"
-
-    def test_success_returns_device_id(self, settings, librenms_server):
-        """A device response returns its ID."""
-        librenms_server.register(self.ROUTE, {"devices": [{"device_id": 37}]}, method="GET")
-
-        assert api_for(settings, librenms_server.url).get_device_id_by_ip(self.IP) == 37
-
-    def test_request_exception_returns_none(self, settings, librenms_server):
-        """A refused connection returns no device ID."""
-        api = api_for(settings, librenms_server.url)
-        librenms_server.stop()
-
-        assert api.get_device_id_by_ip(self.IP) is None
-
-    def test_non_200_returns_none(self, settings, librenms_server):
-        """A 404 response returns no device ID."""
-        librenms_server.register(self.ROUTE, {"status": "error"}, status=404, method="GET")
-
-        assert api_for(settings, librenms_server.url).get_device_id_by_ip(self.IP) is None
-
-    def test_null_devices_field_returns_none(self, settings, librenms_server):
-        """A null devices field returns no device ID."""
-        librenms_server.register(self.ROUTE, {"devices": None}, method="GET")
-
-        assert api_for(settings, librenms_server.url).get_device_id_by_ip(self.IP) is None
-
-    def test_empty_devices_list_returns_none(self, settings, librenms_server):
-        """An empty devices list returns no device ID."""
-        librenms_server.register(self.ROUTE, {"devices": []}, method="GET")
-
-        assert api_for(settings, librenms_server.url).get_device_id_by_ip(self.IP) is None
-
-
-class TestGetDeviceIdByHostnameErrors:
-    """get_device_id_by_hostname handles real lookup and failure responses."""
-
-    HOSTNAME = "router01"
-    ROUTE = f"/api/v0/devices/{HOSTNAME}"
-
-    def test_success_returns_device_id(self, settings, librenms_server):
-        """A device response returns its ID."""
-        librenms_server.register(self.ROUTE, {"devices": [{"device_id": 41}]}, method="GET")
-
-        assert api_for(settings, librenms_server.url).get_device_id_by_hostname(self.HOSTNAME) == 41
-
-    def test_request_exception_returns_none(self, settings, librenms_server):
-        """A refused connection returns no device ID."""
-        api = api_for(settings, librenms_server.url)
-        librenms_server.stop()
-
-        assert api.get_device_id_by_hostname(self.HOSTNAME) is None
-
-    def test_null_devices_field_returns_none(self, settings, librenms_server):
-        """A null devices field returns no device ID."""
-        librenms_server.register(self.ROUTE, {"devices": None}, method="GET")
-
-        assert api_for(settings, librenms_server.url).get_device_id_by_hostname(self.HOSTNAME) is None
-
-    def test_empty_devices_list_returns_none(self, settings, librenms_server):
-        """An empty devices list returns no device ID."""
-        librenms_server.register(self.ROUTE, {"devices": []}, method="GET")
-
-        assert api_for(settings, librenms_server.url).get_device_id_by_hostname(self.HOSTNAME) is None
-
-
 @pytest.mark.django_db
-class TestStorelibrenmsId:
-    """_store_librenms_id persists to a real device mapping or the real cache."""
+class TestStoreDiscoveredId:
+    """A discovery that may store writes to the real device mapping or the real cache."""
+
+    @staticmethod
+    def _discover(api, librenms_server, device, librenms_id):
+        """Resolve *device*, which LibreNMS knows by its name as *librenms_id*."""
+        librenms_server.register_device_row(device.name, librenms_id)
+        assert api.get_librenms_id(device, store=True) == librenms_id
 
     def test_stores_via_custom_field_when_cf_has_key(self, settings, librenms_server):
         """An existing mapping field stores the ID in the database."""
@@ -976,7 +904,7 @@ class TestStorelibrenmsId:
         device = make_device("store-mapped-device", librenms_cf={"default": None})
         api = api_for(settings, librenms_server.url)
 
-        api._store_librenms_id(device, 42)
+        self._discover(api, librenms_server, device, 42)
 
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk))["default"] == 42
 
@@ -996,7 +924,7 @@ class TestStorelibrenmsId:
         device.custom_field_data["store_note"] = "unsaved"
         api = api_for(settings, librenms_server.url)
 
-        api._store_librenms_id(device, 42)
+        self._discover(api, librenms_server, device, 42)
 
         assert device.custom_field_data["store_note"] == "unsaved"
         assert stored_mapping_for_test(device)["default"] == 42
@@ -1012,7 +940,7 @@ class TestStorelibrenmsId:
         seed_stored_mapping_row(device, {"default": None, "secondary": 77})
         api = api_for(settings, librenms_server.url)
 
-        api._store_librenms_id(device, 42)
+        self._discover(api, librenms_server, device, 42)
 
         expected = {"default": 42, "secondary": 77}
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == expected
@@ -1040,7 +968,7 @@ class TestStorelibrenmsId:
         device.refresh_from_db()
         api = api_for(settings, librenms_server.url)
 
-        api._store_librenms_id(device, librenms_id)
+        self._discover(api, librenms_server, device, librenms_id)
 
         assert read_mapping(Device.objects.get(pk=device.pk)).own_id("default") == librenms_id
         assert read_mapping(device).own_id("default") == librenms_id
@@ -1054,7 +982,7 @@ class TestStorelibrenmsId:
         api = api_for(settings, librenms_server.url)
         before = read_mapping(device)
 
-        api._store_librenms_id(device, 42)
+        self._discover(api, librenms_server, device, 42)
 
         assert before.own_id("default") is None
         assert read_mapping(device).own_id("default") == 42
@@ -1075,7 +1003,7 @@ class TestStorelibrenmsId:
         from netbox_librenms_plugin.librenms_api import LibreNMSIDConflictError
 
         with pytest.raises(LibreNMSIDConflictError) as excinfo:
-            api._store_librenms_id(device, 42)
+            self._discover(api, librenms_server, device, 42)
 
         assert "no longer exists" in str(excinfo.value)
 
@@ -1097,27 +1025,10 @@ class TestStorelibrenmsId:
         api = api_for(settings, librenms_server.url)
         cache_key = api._get_cache_key(device)
 
-        api._store_librenms_id(device, 42)
+        self._discover(api, librenms_server, device, 42)
 
         assert cache.get(cache_key) == 42
         assert api.server_key in cache_key
-
-    def test_interface_id_is_cached_without_claiming_a_device_mapping(self, settings, librenms_server):
-        """An interface port ID must not conflict with the same numeric device ID."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface
-
-        device = make_device("store-interface-owner", librenms_cf={"default": 42})
-        interface = make_interface(device, "Ethernet1")
-        api = api_for(settings, librenms_server.url)
-        cache_key = api._get_cache_key(interface)
-
-        api._store_librenms_id(interface, 42)
-
-        interface.refresh_from_db()
-        assert stored_mapping_for_test(interface) in (None, {})
-        assert cache.get(cache_key) == 42
 
     def test_unsaved_device_id_is_cached_without_row_locking(self, settings, librenms_server):
         """An unsaved object has no row that the assignment path can lock."""
@@ -1131,7 +1042,7 @@ class TestStorelibrenmsId:
         api = api_for(settings, librenms_server.url)
         cache_key = api._get_cache_key(device)
 
-        api._store_librenms_id(device, 43)
+        self._discover(api, librenms_server, device, 43)
 
         assert f"unsaved-{id(device)}" not in cache_key
         assert api._get_cache_key(device) == cache_key
@@ -1152,10 +1063,11 @@ def test_discovered_mapping_and_vm_import_serialize_one_librenms_id_claim(settin
     device = make_device("discovered-claim-race-device", librenms_cf={api.server_key: None})
     cluster = make_cluster("discovered-claim-race-cluster")
     librenms_id = 61003
+    librenms_server.register_device_row(device.name, librenms_id)
 
     def store_discovered_mapping():
         try:
-            api._store_librenms_id(device, librenms_id)
+            api.get_librenms_id(device, store=True)
         except (ValueError, IdentityBusy) as exc:
             refusals.append(str(exc))
             return False
@@ -1172,6 +1084,7 @@ def test_discovered_mapping_and_vm_import_serialize_one_librenms_id_claim(settin
                 {
                     "device_id": librenms_id,
                     "hostname": "discovered-claim-race-vm",
+                    "ip": "198.18.0.12",
                     "_computed_name": "discovered-claim-race-vm",
                 },
                 validation,
@@ -1323,22 +1236,26 @@ class TestGetDeviceInfoResponseFormats:
     """get_device_info handles unusual real response shapes."""
 
     def test_null_devices_returns_false(self, settings, librenms_server):
-        """A null devices field returns an absent result."""
+        """A null devices field says nothing about the device, so the result is unavailable, not absent."""
+        from netbox_librenms_plugin.librenms_api import LibreNMSLookupError
+
         librenms_server.register("/api/v0/devices/1", {"devices": None}, method="GET")
 
         success, result = api_for(settings, librenms_server.url).get_device_info(1)
 
         assert success is False
-        assert result is None
+        assert isinstance(result, LibreNMSLookupError)
 
     def test_empty_devices_list_returns_false(self, settings, librenms_server):
-        """An empty devices list returns an absent result."""
+        """An empty devices list on a 200 confirms nothing: a 404 is the only absent answer."""
+        from netbox_librenms_plugin.librenms_api import LibreNMSLookupError
+
         librenms_server.register("/api/v0/devices/1", {"devices": []}, method="GET")
 
         success, result = api_for(settings, librenms_server.url).get_device_info(1)
 
         assert success is False
-        assert result is None
+        assert isinstance(result, LibreNMSLookupError)
 
     def test_non_200_returns_false(self, settings, librenms_server):
         """A 404 response returns an absent result."""

@@ -223,7 +223,8 @@ def test_a_background_import_saves_only_the_hidden_text(settings, librenms_serve
         ),
         6482: _device_payload(6482, hostname=f"{tag}-vm"),
     }
-    librenms_server.register("/api/v0/devices/6481", {"status": "ok", "devices": [rows[6481]]})
+    for device_id, row in rows.items():
+        librenms_server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
     refusal = _Refuses(f"Conflicts with {hidden.name}.")
     settings.CUSTOM_VALIDATORS = {"dcim.device": [refusal], "virtualization.virtualmachine": [refusal]}
 
@@ -242,7 +243,6 @@ def test_a_background_import_saves_only_the_hidden_text(settings, librenms_serve
         ],
         server_key=SERVER_KEY,
         sync_options={"sync_interfaces": False, "sync_cables": False},
-        libre_devices_cache=rows,
     )
 
     job = Job.objects.get(pk=job.pk)

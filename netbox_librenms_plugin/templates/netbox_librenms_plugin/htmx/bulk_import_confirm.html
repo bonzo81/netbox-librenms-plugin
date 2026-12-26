@@ -1,4 +1,5 @@
 {# Confirmation modal content for bulk imports #}
+{% load librenms_serial %}
 <div class="modal-header">
   <h5 class="modal-title">
     <i class="mdi mdi-download"></i> Confirm Import
@@ -6,29 +7,38 @@
   <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
 </div>
 <div class="modal-body">
-  <p class="mb-3">Review the devices that will be created in NetBox.</p>
+  <p class="mb-3{% if not device_count %} d-none{% endif %}" data-bulk-confirm-review>Review the devices that will be created in NetBox.</p>
+  <p class="mb-3{% if device_count %} d-none{% endif %}" data-bulk-confirm-empty>No valid devices selected.</p>
 
   {% if errors %}
     <div class="alert alert-warning" role="alert">
       <i class="mdi mdi-alert"></i>
-      {{ errors|join:', ' }}
+      {# One row per refusal: a refusal text can end with a full stop. #}
+      <ul class="mb-0 ps-3" data-bulk-confirm-errors>
+        {% for error in errors %}<li>{{ error }}</li>{% endfor %}
+      </ul>
     </div>
   {% endif %}
 
-  {% if cache_expired_count %}
-    <div class="alert alert-warning" role="alert">
-      <i class="mdi mdi-clock-alert me-2"></i>
-      <div>
-        {{ cache_expired_count }} of {{ selected_count }} selected device{{ selected_count|pluralize }} had expired cache data
-        and {{ cache_expired_count|pluralize:"was,were" }} dropped or may be missing role/rack selections.
-        <button type="button" class="btn btn-link alert-link p-0 align-baseline" onclick="window.location.reload();">Refresh</button> or re-run your filter to reload device data.
-      </div>
+  {% for device_id, error in refused %}
+    <div id="bulk-entry-{{ device_id }}">
+      <div class="alert alert-warning mb-2" role="alert"><i class="mdi mdi-alert"></i> {{ error }}</div>
     </div>
-  {% endif %}
+  {% endfor %}
 
   {% for entry in devices %}
     {% with vc=entry.validation.virtual_chassis %}
+      <div id="bulk-entry-{{ entry.device_id }}">
       <div class="border rounded-3 p-2 mb-2">
+        {# These fields are in the card, so a card that an update refuses takes its device out of the import. #}
+        {% if entry.executable %}<input type="hidden" form="bulk-import-confirm-form" name="select" value="{{ entry.device_id }}">{% endif %}
+        <input type="hidden" form="bulk-import-confirm-form" name="object_type_{{ entry.device_id }}" value="{{ entry.object_type }}">
+        {% if entry.placement_method %}<input type="hidden" form="bulk-import-confirm-form" name="vm_placement_{{ entry.device_id }}" value="{{ entry.placement_method }}">{% endif %}
+        {% if entry.role %}<input type="hidden" form="bulk-import-confirm-form" name="role_{{ entry.device_id }}" value="{{ entry.role.pk }}">{% endif %}
+        {% if entry.cluster %}<input type="hidden" form="bulk-import-confirm-form" name="cluster_{{ entry.device_id }}" value="{{ entry.cluster.pk }}">{% endif %}
+        {% if entry.host_device %}<input type="hidden" form="bulk-import-confirm-form" name="host_device_{{ entry.device_id }}" value="{{ entry.host_device.pk }}">{% endif %}
+        {% if entry.rack %}<input type="hidden" form="bulk-import-confirm-form" name="rack_{{ entry.device_id }}" value="{{ entry.rack.pk }}">{% endif %}
+
         {% if vc.is_stack and vc.members %}
           <button class="d-flex flex-wrap align-items-center gap-2 w-100 text-start border-0 bg-transparent p-0 collapsed"
                   type="button"
@@ -74,7 +84,29 @@
           {% endif %}
         </div>
 
-        {% if vc.is_stack and not vc.master_identified %}
+        {% if entry.needs_declared %}
+          <div class="d-flex flex-wrap align-items-center gap-2 mt-2">
+            <label class="small text-muted" for="confirm-declared-{{ entry.device_id }}">LibreNMS reports no IP address, import as</label>
+            <select class="form-select form-select-sm w-auto"
+                    id="confirm-declared-{{ entry.device_id }}"
+                    name="declared_{{ entry.device_id }}"
+                    form="bulk-import-confirm-form"
+                    hx-post="{% url 'plugins:netbox_librenms_plugin:bulk_import_confirm' %}"
+                    hx-trigger="change"
+                    hx-vals='{"updated_card": "{{ entry.device_id }}"}'
+                    hx-sync="this:replace"
+                    hx-target="#bulk-entry-{{ entry.device_id }}"
+                    hx-select="#bulk-entry-{{ entry.device_id }} > div"
+                    hx-swap="innerHTML">
+              {% if not entry.declared %}<option value="" selected>Select</option>{% endif %}
+              {% for declared, label in declared_choices %}
+                <option value="{{ declared.value }}"{% if declared == entry.declared %} selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        {% endif %}
+
+        {% if vc.is_stack and vc.numbering_available and not vc.master_identified %}
           <div class="alert alert-warning py-2 px-3 mt-3 mb-0 small">
             <i class="mdi mdi-alert"></i>
             The stack master could not be identified by serial, so this device is imported without a virtual chassis.
@@ -103,15 +135,17 @@
                         {% endif %}
                       </span>
                       <div class="flex-grow-1 d-flex align-items-center gap-2">
-                        <code class="flex-grow-1 mb-0">{{ member.suggested_name }}
+                        <code class="flex-grow-1 mb-0">{% firstof member.suggested_name member.name "(unknown)" %}
                         {% if member.is_master %}
                           <span class="badge bg-success text-white">Master</span>
                         {% endif %}
                         </code>
                       </div>
-                      {% if member.serial %}
-                        <span class="text-muted">SN {{ member.serial }}</span>
+                      {% with member_serial=member.serial|page_text %}
+                      {% if member_serial %}
+                        <span class="text-muted">SN {{ member_serial }}</span>
                       {% endif %}
+                      {% endwith %}
                     </li>
                   {% endfor %}
                 </ul>
@@ -124,6 +158,7 @@
             Unable to display virtual chassis members: {{ vc.detection_error }}
           </div>
         {% endif %}
+      </div>
       </div>
     {% endwith %}
   {% endfor %}
@@ -153,23 +188,14 @@
     {% csrf_token %}
     <input type="hidden" name="server_key" value="{{ server_key }}">
     <input type="hidden" name="vc_detection_enabled" value="{{ vc_detection_enabled|yesno:'on,off' }}">
-    {% for entry in devices %}
-      <input type="hidden" name="select" value="{{ entry.device_id }}">
-      <input type="hidden" name="object_type_{{ entry.device_id }}" value="{{ entry.object_type }}">
-      {% if entry.placement_method %}<input type="hidden" name="vm_placement_{{ entry.device_id }}" value="{{ entry.placement_method }}">{% endif %}
-      {% if entry.role %}<input type="hidden" name="role_{{ entry.device_id }}" value="{{ entry.role.pk }}">{% endif %}
-      {% if entry.cluster %}<input type="hidden" name="cluster_{{ entry.device_id }}" value="{{ entry.cluster.pk }}">{% endif %}
-      {% if entry.host_device %}<input type="hidden" name="host_device_{{ entry.device_id }}" value="{{ entry.host_device.pk }}">{% endif %}
-      {% if entry.rack %}<input type="hidden" name="rack_{{ entry.device_id }}" value="{{ entry.rack.pk }}">{% endif %}
-    {% endfor %}
     <input type="hidden" name="use_sysname" value="{{ use_sysname|yesno:'true,false' }}">
     <input type="hidden" name="strip_domain" value="{{ strip_domain|yesno:'true,false' }}">
     <input type="hidden" name="enable_vc_detection" value="{{ vc_detection_enabled|yesno:'true,false' }}">
     <input type="hidden" name="use_background_job" id="use-background-job-hidden" value="on">
-    <button type="submit" class="btn btn-success d-inline-flex align-items-center gap-1" data-bulk-confirm-submit>
+    <button type="submit" id="bulk-import-confirm-submit" class="btn btn-success d-inline-flex align-items-center gap-1" data-bulk-confirm-submit{% if not device_count %} disabled{% endif %}>
       <span data-state="idle" class="d-inline-flex align-items-center gap-1">
         <i class="mdi mdi-download"></i>
-        Import {{ device_count }} device{{ device_count|pluralize }}
+        <span data-bulk-confirm-count>Import {{ device_count }} device{{ device_count|pluralize }}</span>
       </span>
       <span data-state="loading" class="d-none align-items-center gap-1">
         <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
@@ -190,25 +216,52 @@
     const checkboxId = 'use-background-job-checkbox';
     const hiddenId = 'use-background-job-hidden';
 
-    function toggleButtonState(isLoading) {
+    // The running requests of a dialog: its import and the updates of its cards.
+    const requests = new Set();
+
+    // The button follows the cards of the dialog, because the updates can end in any order.
+    function refreshDialog() {
       const form = document.getElementById(formId);
       if (!form) {
         return;
       }
+      const running = [...requests].filter(function(request) { return request.form === form; });
+      const importing = running.some(function(request) { return request.isImport; });
+      const count = new FormData(form).getAll('select').length;
       const button = form.querySelector('[data-bulk-confirm-submit]');
-      if (!button) {
+      button.disabled = running.length > 0 || count === 0;
+      button.querySelector('[data-state="idle"]').classList.toggle('d-none', importing);
+      button.querySelector('[data-state="loading"]').classList.toggle('d-none', !importing);
+      button.querySelector('[data-bulk-confirm-count]').textContent = `Import ${count} device${count === 1 ? '' : 's'}`;
+      document.querySelector('[data-bulk-confirm-review]').classList.toggle('d-none', count === 0);
+      document.querySelector('[data-bulk-confirm-empty]').classList.toggle('d-none', count > 0);
+    }
+
+    document.addEventListener('htmx:beforeSend', function(event) {
+      const source = event.detail.elt;
+      const isImport = source.id === formId;
+      if (!isImport && !source.closest('[id^="bulk-entry-"]')) {
         return;
       }
-      const idle = button.querySelector('[data-state="idle"]');
-      const loading = button.querySelector('[data-state="loading"]');
-      button.disabled = isLoading;
-      if (idle) {
-        idle.classList.toggle('d-none', isLoading);
-      }
-      if (loading) {
-        loading.classList.toggle('d-none', !isLoading);
-      }
-    }
+      const request = { form: document.getElementById(formId), isImport: isImport };
+      requests.add(request);
+      refreshDialog();
+      const xhr = event.detail.xhr;
+      let replaced = false;
+      xhr.addEventListener('abort', function() { replaced = true; });
+      // The browser reports the end also when the answer removed the control or the dialog.
+      xhr.addEventListener('loadend', function() {
+        if (isImport && xhr.getResponseHeader('HX-Redirect')) {
+          return;  // The next page loads, and a second click would start the import again.
+        }
+        requests.delete(request);
+        if (!isImport && !replaced && source.isConnected) {
+          // No answer replaced the card, so its control must show the values that the import has.
+          source.querySelectorAll('option').forEach(function(option) { option.selected = option.defaultSelected; });
+        }
+        refreshDialog();
+      });
+    });
 
     // Delegated so it survives HTMX re-renders of the modal fragment.
     document.addEventListener('change', function(event) {
@@ -217,18 +270,6 @@
         if (hiddenInput) {
           hiddenInput.value = event.target.checked ? 'on' : 'off';
         }
-      }
-    });
-
-    document.addEventListener('htmx:beforeRequest', function(event) {
-      if (event.target && event.target.id === formId) {
-        toggleButtonState(true);
-      }
-    });
-
-    document.addEventListener('htmx:afterRequest', function(event) {
-      if (event.target && event.target.id === formId) {
-        toggleButtonState(false);
       }
     });
   })();

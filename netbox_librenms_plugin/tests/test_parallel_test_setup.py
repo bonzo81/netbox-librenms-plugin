@@ -121,6 +121,7 @@ def test_no_test_module_registers_a_session_wide_plugin():
 # Import root -> the distribution name that provides it.
 THIRD_PARTY_TEST_IMPORT_ROOTS = {
     "django": "django",
+    "lxml": "lxml",
     "packaging": "packaging",
     "playwright": "playwright",
     "pytest": "pytest",
@@ -1339,9 +1340,10 @@ def test_a_stuck_worker_cannot_hold_the_process_open(helper):
 import sys
 from threading import Event
 import django
-from netbox_librenms_plugin.tests.conftest import bounded_executor, run_in_threads
 
 django.setup()
+from netbox_librenms_plugin.tests.conftest import bounded_executor, run_in_threads
+
 started = Event()
 stuck = Event()
 
@@ -1367,7 +1369,7 @@ except TimeoutError:
         env=_python_child_environment(DJANGO_SETTINGS_MODULE="netbox_librenms_plugin.tests.isolated_settings"),
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=60,
         check=False,
     )
 

@@ -64,8 +64,13 @@ def librenms_server(settings, monkeypatch):
 
 
 def _register_inventory(server, inventory):
-    """Register the three routes a modules-tab refresh reads."""
-    server.inventory_response(LIBRENMS_ID, inventory)
+    """Register the three routes a modules-tab refresh reads; the inventory also reports the stack of two members."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="", vc_position=position) for position in (1, 2)]
+    server.inventory_response(LIBRENMS_ID, [*inventory, *stack_inventory([], members)])
     server.register(f"/api/v0/devices/{LIBRENMS_ID}/transceivers", {"status": "ok", "transceivers": []})
     server.register(f"/api/v0/devices/{LIBRENMS_ID}/ports", {"status": "ok", "ports": []})
 
@@ -206,6 +211,39 @@ class TestSingleModuleVerifyRow:
         assert response.json() == {"status": "error", "message": str(RuleConfigurationError(mapping, "librenms_name"))}
         assert "Traceback" not in response.json()["message"]
         assert "unterminated subpattern" not in response.json()["message"]
+
+    def test_a_broken_rule_without_a_snapshot_is_named_in_the_verify_answer(self, client, librenms_server):
+        """Without a snapshot, the verify answer still names the broken rule."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.models import ModuleBayMapping, RuleConfigurationError
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type, make_superuser
+        from netbox_librenms_plugin.views.mixins import CacheMixin
+
+        device = make_device_with_module_bays("module-verify-no-snapshot", ["Bay 1"], serial="CHASSIS-7")
+        seed_mapping(device, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        device.save()
+        make_module_type("LC-24")
+        _register_inventory(librenms_server, INVENTORY)
+        client.force_login(make_superuser("module-verify-no-snapshot-user"))
+        refreshed = _refresh_modules(client, _in_a_chassis(device))
+        assert refreshed.status_code == 200
+        # bulk_create skips clean(), the way an import or old data stores a broken pattern.
+        (mapping,) = ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+        )
+        # The snapshot expires, as its cache timeout makes it.
+        cache.delete(CacheMixin().get_cache_key(device, "inventory", SERVER_KEY))
+
+        response = _verify_module(
+            client,
+            refreshed,
+            device,
+            {"device_id": device.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 409
+        assert response.json() == {"status": "error", "message": str(RuleConfigurationError(mapping, "librenms_name"))}
 
     def test_a_verified_row_uses_the_same_carrier_rules_as_the_modules_table(self, client, librenms_server):
         """The verify adapter must preserve the production table builder's carrier-rule state."""

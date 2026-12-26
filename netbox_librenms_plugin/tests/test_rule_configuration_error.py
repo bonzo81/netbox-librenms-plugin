@@ -3,6 +3,7 @@
 import pytest
 from django.urls import reverse
 
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.test_modules_view import _two_server_keys, configure_servers
@@ -191,7 +192,7 @@ def test_a_writer_refuses_the_write_and_names_the_broken_rule(client, server):
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:add_device_type_mapping", kwargs={"device_id": device_id}),
-        {"device_type_id": str(device_type.pk), "server_key": server.server_key},
+        with_shown(client, device_id, {"device_type_id": str(device_type.pk), "server_key": server.server_key}),
         HTTP_HX_REQUEST="true",
     )
 
@@ -357,8 +358,8 @@ def test_a_broken_location_parse_pattern_that_escapes_a_view_shows_the_banner(cl
     settings, field, _evaluate = _location_parse_pattern()
     monkeypatch.setattr(
         DeviceValidationDetailsView,
-        "_render_for_bound_server",
-        lambda self, request, device_id: parse_location_for_import("Site A"),
+        "read_live_row",
+        lambda self, device_id: parse_location_for_import("Site A"),
     )
     client.force_login(make_user_with_perms("location-rule-banner", []))
 

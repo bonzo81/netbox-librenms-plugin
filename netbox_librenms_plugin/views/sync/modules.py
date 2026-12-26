@@ -1,17 +1,18 @@
 """Sync action views for module/inventory installation from LibreNMS."""
 
 import copy
-import hashlib
 import json
 import logging
 import re
+from collections import ChainMap, Counter
 from dataclasses import dataclass
+from typing import NamedTuple
 from urllib.parse import quote_plus, urlsplit
 
 from django.contrib import messages
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, models, transaction
+from django.db import IntegrityError, models
 from django.http import HttpResponse, QueryDict
 from django.shortcuts import redirect, render
 from django.urls import reverse
@@ -19,9 +20,12 @@ from django.utils.html import escape
 from django.views import View
 from utilities.exceptions import AbortRequest
 
-from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE, is_librenms_placeholder
+from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import type_change_refusal
+from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents, inventory_row_key
+from netbox_librenms_plugin.inventory_tree import entity_number, is_entity_index
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
 from netbox_librenms_plugin.module_grants import (
     ACTION_INSTALL_BRANCH,
     ACTION_INSTALL_MODULE,
@@ -29,23 +33,48 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_INSTALL_SELECTED_ROW,
     ACTION_MARK_BUILT_IN,
     ACTION_MISMATCH_PREVIEW,
+    ACTION_MOVE_MODULE,
     ACTION_REPLACE_MODULE,
     ACTION_UPDATE_INTERFACE,
     ACTION_UPDATE_SERIAL,
     RENDER_PINNED,
     GrantRefusal,
     GrantRefused,
+    Placement,
     installed_module_target,
     read_module_grant,
     sign_module_grant,
 )
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
-    assign_own,
+    assign_port,
     claim_librenms_port_binding,
     find_port_owner,
     persist_mapping,
     read_mapping,
+)
+from netbox_librenms_plugin.serial_identity import (
+    UNAVAILABLE_MASTER_LINK,
+    assignment_fit_refusal,
+    Comparison,
+    HolderQuery,
+    Resolution,
+    ResolutionKind,
+    compare,
+    display,
+    freshness_token,
+    held_on_devices,
+    is_identity,
+    module_assignment,
+    module_move_identity,
+    module_subtree_serials,
+    locked_type_context,
+    relocation_conflict,
+    relocations_held,
+    resolve_module,
+    stored_form,
+    stored_form_differs,
+    stored_form_refusal,
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.sync_cache import (
@@ -53,9 +82,16 @@ from netbox_librenms_plugin.sync_cache import (
     apply_request_cache_transition,
     cached_module_inventory,
     module_inventory_oob_matches,
+    module_snapshot_serial_context,
     schedule_request_cache_mutation,
 )
-from netbox_librenms_plugin.transactions import classify_conflict, saved_in_scope, update_existing_row
+from netbox_librenms_plugin.transactions import (
+    atomic_with_events,
+    classify_conflict,
+    row_savepoint,
+    saved_in_scope,
+    update_existing_row,
+)
 from netbox_librenms_plugin.utils import (
     REGEX_COMPILE_ERRORS,
     acquire_advisory_transaction_lock,
@@ -65,25 +101,54 @@ from netbox_librenms_plugin.utils import (
     get_vc_member_positions,
     load_module_type_bay_types,
     is_vc_position,
+    module_bay_fits,
     module_type_bay_type_ids,
+    librenms_text,
     netbox_relocates_module_subtree,
-    normalize_inventory_serial,
-    normalize_serial,
     prefetch_module_bay_types,
+    preload_normalization_rules,
     rewrite_interface_name_for_vc_member,
     exception_text_for,
 )
 from netbox_librenms_plugin.utils import coerce_positive_int as _coerce_positive_int
 from netbox_librenms_plugin.views.base.modules_view import (
+    BAY_HOLDER_OTHER,
+    INTERFACE_MODULE_OTHER,
+    MODULE_ACTION_NOT_PERMITTED,
+    MODULE_SERIAL_HELD,
+    MODULE_SERIAL_NO_IDENTITY,
+    MODULE_SERIAL_UNCHANGED,
+    MOVE_OUTSIDE_CHANGE_SCOPE,
+    NO_INCOMING_SERIAL_MESSAGE,
+    UNLINKED_OPTIC_REFUSAL,
     BaseModuleTableView,
     DeviceIdentity,
+    ModuleDisplay,
     _get_item_port_identity,
-    _inventory_item_key,
     _is_holder,
     _normalize_librenms_text,
+    _unlinked_optic_refusal,
     built_in_candidate,
     reusable_built_in_rule,
+    all_trees_in_scope,
     select_module_interface,
+    subtree_owns_bay,
+    tree_holds,
+    install_permissions,
+    install_refusal,
+    is_row_module,
+    keyed_token,
+    move_offer_token,
+    move_permissions,
+    move_refusal,
+    module_serial_permissions,
+    mismatch_preview_permissions,
+    module_serial_refusal,
+    permission_refusal,
+    authorized_modules,
+    displayable_modules,
+    viewable_modules,
+    replace_removable_holders,
 )
 from netbox_librenms_plugin.views.mixins import (
     CacheMixin,
@@ -97,7 +162,6 @@ from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableVi
 logger = logging.getLogger(__name__)
 
 # Every module action below scopes its cache reads and its LibreNMS id writes by server key.
-MODULE_MOVE_REQUIRES_NETBOX_MESSAGE = "Moving a module needs NetBox 4.7 or later. Earlier releases move only the module itself and leave its interfaces, its module bays and any modules installed in them on the original device."
 NO_LIBRENMS_SERVER_MESSAGE = (
     "The selected LibreNMS server is not configured. Reload the page, or add the server to the plugin "
     "configuration before syncing modules."
@@ -108,11 +172,25 @@ NO_LIBRENMS_SERVER_MESSAGE = (
 # constants.py; only the wording of the refusal belongs to this module.
 OOB_INVENTORY_READ_ONLY_REASON = "OOB controller inventory is read-only"
 
+# The refusals of a post that no page offers: ids that do not parse, an empty selection or a row that is no hardware.
+MODULE_ID_INVALID = "Missing or invalid module ID."
+MODULE_BAY_TYPE_IDS_INVALID = "Missing or invalid module bay/module type ID."
+MOVE_IDS_INVALID = "Missing or invalid conflict_module_id/target_bay_id."
+PARENT_INDEX_MISSING = "Missing parent inventory index."
+PARENT_INDEX_INVALID = "Invalid parent inventory index."
+BRANCH_EMPTY = "No installable items found in this branch."
+NO_MODULES_SELECTED = "No modules selected."
+SELECTION_INVALID = "Invalid selection."
+NEVER_INSTALLABLE = "Nothing was changed: {reason}."
+DESTINATION_UNAVAILABLE = "An inventory destination is unavailable. Refresh Modules and try again."
+
 # A selected install runs every selected row or none of them.
 SELECTED_ROWS_REFUSED_MESSAGE = (
     "Nothing was installed: the Modules table does not offer {rows} for install on the chosen member. "
     "Refresh Modules and try again."
 )
+# A batch install refuses the whole request when a module that it installs brings a row's bay outside the view.
+CHILD_BAY_HIDDEN = "Nothing was installed: you cannot view the module bay that {row} needs."
 
 
 def _modules_redirect_response(request, sync_url, server_key=None):
@@ -198,26 +276,6 @@ def _module_bind_result_changed(bind_result):
     )
 
 
-def _lock_page_device_serials(page_device):
-    """
-    Serialise the serial checks of every device that a sync page can write, before any row lock is taken.
-
-    Must be the FIRST lock in the transaction. A bulk install holds one transaction across its
-    whole loop, so acquiring this after a bay lock lets a bulk run holding the advisory lock wait
-    on a bay a single install holds, while that install waits on the advisory lock.
-
-    A page writes to its device or to a member of its Virtual Chassis, so every page of one chassis
-    takes the one key of that chassis. A transaction then never acquires a second key of this kind,
-    and the incremental-acquisition ordering problem cannot arise.
-    """
-    if page_device.virtual_chassis_id:
-        acquire_advisory_transaction_lock(
-            f"netbox-librenms-plugin:module-serial-chassis:{page_device.virtual_chassis_id}"
-        )
-    else:
-        acquire_advisory_transaction_lock(f"netbox-librenms-plugin:module-serial:{page_device.pk}")
-
-
 def _module_holder_map(device):
     """Read module ancestry from all modules on a device, independent of bay permissions."""
     from dcim.models import Module
@@ -225,9 +283,9 @@ def _module_holder_map(device):
     return dict(Module.objects.filter(device=device).values_list("pk", "module_bay__module_id"))
 
 
-def _module_already_on_device(device, serial, *, exclude_pk=None):
+def _module_already_on_device(device, incoming, serial_rules, *, exclude_pk=None) -> bool:
     """
-    Return the Module already holding ``serial`` on ``device``, or None.
+    Return whether a Module on ``device`` already holds the LibreNMS serial ``incoming``.
 
     Identity is device-scoped on purpose. A serial is evidence about one physical part, and
     vendors reuse a serial across unrelated parts, so a match on another device must not block a
@@ -236,27 +294,24 @@ def _module_already_on_device(device, serial, *, exclude_pk=None):
     Existence is read WITHOUT permission filtering. Installing needs ``add_module``, not
     ``change_module``, so a restricted queryset can come back empty for an operator who may still
     create the duplicate. Callers must report the hit without naming objects the operator cannot
-    see; ``_lock_page_device_serials`` must already be held.
+    see; the transaction must already hold ``assignment_lock`` for ``incoming``.
     """
-    from dcim.models import Module
-
-    if not serial:
-        return None
-    conflicts = Module.objects.select_for_update(of=("self",)).filter(device=device, serial=serial)
-    if exclude_pk:
-        conflicts = conflicts.exclude(pk=exclude_pk)
-    return conflicts.first()
+    # The lookup reads the module context after the device row lock: a type change commits first.
+    context = locked_type_context(device, rules=serial_rules)
+    query = HolderQuery(incoming, device.pk, context, (exclude_pk,) if exclude_pk else ())
+    return held_on_devices([query], rules=serial_rules, lock=True)[0] is not None
 
 
-def _get_cached_inventory_for_device(sync_device, server_key, get_cache_key):
+def _get_cached_module_snapshot(sync_device, server_key, get_cache_key):
     """
-    Return cached inventory for ``sync_device``, or ``None`` when it is absent or stale.
+    Return the cached module inventory payload of ``sync_device``, or ``None`` when it is absent or stale.
 
     Cache entries are namespaced by server key and include ``librenms_id``.
     When both current and cached IDs are valid positive integers, they must
     match; otherwise cached data is treated as stale. The OOB controller link must
-    match too, the same check the module table makes. A malformed payload is
-    deleted and read as absent.
+    match too, the same check the module table makes. A malformed payload reads as
+    absent. The reader deletes nothing, because another request can store a fresh
+    snapshot under the key after this read.
 
     Args:
         sync_device (object): The NetBox device whose inventory is requested.
@@ -264,14 +319,11 @@ def _get_cached_inventory_for_device(sync_device, server_key, get_cache_key):
         get_cache_key (Callable): The function that builds the inventory cache key.
 
     Returns:
-        list[dict] | None: The cached inventory, or ``None`` when it is absent or stale.
+        dict | None: The payload that :func:`cached_module_inventory` accepts, or ``None``.
 
     """
-    cache_key = get_cache_key(sync_device, "inventory", server_key=server_key)
-    cached_payload = cache.get(cache_key)
-    inventory = cached_module_inventory(cached_payload)
-    if inventory is None:
-        cache.delete(cache_key)
+    cached_payload = cache.get(get_cache_key(sync_device, "inventory", server_key=server_key))
+    if cached_module_inventory(cached_payload) is None:
         return None
 
     current_librenms_id = _coerce_positive_int(read_mapping(sync_device).own_id(server_key))
@@ -281,7 +333,7 @@ def _get_cached_inventory_for_device(sync_device, server_key, get_cache_key):
     if not module_inventory_oob_matches(cached_payload, sync_device, server_key):
         return None
 
-    return inventory
+    return cached_payload
 
 
 def _module_write_failure(exc, model, user):
@@ -357,6 +409,8 @@ class _GrantedInventory:
     inventory: list
     index_map: dict
     policy: object
+    # The rows that can hold another row, as the table's parent walks read them.
+    parents: dict
 
     def row(self, index):
         """Return the cached main-inventory row of a granted index."""
@@ -364,16 +418,94 @@ class _GrantedInventory:
         if item is None:
             raise GrantRefused(GrantRefusal.STALE)
         if refusal := _never_installable_reason(item):
-            raise _ModuleActionRefused(f"Nothing was changed: {refusal}.")
+            raise _ModuleActionRefused(NEVER_INSTALLABLE.format(reason=refusal))
         return item
+
+
+def _row_type_id(device, item):
+    """Return the pk of the module type that the LibreNMS model of *item* resolves to on *device*, or None."""
+    from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
+
+    matched = resolve_module_type(
+        librenms_text(item.get("entPhysicalModelName")),
+        get_module_types_indexed(),
+        manufacturer=device.device_type.manufacturer,
+        fallback_names=module_type_lookup_candidates(item),
+    )
+    return None if matched is None else matched.pk
+
+
+def _module_type_matches(device, item, module) -> bool:
+    """Return whether the LibreNMS model of *item* resolves to the type of the installed *module* on *device*."""
+    return module is not None and _row_type_id(device, item) == module.module_type_id
+
+
+def _holder_is_other(device, bay, holder_index, index_map, context) -> bool:
+    """Return whether *bay* is in a module that ``is_row_module`` does not accept for the row *holder_index*."""
+    from dcim.models import Module
+
+    if holder_index is None:
+        return False
+    holder = Module.objects.filter(pk=bay.module_id).first() if bay.module_id else None
+    item = index_map.get(holder_index)
+    if holder is None or item is None:
+        return True
+    return not is_row_module(holder, _row_type_id(device, item), item.get("entPhysicalSerialNum"), context)
+
+
+def _serial_refusal_level(refusal):
+    """Return the message level of a module serial refusal: an unchanged serial is a state, not an error."""
+    return messages.INFO if refusal == MODULE_SERIAL_UNCHANGED else messages.ERROR
+
+
+def _locked_module(view, module_pk, target_device):
+    """Return the Module *module_pk* in the view scope, locked; refuse a deleted module or one on another device."""
+    from dcim.models import Module
+
+    module = view.restricted_queryset(Module, "view").select_for_update(of=("self",)).filter(pk=module_pk).first()
+    if module is None:
+        raise _ModuleActionRefused(MODULE_GONE)
+    if module.device_id != target_device.pk:
+        raise ValidationError("The module changed devices. Refresh Modules and try again.")
+    return module
+
+
+def _require_posted_module(authorized):
+    """Refuse a posted module outside *authorized* as a missing one, before the write observes or locks its device."""
+    if not authorized.exists():
+        raise _ModuleActionRefused(MODULE_GONE)
+
+
+def _working_policy(page_device, action):
+    """
+    Return the inventory policy of the Modules page of *page_device*, or raise GrantRefused.
+
+    Every writer of a module or a module interface calls it, also a writer that signs no row, so no module action
+    runs under a broken rule. A bay template or a bay mapping writes no module, so its writer does not call it.
+
+    Raises:
+        GrantRefused: RULE_ERROR when a rule does not work, DESTINATION when the page device changed.
+
+    """
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.models import RuleConfigurationError
+
+    try:
+        return load_inventory_policy(page_device.pk)
+    except Device.DoesNotExist as exc:
+        raise GrantRefused(GrantRefusal.DESTINATION) from exc
+    except RuleConfigurationError as exc:
+        logger.error("Module action %s on %s refused: %s", action, page_device, exc)
+        raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
 
 
 def _authorize_module_grant(view, page_device, server_key, action, token):
     """
     Return the posted grant of *action* with the current snapshot and policy, or raise GrantRefused.
 
-    A writer calls it inside its write transaction, after the page lock where it takes one, and
-    before any write. A change committed after this read is not detected.
+    A writer checks the grant to plan its owner set, then checks it again after
+    the owner wait and before writes. A change after the final read is not detected.
 
     Args:
         view (View): The writer, for its cache key.
@@ -388,42 +520,64 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     """
     from dcim.models import Device
 
-    from netbox_librenms_plugin.models import RuleConfigurationError
-
-    sync_device = _get_sync_device_for_inventory(page_device, server_key)
-    inventory = _get_cached_inventory_for_device(sync_device, server_key, view.get_cache_key)
-    if inventory is None:
-        raise GrantRefused(GrantRefusal.CACHE_MISSING)
     try:
-        policy = load_inventory_policy(page_device.pk)
+        page_device = Device.objects.select_related("virtual_chassis").get(pk=page_device.pk)
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
-    except RuleConfigurationError as exc:
-        logger.error("Module action %s on %s refused: %s", action, page_device, exc)
-        raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
+    sync_device = _get_sync_device_for_inventory(page_device, server_key)
+    # A rule error outranks a missing snapshot, so the rule is checked first and named.
+    policy = _working_policy(page_device, action)
+    try:
+        serial_context = module_snapshot_serial_context(policy, sync_device)
+    except Device.DoesNotExist as exc:
+        raise GrantRefused(GrantRefusal.DESTINATION) from exc
+    snapshot = _get_cached_module_snapshot(sync_device, server_key, view.get_cache_key)
+    if snapshot is None:
+        raise GrantRefused(GrantRefusal.CACHE_MISSING)
+    inventory = cached_module_inventory(snapshot)
     grant = read_module_grant(token, action=action, page_device_id=page_device.pk, server_key=server_key)
     grant.check_state(inventory, policy)
-    return _GrantedInventory(grant, inventory, _inventory_index_map(inventory), policy)
+    # The grant signs the rows and the policy; the merge of those rows must have used the policy's context.
+    if snapshot["serial_context"] != serial_context.fingerprint:
+        raise GrantRefused(GrantRefusal.SNAPSHOT)
+    return _GrantedInventory(grant, inventory, _inventory_index_map(inventory), policy, inventory_parents(inventory))
 
 
-class _SerialConflictAmbiguous(Exception):
-    """
-    Signal that more than one module holds the incoming serial during a replacement transaction.
+# The refusals of Replace; the mismatch dialog shows the same text in place of the Replace button.
+HOLDER_OWNS_BAY = (
+    "Serial '{serial}' is assigned to a module that contains this bay, so removing that module would also remove "
+    "this bay."
+)
+# Names no module: a module below a removal root can be one that the user may not view.
+REMOVAL_OUTSIDE_DELETE_SCOPE = "A module that Replace would also delete is outside your delete permission."
+REPLACE_SERIAL_AMBIGUOUS = (
+    "Serial '{serial}' is assigned to more than one module, so the plugin cannot tell which one to remove. "
+    "Resolve the conflict manually."
+)
+# Names no place: the holder can be a module that the user may not view.
+REPLACE_HOLDER_UNAVAILABLE = (
+    "Serial '{serial}' is assigned to a module that you cannot view or remove. "
+    "Ask an administrator to resolve the conflict."
+)
+REPLACE_NO_TYPE = "The LibreNMS model matches no NetBox module type that you can use."
+REPLACE_HELD_ON_DEVICE = (
+    "Another module on this device can be the same part as serial '{serial}'. Reconcile the two modules first."
+)
+MOVE_STALE = "The modules or module bays changed. Refresh Modules and try again."
+# A change constraint that admits the module only at its old place refuses the saved rows.
+MOVE_SAVED_OUTSIDE_CHANGE_SCOPE = MOVE_OUTSIDE_CHANGE_SCOPE
 
-    ReplaceModuleView uses this exception to abort the atomic block and show a user-friendly error after the rollback.
-    """
 
-    def __init__(self, serial):
-        super().__init__(serial)
-        self.serial = serial
-
-
-class _SerialConflictUnavailable(Exception):
-    """Abort replacement when a serial conflict is outside the caller's delete scope."""
-
-    def __init__(self, serial):
-        super().__init__(serial)
-        self.serial = serial
+REPLACE_SERIAL_UNAVAILABLE = "Serial '{serial}' cannot be matched: " + UNAVAILABLE_MASTER_LINK
+# "It changed, refresh": the Replace refusals that only the writer meets, under its locks.
+MODULE_GONE = "Module no longer exists."
+MODULE_BAY_GONE = "Module bay no longer exists."
+MODULE_BAY_OCCUPIED = "Module bay '{bay}' already has a module installed."
+# A branch or selected install binds the row's own module when the bay already holds it.
+BAY_ALREADY_OCCUPIED = "bay already occupied"
+# Names no module: the user may not view the module that the bay holds.
+INSTALLED_MODULE_WITHHELD = "the installed module is outside your view permission"
+REPLACE_HOLDER_CHANGED = "The conflicting module changed. Refresh Modules and try again."
 
 
 class _ModuleComponentAdoptionUnavailable(Exception):
@@ -484,6 +638,14 @@ def _module_component_specs():
         ]
     )
     return tuple(specs)
+
+
+def _preload_bay_rules(devices):
+    """Return the global module bay rules and the rules of the manufacturer of each of *devices*."""
+    rules = preload_normalization_rules("module_bay")
+    for manufacturer in {device.device_type.manufacturer for device in devices}:
+        rules |= preload_normalization_rules("module_bay", manufacturer=manufacturer)
+    return rules
 
 
 def _restricted_module_component_querysets(view):
@@ -548,7 +710,8 @@ def _save_module_with_expected_component_adoption(module, expected_ids):
         else:
             adopted_ids[sender].add(instance.pk)
 
-    with transaction.atomic():
+    # The save queues events before the adoption check can refuse, so a refusal must drop them too.
+    with atomic_with_events():
         module._adopt_components = True
         module.full_clean()
         for component_model in component_models:
@@ -575,7 +738,7 @@ def _save_module_with_expected_component_adoption(module, expected_ids):
 
 def _save_module_with_scoped_component_adoption(module, component_querysets):
     """Authorize, lock, and save every component NetBox can adopt."""
-    with transaction.atomic():
+    with atomic_with_events():
         expected_ids = _authorize_adoptable_module_components(module, component_querysets)
         return _save_module_with_expected_component_adoption(module, expected_ids)
 
@@ -597,7 +760,7 @@ def _adopt_existing_template_interfaces(device, module, interfaces):
         }
 
     adopted_names = []
-    with transaction.atomic():
+    with atomic_with_events():
         for interface in adoptable:
             interface.snapshot()
             interface.module = module
@@ -718,7 +881,7 @@ def _normalize_module_interface_names_for_vc_member(
                 conflict.save(update_fields=["module", "last_updated"])
                 result["adopted"] += 1
                 try:
-                    with transaction.atomic():
+                    with row_savepoint():
                         interface.delete()
                     result["removed"] += 1
                 except Exception as exc:
@@ -732,7 +895,7 @@ def _normalize_module_interface_names_for_vc_member(
         interface.snapshot()
         interface.name = desired_name
         try:
-            with transaction.atomic():
+            with row_savepoint():
                 interface.full_clean()
                 interface.save(update_fields=["name", "_name", "last_updated"])
             result["renamed"] += 1
@@ -742,6 +905,42 @@ def _normalize_module_interface_names_for_vc_member(
             result["skipped"] += 1
 
     return result
+
+
+def _bind_written_module(device, item, module, server_key, interfaces, verb):
+    """Bind the interfaces of the module that a write just *verb* to the LibreNMS ports of *item*; a failure is a note."""
+    try:
+        return _bind_interface_librenms_id(device, item, module.pk, server_key, interfaces)
+    except Exception as exc:
+        if classify_conflict(exc):
+            raise
+        return {"status": "failed", "reason": f"unexpected error while binding interface to {verb} module"}
+
+
+def _report_write_notes(request, verb, adopted_components, vc_adjustments, bind_result):
+    """Report what a successful module write also did: the components it adopted, the renames and the interface bind."""
+    if adopted_components:
+        messages.warning(
+            request,
+            "Module sync authority applied: adopted "
+            f"{adopted_components} existing standalone component(s) into the module.",
+        )
+    vc_summary = _format_vc_adjustment_summary(vc_adjustments)
+    if vc_summary:
+        messages.warning(
+            request,
+            f"VC member interface normalization applied: {vc_summary}.",
+        )
+    if bind_result and bind_result.get("status") == "bound":
+        messages.info(
+            request,
+            f"Bound {bind_result['interface']} to LibreNMS port_id {bind_result['port_id']}.",
+        )
+    elif bind_result and bind_result.get("status") != "bound":
+        messages.warning(
+            request,
+            f"{verb} module, but interface binding was skipped: {bind_result.get('reason', 'unknown reason')}",
+        )
 
 
 def _format_vc_adjustment_summary(adjustments):
@@ -794,10 +993,7 @@ def _select_bind_candidate(device, item, module_pk, server_key, interfaces, port
     if existing_owner is not None and existing_owner.device_id != device.pk:
         return None, {
             "status": "conflict",
-            "reason": (
-                f"port_id {port_id} already assigned to {existing_owner.device.name}/{existing_owner.name}; "
-                "not reassigning"
-            ),
+            "reason": f"port_id {port_id} already assigned to an interface of another device; not reassigning",
         }
 
     candidate = existing_owner
@@ -839,7 +1035,7 @@ def _module_may_own_interface(device, module_pk, name):
 
 
 # Its own savepoint: callers catch a non-conflict error and keep their transaction.
-@transaction.atomic
+@row_savepoint()
 def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces):
     """
     Bind LibreNMS ``port_id`` to the best matching NetBox interface.
@@ -921,15 +1117,15 @@ def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces)
         row.save(update_fields=[*update_fields, *mapping_fields, "last_updated"])
 
     if bind_port:
-        persist_mapping(candidate, assign_own(candidate, server_key, port_id), write=save)
+        persist_mapping(candidate, assign_port(candidate, server_key, port_id), write=save)
     else:
         save(candidate)
     return {"status": "bound", "interface": candidate.name, "port_id": port_id, "changed": True}
 
 
 def _inventory_index_map(inventory):
-    """Return the inventory rows keyed by physical index, as every install writer reads them."""
-    return {idx: item for item in inventory if (idx := item.get("entPhysicalIndex")) is not None}
+    """Return the inventory rows keyed by a valid ENTITY index, as every install writer reads them."""
+    return {idx: item for item in inventory if is_entity_index(idx := item.get("entPhysicalIndex"))}
 
 
 def _should_attempt_bind_for_result(result):
@@ -937,7 +1133,7 @@ def _should_attempt_bind_for_result(result):
     if result.get("status") == "installed":
         return bool(result.get("module_pk"))
     if result.get("status") == "skipped" and result.get("module_pk"):
-        return result.get("reason") == "bay already occupied"
+        return result.get("reason") == BAY_ALREADY_OCCUPIED
     return False
 
 
@@ -961,13 +1157,13 @@ def _record_bind_outcome(bind_result, result, skipped):
     return _module_bind_result_changed(bind_result)
 
 
-def _inventory_depth(index_map, index):
-    """Return how many ancestors the row *index* has in *index_map*; a containment loop ends the walk."""
+def _inventory_depth(granted, index):
+    """Return how many ancestors the row *index* has among the parent rows; a containment loop ends the walk."""
     seen = {index}
-    parent = index_map.get(index, {}).get("entPhysicalContainedIn")
-    while parent in index_map and parent not in seen:
+    parent = granted.index_map.get(index, {}).get("entPhysicalContainedIn")
+    while parent in granted.parents and parent not in seen:
         seen.add(parent)
-        parent = index_map[parent].get("entPhysicalContainedIn")
+        parent = granted.parents[parent].get("entPhysicalContainedIn")
     return len(seen) - 1
 
 
@@ -993,7 +1189,7 @@ def _never_installable_reason(item):
 
 
 class _ModuleActionRefused(Exception):
-    """Leave a module write transaction before any write, with the text the page shows."""
+    """Leave a module write transaction with no write kept, with the text the page shows."""
 
     def __init__(self, message, level=messages.ERROR):
         self.message = message
@@ -1008,20 +1204,29 @@ class _ModuleActionRefused(Exception):
 class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
     """Install a NetBox Module into a ModuleBay from LibreNMS inventory data."""
 
+    @staticmethod
+    def _row_install_refusal(item, context, *, held, holder_other):
+        """Return the ``install_refusal`` of the granted row *item* into the posted bay and type, under *context*."""
+        from dcim.models import Module
+
+        incoming = item.get("entPhysicalSerialNum")
+        # The writer refuses an occupied bay before it reads the row.
+        return install_refusal(
+            never_installable=_never_installable_reason(item) or "",
+            unlinked_optic=bool(_unlinked_optic_refusal(item, incoming, context)),
+            type_usable=True,
+            bay_found=True,
+            occupant_other=False,
+            holder_other=holder_other,
+            fit_refusal=stored_form_refusal(incoming, Module),
+            held=held,
+            serial=display(incoming),
+        )
+
     def post(self, request, pk):  # noqa: C901
         from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleBay),
-                ("view", ModuleType),
-                ("add", Module),
-                ("add", Interface),
-                ("change", Interface),
-                ("delete", Interface),
-            ]
-        }
+        self.required_object_permissions = {"POST": install_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -1044,8 +1249,10 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             module_bay_id = int(request.POST.get("module_bay_id"))
             module_type_id = int(request.POST.get("module_type_id"))
         except (TypeError, ValueError):
-            messages.error(request, "Missing or invalid module bay/module type ID.")
+            messages.error(request, MODULE_BAY_TYPE_IDS_INVALID)
             return _modules_action_response(request, page_device, server_key)
+        # The grant signs the row whose module holds the bay, so a post without it is a stale form.
+        placement = Placement(module_bay_id, None, _coerce_positive_int(request.POST.get("holder_index")))
 
         self.restrict_object_or_404(
             ModuleBay, pk=module_bay_id, device=target_device
@@ -1055,10 +1262,11 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         indexed = bool(request.POST.get("ent_index"))
 
         try:
-            with transaction.atomic():
-                _lock_page_device_serials(page_device)
+            with atomic_with_events():
                 bind_item = None
+                incoming = None
                 serial = ""
+                serial_rules = None
                 if indexed:
                     granted = _authorize_module_grant(
                         self, page_device, server_key, ACTION_INSTALL_MODULE, request.POST.get("inventory_binding")
@@ -1066,16 +1274,29 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     granted.grant.require(
                         device_id=target_device.pk,
                         ent_index=request.POST.get("ent_index"),
-                        action_target={"module_bay_id": module_bay_id, "module_type_id": module_type_id},
+                        action_target={**placement.action_target, "module_type_id": module_type_id},
                     )
                     bind_item = granted.row(granted.grant.ent_index)
-                    serial = normalize_inventory_serial(
-                        bind_item.get("entPhysicalSerialNum"),
-                        manufacturer=target_device.device_type.manufacturer,
-                        preloaded_rules=granted.policy.serial_rule_sets,
+                    incoming = bind_item.get("entPhysicalSerialNum")
+                    serial_rules = granted.policy.serial_identity_rules
+                    # The posted bay and type are in the user's view scope; the holder is read under the locks.
+                    if refusal := self._row_install_refusal(
+                        bind_item, serial_rules.for_module_target(target_device), held=False, holder_other=False
+                    ):
+                        raise _ModuleActionRefused(refusal)
+                    serial = stored_form(incoming, Module)
+                scope = lock_module_write(
+                    observe_module_write(device_ids=[target_device.pk]), incoming=[incoming], rules=serial_rules
+                )
+                target_device = scope.devices[target_device.pk]
+                scope = scope.lock_module_types([module_type.pk])
+                if indexed:
+                    granted = _authorize_module_grant(
+                        self, page_device, server_key, ACTION_INSTALL_MODULE, request.POST.get("inventory_binding")
                     )
-                    if is_librenms_placeholder(serial):
-                        serial = ""
+                else:
+                    # A carrier signs no row, but a broken rule still stops it.
+                    _working_policy(page_device, "install carrier")
                 # Re-fetch bay under lock to prevent TOCTOU race with concurrent installs.
                 locked_bay = (
                     self.restricted_queryset(ModuleBay)
@@ -1084,17 +1305,23 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     .first()
                 )
                 if not locked_bay:
-                    raise _ModuleActionRefused("Module bay no longer exists.")
+                    raise _ModuleActionRefused(MODULE_BAY_GONE)
                 if hasattr(locked_bay, "installed_module") and locked_bay.installed_module:
-                    raise _ModuleActionRefused(
-                        f"Module bay '{locked_bay.name}' already has a module installed.", messages.WARNING
+                    raise _ModuleActionRefused(MODULE_BAY_OCCUPIED.format(bay=locked_bay.name), messages.WARNING)
+                # The bay is deliberately not named: the conflicting module may be outside
+                # this operator's scope, and its existence is what blocks the install.
+                serial_context = locked_type_context(target_device, rules=serial_rules) if indexed else None
+                if indexed and (
+                    refusal := self._row_install_refusal(
+                        bind_item,
+                        serial_context,
+                        held=_module_already_on_device(target_device, incoming, serial_rules),
+                        holder_other=_holder_is_other(
+                            target_device, locked_bay, placement.parent_index, granted.index_map, serial_context
+                        ),
                     )
-                if _module_already_on_device(target_device, serial):
-                    # The bay is deliberately not named: the conflicting module may be outside
-                    # this operator's scope, and its existence is what blocks the install.
-                    raise _ModuleActionRefused(
-                        f"Serial '{serial}' is already installed on this device. Nothing was installed."
-                    )
+                ):
+                    raise _ModuleActionRefused(refusal)
                 module = Module(
                     device=target_device,
                     module_bay=locked_bay,
@@ -1112,48 +1339,14 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 # In the install's transaction: a lock conflict in the bind rolls back the install too.
                 bind_result = None
                 if bind_item and server_key:
-                    try:
-                        bind_result = _bind_interface_librenms_id(
-                            target_device,
-                            bind_item,
-                            module.pk,
-                            server_key,
-                            changeable_interfaces,
-                        )
-                    except Exception as exc:
-                        if classify_conflict(exc):
-                            raise
-                        bind_result = {
-                            "status": "failed",
-                            "reason": "unexpected error while binding interface to installed module",
-                        }
+                    bind_result = _bind_written_module(
+                        target_device, bind_item, module, server_key, changeable_interfaces, "installed"
+                    )
 
             messages.success(
                 request, f"Installed {module_type.model} in {locked_bay.name} (serial: {serial or 'N/A'})."
             )
-            if adopted_components:
-                messages.warning(
-                    request,
-                    "Module sync authority applied: adopted "
-                    f"{adopted_components} existing standalone component(s) into the module.",
-                )
-            vc_summary = _format_vc_adjustment_summary(vc_adjustments)
-            if vc_summary:
-                messages.warning(
-                    request,
-                    f"VC member interface normalization applied: {vc_summary}.",
-                )
-            if bind_result and bind_result.get("status") == "bound":
-                messages.info(
-                    request,
-                    f"Bound {bind_result['interface']} to LibreNMS port_id {bind_result['port_id']}.",
-                )
-            elif bind_result and bind_result.get("status") != "bound":
-                messages.warning(
-                    request,
-                    "Installed module, but interface binding was skipped: "
-                    f"{bind_result.get('reason', 'unknown reason')}",
-                )
+            _report_write_notes(request, "Installed", adopted_components, vc_adjustments, bind_result)
             _schedule_module_cache_mutation(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
@@ -1172,23 +1365,38 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         return _modules_action_response(request, page_device, server_key)
 
 
+def _resolve_install_module_type(device, item, module_types, allowed_module_type_ids):
+    """Return the permitted type of a batch row; the batch reads it once, before its final grant check."""
+    from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
+
+    if _never_installable_reason(item):
+        return None
+    matched = resolve_module_type(
+        librenms_text(item.get("entPhysicalModelName")),
+        module_types,
+        manufacturer=device.device_type.manufacturer,
+        fallback_names=module_type_lookup_candidates(item),
+    )
+    return matched if matched is not None and matched.pk in allowed_module_type_ids else None
+
+
+def _occupied_bay_result(occupant, name, nameable, row_refusal, *, own):
+    """Return the skip of an occupied bay: only the row's own module that the user may name binds its port."""
+    # The table withholds such a row, so a module hidden since the render binds nothing.
+    if not nameable.filter(pk=occupant.pk).exists():
+        return {"status": "skipped", "name": name, "reason": INSTALLED_MODULE_WITHHELD}
+    if reason := row_refusal(creates=False, occupant_other=not own):
+        return {"status": "skipped", "name": name, "reason": reason}
+    return {"status": "skipped", "name": name, "reason": BAY_ALREADY_OCCUPIED, "module_pk": occupant.pk}
+
+
 class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
     """Install a module and all its installable descendants from LibreNMS inventory."""
 
     def post(self, request, pk):
-        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+        from dcim.models import Device, Module
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleBay),
-                ("view", ModuleType),
-                ("add", Module),
-                ("add", Interface),
-                ("change", Interface),
-                ("delete", Interface),
-            ]
-        }
+        self.required_object_permissions = {"POST": install_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -1200,30 +1408,37 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             return _modules_action_response(request, page_device)
 
         if not parent_index:
-            messages.error(request, "Missing parent inventory index.")
+            messages.error(request, PARENT_INDEX_MISSING)
+            return _modules_action_response(request, page_device, server_key)
+
+        parent_index = entity_number(parent_index)
+        if parent_index is None:
+            messages.error(request, PARENT_INDEX_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         try:
-            parent_index = int(parent_index)
-        except ValueError:
-            messages.error(request, "Invalid parent inventory index.")
-            return _modules_action_response(request, page_device, server_key)
-
-        self._install_branch(request, page_device, server_key, parent_index)
+            self._install_branch(request, page_device, server_key, parent_index)
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
+        except ValidationError as exc:
+            if classify_conflict(exc):
+                raise
+            # The formatter masks database details through exception_text_for.
+            # nosemgrep: caught-error-text  # noqa: ERA001
+            messages.error(request, _module_write_failure(exc, Module, request.user))
         page_device.refresh_from_db()
         return _modules_action_response(request, page_device, server_key)
 
-    @transaction.atomic
+    @atomic_with_events()
     def _install_branch(self, request, page_device, server_key, parent_index):
-        """Plan and write under the page lock, then commit before response rendering."""
+        """Lock all destinations before the first install, then commit before rendering."""
         from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
         module_bays = self.restricted_queryset(ModuleBay)
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
-        _lock_page_device_serials(page_device)
-        # The advisory lock does not refresh model instances loaded before its wait.
+        nameable = viewable_modules(self)
         page_device = self.restrict_object_or_404(Device, pk=page_device.pk)
         try:
             granted = _authorize_module_grant(
@@ -1235,7 +1450,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 action_target={"parent_index": parent_index},
             )
             # The table signed the branch it rendered; the writer runs exactly that list, in that order.
-            entries = [(granted.row(index), target_id) for index, target_id in grant.rows]
+            entries = [(granted.row(row[0]), row[1]) for row in grant.rows]
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
             return
@@ -1243,7 +1458,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             exc.report(request)
             return
         if not entries:
-            messages.warning(request, "No installable items found in this branch.")
+            messages.warning(request, BRANCH_EMPTY)
             return
         targets = {
             device.pk: device
@@ -1252,15 +1467,27 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             .select_related("device_type__manufacturer")
         }
         if len(targets) != len({target_id for _item, target_id in entries}):
-            messages.error(request, "An inventory destination is unavailable. Refresh Modules and try again.")
+            messages.error(request, DESTINATION_UNAVAILABLE)
             return
+
+        scope = lock_module_write(
+            observe_module_write(device_ids=targets),
+            incoming=[item.get("entPhysicalSerialNum") for item, _target_id in entries],
+            rules=granted.policy.serial_identity_rules,
+        )
+        targets = scope.devices
 
         # The parent-module walk keeps a row's whole attributed subtree, hidden holders too.
         member_index_maps = self._ancestry_maps(granted, set(targets))
 
-        # Load module types (with mappings)
+        # Each row resolves its type once, before the final check, so the check covers the type rules too.
         module_types = get_module_types_indexed()
         allowed_module_type_ids = set(self.restricted_queryset(ModuleType).values_list("pk", flat=True))
+        resolved_types = {
+            index: _resolve_install_module_type(targets[target_id], item, module_types, allowed_module_type_ids)
+            for (index, *_columns), (item, target_id) in zip(grant.rows, entries, strict=True)
+        }
+        scope = scope.lock_module_types(matched.pk for matched in resolved_types.values() if matched is not None)
 
         # Preload all ModuleBayMappings once to avoid N+1 per-item queries.
         # Filter by device manufacturer so vendor-scoped mappings only apply to
@@ -1270,23 +1497,26 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         exact_mappings, regex_mappings = load_bay_mappings()
         manufacturer_contexts = self._build_manufacturer_contexts(targets.values(), exact_mappings, regex_mappings)
 
-        # Preload module_bay normalization rules once so _match_bay_for_item considers the
-        # same normalized candidate names as the table/UI matcher.
-        from netbox_librenms_plugin.utils import preload_normalization_rules
-
-        norm_rules_bay = preload_normalization_rules("module_bay")
+        norm_rules_bay = _preload_bay_rules(targets.values())
         type_bay_types = load_module_type_bay_types()
+
+        # The final check comes after the mapping and rule reads, so it covers the placement inputs.
+        granted = _authorize_module_grant(
+            self, page_device, server_key, ACTION_INSTALL_BRANCH, request.POST.get("inventory_binding")
+        )
 
         # Install top-down: each install may create new child bays
         installed = []
         skipped = []
         failed = []
         bound_any = False
+        placements = grant.placements
+        installed_for = {}
 
         try:
-            with transaction.atomic():
+            with atomic_with_events():
                 holder_of_by_device = {}
-                for item, target_id in entries:
+                for (index, *_columns), (item, target_id) in zip(grant.rows, entries, strict=True):
                     target_device = targets[target_id]
                     if target_device.pk not in holder_of_by_device:
                         holder_of_by_device[target_device.pk] = _module_holder_map(target_device)
@@ -1296,23 +1526,27 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     result = self._install_single(
                         target_device,
                         item,
-                        module_types,
-                        naming_map=granted.index_map,
+                        resolved_types[index],
+                        write_scope=scope,
+                        placement=placements[index],
+                        installed_for=installed_for,
+                        naming_map=granted.parents,
                         ancestry_map=member_index_maps[target_device.pk],
                         exact_mappings=policy["exact_mappings"],
                         regex_mappings=policy["regex_mappings"],
-                        manufacturer_id=mfr_id,
                         norm_rules_bay=norm_rules_bay,
-                        norm_rules_serial=granted.policy.serial_rule_sets,
+                        serial_rules=granted.policy.serial_identity_rules,
                         type_bay_types=type_bay_types,
                         module_bays=module_bays,
-                        allowed_module_type_ids=allowed_module_type_ids,
                         changeable_components=changeable_components,
                         changeable_interfaces=changeable_interfaces,
                         deletable_interfaces=deletable_interfaces,
+                        nameable=nameable,
                         holder_of=holder_of,
                         user=request.user,
                     )
+                    if result["status"] == "installed":
+                        installed_for[index] = result["module_pk"]
                     should_bind = _should_attempt_bind_for_result(result)
                     _record_install_result(result, installed, skipped, failed)
 
@@ -1325,6 +1559,9 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                             changeable_interfaces,
                         )
                         bound_any = _record_bind_outcome(bind_result, result, skipped) or bound_any
+        except _ModuleActionRefused as exc:
+            exc.report(request)
+            return
         except (AbortRequest, ValidationError, IntegrityError) as e:
             if classify_conflict(e):
                 raise
@@ -1359,8 +1596,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         return {
             device_id: {
                 idx: item
-                for idx, item in granted.index_map.items()
-                if contexts[_inventory_item_key(item)]["selected_device"].pk == device_id
+                for idx, item in granted.parents.items()
+                if contexts[inventory_row_key(item)]["selected_device"].pk == device_id
             }
             for device_id in target_ids
         }
@@ -1387,46 +1624,49 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
     def _install_single(
         device,
         item,
-        module_types,
+        module_type,
         *,
+        write_scope,
+        placement,
+        installed_for,
         naming_map,
         ancestry_map,
         module_bays,
-        allowed_module_type_ids,
         changeable_components,
         changeable_interfaces,
         deletable_interfaces,
+        nameable,
         exact_mappings=None,
         regex_mappings=None,
-        manufacturer_id=None,
         norm_rules_bay=None,
-        norm_rules_serial=None,
+        serial_rules=None,
         holder_of=None,
         type_bay_types=None,
         user=None,
     ):
         """
-        Try to install a single inventory item.
+        Try to install a single inventory item where the table placed it.
 
         Re-fetches module bays each time since parent installs create new ones.
-        Scopes bay lookup to the correct parent module to handle duplicate bay names.
 
         Args:
             device (Device): The NetBox device that receives the module.
             item (dict): The LibreNMS inventory item to install.
-            module_types (dict): The available module types indexed for matching.
+            module_type (ModuleType | None): The type that the batch resolved for the item before its final check.
+            write_scope: The complete Device and ModuleType claims of the batch.
+            placement (Placement): The bay or the providing row that the grant signs for the item.
+            installed_for (dict): The pk of each module that this request installed, keyed by its row index.
             naming_map (dict): The rendered inventory items keyed by index, for the bay names.
-            ancestry_map (dict): The items keyed by index that the parent-module walk may use.
+            ancestry_map (dict): The items keyed by index that the render attributes to the device.
             module_bays (QuerySet): The module bays available to the caller.
-            allowed_module_type_ids (set[int]): The module type IDs available to the caller.
             changeable_components (dict): The component querysets available for adoption.
             changeable_interfaces (QuerySet): The interfaces the caller can change.
             deletable_interfaces (QuerySet): The interfaces the caller can delete.
+            nameable (QuerySet): The modules the caller may name; an occupant outside it binds nothing.
             exact_mappings (list | None): The optional exact module bay mappings.
             regex_mappings (list | None): The optional regular expression module bay mappings.
-            manufacturer_id (int | None): The optional device manufacturer ID.
             norm_rules_bay (dict | None): The optional module bay normalization rules.
-            norm_rules_serial (dict | None): The optional serial normalization rules.
+            serial_rules (SerialRules): The serial rules that the caller's transaction locked the serials with.
             holder_of (dict | None): Mutable module ancestry reused during a bulk install.
             type_bay_types (dict | None): Preloaded module bay types per module type, for a bulk install.
             user (User | None): The viewer of a failure reason; only a superuser gets NetBox's message.
@@ -1437,91 +1677,87 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         """
         from dcim.models import Module
 
-        from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
-
-        model_name = normalize_serial(item.get("entPhysicalModelName"))
-        # The serial-scope rules strip vendor markers such as Juniper's "S/N ", and the
-        # coercion handles the all-digit serials LibreNMS sends as JSON numbers.
-        serial = normalize_inventory_serial(
-            item.get("entPhysicalSerialNum"),
-            manufacturer=device.device_type.manufacturer,
-            preloaded_rules=norm_rules_serial,
-        )
-        if is_librenms_placeholder(serial):
-            serial = ""
+        model_name = librenms_text(item.get("entPhysicalModelName"))
+        incoming = item.get("entPhysicalSerialNum")
         name = item.get("entPhysicalName", "") or model_name
 
-        # Reject at this shared chokepoint so both the branch and selected install paths are covered.
-        if refusal := _never_installable_reason(item):
-            return {"status": "skipped", "name": name, "reason": refusal}
+        # The shared chokepoint of the branch and selected installs: a type added after the render can resolve, but
+        # the bay is only where the table placed the row.
+        never_installable = _never_installable_reason(item) or ""
+        serial_context = locked_type_context(device, rules=serial_rules)
+        unlinked_optic = bool(_unlinked_optic_refusal(item, incoming, serial_context))
+        matched_type = None if never_installable or unlinked_optic else module_type
+        matched_bay = None
+        if matched_type is not None:
+            write_scope.require_module_types([matched_type.pk])
 
-        # Match module type (direct, then normalization fallback)
-        manufacturer = getattr(getattr(device, "device_type", None), "manufacturer", None)
-        matched_type = resolve_module_type(
-            model_name,
-            module_types,
-            manufacturer=manufacturer,
-            fallback_names=module_type_lookup_candidates(item),
-        )
-        if not matched_type:
-            return {"status": "skipped", "name": name, "reason": "no matching type"}
-        if matched_type.pk not in allowed_module_type_ids:
-            return {"status": "skipped", "name": name, "reason": "no matching type"}
+            # Re-fetch module bays (parent install creates new child bays)
+            bays = prefetch_module_bay_types(
+                module_bays.filter(device=device).select_related("installed_module__module_type")
+            )
 
-        # Re-fetch module bays (parent install creates new child bays)
-        bays = prefetch_module_bay_types(
-            module_bays.filter(device=device).select_related("installed_module__module_type")
-        )
+            # Use preloaded mappings if provided, otherwise load from DB
+            if exact_mappings is None or regex_mappings is None:
+                from netbox_librenms_plugin.utils import load_bay_mappings
 
-        # Use preloaded mappings if provided, otherwise load from DB
-        if exact_mappings is None or regex_mappings is None:
-            from netbox_librenms_plugin.utils import load_bay_mappings
+                exact_mappings, regex_mappings = load_bay_mappings()
 
-            exact_mappings, regex_mappings = load_bay_mappings()
+            matched_bay = InstallBranchView._placed_bay(
+                device,
+                item,
+                placement,
+                bays,
+                installed_for=installed_for,
+                naming_map=naming_map,
+                ancestry_map=ancestry_map,
+                exact_mappings=exact_mappings,
+                regex_mappings=regex_mappings,
+                norm_rules_bay=norm_rules_bay,
+                holder_of=holder_of,
+                accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
+            )
 
-        matched_bay = InstallBranchView._resolve_bay_for_item(
-            device,
-            item,
-            bays,
-            exact_mappings,
-            regex_mappings,
-            manufacturer_id,
-            norm_rules_bay,
-            naming_map=naming_map,
-            ancestry_map=ancestry_map,
-            holder_of=holder_of,
-            accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
-        )
-        if not matched_bay:
-            return {"status": "skipped", "name": name, "reason": "no matching bay"}
+        def row_refusal(*, creates, occupant_other=False, holder_other=False):
+            # Only a creation stores the serial and meets a holder; an occupied bay binds its module instead.
+            return install_refusal(
+                never_installable=never_installable,
+                unlinked_optic=unlinked_optic,
+                type_usable=matched_type is not None,
+                bay_found=matched_bay is not None,
+                occupant_other=occupant_other,
+                holder_other=holder_other,
+                fit_refusal=stored_form_refusal(incoming, Module) if creates else "",
+                held=creates and _module_already_on_device(device, incoming, serial_rules),
+                serial=display(incoming),
+            )
+
+        # The bay is read under its lock below.
+        if reason := row_refusal(creates=False):
+            return {"status": "skipped", "name": name, "reason": reason}
 
         # Install (lock bay to prevent concurrent installs)
         try:
-            with transaction.atomic():  # savepoint: failure here won't abort parent tx
+            # A savepoint whose events stay only when it succeeds: a failure here won't abort the parent tx.
+            with row_savepoint():
                 locked_bay = (
                     module_bays.select_for_update(of=("self",))
                     .select_related("installed_module")
                     .get(pk=matched_bay.pk)
                 )
-                if hasattr(locked_bay, "installed_module") and locked_bay.installed_module:
-                    return {
-                        "status": "skipped",
-                        "name": name,
-                        "reason": "bay already occupied",
-                        "module_pk": locked_bay.installed_module.pk,
-                    }
-                if _module_already_on_device(device, serial):
-                    return {
-                        "status": "skipped",
-                        "name": name,
-                        "reason": "serial already installed on this device",
-                    }
+                if occupant := getattr(locked_bay, "installed_module", None):
+                    own = is_row_module(occupant, matched_type.pk, incoming, serial_context)
+                    return _occupied_bay_result(occupant, name, nameable, row_refusal, own=own)
+                holder_other = bool(placement.bay_id) and _holder_is_other(
+                    device, locked_bay, placement.parent_index, naming_map, serial_context
+                )
+                if reason := row_refusal(creates=True, holder_other=holder_other):
+                    return {"status": "skipped", "name": name, "reason": reason}
 
                 module = Module(
                     device=device,
                     module_bay=locked_bay,
                     module_type=matched_type,
-                    serial=serial,
+                    serial=stored_form(incoming, Module),
                     status="active",
                 )
                 adopted_components = _save_module_with_scoped_component_adoption(module, changeable_components)
@@ -1564,348 +1800,115 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         }
 
     @staticmethod
-    def _resolve_bay_for_item(
+    def _placed_bay(
         device,
         item,
+        placement,
         bays,
-        exact_mappings,
-        regex_mappings,
-        manufacturer_id,
-        norm_rules_bay,
         *,
+        installed_for,
         naming_map,
         ancestry_map,
-        holder_of=None,
-        accepted_bay_types=frozenset(),
+        exact_mappings,
+        regex_mappings,
+        norm_rules_bay,
+        holder_of,
+        accepted_bay_types,
     ):
         """
-        Return the module bay to install *item* into, or None when nothing matches.
+        Return the bay where the table placed *item*, or None when the write has no such bay.
 
-        An installed parent module narrows the candidate names so duplicate bay names resolve to
-        the right module. It must not shrink the search to nothing: the parent only resolves once
-        it is installed, so an item whose NetBox bay sits outside that module (a device-level bay)
-        installed on a first pass and then skipped as "no matching bay" on the next, which is what
-        a second branch install, or installing the rows one at a time first, produces.
-
-        The fallback widens to the device-level bays and to the resolved parent's own subtree.
-        A bay owned by a module OUTSIDE that subtree is never offered: it may be unambiguous, but
-        unambiguous is not the same as correctly owned, so installing into it is a wrong-bay write.
+        A matched bay counts while it still fits the module type. A row whose bay comes with an ancestor row's
+        module goes only into a bay of the module that this request installed for its parent row, and only when
+        this request also installed the provider and the parent's module sits in the provider's. The table's bay
+        decision runs over all bays of that module, as a fresh table does once the parent is installed. A decided
+        bay outside the user's view refuses the request, so the request does not keep the parent without the row.
 
         Args:
             device (Device): The device being installed onto.
             item (dict): The LibreNMS inventory item to place.
-            bays: The device's module bays, with ``installed_module`` selected.
+            placement (Placement): The bay, or the provider and parent rows, that the grant signs for the item.
+            bays: The device's module bays that the user may use, with ``installed_module`` selected.
+            installed_for (dict): The pk of each module that this request installed, keyed by its row index.
+            naming_map (dict): The rendered inventory items keyed by index, for the bay names.
+            ancestry_map (dict): The items keyed by index that the render attributes to the device.
             exact_mappings (list): The exact module bay mappings.
             regex_mappings (list): The regular expression module bay mappings.
-            manufacturer_id (int | None): The device manufacturer ID.
             norm_rules_bay (dict | None): The module bay normalization rules.
-            naming_map (dict): The rendered inventory items keyed by index, for the bay names.
-            ancestry_map (dict): The items keyed by index that the parent-module walk may use.
-            holder_of (dict | None): Preloaded module ancestry for a bulk install.
+            holder_of (dict | None): The module ancestry of the device, updated as modules are installed.
             accepted_bay_types (frozenset): The module bay types the module type fits.
 
         Returns:
             ModuleBay | None: The bay to install into.
 
-        """
-
-        def match_against(candidate_bays):
-            return BaseModuleTableView._match_bay_for_item(
-                item,
-                naming_map,
-                candidate_bays,
-                exact_mappings=exact_mappings,
-                regex_mappings=regex_mappings,
-                manufacturer_id=manufacturer_id,
-                norm_rules_bay=norm_rules_bay,
-                foreign_indices=foreign_indices,
-                accepted_bay_types=accepted_bay_types,
-            )
-
-        foreign_indices = naming_map.keys() - ancestry_map.keys()
-
-        # The bay names come from the whole render, as in the table; the module walk stops at a member boundary.
-        parent_module_id = InstallBranchView._find_parent_module_id(
-            item, ancestry_map, bays, exact_mappings, regex_mappings, manufacturer_id
-        )
-        matched = match_against(InstallBranchView._candidate_bays_for_item(bays, parent_module_id))
-        if not matched and parent_module_id:
-            matched = match_against(
-                InstallBranchView._fallback_bays_for_resolved_parent(
-                    device, bays, parent_module_id, holder_of=holder_of
-                )
-            )
-        return matched
-
-    @staticmethod
-    def _fallback_bays_for_resolved_parent(device, bays, parent_module_id, *, holder_of=None):
-        """
-        Return the bays a row may fall back to once its resolved parent narrowed the search away.
-
-        Two different questions decide membership, and _bay_is_owned_within_subtree and
-        _bay_holds_resolved_parent name them: where a NEW module may go, and whether this row IS
-        the module already there. They feed ONE candidate set on purpose. _match_bay_for_item resolves a
-        candidate name through exact mappings, then regex, then direct names, then position, each
-        as a pass over the whole set, and the positional pass rejects a position held by two bays.
-        Answering the two questions as separate searches would put every method of one ahead of
-        every method of the other, and would let a positional tie that this set rejects resolve
-        inside the smaller one. So they are merged here and searched together.
-
-        The resolved parent bounds the result. Three kinds of bay qualify, and nothing else.
-
-        Bays outside every module, for the row whose NetBox bay is device-level.
-
-        Bays owned by the parent or by a module below it. LibreNMS can omit an intermediate
-        module, so a row can trace to an ancestor while its bay belongs to a descendant: a Nokia
-        connector reports as ``2/x1/1/c2`` under the XIOM when the MDA is missing, and its bay
-        ``1/c2`` belongs to that MDA. See _nest_synthetic_transceivers.
-
-        The bay the parent itself occupies, which is owned by the parent's own holder and so sits
-        outside the subtree. The row can BE that module, because LibreNMS reports a container and
-        the module inside it as two rows. The resulting "bay already occupied" carries the module
-        pk, and that is the only way a SKIPPED row reaches _should_attempt_bind_for_result and
-        binds its LibreNMS port to an interface. An installed row carries its own module pk.
-
-        A bay owned by a module outside the subtree, a sibling above all, stays out.
-
-        A device-level bay wins a name collision, and a name owned by two modules in the subtree
-        is dropped rather than guessed. Both match _candidate_bays_for_item.
-
-        Args:
-            device (Device): The device being installed onto, used to read the module ancestry.
-            bays: The candidate module bays, with ``installed_module`` selected.
-            parent_module_id (int): The installed parent module the narrowed pass used.
-            holder_of (dict | None): Preloaded ancestry, updated as modules are installed.
-
-        Returns:
-            dict: A ``name -> bay`` mapping to match the inventory item against.
+        Raises:
+            _ModuleActionRefused: The decided bay of a new module is outside the user's view.
 
         """
-        # Ancestry comes from every module on the device, never from *bays*: that queryset is
-        # permission-restricted, so a bay the user cannot change would cut the chain and hide a
-        # descendant bay they can. Only the candidates below stay restricted.
+        from dcim.models import ModuleBay
+
+        if placement.bay_id:
+            bay = next((bay for bay in bays if bay.pk == placement.bay_id), None)
+            return bay if bay is not None and module_bay_fits(bay, accepted_bay_types) else None
+        parent_module = installed_for.get(placement.parent_index)
+        provider_module = installed_for.get(placement.provider_index)
+        if parent_module is None or provider_module is None:
+            return None
         if holder_of is None:
             holder_of = _module_holder_map(device)
-
-        fallback = {bay.name: bay for bay in bays if not bay.module_id}
-        scoped: dict = {}
-        for bay in bays:
-            if bay.name in fallback:
-                continue
-            if InstallBranchView._bay_holds_resolved_parent(
-                bay, parent_module_id
-            ) or InstallBranchView._bay_is_owned_within_subtree(bay, parent_module_id, holder_of):
-                scoped.setdefault(bay.name, []).append(bay)
-
-        for name, candidates in scoped.items():
-            if len(candidates) == 1:
-                fallback[name] = candidates[0]
-            else:
-                logger.info(
-                    "Bulk install: dropping ambiguous bay name %r — %d modules under the resolved "
-                    "parent define it; the row skips as 'no matching bay' instead of installing "
-                    "into an arbitrary one.",
-                    name,
-                    len(candidates),
-                )
-        return fallback
+        if not InstallBranchView._module_is_within(parent_module, provider_module, holder_of):
+            return None
+        # The decision reads every bay of the new module, as a fresh table does; the user's view then narrows it.
+        module_bays = prefetch_module_bay_types(ModuleBay.objects.filter(device=device, module_id=parent_module))
+        decision = BaseModuleTableView.decide_bay(
+            item,
+            naming_map,
+            ChainMap(*({bay.name: bay} for bay in module_bays)),
+            exact_mappings=exact_mappings,
+            regex_mappings=regex_mappings,
+            manufacturer=device.device_type.manufacturer,
+            norm_rules_bay=norm_rules_bay,
+            foreign_indices=naming_map.keys() - ancestry_map.keys(),
+            accepted_bay_types=accepted_bay_types,
+        )
+        if decision.bay is None:
+            return None
+        if (bay := next((bay for bay in bays if bay.pk == decision.bay.pk), None)) is None:
+            name = librenms_text(item.get("entPhysicalName")) or librenms_text(item.get("entPhysicalModelName"))
+            raise _ModuleActionRefused(CHILD_BAY_HIDDEN.format(row=name))
+        return bay
 
     @staticmethod
-    def _bay_is_owned_within_subtree(bay, parent_module_id, holder_of):
+    def _module_is_within(module_id, ancestor_id, holder_of):
         """
-        Report whether *bay* belongs to the resolved parent or to a module below it.
-
-        This is the INSTALL question: may a new module go here. Ownership is strict, because a
-        bay owned by a module outside the subtree, a sibling above all, is not this row's to
-        take. It may be unambiguous, but unambiguous is not the same as correctly owned.
-
-        The subtree reaches all the way down, not one level. LibreNMS can omit an intermediate
-        module, so a row traces to an ancestor while its bay belongs to a descendant. A Nokia
-        connector reports as ``2/x1/1/c2`` and nests under the XIOM when the MDA is missing, and
-        the bay ``1/c2`` belongs to that MDA. See _nest_synthetic_transceivers.
+        Report whether the module *module_id* is *ancestor_id* or sits in a bay below it.
 
         Args:
-            bay (ModuleBay): The bay to judge.
-            parent_module_id (int): The installed parent module the narrowed pass used.
+            module_id (int): The module to judge.
+            ancestor_id (int): The module whose subtree is searched.
             holder_of (dict): Module pk -> pk of the module whose bay holds it, device-wide.
 
         Returns:
-            bool: True when the bay sits in the parent's subtree.
+            bool: True when the module is the ancestor or below it.
 
         """
-        module_id = bay.module_id
         seen = set()
         while module_id is not None and module_id not in seen:
-            if module_id == parent_module_id:
+            if module_id == ancestor_id:
                 return True
             seen.add(module_id)
             module_id = holder_of.get(module_id)
         return False
 
-    @staticmethod
-    def _bay_holds_resolved_parent(bay, parent_module_id):
-        """
-        Report whether *bay* is the one the resolved parent already occupies.
 
-        This is the IDENTITY question, and it is a different one: not where a new module goes,
-        but whether this row IS the module that is already there. LibreNMS reports a container
-        and the module inside it as two rows, so a row can resolve its own module as its parent.
-        Matching this bay makes _install_single report "bay already occupied" carrying the module
-        pk, which is the only way a SKIPPED row reaches _should_attempt_bind_for_result and binds
-        its LibreNMS port to an interface. An installed row carries its own module pk instead.
+class _SelectedRow(NamedTuple):
+    """One row of a selected install: its index, inventory item, target device, authorization and placement."""
 
-        The bay belongs to the parent's own holder, so the subtree test cannot reach it, and it
-        can be nested: a converter inside a line card occupies a module-scoped bay.
-
-        Args:
-            bay (ModuleBay): The bay to judge.
-            parent_module_id (int): The installed parent module the narrowed pass used.
-
-        Returns:
-            bool: True when the parent module is installed in this bay.
-
-        """
-        installed = getattr(bay, "installed_module", None)
-        return installed is not None and installed.pk == parent_module_id
-
-    @staticmethod
-    def _find_parent_module_id(item, index_map, device_bays, exact_mappings, regex_mappings, manufacturer_id):
-        """
-        Find the NetBox module ID for the installed parent of this inventory item.
-
-        Walks up the LibreNMS hierarchy to the first ancestor whose name, directly or through a
-        bay mapping, names an occupied module bay on the device. Mappings resolve through the
-        same lookups as the bay matcher.
-
-        Args:
-            item (dict): The inventory item.
-            index_map (dict): The inventory items keyed by index.
-            device_bays: The device's module bays, with ``installed_module`` selected.
-            exact_mappings (list): The exact ModuleBayMapping entries.
-            regex_mappings (list): The regex ModuleBayMapping entries.
-            manufacturer_id (int | None): The device manufacturer ID.
-
-        Returns:
-            int | None: The installed parent module ID, or None if no ancestor resolves.
-
-        """
-        bays_by_name = InstallBranchView._parent_bays_by_name(device_bays)
-        current = item
-        visited = set()
-        while True:
-            parent_idx = current.get("entPhysicalContainedIn", 0)
-            if not parent_idx or parent_idx not in index_map or parent_idx in visited:
-                return None
-            visited.add(parent_idx)
-            parent = index_map[parent_idx]
-            parent_class = _normalize_librenms_text(parent.get("entPhysicalClass"))
-            names = [
-                name
-                for name in (
-                    _normalize_librenms_text(parent.get("entPhysicalName")),
-                    _normalize_librenms_text(parent.get("entPhysicalDescr")),
-                )
-                if name
-            ]
-            for bay in device_bays:
-                if bay.name in names and getattr(bay, "installed_module", None):
-                    return bay.installed_module.pk
-            for name in names:
-                # The walk resolves no module type for the parent row, so no bay type constrains the bay.
-                bay = BaseModuleTableView._lookup_exact_bay_mapping(
-                    name, parent_class, bays_by_name, exact_mappings, manufacturer_id, accepted_bay_types=frozenset()
-                ) or BaseModuleTableView._lookup_regex_bay_mapping(
-                    name, parent_class, bays_by_name, regex_mappings, manufacturer_id, accepted_bay_types=frozenset()
-                )
-                if bay is not None:
-                    return bay.installed_module.pk
-            current = parent
-
-    @staticmethod
-    def _parent_bays_by_name(device_bays):
-        """
-        Return the occupied bays a mapping can resolve to, keyed by a name exactly one occupied bay carries.
-
-        The lookups skip a name that is absent, so a mapping to an empty bay gives way to the next mapping.
-
-        Args:
-            device_bays: The device's module bays, with ``installed_module`` selected.
-
-        Returns:
-            dict: The occupied bays keyed by name.
-
-        """
-        occupied: dict = {}
-        for bay in device_bays:
-            if getattr(bay, "installed_module", None):
-                occupied.setdefault(bay.name, []).append(bay)
-        return {name: bays[0] for name, bays in occupied.items() if len(bays) == 1}
-
-    @staticmethod
-    def _candidate_bays_for_item(bays, parent_module_id):
-        """
-        Return the name→bay dict to match an inventory item against.
-
-        When the item traces to an installed parent module, scope to that module's
-        child bays (so duplicate bay names resolve to the right parent). Otherwise
-        match against the SAME combined set the table uses (``all_bays``): device-level
-        bays plus every module-scoped bay, device bays winning on a name collision.
-        That combined fallback is essential for items whose matched bay is
-        module-scoped but whose hierarchy does not resolve a parent module — the common
-        case being a synthetic transceiver rendered as a top-level row whose
-        ``Transceiver N/M`` bay lives under an installed line card (those bays are
-        module-scoped, never top-level). Without it, bulk install skips such a row as
-        "no matching bay" even though the table matched it and a single install (which
-        trusts the table's bay) succeeds.
-
-        This is the WRITE path (bulk install), so a bay name that appears under more
-        than one installed module — and isn't overridden by a device-level bay — is
-        dropped rather than resolved by lowest module PK: installing into an
-        arbitrarily-picked sibling module's same-named bay would be a wrong-bay write.
-        The row then skips as "no matching bay", exactly as it did when the fallback
-        only considered device-level bays.
-
-        Args:
-            bays: The candidate module bays for the device.
-            parent_module_id: The installed parent module id, or falsy to use the
-                combined device + module-scoped set.
-
-        Returns:
-            dict: A ``name -> bay`` mapping to match the inventory item against.
-
-        """
-        if parent_module_id:
-            return {bay.name: bay for bay in bays if bay.module_id == parent_module_id}
-
-        device_bays = {bay.name: bay for bay in bays if not bay.module_id}
-        module_scoped_bays: dict = {}
-        for bay in bays:
-            if bay.module_id:
-                module_scoped_bays.setdefault(bay.module_id, {})[bay.name] = bay
-        all_bays = BaseModuleTableView._compute_all_bays(device_bays, module_scoped_bays)
-
-        # Names defined by two or more DIFFERENT modules are ambiguous install targets.
-        seen_module: dict = {}
-        ambiguous: set = set()
-        for mid, named in module_scoped_bays.items():
-            for bay_name in named:
-                if bay_name in seen_module and seen_module[bay_name] != mid:
-                    ambiguous.add(bay_name)
-                seen_module[bay_name] = mid
-        # A device-level bay with the same name isn't ambiguous — device bays win the
-        # merge in _compute_all_bays, matching the pre-fallback behaviour.
-        ambiguous -= set(device_bays)
-        if ambiguous:
-            logger.info(
-                "Bulk install: dropping ambiguous module-scoped bay name(s) %s — defined by "
-                "multiple installed modules and the item's hierarchy resolves no parent module; "
-                "matching rows will skip as 'no matching bay' instead of installing into an "
-                "arbitrary module's bay.",
-                sorted(ambiguous),
-            )
-            for bay_name in ambiguous:
-                all_bays.pop(bay_name, None)
-        return all_bays
+    index: int
+    item: dict
+    target: object
+    pinned: bool
+    placement: Placement
 
 
 class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
@@ -1921,17 +1924,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
     def post(self, request, pk):
         from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleBay),
-                ("view", ModuleType),
-                ("add", Module),
-                ("add", Interface),
-                ("change", Interface),
-                ("delete", Interface),
-            ]
-        }
+        self.required_object_permissions = {"POST": install_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -1940,6 +1933,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
+        nameable = viewable_modules(self)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
@@ -1947,14 +1941,14 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
 
         selected_indices = request.POST.getlist("select")
         if not selected_indices:
-            messages.warning(request, "No modules selected.")
+            messages.warning(request, NO_MODULES_SELECTED)
             return _modules_action_response(request, page_device, server_key)
 
         try:
             # Use dict.fromkeys to preserve order while deduplicating
             selected_list = list(dict.fromkeys(int(i) for i in selected_indices))
         except ValueError:
-            messages.error(request, "Invalid selection.")
+            messages.error(request, SELECTION_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         # Preload all ModuleBayMappings once to avoid N+1 per-item queries.
@@ -1965,36 +1959,53 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         module_types = get_module_types_indexed()
         allowed_module_type_ids = set(self.restricted_queryset(ModuleType).values_list("pk", flat=True))
         all_exact, all_regex = load_bay_mappings()
-
-        # Preload module_bay normalization rules once so _match_bay_for_item considers the
-        # same normalized candidate names as the table/UI matcher.
-        from netbox_librenms_plugin.utils import preload_normalization_rules
-
-        norm_rules_bay = preload_normalization_rules("module_bay")
         type_bay_types = load_module_type_bay_types()
 
         holder_of_by_device = {}
         installed, skipped, failed = [], [], []
         bound_any = False
         try:
-            with transaction.atomic():
-                _lock_page_device_serials(page_device)
+            with atomic_with_events():
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
                 )
                 granted.grant.require(device_id=page_device.pk)
                 plan = self._granted_selection(request, granted, selected_list, page_device, server_key)
-                # A row walks its parent modules in the render that authorized it: the manifest or a pinned override.
+                scope = lock_module_write(
+                    observe_module_write(device_ids=[row.target.pk for row in plan]),
+                    incoming=[row.item.get("entPhysicalSerialNum") for row in plan],
+                    rules=granted.policy.serial_identity_rules,
+                )
+                # Each row resolves its type once, before the final check, so the check covers the type rules too.
+                resolved_types = {
+                    (row.index, row.target.pk): _resolve_install_module_type(
+                        scope.devices[row.target.pk], row.item, module_types, allowed_module_type_ids
+                    )
+                    for row in plan
+                }
+                scope = scope.lock_module_types(
+                    matched.pk for matched in resolved_types.values() if matched is not None
+                )
+                norm_rules_bay = _preload_bay_rules(scope.devices.values())
+                # The final check comes after the type and bay rule reads, so it covers the placement inputs.
+                granted = _authorize_module_grant(
+                    self, page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
+                )
+                plan = self._granted_selection(request, granted, selected_list, page_device, server_key)
+                scope.require_devices([row.target.pk for row in plan])
+                # A row's bay names come from the render that authorized it: the manifest or a pinned override.
                 manifest_maps = InstallBranchView._ancestry_maps(
-                    granted, {target.pk for _item, target, pinned in plan if not pinned}
+                    granted, {row.target.pk for row in plan if not row.pinned}
                 )
                 pinned_maps = {
                     target_id: InstallBranchView._attributed_rows(
                         granted, granted.policy.member(target_id), [], {target_id}
                     )[target_id]
-                    for target_id in {target.pk for _item, target, pinned in plan if pinned}
+                    for target_id in {row.target.pk for row in plan if row.pinned}
                 }
-                for item, target_device, pinned in plan:
+                installed_for = {}
+                for row in plan:
+                    item, target_device = row.item, scope.devices[row.target.pk]
                     mfr_id = target_device.device_type.manufacturer_id
                     if target_device.pk not in holder_of_by_device:
                         holder_of_by_device[target_device.pk] = _module_holder_map(target_device)
@@ -2004,23 +2015,28 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     result = InstallBranchView._install_single(
                         target_device,
                         item,
-                        module_types,
-                        naming_map=granted.index_map,
-                        ancestry_map=(pinned_maps if pinned else manifest_maps)[target_device.pk],
+                        # A row whose target changed after the type read gets no type, so it is skipped.
+                        resolved_types.get((row.index, target_device.pk)),
+                        write_scope=scope,
+                        placement=row.placement,
+                        installed_for=installed_for,
+                        naming_map=granted.parents,
+                        ancestry_map=(pinned_maps if row.pinned else manifest_maps)[target_device.pk],
                         exact_mappings=exact_mappings,
                         regex_mappings=regex_mappings,
-                        manufacturer_id=mfr_id,
                         norm_rules_bay=norm_rules_bay,
-                        norm_rules_serial=granted.policy.serial_rule_sets,
+                        serial_rules=granted.policy.serial_identity_rules,
                         type_bay_types=type_bay_types,
                         module_bays=module_bays,
-                        allowed_module_type_ids=allowed_module_type_ids,
                         changeable_components=changeable_components,
                         changeable_interfaces=changeable_interfaces,
                         deletable_interfaces=deletable_interfaces,
+                        nameable=nameable,
                         holder_of=holder_of,
                         user=request.user,
                     )
+                    if result["status"] == "installed":
+                        installed_for[row.index] = result["module_pk"]
                     should_bind = _should_attempt_bind_for_result(result)
                     _record_install_result(result, installed, skipped, failed)
 
@@ -2055,16 +2071,18 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
 
     def _granted_selection(self, request, granted, selected_list, page_device, server_key):
         """
-        Return ``[(row, target device, pinned)]`` for the selected indices, or refuse the whole request.
+        Return a ``_SelectedRow`` for each selected index, or refuse the whole request.
 
         A posted override, which a verify request signed for the row and its target, authorizes the
         row on any target, the manifest target too: the row then shows the verified render. Without an
         override, the row installs only onto the target the manifest signed and offered for it.
-        ``pinned`` is True when the override, not the manifest, authorized the row.
+        ``pinned`` is True when the override, not the manifest, authorized the row, and the placement
+        comes from the grant that authorized it.
         """
         from dcim.models import Device
 
-        manifest = {index: (target_id, selectable) for index, target_id, selectable in granted.grant.rows}
+        manifest = {row[0]: (row[1], row[2]) for row in granted.grant.rows}
+        placements = granted.grant.placements
         plan, refused = [], []
         for index in selected_list:
             entry = manifest.get(index)
@@ -2075,6 +2093,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 continue
             override_token = request.POST.get(f"selection_grant_{index}")
             pinned = bool(override_token) or not (target_id == entry[0] and entry[1])
+            placement = placements[index]
             if pinned:
                 try:
                     override = read_module_grant(
@@ -2090,13 +2109,14 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 except GrantRefused:
                     refused.append(index)
                     continue
-            plan.append((index, target_id, pinned))
+                placement = Placement.from_target(override.action_target)
+            plan.append((index, target_id, pinned, placement))
         # A parent install creates the bays of its children, so a row runs after every selected ancestor.
-        plan.sort(key=lambda entry: _inventory_depth(granted.index_map, entry[0]))
+        plan.sort(key=lambda entry: _inventory_depth(granted, entry[0]))
         if refused:
             names = [str(granted.index_map.get(index, {}).get("entPhysicalName") or index) for index in refused]
             raise _ModuleActionRefused(SELECTED_ROWS_REFUSED_MESSAGE.format(rows=", ".join(names)))
-        target_ids = {target_id for _index, target_id, _pinned in plan}
+        target_ids = {target_id for _index, target_id, _pinned, _placement in plan}
         targets = {
             device.pk: device
             for device in self.restricted_queryset(Device)
@@ -2105,7 +2125,10 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         }
         if len(targets) != len(target_ids):
             raise GrantRefused(GrantRefusal.DESTINATION)
-        return [(granted.row(index), targets[target_id], pinned) for index, target_id, pinned in plan]
+        return [
+            _SelectedRow(index, granted.row(index), targets[target_id], pinned, placement)
+            for index, target_id, pinned, placement in plan
+        ]
 
 
 class UpdateModuleSerialView(
@@ -2124,7 +2147,7 @@ class UpdateModuleSerialView(
     def post(self, request, pk):
         from dcim.models import Device, Module
 
-        self.required_object_permissions = {"POST": [("view", Device), ("change", Module)]}
+        self.required_object_permissions = {"POST": module_serial_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -2143,23 +2166,45 @@ class UpdateModuleSerialView(
         try:
             module_id = int(request.POST.get("module_id"))
         except (TypeError, ValueError):
-            messages.error(request, "Missing or invalid module ID.")
+            messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
+        # The grant signs the row whose module holds the bay, so a post without it is a stale form.
+        holder_index = _coerce_positive_int(request.POST.get("holder_index"))
 
         try:
-            with transaction.atomic():
+            with atomic_with_events():
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_UPDATE_SERIAL, request.POST.get("inventory_binding")
                 )
                 granted.grant.require(device_id=target_device.pk, ent_index=request.POST.get("ent_index", ""))
                 librenms_item = granted.row(granted.grant.ent_index)
-                serial = normalize_inventory_serial(
-                    librenms_item.get("entPhysicalSerialNum"),
-                    manufacturer=target_device.device_type.manufacturer,
-                    preloaded_rules=granted.policy.serial_rule_sets,
+                incoming = librenms_item.get("entPhysicalSerialNum")
+                serial_rules = granted.policy.serial_identity_rules
+                posted = self.restricted_queryset(Module, "change").filter(pk=module_id, device=target_device)
+                _require_posted_module(posted)
+                # Before the locks the write knows the type, the identity and the fit; the other facts are read under them.
+                context = serial_rules.for_module_target(target_device)
+                # The permission gate above refused a user without the update's permissions.
+                if refusal := module_serial_refusal(
+                    permission_refusal="",
+                    serial=display(incoming),
+                    type_matches=_module_type_matches(target_device, librenms_item, posted.first()),
+                    holder_other=False,
+                    incoming_identity=is_identity(incoming, context),
+                    fit_refusal=assignment_fit_refusal(incoming, Module, context),
+                    changes=True,
+                    held=False,
+                ):
+                    raise _ModuleActionRefused(refusal, _serial_refusal_level(refusal))
+                scope = lock_module_write(
+                    observe_module_write(device_ids=[target_device.pk], module_ids=[module_id]),
+                    incoming=[incoming],
+                    rules=serial_rules,
                 )
-                if is_librenms_placeholder(serial):
-                    serial = ""
+                granted = _authorize_module_grant(
+                    self, page_device, server_key, ACTION_UPDATE_SERIAL, request.POST.get("inventory_binding")
+                )
+                target_device = scope.devices[target_device.pk]
                 module = (
                     self.restricted_queryset(Module, "change")
                     .select_for_update(of=("self",))
@@ -2168,23 +2213,42 @@ class UpdateModuleSerialView(
                     .first()
                 )
                 if not module:
-                    raise _ModuleActionRefused("Module no longer exists.")
-                granted.grant.require(action_target=installed_module_target(module.pk, module.module_bay_id))
-                changed = module.serial != serial
-                if changed:
-                    module.snapshot()
-                    module.serial = serial
-                    module.full_clean()
-                    module.save(update_fields=["serial", "last_updated"])
-            if changed:
-                messages.success(
-                    request,
-                    f"Updated serial for {module.module_type.model} in {module.module_bay.name} to '{serial}'.",
+                    raise _ModuleActionRefused(MODULE_GONE)
+                granted.grant.require(
+                    action_target=installed_module_target(module.pk, module.module_bay_id, holder_index)
                 )
-                if server_key:
-                    _schedule_module_cache_mutation(request, page_device, server_key)
-            else:
-                messages.info(request, "The module serial already matches LibreNMS. No change was needed.")
+                serial = display(incoming)
+                context = locked_type_context(target_device, rules=serial_rules)
+                fit_refusal = assignment_fit_refusal(incoming, Module, context)
+                # A stored form that names the same hardware is rewritten as the LibreNMS text.
+                assignment = None if fit_refusal else module_assignment(module, incoming, rules=serial_rules)
+                if refusal := module_serial_refusal(
+                    permission_refusal="",
+                    serial=serial,
+                    type_matches=_module_type_matches(target_device, librenms_item, module),
+                    holder_other=_holder_is_other(
+                        target_device, module.module_bay, holder_index, granted.index_map, context
+                    ),
+                    # An update never clears a stored serial because LibreNMS reports none.
+                    incoming_identity=is_identity(incoming, context),
+                    fit_refusal=fit_refusal,
+                    changes=assignment is not None
+                    and (assignment.value is not None or assignment.conflict is not None),
+                    held=assignment is not None and assignment.conflict is not None,
+                ):
+                    raise _ModuleActionRefused(refusal, _serial_refusal_level(refusal))
+                module.snapshot()
+                module.serial = assignment.value
+                module.full_clean()
+                module.save(update_fields=["serial", "last_updated"])
+            shown = ModuleDisplay(self, bay_ids=[module.module_bay_id], type_ids=[module.module_type_id])
+            messages.success(
+                request,
+                f"Updated serial for {shown.name('type', module.module_type_id)} in "
+                f"{shown.name('bay', module.module_bay_id)} to '{serial}'.",
+            )
+            if server_key:
+                _schedule_module_cache_mutation(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
         except _ModuleActionRefused as exc:
@@ -2221,7 +2285,7 @@ class UpdateModuleInterfaceView(
         try:
             module_id = int(request.POST.get("module_id"))
         except (TypeError, ValueError):
-            messages.error(request, "Missing or invalid module ID.")
+            messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         target_device = _resolve_destination(
@@ -2236,25 +2300,35 @@ class UpdateModuleInterfaceView(
         bind_result = None
         adoption_failed = False
         try:
-            # One transaction: a lock conflict in the bind or the adoption rolls back both.
-            with transaction.atomic():
+            # One transaction: a lock conflict in the bind or the adoption rolls back both, and their events.
+            with atomic_with_events():
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_UPDATE_INTERFACE, request.POST.get("inventory_binding")
                 )
                 granted.grant.require(device_id=target_device.pk, ent_index=request.POST.get("ent_index", ""))
-                # Lock the module row, so it stays in the bay that the row matched while the bind runs.
-                module_bay_id = (
-                    self.restricted_queryset(Module, "view")
-                    .select_for_update(of=("self",))
-                    .filter(pk=module.pk)
-                    .values_list("module_bay_id", flat=True)
-                    .first()
+                scope = lock_module_write(
+                    observe_module_write(device_ids=[target_device.pk], observed_ids=[module.pk]),
+                    rules=granted.policy.serial_identity_rules,
                 )
-                granted.grant.require(action_target=installed_module_target(module.pk, module_bay_id))
+                granted = _authorize_module_grant(
+                    self, page_device, server_key, ACTION_UPDATE_INTERFACE, request.POST.get("inventory_binding")
+                )
+                target_device = scope.devices[target_device.pk]
+                # The checks and the bind read the module under its row lock, so its bay and serial stay as checked.
+                module = _locked_module(self, module.pk, target_device)
+                granted.grant.require(action_target=installed_module_target(module.pk, module.module_bay_id))
                 bind_item = granted.row(granted.grant.ent_index)
+                self._require_row_module(target_device, module, bind_item, granted.policy.serial_identity_rules)
                 bind_result, adoption_failed = self._bind_and_adopt(
                     target_device, module, bind_item, server_key, changeable_interfaces
                 )
+        except ValidationError as exc:
+            if classify_conflict(exc):
+                raise
+            # The formatter masks database details through exception_text_for.
+            # nosemgrep: caught-error-text  # noqa: ERA001
+            messages.error(request, _module_write_failure(exc, Module, request.user))
+            return _modules_action_response(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
             return _modules_action_response(request, page_device, server_key)
@@ -2271,7 +2345,8 @@ class UpdateModuleInterfaceView(
         if bind_result is None:
             messages.error(request, "No LibreNMS interface identity is available for this row.")
         elif bind_result.get("status") == "bound":
-            location = f"{module.module_type.model} in {module.module_bay.name}"
+            shown = ModuleDisplay(self, bay_ids=[module.module_bay_id], type_ids=[module.module_type_id])
+            location = f"{shown.name('type', module.module_type_id)} in {shown.name('bay', module.module_bay_id)}"
             messages.success(request, _module_interface_update_message(bind_result, location))
             if _module_bind_result_changed(bind_result):
                 _schedule_module_cache_mutation(request, page_device, server_key)
@@ -2282,6 +2357,16 @@ class UpdateModuleInterfaceView(
             )
 
         return _modules_action_response(request, page_device, server_key)
+
+    @staticmethod
+    def _require_row_module(target_device, module, bind_item, serial_rules):
+        """Refuse the bind unless *module* is the module of the granted row *bind_item*; the table withholds it too."""
+        serial_context = locked_type_context(target_device, rules=serial_rules)
+        incoming = bind_item.get("entPhysicalSerialNum")
+        if _unlinked_optic_refusal(bind_item, incoming, serial_context):
+            raise _ModuleActionRefused(UNLINKED_OPTIC_REFUSAL)
+        if not is_row_module(module, _row_type_id(target_device, bind_item), incoming, serial_context):
+            raise _ModuleActionRefused(INTERFACE_MODULE_OTHER)
 
     @staticmethod
     def _bind_and_adopt(target_device, module, bind_item, server_key, changeable_interfaces):
@@ -2319,7 +2404,7 @@ class UpdateModuleInterfaceView(
             # A hard conflict/skip is left untouched so we don't mutate past an unresolved issue.
             if bind_result is None or bind_result.get("status") == "bound":
                 try:
-                    with transaction.atomic():
+                    with atomic_with_events():
                         adopt_result = _adopt_existing_template_interfaces(
                             target_device,
                             module,
@@ -2463,6 +2548,10 @@ class ModuleInterfaceTypePreviewView(LibreNMSPermissionMixin, NetBoxObjectPermis
             {
                 "device_pk": page_device.pk,
                 "module": module,
+                # The Module scope does not include its ModuleType, so the type is named only to its viewer.
+                "module_type_name": ModuleDisplay(self, type_ids=[module.module_type_id]).name(
+                    "type", module.module_type_id
+                ),
                 "mismatches": mismatches,
                 "server_key": server_key,
                 "selected_device_id": target_device.pk,
@@ -2523,7 +2612,11 @@ class ApplyModuleInterfaceTypesView(
         }
         validation_failures = []
         try:
-            with transaction.atomic():
+            with atomic_with_events():
+                scope = lock_module_write(observe_module_write(device_ids=[target_device.pk], observed_ids=[module.pk]))
+                target_device = scope.devices[target_device.pk]
+                _working_policy(page_device, "apply module interface types")
+                module = _locked_module(self, module.pk, target_device)
                 template_types = _module_interface_type_targets(target_device, module)
                 interfaces = list(
                     self.restricted_queryset(Interface, "change")
@@ -2545,11 +2638,24 @@ class ApplyModuleInterfaceTypesView(
                         validation_failures.append((interface.name, reason))
                     else:
                         outcomes[outcome].append(interface.name)
+        except ValidationError as exc:
+            if classify_conflict(exc):
+                raise
+            # The formatter masks database details through exception_text_for.
+            # nosemgrep: caught-error-text  # noqa: ERA001
+            messages.error(request, _module_write_failure(exc, Module, request.user))
+            return _modules_action_response(request, page_device, server_key)
         except _InterfaceChangeScopeViolation as exc:
             messages.error(
                 request,
                 f"No interface types were changed. The updated interface is outside your change permission scope: {exc}.",
             )
+            return _modules_action_response(request, page_device, server_key)
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
+            return _modules_action_response(request, page_device, server_key)
+        except _ModuleActionRefused as exc:
+            exc.report(request)
             return _modules_action_response(request, page_device, server_key)
 
         updated_names = outcomes["updated"]
@@ -2596,17 +2702,122 @@ class ApplyModuleInterfaceTypesView(
         return _modules_action_response(request, page_device, server_key)
 
 
-def _serial_digest(serial):
-    """Return a positive int that names the stripped stored serial, so the id-only action target can sign it."""
-    return int.from_bytes(hashlib.sha256((serial or "").strip().encode()).digest()[:7], "big") + 1
+def _replacement_type_usable(view, matched_type):
+    """Return whether Replace may install *matched_type*: a type resolved and inside the user's view scope."""
+    from dcim.models import ModuleType
+
+    return matched_type is not None and view.restricted_queryset(ModuleType).filter(pk=matched_type.pk).exists()
 
 
-def _replace_target(module, replacement_type):
-    """Return what a replace grant signs: the module, type, bay and serial the preview showed, and the type it resolved."""
+def replace_permissions():
+    """Return the object permissions of Replace; the table offers the mismatch dialog's Replace by them."""
+    from dcim.models import Device, Interface, Module, ModuleType
+
+    return [
+        ("view", Device),
+        ("view", ModuleType),
+        ("add", Module),
+        ("change", Module),
+        ("delete", Module),
+        ("add", Interface),
+        ("change", Interface),
+        ("delete", Interface),
+    ]
+
+
+def replace_refusal(
+    *,
+    permission_refusal,
+    holder_other,
+    serial,
+    holder: ResolutionKind,
+    holder_removable,
+    holder_owns_bay,
+    type_usable,
+    fit_refusal,
+    trees_deletable,
+    held,
+) -> str:
+    """
+    Return why Replace writes nothing, else ""; ``ModuleMismatchPreviewView`` and ``ReplaceModuleView`` call it.
+
+    *holder_other* says that the bay is in a module that ``is_row_module`` does not accept for the parent row.
+    *holder* is the kind of the lookup of the incoming *serial* among the other Modules. *holder_removable* says
+    that the user may view and delete a Unique holder, and *holder_owns_bay* that it contains the bay. *trees_deletable*
+    says that the delete scope covers every module that Replace removes, and *held* that another Module on the
+    device can be the same part.
+    """
+    if permission_refusal:
+        return permission_refusal
+    if holder_other:
+        return BAY_HOLDER_OTHER
+    if holder is ResolutionKind.UNAVAILABLE:
+        return REPLACE_SERIAL_UNAVAILABLE.format(serial=serial)
+    if holder is ResolutionKind.AMBIGUOUS:
+        return REPLACE_SERIAL_AMBIGUOUS.format(serial=serial)
+    if holder is ResolutionKind.UNIQUE and not holder_removable:
+        return REPLACE_HOLDER_UNAVAILABLE.format(serial=serial)
+    if holder_owns_bay:
+        return HOLDER_OWNS_BAY.format(serial=serial)
+    if not type_usable:
+        return REPLACE_NO_TYPE
+    if fit_refusal:
+        return fit_refusal
+    if not trees_deletable:
+        return REMOVAL_OUTSIDE_DELETE_SCOPE
+    if held:
+        return REPLACE_HELD_ON_DEVICE.format(serial=serial)
+    return ""
+
+
+def _resolve_replacement_holder(incoming, serial_context, *, rules, exclude_pk):
+    if not is_identity(incoming, serial_context):
+        return Resolution(ResolutionKind.ABSENT)
+    return resolve_module(incoming, rules=rules, exclude_pks=[exclude_pk])
+
+
+def _serial_holder_token(elsewhere):
+    """Return a positive int for the other module that holds the incoming serial: none, several, or its row and place."""
+    held = elsewhere.object
+    place = [held.pk, held.device_id, held.module_bay_id] if held is not None else []
+    return keyed_token([elsewhere.kind.value, *place])
+
+
+def _removal_note(view, trees, shown):
+    """Return what the dialog states about the modules of *trees* that a write deletes; it names only viewable ones."""
+    # The trees can overlap: the installed module can hold the serial holder.
+    nodes = {node.pk: node for tree in trees for node in tree}
+    pks = set(nodes)
+    shown.prefetch(module_ids=pks)
+    # The types come from the trees that the grant signs, so the dialog names the types that the write checks.
+    type_ids = [nodes[pk].module_type_id for pk in sorted(pks) if shown.shows("module", pk)]
+    shown.prefetch(type_ids=type_ids)
+    names = [shown.name("type", type_id) for type_id in type_ids]
+    return {"count": len(pks), "names": names, "hidden": len(pks) - len(names)}
+
+
+def _removal_trees_token(module, elsewhere, trees):
+    """Return a positive int for the modules and types that a replace deletes: the *trees* of *module* and the holder."""
+    roots = [module.pk] if elsewhere.object is None else [module.pk, elsewhere.object.pk]
+    return keyed_token([[[node.pk, node.module_type_id] for node in trees[root]] for root in roots])
+
+
+def _replace_target(module, replacement_type, serial_context, elsewhere, trees, holder_index):
+    """
+    Return what a replace grant signs: the module, type, bay and serial the preview showed, and the type it resolved.
+
+    It also signs the row of the bay's holder module (*holder_index*), the holder of the incoming serial and the
+    modules below both, from the observed *trees* by root pk. The replace then deletes only the modules that the
+    preview showed.
+    """
     target = {
-        **installed_module_target(module.pk, module.module_bay_id),
+        **installed_module_target(module.pk, module.module_bay_id, holder_index),
         "module_type_id": module.module_type_id,
-        "module_serial_digest": _serial_digest(module.serial),
+        # A rule edit or a serial edit after the preview refuses the grant.
+        "module_serial_token": freshness_token(module.serial, serial_context),
+        "serial_holder_token": _serial_holder_token(elsewhere),
+        # A module added below a removal tree after the preview refuses the grant.
+        "removal_trees_token": _removal_trees_token(module, elsewhere, trees),
     }
     if replacement_type is not None:
         target["replacement_module_type_id"] = replacement_type.pk
@@ -2626,9 +2837,9 @@ class ModuleMismatchPreviewView(
     """
 
     def get(self, request, pk):
-        from dcim.models import Device, Module
+        from dcim.models import Device, Module, ModuleBay
 
-        self.required_object_permissions = {"GET": [("view", Device), ("view", Module)]}
+        self.required_object_permissions = {"GET": mismatch_preview_permissions()}
         if error := self.require_object_permissions("GET"):
             return error
 
@@ -2644,19 +2855,24 @@ class ModuleMismatchPreviewView(
 
         try:
             module_id = int(request.GET.get("module_id"))
-            ent_index_int = int(request.GET.get("ent_index"))
         except (TypeError, ValueError):
+            module_id = None
+        ent_index_int = entity_number(request.GET.get("ent_index"))
+        if module_id is None or ent_index_int is None:
             return HttpResponse("Missing or invalid module_id/ent_index.", status=400)
 
+        # The modal names the installed module's bay, so the bay must be in view scope too.
         installed_module = self.restrict_object_or_404(
             Module,
             select_related=("module_type", "module_bay", "device"),
             pk=module_id,
             device=target_device,
+            pk__in=displayable_modules(self).values("pk"),
         )
 
         # The preview signs the replace and serial actions, so it needs the table's own grant for this row.
-        action_target = installed_module_target(installed_module.pk, installed_module.module_bay_id)
+        holder_index = _coerce_positive_int(request.GET.get("holder_index"))
+        action_target = installed_module_target(installed_module.pk, installed_module.module_bay_id, holder_index)
         try:
             granted = _authorize_module_grant(
                 self, page_device, server_key, ACTION_MISMATCH_PREVIEW, request.GET.get("inventory_binding")
@@ -2673,16 +2889,14 @@ class ModuleMismatchPreviewView(
         from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
 
         manufacturer = target_device.device_type.manufacturer
-        librenms_model = normalize_serial(librenms_item.get("entPhysicalModelName")) or "-"
-        # The preview sits beside the stored module serial, which the install path writes through
-        # this same normalization, so the raw inventory value would read as a mismatch.
-        librenms_serial = normalize_inventory_serial(
-            librenms_item.get("entPhysicalSerialNum"),
-            manufacturer=manufacturer,
-            preloaded_rules=granted.policy.serial_rule_sets,
+        librenms_model = librenms_text(librenms_item.get("entPhysicalModelName")) or "-"
+        incoming = librenms_item.get("entPhysicalSerialNum")
+        librenms_serial = display(incoming)
+        serial_rules = granted.policy.serial_identity_rules
+        serial_context = serial_rules.for_module_target(target_device)
+        holder_other = _holder_is_other(
+            target_device, installed_module.module_bay, holder_index, granted.index_map, serial_context
         )
-        if is_librenms_placeholder(librenms_serial):
-            librenms_serial = ""
 
         # Detect type mismatch
         module_types = get_module_types_indexed()
@@ -2699,38 +2913,77 @@ class ModuleMismatchPreviewView(
         # (matched_type is None). The modal uses this to badge the LibreNMS model when its display string
         # differs from the NetBox type but is a confirmed match (the common serial-mismatch case).
         type_matched = matched_type is not None and installed_module.module_type_id == matched_type.pk
-        installed_serial = (installed_module.serial or "").strip()
-        if is_librenms_placeholder(installed_serial):
-            installed_serial = ""
-        serial_mismatch = bool(
-            not type_mismatch and librenms_serial != installed_serial and (librenms_serial or installed_serial)
+        installed_serial = display(installed_module.serial)
+        # The serial rules of the target decide: a stored form that names the same hardware is no mismatch.
+        serial_mismatch = (
+            not type_mismatch
+            and is_identity(incoming, serial_context)
+            and compare(installed_module.serial, incoming, serial_context) is not Comparison.SAME
         )
 
         # Check whether the LibreNMS serial already exists at a different location
         serial_conflict = None
-        serial_conflict_ambiguous = False
-        serial_conflict_hidden = False
-        if librenms_serial:
-            conflict_qs = Module.objects.filter(serial=librenms_serial).exclude(pk=installed_module.pk)
-            conflict_count = conflict_qs.count()
-            if conflict_count == 1:
-                serial_conflict = (
-                    self.restricted_queryset(Module)
-                    .filter(pk__in=conflict_qs)
-                    .select_related("module_type", "module_bay", "device")
-                    .first()
-                )
-                serial_conflict_hidden = serial_conflict is None
-            elif conflict_count > 1:
-                serial_conflict_ambiguous = True
+        elsewhere = _resolve_replacement_holder(
+            incoming, serial_context, rules=serial_rules, exclude_pk=installed_module.pk
+        )
+        if elsewhere.kind is ResolutionKind.UNIQUE:
+            # The dialog names the Device and the bay of a holder only when the user may view all three.
+            serial_conflict = (
+                displayable_modules(self)
+                .filter(pk=elsewhere.object.pk)
+                .select_related("module_type", "module_bay", "device")
+                .first()
+            )
 
+        # One read of each removal tree serves the dialog and the Replace grant, so the grant signs what the dialog shows.
+        removal_trees = {installed_module.pk: module_subtree_serials(installed_module.pk)}
+        if elsewhere.object is not None:
+            removal_trees[elsewhere.object.pk] = module_subtree_serials(elsewhere.object.pk)
+        installed_tree = removal_trees[installed_module.pk]
+        holder_trees = [] if serial_conflict is None else [removal_trees[serial_conflict.pk]]
+        # Replace would delete the bay, and Move would put the holder into a bay of its own subtree.
+        serial_conflict_owns_bay = serial_conflict is not None and subtree_owns_bay(
+            holder_trees[0], installed_module.module_bay.module_id
+        )
+        deletable = self.restricted_queryset(Module, "delete")
+        # Move deletes the installed tree first; Replace deletes it and the holder's tree.
+        shown = ModuleDisplay(
+            self,
+            bay_ids=[installed_module.module_bay_id, getattr(serial_conflict, "module_bay_id", None)],
+            type_ids=[installed_module.module_type_id],
+        )
+        move_removal = _removal_note(self, [installed_tree], shown)
+        replace_removal = _removal_note(self, [installed_tree, *holder_trees], shown)
+        # The serial update and Replace refuse beside a legacy row on the device; each excludes what it removes.
+        replace_removes = tuple(node.pk for tree in [installed_tree, *holder_trees] for node in tree)
+        held_for_update, held_for_replace = held_on_devices(
+            [
+                HolderQuery(incoming, target_device.pk, serial_context, (installed_module.pk,)),
+                HolderQuery(incoming, target_device.pk, serial_context, replace_removes),
+            ],
+            rules=serial_rules,
+        )
+        # The serial update and Replace change the installed module, so the writers' change scope decides both offers.
+        changeable = self.restricted_queryset(Module, "change").filter(pk=installed_module.pk).exists()
+        serial_refusal = module_serial_refusal(
+            permission_refusal=permission_refusal(request.user, module_serial_permissions(), in_scope=changeable),
+            serial=librenms_serial,
+            type_matches=type_matched,
+            holder_other=holder_other,
+            incoming_identity=is_identity(incoming, serial_context),
+            fit_refusal=assignment_fit_refusal(incoming, Module, serial_context),
+            changes=serial_mismatch or stored_form_differs(installed_module.serial, incoming, serial_context),
+            held=held_for_update is not None,
+        )
         return render(
             request,
             "netbox_librenms_plugin/htmx/module_mismatch_modal.html",
             {
                 "device_pk": pk,
                 "installed_module": installed_module,
-                "bay_name": installed_module.module_bay.name,
+                "bay_name": shown.name("bay", installed_module.module_bay_id),
+                "installed_type_name": shown.name("type", installed_module.module_type_id),
+                "installed_type_url": shown.url("type", installed_module.module_type_id),
                 "target_bay_id": installed_module.module_bay_id,
                 "installed_serial": installed_serial,
                 "librenms_model": librenms_model,
@@ -2738,15 +2991,87 @@ class ModuleMismatchPreviewView(
                 "type_mismatch": type_mismatch,
                 "type_matched": type_matched,
                 "serial_mismatch": serial_mismatch,
+                # The serial update and Replace store the LibreNMS text, so a serial that does not fit offers neither.
+                "serial_fit_refusal": stored_form_refusal(incoming, Module),
+                "serial_refusal": serial_refusal,
+                # A holder, a serial without identity or a permission needs its own note; other alerts name the rest.
+                "serial_note_refusal": serial_refusal
+                if serial_refusal
+                in (
+                    MODULE_ACTION_NOT_PERMITTED,
+                    MODULE_SERIAL_HELD.format(serial=librenms_serial),
+                    MODULE_SERIAL_NO_IDENTITY.format(serial=librenms_serial),
+                    NO_INCOMING_SERIAL_MESSAGE,
+                )
+                else "",
+                "replace_refusal": replace_refusal(
+                    permission_refusal=permission_refusal(request.user, replace_permissions(), in_scope=changeable),
+                    holder_other=holder_other,
+                    serial=librenms_serial,
+                    holder=elsewhere.kind,
+                    # The offer reads the writer's own scope, so it offers no Replace that the writer refuses.
+                    holder_removable=serial_conflict is not None
+                    and replace_removable_holders(self).filter(pk=serial_conflict.pk).exists(),
+                    holder_owns_bay=serial_conflict_owns_bay,
+                    type_usable=_replacement_type_usable(self, matched_type),
+                    fit_refusal=stored_form_refusal(incoming, Module),
+                    trees_deletable=all_trees_in_scope(deletable, [installed_tree, *holder_trees]),
+                    held=held_for_replace is not None,
+                ),
                 "serial_conflict": serial_conflict,
-                "serial_conflict_ambiguous": serial_conflict_ambiguous,
-                "serial_conflict_hidden": serial_conflict_hidden,
+                "serial_conflict_bay": ""
+                if serial_conflict is None
+                else shown.name("bay", serial_conflict.module_bay_id),
+                # A Move posts the pks of the holder and this bay, and first deletes the module tree in this bay.
+                "can_move_from": serial_conflict is not None
+                and self.restricted_queryset(ModuleBay).filter(pk=installed_module.module_bay_id).exists()
+                and not move_refusal(
+                    permission_refusal=permission_refusal(request.user, move_permissions()),
+                    relocates=netbox_relocates_module_subtree(),
+                    holder_other=holder_other,
+                    identity=module_move_identity(incoming, serial_conflict.serial, serial_context),
+                    into_own_subtree=serial_conflict_owns_bay,
+                    tree_movable=all_trees_in_scope(authorized_modules(self, "change"), holder_trees),
+                    occupant_holds_module=tree_holds(installed_tree, serial_conflict.pk),
+                    occupant_deletable=all_trees_in_scope(deletable, [installed_tree]),
+                    relocation_held=serial_conflict.device_id != target_device.pk
+                    and bool(
+                        relocations_held(
+                            {serial_conflict.pk: holder_trees[0]},
+                            serial_context,
+                            target_device.pk,
+                            rules=serial_rules,
+                            exclude_pks=[node.pk for node in installed_tree],
+                        )
+                    ),
+                ),
+                "move_token": move_offer_token(
+                    serial_conflict,
+                    installed_module.module_bay_id,
+                    installed_tree,
+                    incoming,
+                    granted.policy.fingerprint,
+                )
+                if serial_conflict is not None
+                else "",
+                "move_removal": move_removal,
+                "replace_removal": replace_removal,
                 "ent_index": ent_index_int,
+                "holder_index": holder_index or "",
                 "server_key": server_key or "",
                 "selected_device_id": target_device.pk,
                 "serial_inventory_binding": self._derived_grant(grant, ACTION_UPDATE_SERIAL),
+                "move_inventory_binding": self._derived_grant(
+                    grant,
+                    ACTION_MOVE_MODULE,
+                    action_target=Placement(installed_module.module_bay_id, None, holder_index).action_target,
+                ),
                 "replace_inventory_binding": self._derived_grant(
-                    grant, ACTION_REPLACE_MODULE, action_target=_replace_target(installed_module, matched_type)
+                    grant,
+                    ACTION_REPLACE_MODULE,
+                    action_target=_replace_target(
+                        installed_module, matched_type, serial_context, elsewhere, removal_trees, holder_index
+                    ),
                 ),
             },
         )
@@ -2808,6 +3133,16 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
                 status=400,
             )
 
+        device_type_id = target_device.device_type_id
+        shown = ModuleDisplay(
+            self,
+            bay_ids=[module.module_bay_id],
+            type_ids=[module.module_type_id],
+            device_type_ids=[device_type_id],
+        )
+        diagnostic["device_type_model"] = shown.name("device_type", device_type_id)
+        diagnostic["module_type_model"] = shown.name("type", module.module_type_id)
+        diagnostic["module_bay_name"] = shown.name("bay", module.module_bay_id)
         return render(
             request,
             "netbox_librenms_plugin/htmx/vc_normalization_report.html",
@@ -2827,20 +3162,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
     """
 
     def post(self, request, pk):  # noqa: C901
-        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType  # noqa: F401
+        from dcim.models import Device, Interface, Module, ModuleBay
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleType),
-                ("add", Module),
-                ("change", Module),
-                ("delete", Module),
-                ("add", Interface),
-                ("change", Interface),
-                ("delete", Interface),
-            ]
-        }
+        self.required_object_permissions = {"POST": replace_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -2862,9 +3186,10 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
         try:
             module_id = int(request.POST.get("module_id"))
         except (TypeError, ValueError):
-            messages.error(request, "Missing or invalid module ID.")
+            messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
+        # Replace installs into the bay of the module, so a bay outside the view scope refuses it.
         installed_module = self.restrict_object_or_404(
             Module,
             "change",
@@ -2872,7 +3197,10 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             pk=module_id,
             device=target_device,
             pk__in=self.restricted_queryset(Module, "delete").values("pk"),
+            module_bay__in=self.restricted_queryset(ModuleBay),
         )
+        # The grant signs the row whose module holds the bay, so a post without it is a stale form.
+        holder_index = _coerce_positive_int(request.POST.get("holder_index"))
 
         from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
 
@@ -2883,31 +3211,61 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             bind_result = None
             adopted_components = 0
             vc_adjustments = {"renamed": 0, "adopted": 0, "removed": 0, "skipped": 0}
-            with transaction.atomic():
+            with atomic_with_events():
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_REPLACE_MODULE, request.POST.get("inventory_binding")
                 )
                 granted.grant.require(device_id=target_device.pk, ent_index=request.POST.get("ent_index", ""))
                 librenms_item = granted.row(granted.grant.ent_index)
-                model_name = normalize_serial(librenms_item.get("entPhysicalModelName"))
-                # The replacement is stored and matched against serials the install path already
-                # normalized, so a raw vendor marker here would never match either.
-                serial = normalize_inventory_serial(
-                    librenms_item.get("entPhysicalSerialNum"),
-                    manufacturer=manufacturer,
-                    preloaded_rules=granted.policy.serial_rule_sets,
+                model_name = librenms_text(librenms_item.get("entPhysicalModelName"))
+                incoming = librenms_item.get("entPhysicalSerialNum")
+                serial_rules = granted.policy.serial_identity_rules
+                removals = {installed_module.pk: module_subtree_serials(installed_module.pk)}
+                held = _resolve_replacement_holder(
+                    incoming, serial_rules.for_module_target(target_device), rules=serial_rules, exclude_pk=module_id
                 )
-                if is_librenms_placeholder(serial):
-                    serial = ""
+                previous = held.object
+                # A holder in the writer's view scope refuses before the write walks it or locks its Device.
+                # A hidden holder keeps the stale-grant answer after the lock, so the refusal does not disclose it.
+                visible = previous is not None and authorized_modules(self, "view").filter(pk=previous.pk).exists()
+                removable = visible and replace_removable_holders(self).filter(pk=previous.pk).exists()
+                if previous is not None and (removable or not visible):
+                    removals[previous.pk] = module_subtree_serials(previous.pk)
+                # Before the locks the write knows only the holder; the other facts are read under the locks.
+                # The permission gate above refused a user without the Replace permissions.
+                if refusal := replace_refusal(
+                    permission_refusal="",
+                    holder_other=False,
+                    serial=display(incoming),
+                    holder=held.kind if held.kind is ResolutionKind.UNAVAILABLE or visible else ResolutionKind.NO_MATCH,
+                    holder_removable=removable,
+                    holder_owns_bay=removable
+                    and subtree_owns_bay(removals[previous.pk], installed_module.module_bay.module_id),
+                    type_usable=True,
+                    fit_refusal="",
+                    trees_deletable=True,
+                    held=False,
+                ):
+                    raise _ModuleActionRefused(refusal)
+                scope = lock_module_write(
+                    observe_module_write(device_ids=[target_device.pk], subtree_roots=removals),
+                    incoming=[incoming],
+                    rules=serial_rules,
+                )
+                target_device = scope.devices[target_device.pk]
+                manufacturer = target_device.device_type.manufacturer
                 matched_type = resolve_module_type(
                     model_name,
                     get_module_types_indexed(),
                     manufacturer=manufacturer,
                     fallback_names=module_type_lookup_candidates(librenms_item),
                 )
-                if not matched_type or not self.restricted_queryset(ModuleType).filter(pk=matched_type.pk).exists():
-                    raise _ModuleActionRefused(f"No matching module type found for '{model_name}'.")
-
+                type_usable = _replacement_type_usable(self, matched_type)
+                fit_refusal = stored_form_refusal(incoming, Module)
+                scope = scope.lock_module_types([matched_type.pk] if type_usable else [])
+                granted = _authorize_module_grant(
+                    self, page_device, server_key, ACTION_REPLACE_MODULE, request.POST.get("inventory_binding")
+                )
                 # Re-fetch with row lock to prevent concurrent modifications
                 installed_module = (
                     self.restricted_queryset(Module, "change")
@@ -2916,63 +3274,93 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                         pk=module_id,
                         device=target_device,
                         pk__in=self.restricted_queryset(Module, "delete").values("pk"),
+                        module_bay__in=self.restricted_queryset(ModuleBay),
                     )
                     .select_related("module_type", "module_bay")
                     .first()
                 )
                 if not installed_module:
-                    raise _ModuleActionRefused("Module no longer exists.")
-                granted.grant.require(action_target=_replace_target(installed_module, matched_type))
+                    raise _ModuleActionRefused(MODULE_GONE)
 
                 # Read bay/type from locked row to avoid stale snapshot
                 target_bay = installed_module.module_bay
-                old_type_name = installed_module.module_type.model
-                old_bay_name = target_bay.name
-                new_module = Module(
-                    device=target_device,
-                    module_bay=target_bay,
-                    module_type=matched_type,
-                    serial=serial,
-                    status="active",
-                )
-                expected_component_ids = _authorize_adoptable_module_components(
-                    new_module,
-                    changeable_components,
-                )
-                # Re-derive any serial conflict from the database INSIDE the locked
-                # transaction (and lock those rows too) — checking before the lock
-                # opens a TOCTOU window where a concurrent request could change a
-                # module's serial and we'd then delete a row that no longer
-                # conflicts.  Re-querying under select_for_update() guarantees the
-                # set we delete from is the same set we validated.
-                conflict_module = None
-                if serial:
-                    conflict_qs = (
-                        self.restricted_queryset(Module, "delete")
-                        .select_for_update(of=("self",))
-                        .filter(serial=serial)
-                        .exclude(pk=installed_module.pk)
-                        .select_related("module_type", "module_bay", "device")
+                shown = ModuleDisplay(self, bay_ids=[target_bay.pk], type_ids=[installed_module.module_type_id])
+                old_type_name = shown.name("type", installed_module.module_type_id)
+                old_bay_name = shown.name("bay", target_bay.pk)
+                serial_context = locked_type_context(target_device, rules=serial_rules)
+                new_module = expected_component_ids = None
+                if type_usable and not fit_refusal:
+                    serial = stored_form(incoming, Module)
+                    new_module = Module(
+                        device=target_device,
+                        module_bay=target_bay,
+                        module_type=matched_type,
+                        serial=serial,
+                        status="active",
                     )
-                    locked_conflicts = list(conflict_qs)
-                    conflict_count = Module.objects.filter(serial=serial).exclude(pk=installed_module.pk).count()
-                    if conflict_count > 1:
-                        # Roll back and surface a clear error — we don't want to
-                        # guess which of N conflicts to remove.
-                        raise _SerialConflictAmbiguous(serial)
-                    if conflict_count != len(locked_conflicts):
-                        raise _SerialConflictUnavailable(serial)
-                    if conflict_count == 1:
-                        conflict_module = locked_conflicts[0]
+                    expected_component_ids = _authorize_adoptable_module_components(
+                        new_module,
+                        changeable_components,
+                    )
+                # Resolve before locking a conflict row. An unplanned owner refuses
+                # the write instead of extending the Device set after component locks.
+                conflict_module = None
+                elsewhere = _resolve_replacement_holder(
+                    incoming, serial_context, rules=serial_rules, exclude_pk=module_id
+                )
+                if elsewhere.kind is ResolutionKind.UNIQUE:
+                    scope.require_devices([elsewhere.object.device_id])
+                    if elsewhere.object.pk not in removals:
+                        raise _ModuleActionRefused(REPLACE_HOLDER_CHANGED)
+                # The locked module and the locked holder of the incoming serial must be the ones the preview showed.
+                granted.grant.require(
+                    action_target=_replace_target(
+                        installed_module, matched_type, serial_context, elsewhere, removals, holder_index
+                    )
+                )
+                if elsewhere.kind is ResolutionKind.UNIQUE:
+                    conflict_module = (
+                        replace_removable_holders(self)
+                        .filter(pk=elsewhere.object.pk)
+                        .select_for_update(of=("self",))
+                        .select_related("module_type", "module_bay", "device")
+                        .first()
+                    )
+
+                _require_unchanged_module_subtrees(removals)
+                removed = tuple(node.pk for subtree in removals.values() for node in subtree)
+                (held_here,) = held_on_devices(
+                    [HolderQuery(incoming, target_device.pk, serial_context, removed)], rules=serial_rules
+                )
+                if refusal := replace_refusal(
+                    permission_refusal="",
+                    holder_other=_holder_is_other(
+                        target_device, target_bay, holder_index, granted.index_map, serial_context
+                    ),
+                    serial=display(incoming),
+                    holder=elsewhere.kind,
+                    holder_removable=conflict_module is not None,
+                    holder_owns_bay=conflict_module is not None
+                    and subtree_owns_bay(removals[conflict_module.pk], target_bay.module_id),
+                    type_usable=type_usable,
+                    fit_refusal=fit_refusal,
+                    # The delete cascades through both trees, so the delete scope must cover every module in them.
+                    trees_deletable=all_trees_in_scope(self.restricted_queryset(Module, "delete"), removals.values()),
+                    held=held_here is not None,
+                ):
+                    raise _ModuleActionRefused(refusal)
 
                 # Remove the serial-conflicting module from its current location.
                 if conflict_module:
-                    c_model = conflict_module.module_type.model
-                    c_bay = conflict_module.module_bay.name
+                    c_model = shown.name("type", conflict_module.module_type_id)
                     conflict_device = conflict_module.device
-                    c_device = conflict_device.name
+                    # The delete scope does not include view scope, so name the place only when the viewer may see it.
+                    if shown.shows("module", conflict_module.pk):
+                        c_place = f"{conflict_device.name}/{shown.name('bay', conflict_module.module_bay_id)}"
+                        conflict_removed_msg = f"Removed {c_model} from {c_place}."
+                    else:
+                        conflict_removed_msg = f"Removed {c_model} from its other location."
                     conflict_module.delete()
-                    conflict_removed_msg = f"Removed {c_model} from {c_device}/{c_bay}."
 
                 # Delete the currently installed module in the target bay
                 installed_module.delete()
@@ -2990,21 +3378,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 )
                 # In the replace's transaction: a lock conflict in the bind rolls back the replace too.
                 if server_key:
-                    try:
-                        bind_result = _bind_interface_librenms_id(
-                            target_device,
-                            librenms_item,
-                            new_module.pk,
-                            server_key,
-                            changeable_interfaces,
-                        )
-                    except Exception as exc:
-                        if classify_conflict(exc):
-                            raise
-                        bind_result = {
-                            "status": "failed",
-                            "reason": "unexpected error while binding interface to replaced module",
-                        }
+                    bind_result = _bind_written_module(
+                        target_device, librenms_item, new_module, server_key, changeable_interfaces, "replaced"
+                    )
 
             if conflict_removed_msg:
                 messages.info(request, conflict_removed_msg)
@@ -3014,29 +3390,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 + (f" (serial: {serial})" if serial else "")
                 + ".",
             )
-            if adopted_components:
-                messages.warning(
-                    request,
-                    "Module sync authority applied: adopted "
-                    f"{adopted_components} existing standalone component(s) into the module.",
-                )
-            vc_summary = _format_vc_adjustment_summary(vc_adjustments)
-            if vc_summary:
-                messages.warning(
-                    request,
-                    f"VC member interface normalization applied: {vc_summary}.",
-                )
-            if bind_result and bind_result.get("status") == "bound":
-                messages.info(
-                    request,
-                    f"Bound {bind_result['interface']} to LibreNMS port_id {bind_result['port_id']}.",
-                )
-            elif bind_result and bind_result.get("status") != "bound":
-                messages.warning(
-                    request,
-                    "Replaced module, but interface binding was skipped: "
-                    f"{bind_result.get('reason', 'unknown reason')}",
-                )
+            _report_write_notes(request, "Replaced", adopted_components, vc_adjustments, bind_result)
             _schedule_module_cache_mutation(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
@@ -3044,18 +3398,6 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             exc.report(request)
         except _ModuleComponentAdoptionUnavailable as exc:
             messages.error(request, f"A matching {exc.component_label} is not available for module adoption.")
-        except _SerialConflictAmbiguous as exc:
-            messages.error(
-                request,
-                f"Serial '{exc.serial}' is assigned to multiple modules; cannot determine which to remove. "
-                "Please resolve the conflict manually.",
-            )
-        except _SerialConflictUnavailable as exc:
-            messages.error(
-                request,
-                f"Serial '{exc.serial}' is assigned to a module you cannot remove. "
-                "Ask an administrator to resolve the conflict.",
-            )
         except (AbortRequest, ValidationError, IntegrityError) as e:
             if classify_conflict(e):
                 raise
@@ -3065,6 +3407,12 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             messages.error(request, f"Replace failed: {detail}")
 
         return _modules_action_response(request, page_device, server_key)
+
+
+def _require_unchanged_module_subtrees(observed):
+    """Refuse deletion when the claimed module identities no longer describe the removal trees."""
+    if any(module_subtree_serials(root) != tree for root, tree in observed.items()):
+        raise ValidationError("The modules to remove changed. Refresh Modules and try again.")
 
 
 def _parse_move_ids(post):
@@ -3086,7 +3434,7 @@ class MoveModuleView(
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
     LibreNMSAPIMixin,
-    SyncSubjectClaimMixin,
+    CacheMixin,
     View,
 ):
     """
@@ -3101,22 +3449,30 @@ class MoveModuleView(
     SYNC_SUBJECT_MODEL_LABEL = "dcim.device"
     DROP_SYNC_SUBJECT_CLAIM_WITHOUT_SERVER = True
 
-    def post(self, request, pk):
+    def _authorize_move(self, request, page_device, server_key, target_device, placement):
+        """Return the posted Move grant and the serial of its row, checked against the current snapshot and policy."""
+        granted = _authorize_module_grant(
+            self, page_device, server_key, ACTION_MOVE_MODULE, request.POST.get("inventory_binding")
+        )
+        granted.grant.require(
+            device_id=target_device.pk,
+            ent_index=request.POST.get("ent_index", ""),
+            action_target=placement.action_target,
+        )
+        return granted, granted.row(granted.grant.ent_index).get("entPhysicalSerialNum")
+
+    def post(self, request, pk):  # noqa: C901
         from dcim.models import Device, Module, ModuleBay
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleBay),
-                ("change", Module),
-                ("delete", Module),
-            ]
-        }
+        self.required_object_permissions = {"POST": move_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
         page_device = self.restrict_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
+        if server_key is None:
+            messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
+            return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
             page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
         )
@@ -3124,25 +3480,56 @@ class MoveModuleView(
             messages.error(request, GrantRefusal.DESTINATION.message)
             return _modules_action_response(request, page_device, server_key)
 
-        # The rendered control is advisory; a scripted POST never reads it.
-        if not netbox_relocates_module_subtree():
-            messages.error(request, MODULE_MOVE_REQUIRES_NETBOX_MESSAGE)
+        # The rendered control is advisory; a scripted POST never reads it. The other facts are read under the locks.
+        # The permission gate above refused a user without the Move permissions.
+        if refusal := move_refusal(
+            permission_refusal="",
+            relocates=netbox_relocates_module_subtree(),
+            holder_other=False,
+            identity=Comparison.SAME,
+            into_own_subtree=False,
+            tree_movable=True,
+            occupant_holds_module=False,
+            occupant_deletable=True,
+            relocation_held=False,
+        ):
+            messages.error(request, refusal)
             return _modules_action_response(request, page_device, server_key)
 
         if (move_ids := _parse_move_ids(request.POST)) is None:
-            messages.error(request, "Missing or invalid conflict_module_id/target_bay_id.")
+            messages.error(request, MOVE_IDS_INVALID)
             return _modules_action_response(request, page_device, server_key)
         conflict_module_id, target_bay_id, module_id = move_ids
+        # The grant signs the row whose module holds the bay, so a post without it is a stale form.
+        placement = Placement(target_bay_id, None, _coerce_positive_int(request.POST.get("holder_index")))
 
         self.restrict_object_or_404(ModuleBay, pk=target_bay_id, device=target_device)
 
         occupant_removed_msg = from_device = from_bay = None
+        shown = ModuleDisplay(self, bay_ids=[target_bay_id])
+
+        movable = authorized_modules(self, "change").filter(pk=conflict_module_id)
+        same_device_move = movable.filter(device=target_device).exists()
+        same_device_empty_bay = same_device_move and not Module.objects.filter(module_bay_id=target_bay_id).exists()
 
         def move(module):
             nonlocal occupant_removed_msg, from_device, from_bay
+            if (same_device_move and module.device_id != target_device.pk) or (
+                same_device_empty_bay and Module.objects.filter(module_bay=target_bay).exists()
+            ):
+                raise _ModuleActionRefused(MOVE_STALE)
+            # The grant reads the current snapshot again under the locks; the row's serial is the one the offer compared.
+            granted, incoming = self._authorize_move(request, page_device, server_key, target_device, placement)
+            # The offer signed the module it moves, the bay it fills, the occupant tree it deletes, the serial that it
+            # compared and the policy it compared under; a post without the offer's token moves nothing.
+            token = move_offer_token(module, target_bay.pk, removing, incoming, granted.policy.fingerprint)
+            if request.POST.get("move_token") != str(token):
+                raise _ModuleActionRefused(MOVE_STALE)
+            moved_tree = module_subtree_serials(module.pk)
             # Remove whatever is currently in the target bay (if provided and different).
             # Scoped by "delete": the device and bay filters prove where the row sits, not that
             # the grant covers it, and the gate asked has_perm without an instance.
+            occupant = None
             if module_id and module_id != module.pk:
                 occupant = (
                     self.restricted_queryset(Module, "delete")
@@ -3150,15 +3537,73 @@ class MoveModuleView(
                     .filter(pk=module_id, device=target_device, module_bay=target_bay)
                     .first()
                 )
-                if occupant:
-                    occupant_removed_msg = f"Removed {occupant.module_type.model} from {target_bay.name}."
-                    occupant.delete()
-            from_device, from_bay = module.device.name, module.module_bay.name
+                # The offer signed this occupant; an empty bay or another occupant is not what it showed.
+                if occupant is None:
+                    raise _ModuleActionRefused(MOVE_STALE)
+                _require_unchanged_module_subtrees({occupant.pk: removing})
+            # The destination's current rules decide whether the stored serial is still the signed LibreNMS one.
+            destination = serial_rules.for_module_target(target_device)
+            if refusal := move_refusal(
+                permission_refusal="",
+                relocates=True,
+                holder_other=_holder_is_other(
+                    target_device, target_bay, placement.parent_index, granted.index_map, destination
+                ),
+                identity=module_move_identity(incoming, module.serial, destination),
+                into_own_subtree=subtree_owns_bay(moved_tree, target_bay.module_id),
+                tree_movable=all_trees_in_scope(authorized_modules(self, "change"), [moved_tree]),
+                occupant_holds_module=occupant is not None and tree_holds(removing, module.pk),
+                occupant_deletable=occupant is None
+                or all_trees_in_scope(self.restricted_queryset(Module, "delete"), [removing]),
+                # Another device's rules decide the moved serials; a change of the subtree since the read refuses too.
+                relocation_held=module.device_id != target_device.pk
+                and relocation_conflict(
+                    module,
+                    target_device,
+                    moving,
+                    rules=serial_rules,
+                    scope=scope,
+                    exclude_pks=[node.pk for node in removing] if occupant is not None else (),
+                ),
+            ):
+                raise _ModuleActionRefused(refusal)
+            # The offer named this module as the one holder of the serial; a holder added since withholds it.
+            holder = resolve_module(incoming, rules=serial_rules, exclude_pks=[occupant.pk] if occupant else [])
+            if holder.kind is not ResolutionKind.UNIQUE or holder.object.pk != module.pk:
+                raise _ModuleActionRefused(MOVE_STALE)
+            if occupant is not None:
+                occupant_type = shown.name("type", occupant.module_type_id)
+                occupant_removed_msg = f"Removed {occupant_type} from {shown.name('bay', target_bay.pk)}."
+                occupant.delete()
+            from_device = module.device.name
+            from_bay = shown.name("bay", module.module_bay_id)
             module.module_bay = target_bay
             module.device = target_device
 
+        occupant_id = (
+            self.restricted_queryset(Module, "delete")
+            .filter(pk=module_id, device=target_device, module_bay_id=target_bay_id)
+            .exclude(pk=conflict_module_id)
+            .values_list("pk", flat=True)
+            .first()
+        )
+        removing = module_subtree_serials(occupant_id)
         try:
-            with transaction.atomic():
+            with atomic_with_events():
+                _require_posted_module(movable)
+                # A refresh since the offer changes the snapshot, so the grant refuses the Move.
+                granted, _incoming = self._authorize_move(request, page_device, server_key, target_device, placement)
+                serial_rules = granted.policy.serial_identity_rules
+                moving = () if same_device_move else module_subtree_serials(conflict_module_id)
+                scope = lock_module_write(
+                    observe_module_write(
+                        device_ids=[target_device.pk],
+                        subtree_roots=[occupant_id] if same_device_move else [conflict_module_id, occupant_id],
+                        observed_ids=[conflict_module_id] if same_device_move else [],
+                    ),
+                    rules=serial_rules,
+                )
+                target_device = scope.devices[target_device.pk]
                 # Lock target bay to prevent concurrent modifications
                 target_bay = (
                     self.restricted_queryset(ModuleBay)
@@ -3167,32 +3612,36 @@ class MoveModuleView(
                     .first()
                 )
                 if not target_bay:
-                    messages.error(request, "Module bay no longer exists.")
-                    return _modules_action_response(request, page_device, server_key)
+                    raise _ModuleActionRefused(MODULE_BAY_GONE)
 
                 # Scoped like the primary lookup: this module's device and bay are reassigned, and
                 # its pk comes straight from the POST, so an unscoped read would move a module the
                 # user's grant does not cover. The module is locked before the occupant.
                 try:
                     conflict_module = update_existing_row(
-                        self.restricted_queryset(Module, "change")
-                        .filter(pk=conflict_module_id, device__in=self.restricted_queryset(Device))
-                        .select_related("module_type", "module_bay", "device"),
+                        movable.select_related("module_type", "module_bay", "device"),
                         move,
                     )
                 except Module.DoesNotExist:
-                    messages.error(request, "Module no longer exists.")
-                    return _modules_action_response(request, page_device, server_key)
+                    raise _ModuleActionRefused(MODULE_GONE) from None
+                # A change constraint can name the old place, so the saved rows must still be in scope.
+                if not all_trees_in_scope(
+                    authorized_modules(self, "change"), [module_subtree_serials(conflict_module.pk)]
+                ):
+                    raise _ModuleActionRefused(MOVE_SAVED_OUTSIDE_CHANGE_SCOPE)
 
             if occupant_removed_msg:
                 messages.info(request, occupant_removed_msg)
-            moved_msg = f"Moved {conflict_module.module_type.model}"
+            moved_msg = f"Moved {shown.name('type', conflict_module.module_type_id)}"
             if from_device != target_device.name:
                 moved_msg += f" from {from_device}"
-            moved_msg += f"/{from_bay} to {target_bay.name}."
+            moved_msg += f"/{from_bay} to {shown.name('bay', target_bay.pk)}."
             messages.success(request, moved_msg)
-            if server_key:
-                _schedule_module_cache_mutation(request, page_device, server_key)
+            _schedule_module_cache_mutation(request, page_device, server_key)
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
+        except _ModuleActionRefused as exc:
+            exc.report(request)
         except (AbortRequest, ValidationError, IntegrityError) as e:
             if classify_conflict(e):
                 raise
@@ -3240,7 +3689,7 @@ class AddBayTemplateView(
         return getattr(device_type, "manufacturer", None) if device_type else None
 
     @staticmethod
-    def _instantiate_template_on_existing(bay_template, target_kind, target):
+    def _instantiate_template_on_existing(bay_template, target_kind, instances):
         """
         Materialize a saved ``ModuleBayTemplate`` on every existing target instance.
 
@@ -3256,17 +3705,17 @@ class AddBayTemplateView(
         Args:
             bay_template (ModuleBayTemplate): The saved module bay template to instantiate.
             target_kind (str): The target type, either ``device_type`` or ``module_type``.
-            target (DeviceType | ModuleType): The device type or module type that owns the template.
+            instances: The existing instances whose complete Device scope is locked.
 
         Returns:
             int: The number of module bays created on existing instances.
 
         """
-        from dcim.models import Device, Module, ModuleBay
+        from dcim.models import ModuleBay
 
         instantiated = 0
         if target_kind == "device_type":
-            for device in Device.objects.filter(device_type=target):
+            for device in instances:
                 bay = bay_template.instantiate(device=device)
                 if ModuleBay.objects.filter(device=device, module__isnull=True, name=bay.name).exists():
                     continue
@@ -3274,7 +3723,7 @@ class AddBayTemplateView(
                 bay.save()
                 instantiated += 1
         elif target_kind == "module_type":
-            for module in Module.objects.filter(module_type=target).select_related("device"):
+            for module in instances:
                 bay = bay_template.instantiate(device=module.device, module=module)
                 if ModuleBay.objects.filter(device=module.device, module=module, name=bay.name).exists():
                     continue
@@ -3453,12 +3902,16 @@ class AddBayTemplateView(
         if error := self.require_all_permissions(request.method):
             return error
         device = self.restrict_object_or_404(Device, pk=pk)
+        # A name that another bay of the device carries, a module's bay too, would leave the row ambiguous.
+        name_counts = Counter(ModuleBay.objects.filter(device=device).values_list("name", flat=True))
         available_bay_names = sorted(
-            set(
+            name
+            for name in set(
                 ModuleBay.objects.restrict(request.user, "view")
                 .filter(device=device, module__isnull=True, installed_module__isnull=True)
                 .values_list("name", flat=True)
             )
+            if name_counts[name] == 1
         )
         inputs = request.POST if request.method == "POST" else request.GET
         librenms_name = inputs.get("librenms_name", "").strip()
@@ -3485,7 +3938,7 @@ class AddBayTemplateView(
                 manufacturer=manufacturer,
             )
             try:
-                with transaction.atomic():
+                with atomic_with_events():
                     mapping.full_clean()
                     mapping.save()
             except (ValidationError, IntegrityError) as exc:
@@ -3707,11 +4160,41 @@ class AddBayTemplateView(
         try:
             mapping_created = False
             instantiated_count = 0
-            with transaction.atomic():
+            with atomic_with_events():
+                from dcim.models import Module
+
+                if target_kind == "device_type":
+                    instances = list(Device.objects.filter(device_type=target).order_by("pk"))
+                    observation = observe_module_write(device_ids=[instance.pk for instance in instances])
+                else:
+                    instances = list(Module.objects.filter(module_type=target).order_by("pk"))
+                    observation = observe_module_write(observed_ids=[instance.pk for instance in instances])
+                scope = lock_module_write(observation)
+                scope = scope.lock_template_type(target_kind, target.pk)
+                if target_kind == "device_type":
+                    current = list(Device.objects.filter(device_type=target).order_by("pk"))
+                else:
+                    current = list(Module.objects.filter(module_type=target).select_related("device").order_by("pk"))
+                if [instance.pk for instance in current] != [instance.pk for instance in instances]:
+                    raise ValidationError("The bay template instances changed. Refresh Modules and try again.")
+                scope.require_devices(
+                    [instance.pk if target_kind == "device_type" else instance.device_id for instance in current]
+                )
                 bay_template = ModuleBayTemplate(**kwargs)
                 bay_template.full_clean()
                 bay_template.save()
-                instantiated_count = self._instantiate_template_on_existing(bay_template, target_kind, target)
+                # Query after save: a non-participating writer may have committed a new instance.
+                if target_kind == "device_type":
+                    current = list(Device.objects.filter(device_type=target).order_by("pk"))
+                else:
+                    current = list(Module.objects.filter(module_type=target).select_related("device").order_by("pk"))
+                scope.require_devices(
+                    [instance.pk if target_kind == "device_type" else instance.device_id for instance in current]
+                )
+                scope.validate()
+                if [instance.pk for instance in current] != [instance.pk for instance in instances]:
+                    raise ValidationError("The bay template instances changed. Refresh Modules and try again.")
+                instantiated_count = self._instantiate_template_on_existing(bay_template, target_kind, current)
                 if will_add_mapping:
                     mapping = ModuleBayMapping(
                         librenms_name=mapping_libre_value,
@@ -3827,15 +4310,18 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         grant.require(action_target={"device_type_id": device_type.pk})
         item = granted.row(grant.ent_index)
         ancestry = InstallBranchView._ancestry_maps(granted, {member.pk})[member.pk]
-        has_bay = self._matches_a_bay(member, item, granted.index_map, granted.index_map.keys() - ancestry.keys())
-        identity = DeviceIdentity.of(member, granted.policy.chassis_serial_key())
-        candidate = built_in_candidate(item, granted.index_map, identity, has_bay=has_bay)
+        has_bay = self._matches_a_bay(member, item, granted.parents, granted.parents.keys() - ancestry.keys())
+        identity = DeviceIdentity.of(
+            member,
+            granted.policy.device_serial_context(member),
+            granted.policy.serial_identity_rules.for_module_target(member),
+        )
+        candidate = built_in_candidate(item, granted.parents, identity, has_bay=has_bay)
         if candidate is None:
             raise GrantRefused(GrantRefusal.STALE)
         if candidate.records_part_number and (device_type.part_number or "").strip():
-            raise _ModuleActionRefused(
-                f"Device type {device_type} already has a part number. Add an Inventory Rule instead."
-            )
+            name = ModuleDisplay(self, device_type_ids=[device_type.pk]).name("device_type", device_type.pk)
+            raise _ModuleActionRefused(f"Device type {name} already has a part number. Add an Inventory Rule instead.")
         return _BuiltInPlan(
             target=target,
             device_type=device_type,
@@ -3849,10 +4335,10 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
     @staticmethod
     def _matches_a_bay(device, item, index_map, foreign_indices):
         """
-        Return whether *item* matches a bay of *device* now, as the table matches a chassis-level row.
+        Return whether *item* matches a bay of *device* now, with the table's bay decision on the table's scope.
 
-        Bay mappings are not part of the grant, and a mapping edit keeps the cached snapshot, so the
-        bay that the table found is matched again here.
+        The policy fingerprint signs the bay mappings but not the module bays, and a new bay keeps the cached
+        snapshot, so the bay that the table found is decided again here.
         """
         from dcim.models import ModuleBay
 
@@ -3875,25 +4361,19 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         bays = prefetch_module_bay_types(
             ModuleBay.objects.filter(device=device).select_related("installed_module__module_type")
         )
-        device_bays, module_scoped_bays = {}, {}
-        for bay in bays:
-            if bay.module_id:
-                module_scoped_bays.setdefault(bay.module_id, {})[bay.name] = bay
-            else:
-                device_bays[bay.name] = bay
-        # The install resolver drops a bay name that two modules define; the table keeps it, so a match hides the mark.
-        matched_bay = BaseModuleTableView._match_bay_for_item(
+        decision = BaseModuleTableView.decide_bay(
             item,
             index_map,
-            BaseModuleTableView._compute_all_bays(device_bays, module_scoped_bays),
+            BaseModuleTableView._all_bays_scope(*BaseModuleTableView._partition_bays(bays)),
             exact_mappings=exact_mappings,
             regex_mappings=regex_mappings,
-            manufacturer_id=manufacturer.pk,
-            norm_rules_bay=preload_normalization_rules("module_bay"),
+            manufacturer=manufacturer,
+            norm_rules_bay=preload_normalization_rules("module_bay", manufacturer=manufacturer),
             foreign_indices=foreign_indices,
             accepted_bay_types=module_type_bay_type_ids(matched_type, load_module_type_bay_types()),
         )
-        return matched_bay is not None
+        # An ambiguous bay places no install, but it names a bay, as the table counts it.
+        return decision.bay is not None or decision.ambiguous
 
     def get(self, request, pk):
         from dcim.models import Device
@@ -3912,7 +4392,6 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         except GrantRefused as exc:
             return HttpResponse(exc.refusal.message, status=400)
         except _ModuleActionRefused as exc:
-            # The refusal names the device type, which a user can edit.
             return HttpResponse(escape(exc.message), status=400)
         self.required_object_permissions = {"GET": self._permissions(plan)}
         if error := self.require_object_permissions("GET"):
@@ -3921,12 +4400,16 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         rules = self.restricted_queryset(InventoryIgnoreRule, "change")
         if plan.rule is not None and not rules.filter(pk=plan.rule.pk).exists():
             return HttpResponse("The rule that covers this device type is outside your permission scope.", status=403)
+        # The dialog can open without a grant on the device type, when the mark leaves it unchanged.
+        shown = ModuleDisplay(self, device_type_ids=[plan.device_type.pk])
         return render(
             request,
             "netbox_librenms_plugin/htmx/mark_built_in_modal.html",
             {
                 "device_pk": page_device.pk,
-                "device_type": plan.device_type,
+                "device_type_name": shown.name("device_type", plan.device_type.pk),
+                "device_type_url": shown.url("device_type", plan.device_type.pk),
+                "manufacturer": plan.device_type.manufacturer,
                 "model": plan.model,
                 "records_part_number": plan.records_part_number,
                 "rule": plan.rule,
@@ -3997,7 +4480,7 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
             return _modules_action_response(request, page_device)
 
         try:
-            with transaction.atomic():
+            with atomic_with_events():
                 plan = self._plan(page_device, server_key, request.POST, write=True)
                 self.required_object_permissions = {"POST": self._permissions(plan)}
                 if error := self.require_object_permissions("POST"):

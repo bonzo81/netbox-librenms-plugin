@@ -52,15 +52,15 @@ def _api_for_server(server_key):
         return LibreNMSAPI(server_key=server_key)
 
 
-def _cable_device(tag, ifaces):
+def _cable_device(tag, ifaces, *, name=None, site="CblSite"):
     """Create a real device and return its interfaces, with optional LibreNMS port IDs for the default server."""
     from dcim.models import Device, DeviceRole, DeviceType, Interface, Manufacturer, Site
 
     mfr, _ = Manufacturer.objects.get_or_create(name=f"CblMfr-{tag}", slug=f"cblmfr-{tag}")
     dt, _ = DeviceType.objects.get_or_create(manufacturer=mfr, model=f"CblDT-{tag}", slug=f"cbldt-{tag}")
     role, _ = DeviceRole.objects.get_or_create(name="CblRole", slug="cblrole")
-    site, _ = Site.objects.get_or_create(name="CblSite", slug="cblsite")
-    device = Device.objects.create(name=tag, device_type=dt, role=role, site=site, status="active")
+    site, _ = Site.objects.get_or_create(name=site, slug=site.lower())
+    device = Device.objects.create(name=name or tag, device_type=dt, role=role, site=site, status="active")
     made = {}
     for name, port_id in ifaces:
         iface = Interface.objects.create(device=device, name=name, type="1000base-t")
@@ -118,6 +118,7 @@ class TestStaleFieldStripping:
 
         local, lifaces = _cable_device("stale-local", [("eth0", 100)])
         remote, rifaces = _cable_device("switch-remote", [("eth1", 200)])
+        stale_device_id = remote.pk + 1
         cable = Cable(a_terminations=[lifaces["eth0"]], b_terminations=[rifaces["eth1"]])
         cable.save()
 
@@ -137,8 +138,8 @@ class TestStaleFieldStripping:
                     "remote_device": "switch-remote",
                     "remote_device_id": None,
                     # Stale derived fields from a previous enrichment (a different remote object then):
-                    "netbox_remote_device_id": 999,
-                    "remote_device_url": "/dcim/devices/999/",
+                    "netbox_remote_device_id": stale_device_id,
+                    "remote_device_url": f"/dcim/devices/{stale_device_id}/",
                     "netbox_remote_interface_id": 888,
                     "remote_port_url": "/dcim/interfaces/888/",
                     "cable_status": "No Cable",
@@ -148,9 +149,9 @@ class TestStaleFieldStripping:
         )
 
         row = content["formatted_row"]
-        # Remote side recomputed to the REAL device, not the stale 999.
+        # The remote side uses the current device.
         assert f"/dcim/devices/{remote.pk}/" in row["remote_device"]
-        assert "/dcim/devices/999/" not in row["remote_device"]
+        assert f"/dcim/devices/{stale_device_id}/" not in row["remote_device"]
         # The real cable is found, so the stale "No Cable" is replaced.
         assert "Cable Found" in row["cable_status"]
 
@@ -764,3 +765,122 @@ class TestResolveLocalInterfaceCore:
             seed_stored_mapping(duplicate, {"default": 4242}, save=True)
 
         assert resolve_device_port(device, server="default", port_id=4242, name_candidates=["eth-by-name"]) is None
+
+
+_CONTROLLER_ID = 42
+_HOST_LINK = {"id": 10, "oob": {"id": _CONTROLLER_ID, "type": "idrac"}}
+_NEIGHBOURS = ["alone", "same-name-other-site", "short-name", "chassis-sibling", "host-not-named", "vm-holds-link"]
+
+
+def _controller_advertises_its_host(tag, neighbour):
+    """
+    Return a local device and the devices that the name of OOB controller 42 matches over LLDP.
+
+    *neighbour* adds an unrelated device with a matching name, or puts the controller link on the chassis master.
+    "host-not-named" gives the host another name, so only the unrelated device matches the advertised name.
+    "vm-holds-link" puts the controller link on a VM, so the device with the advertised name is unrelated.
+    """
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis, make_vm
+
+    local, _lifaces = _cable_device(f"{tag}-local", [("eth0", 100)])
+    seed_mapping(local, SERVER_KEY, own=7)
+    advertised = f"{tag}-host.example.test" if neighbour == "short-name" else f"{tag}-host"
+    host_name = f"{tag}-controller-host" if neighbour == "host-not-named" else advertised
+    host, _rifaces = _cable_device(f"{tag}-host", [("eth1", 200)], name=host_name)
+    named = [] if neighbour == "host-not-named" else [host]
+    if neighbour == "chassis-sibling":
+        master, _mifaces = _cable_device(f"{tag}-master", [])
+        make_virtual_chassis(f"{tag}-vc", master, host)
+        seed_stored_mapping(master, {SERVER_KEY: _HOST_LINK}, save=True)
+    elif neighbour == "vm-holds-link":
+        seed_stored_mapping(make_vm(f"{tag}-vm"), {SERVER_KEY: _HOST_LINK}, save=True)
+    else:
+        seed_stored_mapping(host, {SERVER_KEY: _HOST_LINK}, save=True)
+    if neighbour in ("same-name-other-site", "short-name", "host-not-named"):
+        other, _oifaces = _cable_device(f"{tag}-other", [("eth1", None)], name=f"{tag}-host", site="CblSiteOther")
+        seed_mapping(other, SERVER_KEY, own=99)
+        named.append(other)
+    link = {
+        "local_port": "eth0",
+        "local_port_id": 100,
+        "remote_port": "eth1",
+        "remote_port_id": 200,
+        "remote_device": advertised,
+        "remote_device_id": _CONTROLLER_ID,
+        "_source": "main",
+    }
+    real_cache.set(object.__new__(_verify_view_class()).get_cache_key(local, "links", SERVER_KEY), {"links": [link]})
+    return local, named
+
+
+def _verify_view_class():
+    from netbox_librenms_plugin.views.base.cables_view import SingleCableVerifyView
+
+    return SingleCableVerifyView
+
+
+@pytest.mark.django_db
+class TestNameFallbackSkipsTheControllersHost:
+    """The remote device ID names an OOB controller; the host whose name the controller advertises is not the neighbour."""
+
+    @pytest.mark.parametrize("neighbour", _NEIGHBOURS)
+    def test_the_verify_resolves_no_neighbour(self, client, neighbour):
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+
+        tag = f"verify-ctl-{neighbour}"
+        local, named = _controller_advertises_its_host(tag, neighbour)
+        client.force_login(make_superuser(f"{tag}-user"))
+
+        with _server_settings(SERVER_KEY):
+            response = client.post(
+                reverse("plugins:netbox_librenms_plugin:verify_cable"),
+                data=json.dumps({"device_id": local.pk, "row_id": "100", "server_key": SERVER_KEY}),
+                content_type="application/json",
+            )
+
+        assert response.status_code == 200
+        row = response.json()["formatted_row"]
+        assert all(device.get_absolute_url() not in row["remote_device"] for device in named)
+        assert row["can_create_cable"] is False
+
+    @pytest.mark.parametrize("neighbour", _NEIGHBOURS)
+    def test_the_remote_picker_suggests_no_neighbour(self, client, neighbour):
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+
+        tag = f"picker-ctl-{neighbour}"
+        local, _named = _controller_advertises_its_host(tag, neighbour)
+        client.force_login(make_superuser(f"{tag}-user"))
+
+        with _server_settings(SERVER_KEY):
+            response = client.get(
+                reverse("plugins:netbox_librenms_plugin:cable_remote_picker", args=[local.pk]),
+                {"row_id": "100", "server_key": SERVER_KEY},
+            )
+
+        assert response.status_code == 200
+        assert response.context["initial_devices"] == []
+
+    @pytest.mark.parametrize("neighbour", _NEIGHBOURS)
+    def test_the_table_resolves_no_neighbour(self, client, neighbour):
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+
+        tag = f"table-ctl-{neighbour}"
+        local, _named = _controller_advertises_its_host(tag, neighbour)
+        client.force_login(make_superuser(f"{tag}-user"))
+
+        with _server_settings(SERVER_KEY):
+            response = client.get(
+                reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[local.pk]),
+                {"tab": "cables", "server_key": SERVER_KEY},
+            )
+
+        assert response.status_code == 200
+        (row,) = [row.record for row in response.context["cable_sync"]["table"].rows]
+        assert row.get("netbox_remote_device_id") is None
+        assert row["can_create_cable"] is False

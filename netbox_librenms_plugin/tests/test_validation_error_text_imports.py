@@ -16,7 +16,7 @@ from extras.validators import CustomValidator
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.test_modules_view import configure_servers
-from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown, make_user_with_perms
 
 SERVER_KEY = "vetext-imports"
 LIBRENMS_ID = 7201
@@ -52,7 +52,9 @@ def _register(server, hostname, os=""):
 
 def _post(client, name, data):
     url = reverse(f"plugins:netbox_librenms_plugin:{name}", kwargs={"device_id": LIBRENMS_ID})
-    response = client.post(url, {"server_key": SERVER_KEY, **data}, HTTP_HX_REQUEST="true")
+    response = client.post(
+        url, with_shown(client, LIBRENMS_ID, {"server_key": SERVER_KEY, **data}), HTTP_HX_REQUEST="true"
+    )
     return unescape(response.content.decode())
 
 
@@ -107,7 +109,7 @@ class TestAnImportActionShowsNetBoxsMessageOnlyToASuperuser:
             else make_user_with_perms(f"{tag}-viewer", [("add", Platform)])
         )
 
-        data = {"platform_name": f"Platform {tag}", "librenms_os": f"os-{tag}"}
+        data = {"platform_name": f"Platform {tag}"}
         content = _post(client, "create_platform_from_import", data)
 
         _assert_shown(content, hidden, superuser, "the platform")

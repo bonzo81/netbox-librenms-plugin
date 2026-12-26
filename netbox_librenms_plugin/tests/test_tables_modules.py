@@ -19,11 +19,13 @@ def _table(device=None, **overrides):
 
     permissions = {
         "has_write_permission": True,
-        "can_add_module": True,
-        "can_change_module": True,
+        "can_install_module": True,
         "can_change_interface": True,
         "can_review_interface_types": True,
-        "can_delete_module": True,
+        "can_open_comparison": True,
+        "can_replace_module": True,
+        "can_move_module": True,
+        "can_update_module_serial": True,
         "can_add_module_bay_template": True,
         "can_add_module_type": True,
         "can_add_carrier_rule": True,
@@ -226,7 +228,7 @@ class TestActionRendering:
             "serial": "TEST-SERIAL",
             "has_installable_children": True,
             "ent_physical_index": 42,
-            "branch_rows": [[42, device.pk], [43, device.pk]],
+            "branch_rows": [[42, device.pk, 7, None, None], [43, device.pk, None, 42, 42]],
         }
 
         rendered = str(table.render_actions(None, record))
@@ -248,7 +250,10 @@ class TestActionRendering:
             42,
             {"module_bay_id": 5, "module_type_id": 10},
         )
-        assert (branch.action_target, branch.rows) == ({"parent_index": 42}, ((42, device.pk), (43, device.pk)))
+        assert (branch.action_target, branch.rows) == (
+            {"parent_index": 42},
+            ((42, device.pk, 7, None, None), (43, device.pk, None, 42, 42)),
+        )
         for grant in (install, branch):
             assert (grant.inventory_digest, grant.policy_fingerprint, grant.render_mode) == (
                 "table-snapshot-digest",
@@ -409,13 +414,22 @@ class TestActionRendering:
         assert 'name="module_type_id" value="34"' in rendered
         assert 'hx-target="#module-sync-content"' in rendered
 
-    def test_replace_requires_add_change_and_delete_permissions(self):
+    def test_the_comparison_control_needs_the_permissions_of_one_of_its_actions(self):
+        """The control opens the dialog that offers Replace, Move and Update Serial Only, each by its own grants."""
         device = make_device("table-replace")
         record = {"can_replace": True, "installed_module_id": 55, "module_bay_id": 7, "ent_physical_index": 200}
+        flags = ("can_replace_module", "can_move_module", "can_update_module_serial")
+        none = dict.fromkeys(flags, False)
 
-        for denied in ("can_add_module", "can_change_module", "can_delete_module"):
-            assert "replace" not in _actions(str(_table(device, **{denied: False}).render_actions(None, record)))
-        assert _actions(str(_table(device).render_actions(None, record))) == ["replace"]
+        assert "replace" not in _actions(str(_table(device, **none).render_actions(None, record)))
+        for flag in ("can_replace_module", "can_move_module"):
+            assert _actions(str(_table(device, **{**none, flag: True}).render_actions(None, record))) == ["replace"]
+        # The dialog offers Update Serial Only only for a row that the serial update writes.
+        serial_only = _table(device, **{**none, "can_update_module_serial": True})
+        assert "replace" not in _actions(str(serial_only.render_actions(None, record)))
+        assert "replace" in _actions(str(serial_only.render_actions(None, {**record, "can_update_serial": True})))
+        # The dialog has its own permissions, so a user who may not open it gets no control.
+        assert "replace" not in _actions(str(_table(device, can_open_comparison=False).render_actions(None, record)))
 
     def test_replace_opens_the_preview_through_an_htmx_swap(self):
         device = make_device("table-replace-preview")
@@ -461,7 +475,11 @@ class TestActionRendering:
             "module_type_id": 2,
             "ent_physical_index": 32,
         },
-        "install_branch": {"has_installable_children": True, "ent_physical_index": 5, "branch_rows": [[5, 1]]},
+        "install_branch": {
+            "has_installable_children": True,
+            "ent_physical_index": 5,
+            "branch_rows": [[5, 1, 7, None, None]],
+        },
         "update_serial": {
             "can_update_serial": True,
             "installed_module_id": 42,
@@ -511,8 +529,8 @@ class TestActionRendering:
             "ent_physical_index": 99,
         }
 
-        add_only = str(_table(device, can_change_module=False).render_actions(None, record))
-        change_only = str(_table(device, can_add_module=False).render_actions(None, record))
+        add_only = str(_table(device, can_update_module_serial=False).render_actions(None, record))
+        change_only = str(_table(device, can_install_module=False).render_actions(None, record))
 
         assert _actions(add_only) == ["install"]
         assert _actions(change_only) == ["update-serial"]
@@ -587,7 +605,7 @@ class TestActionRendering:
                     "module_type_id": 10,
                     "has_installable_children": True,
                     "ent_physical_index": 42,
-                    "branch_rows": [[42, 1]],
+                    "branch_rows": [[42, 1, 7, None, None]],
                 },
             ),
             (
@@ -618,6 +636,7 @@ class TestActionRendering:
                     "status": "No Bay",
                     "holder_hint_present": True,
                     "device_empty_bay_names": ["RE0"],
+                    "mappable_bay_names": ["RE0"],
                     "mapping_source_name": "Routing Engine 0",
                 },
             ),
@@ -663,7 +682,9 @@ class TestActionRendering:
             "can_move_from": True,
             "serial_conflict_module": conflict,
             "serial_conflict_visible": True,
+            "serial_conflict_bay_name": conflict.module_bay.name,
             "module_bay_id": 7,
+            "ent_physical_index": 42,
         }
 
         rendered = str(_table(make_device("table-move-target")).render_actions(None, record))
@@ -678,12 +699,11 @@ class TestTableLifecycle:
     def test_real_constructor_sets_table_state_and_selection_visibility(self):
         device = make_device("table-lifecycle")
         table = _table(device)
-        read_only = _table(device, has_write_permission=False, can_add_module=False)
+        read_only = _table(device, has_write_permission=False, can_install_module=False)
 
         assert table.device == device
         assert table.tab == "modules"
         assert table.prefix == "modules_"
-        assert table.htmx_url is None
         assert table.columns["selection"].column.visible is True
         assert read_only.columns["selection"].column.visible is False
 

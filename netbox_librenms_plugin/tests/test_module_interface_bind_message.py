@@ -54,7 +54,7 @@ def _seed(name, *, port_id_on_interface):
     # real "skipped" (nothing to adopt), leaving the port-bind result as the summary.
     mtype = ModuleType.objects.create(manufacturer=mfr, model=f"MT-{name}")
     bay = ModuleBay.objects.create(device=device, name=f"Bay-{name}")
-    module = Module.objects.create(device=device, module_bay=bay, module_type=mtype)
+    module = Module.objects.create(device=device, module_bay=bay, module_type=mtype, serial=f"SN-{name}")
 
     iface = Interface.objects.create(device=device, name="Gi0/1", type="1000base-t", module=module)
     if port_id_on_interface is not None:
@@ -97,6 +97,7 @@ def _drive(device, module, iface, *, port_id, ifname, bound_before_post=None):
         "entPhysicalClass": "module",
         "entPhysicalName": module.module_bay.name,
         "entPhysicalModelName": module.module_type.model,
+        "entPhysicalSerialNum": module.serial,
         "_librenms_port_id": port_id,
         "_librenms_ifname": ifname,
     }

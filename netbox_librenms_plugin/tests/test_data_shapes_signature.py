@@ -14,14 +14,14 @@ from netbox_librenms_plugin.tests.recordings import iter_recordings, load_record
 
 
 def test_signature_cisco_stackwise():
-    """A Cisco StackWise recording fingerprints as a 3-member, 1-based, stack-rooted VC."""
+    """A Cisco StackWise recording fingerprints as a 3-member, stack-rooted VC that LibreNMS numbers from 0."""
     sig = compute_shape_signature(load_recording("cisco-stackwise-3member"))
     assert sig["os"] == pseudonymize_os("ios")  # OS is pseudonymized in the recording
     assert sig["virtual_chassis"] == {
         "present": True,
         "root_class": "stack",
         "member_count": 3,
-        "position_base": 1,
+        "position_base": 0,
         "member_shape": "chassis",
     }
     assert sig["lag"]["present"] is False
@@ -57,6 +57,21 @@ def test_novelty_reports_an_fpc_stack_as_new_against_a_chassis_member_manifest()
     verdict = classify_novelty(compute_shape_signature(load_recording("juniper-ex4400-vc-2member")), manifest)
 
     assert verdict["verdict"] == "new"
+
+
+def test_signature_reports_no_stack_for_member_rows_that_detection_refuses():
+    """Two chassis rows at one ENTITY index are no stack for detection, so the signature counts no member."""
+    import copy
+
+    from netbox_librenms_plugin.data_shapes.envelope import unwrap_response
+
+    recording = copy.deepcopy(load_recording("cisco-stackwise-3member"))
+    children_key = f"GET /api/v0/inventory/{recording['device_id']}?entPhysicalContainedIn=1"
+    children = unwrap_response(recording["responses"][children_key])[1]["inventory"]
+    repeated = [{**row, "entPhysicalIndex": children[0]["entPhysicalIndex"]} for row in children]
+    recording["responses"][children_key] = {"status": "ok", "inventory": repeated}
+
+    assert compute_shape_signature(recording)["virtual_chassis"]["present"] is False
 
 
 def test_signature_member_shape_is_null_without_a_stack():

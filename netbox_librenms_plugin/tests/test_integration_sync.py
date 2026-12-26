@@ -302,39 +302,8 @@ class TestLibreNMSAPIDiscovery:
 
     _DEVICE_RESPONSE = {
         "status": "ok",
-        "devices": [{"device_id": 42, "hostname": "sw01.example.com"}],
+        "devices": [{"device_id": 42, "hostname": "sw01.example.com", "ip": "198.18.0.10"}],
     }
-
-    def test_get_device_id_by_ip_returns_id(self, librenms_server):
-        librenms_server.register("/api/v0/devices/10.0.0.1", self._DEVICE_RESPONSE)
-        api = _make_api(librenms_server.url)
-
-        device_id = api.get_device_id_by_ip("10.0.0.1")
-
-        assert device_id == 42
-
-    def test_get_device_id_by_ip_returns_none_on_404(self, librenms_server):
-        # no route registered → 404
-        api = _make_api(librenms_server.url)
-
-        device_id = api.get_device_id_by_ip("10.0.0.2")
-
-        assert device_id is None
-
-    def test_get_device_id_by_hostname_returns_id(self, librenms_server):
-        librenms_server.register("/api/v0/devices/sw01.example.com", self._DEVICE_RESPONSE)
-        api = _make_api(librenms_server.url)
-
-        device_id = api.get_device_id_by_hostname("sw01.example.com")
-
-        assert device_id == 42
-
-    def test_get_device_id_by_hostname_returns_none_on_404(self, librenms_server):
-        api = _make_api(librenms_server.url)
-
-        device_id = api.get_device_id_by_hostname("unknown.example.com")
-
-        assert device_id is None
 
     @pytest.mark.django_db
     def test_get_librenms_id_resolves_by_ip(self, librenms_server):
@@ -347,7 +316,7 @@ class TestLibreNMSAPIDiscovery:
         device.primary_ip4 = ip_on(device, "198.18.0.10/24", "Ethernet1")
         device.save(update_fields=["primary_ip4"])
 
-        result = api.get_librenms_id(device)
+        result = api.get_librenms_id(device, store=True)
 
         assert result == 42
 
@@ -363,7 +332,7 @@ class TestLibreNMSAPIDiscovery:
         device.primary_ip4 = ip_on(device, "198.18.0.11/24", "Ethernet1")
         device.save(update_fields=["primary_ip4"])
 
-        result = api.get_librenms_id(device)
+        result = api.get_librenms_id(device, store=True)
 
         assert result == 42
 
@@ -393,21 +362,16 @@ class TestLibreNMSAPIErrorResponses:
         assert success is False
         assert isinstance(data, str) and data, "expected a non-empty error string describing the malformed inventory"
 
-    def test_null_devices_field_get_device_info(self, librenms_server):
-        """{"devices": null} in get_device_info must return (False, None) not crash."""
-        api = _make_api(librenms_server.url)
-        librenms_server.register("/api/v0/devices/42", {"devices": None})
-        success, data = api.get_device_info(42)
-        assert success is False
-        assert data is None
+    @pytest.mark.parametrize("devices", [None, []], ids=["null", "empty"])
+    def test_a_device_list_without_a_row_is_unavailable(self, librenms_server, devices):
+        """A 200 without the device row says nothing about the device: a 404 is the only absent answer."""
+        from netbox_librenms_plugin.librenms_api import LibreNMSLookupError
 
-    def test_empty_devices_list_get_device_info(self, librenms_server):
-        """{"devices": []} in get_device_info must return (False, None)."""
         api = _make_api(librenms_server.url)
-        librenms_server.register("/api/v0/devices/42", {"devices": []})
+        librenms_server.register("/api/v0/devices/42", {"devices": devices})
         success, data = api.get_device_info(42)
         assert success is False
-        assert data is None
+        assert isinstance(data, LibreNMSLookupError)
 
     def test_404_get_device_info(self, librenms_server):
         """404 on device endpoint must return (False, None)."""
