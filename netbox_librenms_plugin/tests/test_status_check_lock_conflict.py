@@ -104,6 +104,7 @@ def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, setting
         librenms_server.register_device_row(member.name, 4410 + number, hostname=member.name)
     # A search before the merge can leave the ID of a donor in the cache.
     cache.set(librenms_id_cache_key(retired[0], "default"), 4420, timeout=300)
+    stored = {device.pk: stored_mapping_for_test(device) for device in retired}
     client.force_login(make_superuser("status-retired-user"))
 
     with CaptureQueriesContext(connection) as queries:
@@ -116,6 +117,6 @@ def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, setting
     assert not [request for request in librenms_server.requests if "status-retired" in request["path"]]
     member_reads = [query for query in queries if '"virtual_chassis_id" IN (' in query["sql"]]
     assert len(member_reads) == 1
-    for device in retired[1::2]:
+    for device in retired:
         device.refresh_from_db()
-        assert stored_mapping_for_test(device) in (None, {})
+        assert stored_mapping_for_test(device) == stored[device.pk]
