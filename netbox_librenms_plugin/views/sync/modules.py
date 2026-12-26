@@ -993,10 +993,7 @@ def _select_bind_candidate(device, item, module_pk, server_key, interfaces, port
     if existing_owner is not None and existing_owner.device_id != device.pk:
         return None, {
             "status": "conflict",
-            "reason": (
-                f"port_id {port_id} already assigned to {existing_owner.device.name}/{existing_owner.name}; "
-                "not reassigning"
-            ),
+            "reason": f"port_id {port_id} already assigned to an interface of another device; not reassigning",
         }
 
     candidate = existing_owner
