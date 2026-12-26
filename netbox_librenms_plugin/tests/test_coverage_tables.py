@@ -140,6 +140,41 @@ class TestDeviceStatusTable:
         assert delegated == (sync_url if grant_action else own_url)
         assert '<span class="text-danger"><i class="mdi mdi-close-circle"></i>' not in body
 
+    @pytest.mark.parametrize("sync_member_visible", [True, False], ids=["visible", "hidden"])
+    def test_the_status_list_checks_a_sync_member_once_for_all_its_rows(self, client, settings, sync_member_visible):
+        """Three members of one chassis name the same sync member, so the page asks once whether the viewer sees it."""
+        from dcim.models import Device
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from netbox_librenms_plugin.models import LibreNMSSettings
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        members = [make_device(f"status-scope-{index}-{sync_member_visible}") for index in range(4)]
+        sync_member, *viewed = members
+        make_virtual_chassis(f"status-scope-{sync_member_visible}", *members)
+        seed_mapping(sync_member, own=4104, save=False)
+        sync_member.save()
+        shown = [device.pk for device in (members if sync_member_visible else viewed)]
+        user = make_user_with_perms(
+            f"status-scope-{sync_member_visible}",
+            [("view", Device)],
+            constraints={"pk__in": shown},
+            plugin_write=False,
+        )
+        client.force_login(grant(user, "view", LibreNMSSettings))
+
+        with CaptureQueriesContext(connection) as queries:
+            response = client.get(
+                reverse("plugins:netbox_librenms_plugin:device_status_list"),
+                {"id": [device.pk for device in viewed]},
+            )
+
+        assert response.content.decode().count("data-delegated-sync") == 3
+        scoped = [query for query in queries if f'"dcim_device"."id" IN ({sync_member.pk})' in query["sql"]]
+        # The user holds no change permission, so a hidden member costs no second query.
+        assert len(scoped) == 1
+
     def test_the_status_list_labels_an_unnamed_sync_member_as_netbox_does(self, client, settings, librenms_server):
         """NetBox allows a device without a name; the link shows the device label, not an empty name."""
         from django.utils.html import escape
