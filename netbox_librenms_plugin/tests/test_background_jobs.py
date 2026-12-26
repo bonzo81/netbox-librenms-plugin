@@ -459,6 +459,48 @@ class TestFilterDevicesJob:
         )
         assert [seen["path"] for seen in librenms_server.requests if seen["path"].startswith("/api/v0/inventory")] == []
 
+    @pytest.mark.parametrize("cached", [True, False], ids=["cached", "left-the-cache"])
+    def test_the_job_page_starts_no_stack_detection(self, client, librenms_server, cached):
+        """The page shows the stack that the job read; after a serial rule edit, it asks for a new search."""
+        from core.models import Job
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [_device_payload(6371)]})
+        chassis = [
+            {"entPhysicalIndex": index, "entPhysicalClass": "chassis", "entPhysicalParentRelPos": index}
+            | {"entPhysicalSerialNum": f"STACK-637{index}", "entPhysicalContainedIn": 9}
+            for index in (1, 2)
+        ]
+        librenms_server.vc_inventory_callable(
+            6371, [{"entPhysicalIndex": 9, "entPhysicalClass": "stack"}], {9: chassis}
+        )
+        job = _job(make_superuser("background-stack-owner"), "stack")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=True, clear_cache=True, show_disabled=True, server_key=SERVER_KEY
+        )
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        if not cached:
+            NormalizationRule.objects.create(scope="serial", match_pattern="^NEW(.+)$", replacement=r"\1")
+        librenms_server.requests.clear()
+        client.force_login(job.user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        (shown,) = response.context["table"].data
+        stack = shown["_validation"]["virtual_chassis"]
+        assert (stack["is_stack"], stack["member_count"], stack["detection_failed"]) == (
+            (True, 2, False) if cached else (False, 0, True)
+        )
+        assert shown["_validation"]["can_import"] is False or cached
+        assert [
+            seen["query"]
+            for seen in librenms_server.requests
+            if seen["path"].startswith("/api/v0/inventory") and "entPhysicalContainedIn" in seen["query"]
+        ] == []
+
     def test_the_job_page_reads_the_chassis_model_that_the_job_did_not_read(self, client, librenms_server):
         """The job matched the row by its hardware; the mapping is then deleted, so the page needs the chassis model."""
         from core.models import Job

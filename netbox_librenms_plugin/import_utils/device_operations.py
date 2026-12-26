@@ -886,6 +886,7 @@ def validate_device_for_import(  # noqa: C901
     include_vc_detection: bool = True,
     collision_only: bool = False,
     force_vc_refresh: bool = False,
+    cached_vc_only: bool = False,
     use_sysname: bool = True,
     strip_domain: bool = False,
     preloaded_device_type_rules: dict | None = None,
@@ -914,6 +915,7 @@ def validate_device_for_import(  # noqa: C901
         collision_only: Return after existing-object and collision-candidate matching. This skips
             site, device type, role, platform, rack, and virtual-chassis import prerequisites.
         force_vc_refresh: When True, bypass cached VC data and re-query LibreNMS.
+        cached_vc_only: When True, a device without cached VC data gets a failed detection and no LibreNMS read.
         use_sysname: If True, prefer sysName over hostname (matches import behavior).
         strip_domain: If True, strip domain suffix from device name.
         preloaded_device_type_rules: Optional device-type normalization rules keyed for lookup.
@@ -1981,7 +1983,11 @@ def validate_device_for_import(  # noqa: C901
                 try:
                     logger.debug(f"Calling get_virtual_chassis_data for device {device_id}")
                     vc_detection = get_virtual_chassis_data(
-                        api, device_id, force_refresh=force_vc_refresh, serial_rules=serial_rules
+                        api,
+                        device_id,
+                        force_refresh=force_vc_refresh,
+                        cached_only=cached_vc_only,
+                        serial_rules=serial_rules,
                     )
                     logger.debug(
                         f"VC detection result: is_stack={vc_detection.get('is_stack')}, "

@@ -216,6 +216,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 serial_rules=serial_rules,
                 serial_discoveries=serial_discoveries,
                 chassis_models=job_chassis_models,
+                # The job read each stack; the page starts no detection for a stack that left the cache.
+                cached_vc_only=True,
             )
             if exclude_existing and validation["existing_device"]:
                 continue

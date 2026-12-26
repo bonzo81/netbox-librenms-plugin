@@ -41,6 +41,8 @@ from ..utils import exception_text_for, is_vc_position, librenms_text
 
 logger = logging.getLogger(__name__)
 
+NO_CACHED_DETECTION = "The stack data of this search is no longer in the cache. Run the search again."
+
 
 def empty_virtual_chassis_data() -> dict:
     """Public helper for callers that need a blank VC payload."""
@@ -118,25 +120,33 @@ def _publish_detection(api: LibreNMSAPI, device_id, cache_key: str, value: dict,
 
 
 def get_virtual_chassis_data(
-    api: LibreNMSAPI, device_id: int | str, *, force_refresh: bool = False, serial_rules=None
+    api: LibreNMSAPI,
+    device_id: int | str,
+    *,
+    force_refresh: bool = False,
+    cached_only: bool = False,
+    serial_rules=None,
 ) -> dict:
     """
     Fetch (and cache) virtual chassis data for a LibreNMS device.
 
+    With *cached_only*, a device without a cached detection gets a failed detection and no LibreNMS read.
     *serial_rules* are the batch's :class:`SerialRules`; None reads them.
     """
     if not api or device_id is None:
         return empty_virtual_chassis_data()
     try:
-        return _cached_virtual_chassis_data(api, device_id, force_refresh, serial_rules)
+        return _cached_virtual_chassis_data(api, device_id, force_refresh, cached_only, serial_rules)
     except RedisError as e:
         # A Redis outage fails only this device, as one does inside detection.
         logger.exception("Virtual chassis cache unavailable for device %s: %s", device_id, e)
         return _failed_virtual_chassis_data(exception_text_for(e, VirtualChassis, None) or type(e).__name__)
 
 
-def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: bool, serial_rules) -> dict:
-    """Return the cached detection data of *device_id*, and detect and cache it on a miss."""
+def _cached_virtual_chassis_data(
+    api: LibreNMSAPI, device_id, force_refresh: bool, cached_only: bool, serial_rules
+) -> dict:
+    """Return the cached detection data of *device_id*; on a miss, detect and cache it unless *cached_only*."""
     serial_rules = serial_rules or SerialRules.load()
     try:
         with transaction.atomic() if connection.in_atomic_block else nullcontext():
@@ -152,6 +162,8 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
         cached = cache.get(cache_key)
         if cached is not None:
             return _clone_virtual_chassis_data(cached)
+    if cached_only:
+        return _failed_virtual_chassis_data(NO_CACHED_DETECTION)
 
     detection_data = detect_virtual_chassis_from_inventory(api, device_id, serial_rules=serial_rules)
     if detection_data is None:
