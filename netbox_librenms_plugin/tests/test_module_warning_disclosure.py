@@ -9,7 +9,9 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from django.urls import reverse
 
+from netbox_librenms_plugin.tests.test_fixed_platform_built_in_units import SLOT_A, ixr_device
 from netbox_librenms_plugin.tests.test_inventory_rule_filters import REAL_NIM
 from netbox_librenms_plugin.tests.test_module_write_grants import _all_but, _bay_name, _module_writer, _nim, render
 from netbox_librenms_plugin.tests.test_module_write_grants import c8300  # noqa: F401
@@ -129,3 +131,27 @@ def test_the_no_bay_link_carries_the_device_manufacturer_only_with_view_or_chang
 
     expected = [str(device.device_type.manufacturer_id)] if maker_grant in {"view", "change"} else []
     assert _fix_link_manufacturers(html, REAL_NIM, "module-bay-mappings/add") == [expected]
+
+
+@pytest.mark.parametrize("maker_grant", [None, "view", "change", "view-others"])
+def test_the_rule_links_carry_the_device_manufacturer_only_with_view_or_change_on_it(maker_grant):
+    """Add Carrier Rule omits a hidden maker; Mark Built-in needs it, because it limits the rule that hides units."""
+    from dcim.models import Interface, ModuleBay
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule, InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, render_module_tab
+
+    device = ixr_device("rule-link-maker", part_number="3HE00000AAAA01")
+    user = _maker_user("rule-link-maker", device, maker_grant)
+    for action, model in [("view", Interface), ("view", ModuleBay)]:
+        user = grant(user, action, model)
+    for model in (CarrierAutoInstallRule, InventoryIgnoreRule):
+        user = grant(user, "add", model)
+
+    html = render_module_tab(device, user=user)
+
+    maker = str(device.device_type.manufacturer_id)
+    seen = maker_grant in {"view", "change"}
+    assert _fix_link_manufacturers(html, SLOT_A, "carrier-auto-install-rules/add") == [[maker] if seen else []]
+    assert (reverse("plugins:netbox_librenms_plugin:inventoryignorerule_add") in html) is seen
+    assert f"manufacturer={maker}" in html if seen else "manufacturer=" not in html

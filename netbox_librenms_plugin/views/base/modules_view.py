@@ -2074,6 +2074,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # The Fix Device Type badge names the device type and posts its pk.
                 for key in [key for key in row if key.startswith("device_type_incomplete")]:
                     del row[key]
+            if row.get("built_in") and not shown.shows("manufacturer", row["built_in"]["manufacturer_id"]):
+                row["built_in"]["manufacturer_id"] = None
             if row.get("serial_conflict_visible"):
                 row["serial_conflict_bay_name"] = shown.name("bay", row["serial_conflict_module"].module_bay_id)
 
@@ -4508,6 +4510,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
+                row["carrier_rule_manufacturer"] = self._shown_manufacturer_pk(
+                    getattr(self, "_current_manufacturer", None)
+                )
             # Tag the root cause so the table can render a more specific status
             # badge: installed parent module has no bay templates at all.
             if scope_empty_installed_bays and not scope_uninstalled:

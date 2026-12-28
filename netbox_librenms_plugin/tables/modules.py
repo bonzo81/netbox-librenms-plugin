@@ -1186,9 +1186,8 @@ class LibreNMSModuleTable(tables.Table):
             base_url = reverse("plugins:netbox_librenms_plugin:carrierautoinstallrule_add")
             return_url = getattr(self, "return_url", "") or ""
             params = {}
-            mfr = getattr(getattr(self.device, "device_type", None), "manufacturer", None)
-            if mfr is not None:
-                params["manufacturer"] = mfr.pk
+            if manufacturer_pk := record.get("carrier_rule_manufacturer"):
+                params["manufacturer"] = manufacturer_pk
             phys_class = (record.get("item_class") or "").strip()
             if phys_class:
                 params["librenms_child_class"] = phys_class
@@ -1454,7 +1453,8 @@ class LibreNMSModuleTable(tables.Table):
                 "mdi-chip",
                 "Mark Built-in",
             )
-        if not self.can_add_inventory_rule:
+        # The link names the manufacturer that limits the rule.
+        if not self.can_add_inventory_rule or built_in["manufacturer_id"] is None:
             return None
         params = {
             "name": f"Built-in {built_in['model']}"[:100],
