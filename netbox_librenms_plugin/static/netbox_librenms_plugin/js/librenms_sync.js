@@ -4625,12 +4625,12 @@ function updateInterfaceNameField() {
         if (radio.dataset.nameFieldBound) return;
         radio.dataset.nameFieldBound = 'true';
         radio.addEventListener('change', function () {
-            const target = interfaceNameFieldUrl(this.value);
             // One choice loads the page, so an earlier save cannot navigate after a later choice.
+            // The page URL can change during the save, so the new URL is built after it.
             interfaceNameFieldSaving = true;
             setInterfaceNameFieldsDisabled(true);
             saveInterfaceNameFieldPreference(this.closest('[data-save-pref-url]'), this.value)
-                .then(() => window.location.assign(target));
+                .then(() => window.location.assign(interfaceNameFieldUrl(this.value)));
         });
     });
 }

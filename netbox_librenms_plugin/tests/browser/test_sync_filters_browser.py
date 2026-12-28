@@ -195,6 +195,30 @@ def test_a_name_field_change_saves_once_then_loads_the_page_with_the_filters_and
     assert len(held) == 1
 
 
+def test_a_filter_that_the_page_applies_during_a_name_field_save_stays_in_the_new_page(page):
+    saves = []
+    held = []
+    body = _filter_page({}).replace("<body>", f"<body>{_name_field_page()}", 1)
+    page.route(SAVE_PREF_URL, lambda route: saves.append(route))
+    page.route(f"{FILTER_ENDPOINT}**", lambda route: held.append(route))
+    _serve(page, body, f"{PAGE_URL}?tab=interfaces&interfaces_page=3")
+    page.evaluate("updateInterfaceNameField()")
+
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    page.check("#if-descr")
+    _next_request(page, saves, 1)
+    _answer(search)
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
+
+    with page.expect_navigation() as navigation:
+        saves[0].fulfill(status=200, content_type="application/json", body="{}")
+    target = parse_qs(urlsplit(navigation.value.url).query)
+    assert target["interfaces_q"] == ["eth"]
+    assert target["interface_name_field"] == ["ifDescr"]
+    assert "interfaces_page" not in target
+
+
 def test_a_second_name_field_choice_waits_for_the_first_save(page):
     held = []
     page.route(SAVE_PREF_URL, lambda route: held.append(route))
