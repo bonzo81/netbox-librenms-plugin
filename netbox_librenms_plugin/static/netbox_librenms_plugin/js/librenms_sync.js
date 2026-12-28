@@ -577,15 +577,17 @@ function clearSyncTabContent(tab, message) {
     text.textContent = message;
     body.append(icon, text);
     card.appendChild(body);
+    // The query keeps an invalid filter, so its errors and the Clear link stay.
+    const kept = Array.from(content.querySelectorAll('.sync-filter-errors'));
     const refresh = content.querySelector('.sync-tab-refresh-toolbar');
     if (refresh) {
         if (!refresh.querySelector('.sync-cache-bar.is-expired')) refresh.querySelector('.sync-cache-countdown')?.replaceChildren();
         const toolbar = document.createElement('div');
         toolbar.className = 'noprint sync-tab-primary-toolbar justify-content-end';
         toolbar.appendChild(refresh);
-        content.replaceChildren(toolbar, card);
+        content.replaceChildren(toolbar, ...kept, card);
     } else {
-        content.replaceChildren(card);
+        content.replaceChildren(...kept, card);
     }
     content.dataset.cacheEmpty = 'true';
 }

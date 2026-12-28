@@ -621,7 +621,9 @@ TAB_TABLES = {
 @pytest.mark.django_db
 @pytest.mark.parametrize("tab", sorted(TAB_TABLES))
 @pytest.mark.parametrize("snapshot", [False, True])
-def test_filter_controls_and_errors_require_a_snapshot(client, settings, librenms_server, tab, snapshot):
+def test_an_invalid_filter_shows_its_errors_and_a_clear_link_with_and_without_a_snapshot(
+    client, settings, librenms_server, tab, snapshot
+):
     owner = _four_tab_owner(client, settings, librenms_server)
     table_id, data_type = TAB_TABLES[tab]
     if not snapshot:
@@ -635,14 +637,11 @@ def test_filter_controls_and_errors_require_a_snapshot(client, settings, librenm
     assert (full.status_code, swapped.status_code) == (400, 200)
     for response in (full, swapped):
         html = response.content.decode()
-        if not snapshot:
-            assert f'id="{tab}_filter-errors"' not in html
-            assert f'id="{tab}_filter-form"' not in html
-            assert f'id="id_{tab}_sync_state"' not in html
-            continue
-        assert f'id="{tab}_filter-errors"' in html
-        assert re.search(rf'id="id_{tab}_sync_state"[^>]*aria-invalid="true"', html, re.S)
-        # The toolbar keeps its Clear link, which drops the invalid filter.
+        assert html.count(f'id="{tab}_filter-errors"') == 1
+        # Without a snapshot there is nothing to filter, so the tab shows the errors and no control.
+        assert (f'id="{tab}_filter-form"' in html) is snapshot
+        assert bool(re.search(rf'id="id_{tab}_sync_state"[^>]*aria-invalid="true"', html, re.S)) is snapshot
+        # A Clear link drops the invalid filter.
         clear = [
             hop["url"] for hop in _hops(html, tab).urls if "sync-filter-clear" in hop["attrs"].get("class", "").split()
         ]

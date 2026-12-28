@@ -1,5 +1,6 @@
 """Render the tab templates and check their toolbar geometry and cache lifetime."""
 
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -42,8 +43,24 @@ body { padding: 16px; }
 )
 
 
+class FilterFormStub(SimpleNamespace):
+    """The parts of a bound filter form that the templates read."""
+
+    def __iter__(self):
+        return iter([self.q, self.sync_state])
+
+
 def render_tab(
-    tab, key, *, model="device", cached=True, migrated=False, partial=False, timeout=600, server_key="secondary"
+    tab,
+    key,
+    *,
+    model="device",
+    cached=True,
+    migrated=False,
+    partial=False,
+    timeout=600,
+    server_key="secondary",
+    filter_errors=(),
 ):
     """Use real templates with only NetBox tags and table rendering replaced."""
     from django.conf import settings
@@ -82,14 +99,17 @@ def render_tab(
             field=SimpleNamespace(choices=choices),
         )
 
+    query_field = field("q")
+    query_field.errors = list(filter_errors)
     filters = SimpleNamespace(
-        is_valid=True,
+        is_valid=not filter_errors,
         in_use=True,
         active=True,
-        form=SimpleNamespace(
-            q=field("q"),
+        form=FilterFormStub(
+            q=query_field,
             sync_state=field("sync_state", [("", "All sync states"), ("new", "New")]),
-            errors={},
+            errors={"q": filter_errors} if filter_errors else {},
+            non_field_errors=[],
             column_fields=[],
             columns_have_input=False,
         ),
@@ -266,6 +286,36 @@ def test_cache_expiry_removes_rows_and_actions_but_keeps_refresh(page):
         interfaces: {...syncCacheController().status.interfaces, state: 'missing', snapshot_available: false}
     })""")
     expect(page.get_by_role("progressbar")).to_have_count(1)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(("tab", "key"), TABS[:-1])
+def test_cleared_cache_content_keeps_the_errors_and_the_clear_link_of_an_invalid_filter(page, tab, key, cached):
+    from test_sync_cache_browser import _state
+
+    tab_id = {"ipaddress": "ipaddresses"}.get(tab, f"{tab}s")
+    state = {tab_id: _state("gone", "invalidated", source_tab="interfaces", available=False)}
+    contract = {
+        "tabs": {tab_id: {"content_id": f"{tab}-sync-content", "label": tab}},
+        "states": ["ready", "invalidated"],
+    }
+    page.route("https://plugin.example.com/status*", lambda route: route.fulfill(json=state))
+    page.set_content(f"""<style>{CSS}</style>
+        <div id="librenms-sync-cache-state" data-status-url="https://plugin.example.com/status"></div>
+        <script id="librenms-sync-cache-initial" type="application/json">{json.dumps(state)}</script>
+        <script id="librenms-sync-cache-contract" type="application/json">{json.dumps(contract)}</script>
+        <div id="librenms-sync-tabs" data-active-tab="{tab_id}"><div class="tab-pane" data-tab-id="{tab_id}">
+        {render_tab(tab, key, cached=cached, filter_errors=["Too long."])}</div></div>""")
+    _add_page_scripts(page)
+    page.evaluate("initializeScripts()")
+
+    # The script replaced the content: no table and no filter control is left.
+    expect(page.locator(f"#{tab}-sync-content[data-cache-empty='true']")).to_have_count(1)
+    expect(page.locator("#test-rows, .sync-filter-controls")).to_have_count(0)
+    alert = page.locator(f"#{tab_id}_filter-errors")
+    expect(alert).to_be_visible()
+    expect(alert.locator("li")).to_have_count(1)
+    expect(alert.locator("a.sync-filter-clear")).to_be_visible()
 
 
 @pytest.mark.parametrize(("tab", "key"), TABS[:-1])

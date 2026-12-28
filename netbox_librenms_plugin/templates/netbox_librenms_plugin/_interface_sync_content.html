@@ -23,7 +23,8 @@
         {% include "netbox_librenms_plugin/inc/_interface_sync_refresh.html" with object=interface_sync.object server_key=refresh_server_key %}
     </div>
 </div>
-{% if interface_sync.table %}{% include "netbox_librenms_plugin/inc/_sync_filter_form.html" with filters=interface_sync.filters prefix="interfaces_" tab="interfaces" section_id="interfaceFilterSection" label="Filter interfaces" %}{% endif %}
+{% if interface_sync.table %}{% include "netbox_librenms_plugin/inc/_sync_filter_form.html" with filters=interface_sync.filters prefix="interfaces_" tab="interfaces" section_id="interfaceFilterSection" label="Filter interfaces" %}
+{% elif interface_sync.filters.form.errors %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" with form=interface_sync.filters.form prefix="interfaces_" tab="interfaces" %}{% endif %}
 
 {% include "netbox_librenms_plugin/inc/_ipam_permission_notice.html" with hidden_ipam_permissions=interface_sync.hidden_ipam_permissions vlan_scope_incomplete=interface_sync.vlan_scope_incomplete %}
 

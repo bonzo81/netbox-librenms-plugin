@@ -4,17 +4,7 @@
 <form method="get" id="{{ prefix }}filter-form" class="sync-filter-form noprint" role="search" aria-label="{{ label }}" data-sync-filter-tab="{{ tab }}">
     {% sync_tab_query_items prefix=prefix tab=tab reset="page filters" as hidden_items %}
     {% for key, value in hidden_items %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
-    {% if form.errors %}
-    <div class="alert alert-danger" role="alert" id="{{ prefix }}filter-errors">
-        <div>
-            <div>The filters are not valid, so the table is not shown. Correct them, or clear the filters.</div>
-            <ul class="mb-0">
-                {% for error in form.non_field_errors %}<li>{{ error }}</li>{% endfor %}
-                {% for field in form %}{% for error in field.errors %}<li>{{ field.label }}: {{ error }}</li>{% endfor %}{% endfor %}
-            </ul>
-        </div>
-    </div>
-    {% endif %}
+    {% if form.errors %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" %}{% endif %}
 
     <div class="collapse mt-2{% if form.columns_have_input %} show{% endif %}" id="{{ section_id }}"{% if form.columns_have_input %} data-filter-open="true"{% endif %}>
         <div class="row g-2">

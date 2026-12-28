@@ -1,0 +1,11 @@
+{% load librenms_sync_query %}
+{# The errors of an invalid filter. The alert has its own Clear link, because a tab without a snapshot has no filter control. #}
+<div class="alert alert-danger sync-filter-errors" role="alert" id="{{ prefix }}filter-errors">
+    <div>
+        <div>The filters are not valid, so the tab shows no rows. <a class="alert-link sync-filter-clear" href="{% sync_tab_url prefix=prefix tab=tab reset='page filters' %}">Clear filters</a></div>
+        <ul class="mb-0">
+            {% for error in form.non_field_errors %}<li>{{ error }}</li>{% endfor %}
+            {% for field in form %}{% for error in field.errors %}<li>{{ field.label }}: {{ error }}</li>{% endfor %}{% endfor %}
+        </ul>
+    </div>
+</div>
