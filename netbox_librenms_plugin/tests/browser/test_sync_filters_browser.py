@@ -667,6 +667,18 @@ def test_a_live_search_waits_for_the_ime_composition_to_end(page):
     assert parse_qs(urlsplit(navigation.value.url).query) == {"tab": ["interfaces"], "interfaces_q": ["nihao"]}
 
 
+def _sync_request_content():
+    """Return the part of the tab that a sync replaces: the filter form is in it."""
+    return f"""
+        <form method="get" id="interfaces_filter-form" class="sync-filter-form">
+          <input type="hidden" name="tab" value="interfaces"></form>
+        <input type="search" form="interfaces_filter-form" name="interfaces_q" id="search">
+        <select form="interfaces_filter-form" name="interfaces_sync_state" id="state"><option value="">All</option>
+          <option value="matching" selected>Matching</option><option value="mismatched">Mismatched</option></select>
+        <button id="sync-rows" hx-post="{PAGE_URL}sync/" hx-target="#interface-sync-content">Sync</button>
+        <button id="sync-vlans" hx-post="{PAGE_URL}vlans/" hx-target="#htmx-modal-content">VLANs</button>"""
+
+
 def _sync_request_page():
     return f"""<!doctype html><html><body>
         <input type="hidden" name="csrfmiddlewaretoken" value="token">
@@ -675,15 +687,7 @@ def _sync_request_page():
           <input type="radio" class="interface-name-field" name="interface_name_field" value="ifName" checked>
         </div>
         <div id="librenms-sync-tabs" data-active-tab="interfaces">
-          <form method="get" id="interfaces_filter-form" class="sync-filter-form">
-            <input type="hidden" name="tab" value="interfaces"></form>
-          <input type="search" form="interfaces_filter-form" name="interfaces_q" id="search">
-          <select form="interfaces_filter-form" name="interfaces_sync_state" id="state"><option value="">All</option>
-            <option value="matching" selected>Matching</option><option value="mismatched">Mismatched</option></select>
-          <div id="interface-sync-content">
-            <button id="sync-rows" hx-post="{PAGE_URL}sync/" hx-target="#interface-sync-content">Sync</button>
-            <button id="sync-vlans" hx-post="{PAGE_URL}vlans/" hx-target="#htmx-modal-content">VLANs</button>
-          </div>
+          <div id="interface-sync-content">{_sync_request_content()}</div>
           <button class="lag-sync-btn" id="sync-lag" data-port-id="1" data-lag-port-id="2" data-object-id="3"
             data-sync-url="{PAGE_URL}lag/">LAG</button>
           <input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
@@ -743,15 +747,37 @@ def test_no_filter_submits_by_itself_while_a_request_runs(page, button, outcome)
 
     if outcome == "failure":
         held[0].abort()
+    elif button == "#sync-rows":
+        held[0].fulfill(status=200, content_type="text/html", body=_sync_request_content())
     else:
         held[0].fulfill(status=200, content_type="application/json", body='{"status": "success"}')
     page.wait_for_timeout(600)
     assert navigations == []
+    # A sync renders the filter form again, with the filter of the page.
+    kept = "" if (button, outcome) == ("#sync-rows", "response") else "eth0"
+    expect(page.locator("#search")).to_have_value(kept)
 
     with page.expect_navigation() as navigation:
         page.select_option("#state", "mismatched")
-    query = parse_qs(urlsplit(navigation.value.url).query)
-    assert query == {"tab": ["interfaces"], "interfaces_q": ["eth0"], "interfaces_sync_state": ["mismatched"]}
+    query = parse_qs(urlsplit(navigation.value.url).query, keep_blank_values=True)
+    assert query == {"tab": ["interfaces"], "interfaces_q": [kept], "interfaces_sync_state": ["mismatched"]}
+
+
+def test_a_submit_of_another_form_cancels_the_pending_search(page):
+    held, navigations = _serve_sync_request_page(page)
+    page.evaluate(
+        """() => {
+            document.body.insertAdjacentHTML('beforeend', '<form id="sync-name" method="post"><button>Sync</button></form>');
+            // The answer of the server is still on its way: the page stays.
+            document.getElementById('sync-name').addEventListener('submit', event => event.preventDefault());
+        }"""
+    )
+
+    page.fill("#search", "eth")
+    page.click("#sync-name button")
+    page.wait_for_timeout(600)
+
+    assert (held, navigations) == ([], [])
 
 
 def test_no_filter_submits_by_itself_during_a_name_field_save(page):

@@ -4299,9 +4299,11 @@ function initializeSyncFilters() {
                 });
             }
         });
-        form.addEventListener('submit', cancel);
     });
 }
+
+// A submit of any form loads a page, which a later search must not replace.
+document.addEventListener('submit', () => clearTimeout(liveSearchTimer));
 
 // Every sent request ends with loadend, also when it fails, stops, or its response throws in htmx.
 document.addEventListener('htmx:beforeSend', (event) => {
