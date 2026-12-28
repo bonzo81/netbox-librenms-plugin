@@ -669,39 +669,105 @@ def test_a_live_search_waits_for_the_ime_composition_to_end(page):
 
 def _sync_request_page():
     return f"""<!doctype html><html><body>
+        <input type="hidden" name="csrfmiddlewaretoken" value="token">
+        <div data-save-pref-url="{SAVE_PREF_URL}">
+          <input type="radio" class="interface-name-field" name="interface_name_field" value="ifDescr" id="if-descr">
+          <input type="radio" class="interface-name-field" name="interface_name_field" value="ifName" checked>
+        </div>
         <div id="librenms-sync-tabs" data-active-tab="interfaces">
           <form method="get" id="interfaces_filter-form" class="sync-filter-form">
             <input type="hidden" name="tab" value="interfaces"></form>
           <input type="search" form="interfaces_filter-form" name="interfaces_q" id="search">
+          <select form="interfaces_filter-form" name="interfaces_sync_state" id="state"><option value="">All</option>
+            <option value="matching" selected>Matching</option><option value="mismatched">Mismatched</option></select>
           <div id="interface-sync-content">
             <button id="sync-rows" hx-post="{PAGE_URL}sync/" hx-target="#interface-sync-content">Sync</button>
             <button id="sync-vlans" hx-post="{PAGE_URL}vlans/" hx-target="#htmx-modal-content">VLANs</button>
           </div>
+          <button class="lag-sync-btn" id="sync-lag" data-port-id="1" data-lag-port-id="2" data-object-id="3"
+            data-sync-url="{PAGE_URL}lag/">LAG</button>
+          <input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
+          <button id="confirm-delete-interfaces">Delete</button>
+          <button class="vlan-edit-btn" data-row-key="101" data-vlans="[]" data-vlan-groups="[]"></button>
+          <div id="vlanDetailModal" data-current-row-key="101" data-current-device-id="1">
+            <table><tbody id="vlanDetailTableBody"><tr><td><select class="vlan-modal-group-select" data-vid="100">
+              <option value="7" selected>campus</option></select></td></tr></tbody></table>
+            <input type="checkbox" id="applyVlanGroupToAll" checked>
+            <button type="button" id="saveVlanGroups">Save</button>
+          </div>
         </div>
-        <div id="htmx-modal-content"></div></body></html>"""
+        <div id="htmx-modal-content">
+          <button id="confirm-vlans" hx-post="{PAGE_URL}vlans/" hx-target="#htmx-modal-content">Confirm</button>
+        </div></body></html>"""
 
 
-@pytest.mark.parametrize("button", ["#sync-rows", "#sync-vlans"])
-def test_a_sync_request_in_the_tabs_cancels_the_pending_live_search(page, button):
+def _serve_sync_request_page(page):
+    """Serve the page with its scripts bound; return the held requests and the navigations it starts."""
     held = []
     navigations = []
 
     def answer(route):
-        if route.request.headers.get("hx-request"):
-            held.append(route)
-        else:
+        if route.request.is_navigation_request():
             route.fulfill(status=200, content_type="text/html", body=_sync_request_page())
+        else:
+            held.append(route)
 
-    page.route(f"{PAGE_URL}**", answer)
-    page.goto(PAGE_URL)
+    page.route("https://plugin.example.com/**", answer)
+    page.goto(f"{PAGE_URL}?tab=interfaces")
     _add_page_scripts(page)
-    page.evaluate("htmxTest.process(document.body); initializeSyncFilters()")
+    page.evaluate("initializeScripts(); htmxTest.process(document.body)")
     page.on("request", lambda request: request.is_navigation_request() and navigations.append(request.url))
+    return held, navigations
 
+
+@pytest.mark.parametrize("outcome", ["response", "failure"])
+@pytest.mark.parametrize(
+    "button",
+    ["#sync-rows", "#sync-vlans", "#confirm-vlans", "#sync-lag", "#confirm-delete-interfaces", "#saveVlanGroups"],
+)
+def test_no_filter_submits_by_itself_while_a_request_runs(page, button, outcome):
+    held, navigations = _serve_sync_request_page(page)
+
+    # The request starts before the delay of the search ends.
     page.fill("#search", "eth")
     page.click(button)
-    page.wait_for_timeout(700)
-    # The live search must not leave the page while the sync response is pending.
+    page.wait_for_timeout(600)
+    page.fill("#search", "eth0")
+    page.select_option("#state", "mismatched")
+    page.wait_for_timeout(600)
     assert navigations == []
     assert len(held) == 1
-    held[0].fulfill(status=200, content_type="text/html", body="<p>done</p>")
+    # The text waits for Enter. The state is the one that the table shows.
+    expect(page.locator("#search")).to_have_value("eth0")
+    expect(page.locator("#state")).to_have_value("matching")
+
+    if outcome == "failure":
+        held[0].abort()
+    else:
+        held[0].fulfill(status=200, content_type="application/json", body='{"status": "success"}')
+    page.wait_for_timeout(600)
+    assert navigations == []
+
+    with page.expect_navigation() as navigation:
+        page.select_option("#state", "mismatched")
+    query = parse_qs(urlsplit(navigation.value.url).query)
+    assert query == {"tab": ["interfaces"], "interfaces_q": ["eth0"], "interfaces_sync_state": ["mismatched"]}
+
+
+def test_no_filter_submits_by_itself_during_a_name_field_save(page):
+    held, navigations = _serve_sync_request_page(page)
+
+    page.fill("#search", "eth")
+    page.check("#if-descr")
+    page.wait_for_timeout(600)
+    page.fill("#search", "eth0")
+    page.select_option("#state", "mismatched")
+    page.wait_for_timeout(600)
+    assert navigations == []
+    assert len(held) == 1
+
+    with page.expect_navigation() as navigation:
+        held[0].fulfill(status=200, content_type="application/json", body="{}")
+    query = parse_qs(urlsplit(navigation.value.url).query)
+    assert query == {"tab": ["interfaces"], "interface_name_field": ["ifDescr"]}
+    assert len(navigations) == 1

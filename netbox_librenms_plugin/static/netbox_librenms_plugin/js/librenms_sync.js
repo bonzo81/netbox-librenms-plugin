@@ -2630,7 +2630,8 @@ document.addEventListener('htmx:confirm', function (e) {
  *
  * The relationship is applied when that interface already exists in NetBox, but an interface
  * NetBox does not have yet is only created by syncing its own row, so the notice says where to
- * find it rather than promising it is handled. The selection survives the trip.
+ * find it rather than promising it is handled. The selection stays on another page of the same
+ * filter, but another filter has its own selection.
  *
  * The notice auto-dismisses after 5 seconds.
  *
@@ -2669,7 +2670,7 @@ function _showRequiredRowCrossPageNotice(relatedName, kind) {
     notice.appendChild(
         document.createTextNode(
             ' is not shown on this page (another page, or excluded by the filter). If it is not in NetBox yet,'
-            + ' show it and select it too; this page keeps your selection.'
+            + ' select it on its page too. If you change the filter to show it, select both interfaces again.'
         )
     );
     const closeBtn = document.createElement('button');
@@ -3171,6 +3172,7 @@ function initializeVlanModalSave() {
                 alertEl.textContent = 'Failed to save VLAN group overrides: CSRF token not found.';
                 return;
             }
+            const endHold = holdAutomaticFilter();
             fetch('/plugins/librenms_plugin/save-vlan-group-overrides/', {
                 method: 'POST',
                 headers: {
@@ -3199,7 +3201,7 @@ function initializeVlanModalSave() {
                     modalEl.querySelector('.modal-body')?.appendChild(alertEl);
                 }
                 alertEl.textContent = 'Failed to save VLAN group overrides: ' + error.message;
-            });
+            }).finally(endHold);
         } else {
             // No server persist needed — apply DOM mutations and close immediately
             applyButtonUpdates();
@@ -4256,15 +4258,33 @@ function applyFilterDisclosureState(section, button, expanded) {
     }
 }
 
-const liveSearchTimers = new WeakMap();
+let liveSearchTimer;
+let runningRequests = 0;
+
+/**
+ * Hold the automatic filter submits while a request runs: a submit loads the page and loses the response.
+ *
+ * @returns {function(): void} Ends the hold; call it once, when the request ends.
+ */
+function holdAutomaticFilter() {
+    runningRequests += 1;
+    clearTimeout(liveSearchTimer);
+    return () => { runningRequests -= 1; };
+}
+
+function automaticFilterHeld() {
+    return runningRequests > 0 || interfaceNameFieldSaving;
+}
 
 function initializeSyncFilters() {
     document.querySelectorAll('.sync-filter-form').forEach((form) => {
         if (form.dataset.liveSearchBound) return;
         form.dataset.liveSearchBound = 'true';
-        const cancel = () => clearTimeout(liveSearchTimers.get(form));
-        const submit = () => { cancel(); form.requestSubmit(); };
-        const schedule = () => { cancel(); liveSearchTimers.set(form, setTimeout(submit, 400)); };
+        const cancel = () => clearTimeout(liveSearchTimer);
+        const schedule = () => {
+            cancel();
+            if (!automaticFilterHeld()) liveSearchTimer = setTimeout(() => form.requestSubmit(), 400);
+        };
         Array.from(form.elements).forEach((field) => {
             if (field.type === 'search') {
                 // An IME composition is no search text until it ends.
@@ -4272,18 +4292,20 @@ function initializeSyncFilters() {
                 field.addEventListener('compositionend', schedule);
                 field.addEventListener('input', (event) => { if (!event.isComposing) schedule(); });
             } else if (field.name.endsWith('_sync_state')) {
-                field.addEventListener('change', submit);
+                field.addEventListener('change', () => {
+                    if (!automaticFilterHeld()) form.requestSubmit();
+                    // The table still shows the rows of the rendered state.
+                    else field.value = Array.from(field.options).find((option) => option.defaultSelected)?.value ?? '';
+                });
             }
         });
         form.addEventListener('submit', cancel);
     });
 }
 
-// A request from or into the tabs cancels the pending live search, so the page cannot navigate before its response.
-document.addEventListener('htmx:beforeRequest', (event) => {
-    const tabs = document.getElementById('librenms-sync-tabs');
-    if (!tabs || !(tabs.contains(event.detail.elt) || tabs.contains(event.detail.target))) return;
-    tabs.querySelectorAll('.sync-filter-form').forEach((form) => clearTimeout(liveSearchTimers.get(form)));
+// Every sent request ends with loadend, also when it fails, stops, or its response throws in htmx.
+document.addEventListener('htmx:beforeSend', (event) => {
+    event.detail.xhr.addEventListener('loadend', holdAutomaticFilter());
 });
 
 function initializeFilterDisclosures() {
@@ -4489,6 +4511,7 @@ function updateInterfaceNameField() {
             const target = interfaceNameFieldUrl(this.value);
             // One choice loads the page, so an earlier save cannot navigate after a later choice.
             interfaceNameFieldSaving = true;
+            clearTimeout(liveSearchTimer);
             setInterfaceNameFieldsDisabled(true);
             saveInterfaceNameFieldPreference(this.closest('[data-save-pref-url]'), this.value)
                 .then(() => window.location.assign(target));
@@ -4671,6 +4694,7 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
     deleteButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Deleting...';
     deleteButton.disabled = true;
 
+    const endHold = holdAutomaticFilter();
     fetch(deleteUrl, {
         method: 'POST',
         body: formData,
@@ -4708,6 +4732,7 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
             showErrorToast('Error deleting interfaces: ' + error.message);
         })
         .finally(() => {
+            endHold();
             // Restore button state
             deleteButton.innerHTML = originalText;
             deleteButton.disabled = false;
@@ -5293,6 +5318,7 @@ document.addEventListener('click', function (e) {
     btn.disabled = true;
     btn.innerHTML = '<i class="mdi mdi-loading mdi-spin"></i>';
 
+    const endHold = holdAutomaticFilter();
     fetch(url, {
         method: 'POST',
         headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -5330,5 +5356,6 @@ document.addEventListener('click', function (e) {
             btn.disabled = false;
             btn.innerHTML = '<i class="mdi mdi-alert text-danger"></i>';
             btn.title = e.message || 'Request failed';
-        });
+        })
+        .finally(endHold);
 });
