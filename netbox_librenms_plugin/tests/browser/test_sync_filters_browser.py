@@ -1323,3 +1323,32 @@ def test_a_sync_request_in_the_tabs_cancels_the_pending_live_search(page, button
         page.locator("#id_interfaces_q").press("End")
         page.locator("#id_interfaces_q").press_sequentially("0")
         assert parse_qs(urlsplit(_next_request(page, held, 1).request.url).query)["interfaces_q"] == ["eth0"]
+
+
+def test_a_queued_state_choice_that_a_sync_request_cancels_returns_to_the_shown_state(page):
+    held = []
+    synced = []
+    page.route(
+        f"{PAGE_URL}**", lambda route: route.fulfill(status=200, content_type="text/html", body=_sync_request_page())
+    )
+    page.route(f"{FILTER_ENDPOINT}**", lambda route: held.append(route))
+    page.route(f"{SYNC_ROUTE}**", lambda route: synced.append(route))
+    page.goto(f"{PAGE_URL}?tab=interfaces&server_key=primary")
+    _add_page_scripts(page)
+
+    # The choice waits behind a running search, and the sync request starts after the choice.
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    page.select_option("#id_interfaces_sync_state", "mismatched")
+    page.click("#sync-vlans")
+    _next_request(page, synced, 1)
+    _answer(search)
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
+    page.wait_for_timeout(300)
+
+    assert len(held) == 1
+    expect(page.locator("#id_interfaces_sync_state")).to_have_value("")
+    # The same choice filters again, because the select shows the state of the rows.
+    page.select_option("#id_interfaces_sync_state", "mismatched")
+    query = parse_qs(urlsplit(_next_request(page, held, 2).request.url).query)
+    assert query["interfaces_sync_state"] == ["mismatched"]

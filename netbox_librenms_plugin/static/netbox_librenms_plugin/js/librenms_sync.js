@@ -4376,6 +4376,9 @@ document.addEventListener('htmx:configRequest', function (event) {
         }
         if ((event.detail.triggeringEvent?.timeStamp ?? Infinity) < lastSyncTabRequestAt) {
             event.preventDefault();
+            // The select shows the state of the shown rows again; a delayed search can be older than a new choice.
+            const state = [...form.elements].find(control => control.tagName === 'SELECT');
+            if (['change', 'submit'].includes(event.detail.triggeringEvent.type) && state && results) state.value = results.dataset.filterState;
             return;
         }
         // A cancelled automatic choice must not apply column edits made after that choice.
