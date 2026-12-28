@@ -589,7 +589,9 @@ def _resolve(
         if lock and any(_matches_serial(stored, value, context, writer) for value in candidates):
             # A substring candidate can name unrelated hardware. Lock only confirmed matches,
             # then read their identity again after the lock to exclude a concurrent change.
-            row = queryset.select_for_update(of=("self",)).filter(pk=row.pk).first()
+            # A locking read with joins drops the row when a joined key changed during the wait, so lock it alone.
+            type(row)._base_manager.select_for_update().filter(pk=row.pk).values_list("pk").first()
+            row = queryset.filter(pk=row.pk).first()
             if row is None:
                 continue
             context = row_context(row)

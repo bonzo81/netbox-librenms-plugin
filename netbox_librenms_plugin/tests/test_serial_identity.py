@@ -1,11 +1,15 @@
 """Hardware serial identity: the rule language, key admission, lookups, grouping, storage and writers."""
 
 import re
+from queue import SimpleQueue
 
 import pytest
 from django.core.exceptions import ValidationError
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+
+from netbox_librenms_plugin.tests.conftest import bounded_executor, transactional_db_with_all_apps
+from netbox_librenms_plugin.tests.lock_conflict_helpers import backend_pid, second_connection, wait_for_lock_wait
 
 SEEDED = r"^S/N\s+(.+)$"
 
@@ -1145,3 +1149,37 @@ class TestWriters:
         member, new_type = _member_with_broken_rule("member-retype-module-master", broken="master", with_module=True)
 
         assert retype_held(member, new_type, rules=SerialRules.load()) is False
+
+
+@transactional_db_with_all_apps()
+def test_a_locked_lookup_keeps_a_holder_whose_device_type_changed_during_the_lock_wait():
+    from dcim.models import Device
+    from django.db import transaction
+
+    from netbox_librenms_plugin.serial_identity import resolve_device
+
+    _rules_only((SEEDED, r"\1", None))
+    holder = _device_of(_manufacturer("lock-wait"), "lock-wait-holder", "LOCKWAIT-SN1")
+    new_type = _device_of(_manufacturer("lock-wait-new"), "lock-wait-other", "").device_type
+    pid = SimpleQueue()
+
+    def locked_lookup():
+        try:
+            pid.put(backend_pid(connection))
+            with transaction.atomic():
+                return resolve_device("LOCKWAIT-SN1", lock=True)
+        finally:
+            connection.close()
+
+    with second_connection() as other, bounded_executor(max_workers=1) as executor:
+        with other.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE "{Device._meta.db_table}" SET device_type_id = %s WHERE id = %s', [new_type.pk, holder.pk]
+            )
+        lookup = executor.submit(locked_lookup)
+        wait_for_lock_wait(connection, pid.get(timeout=5))
+        other.commit()
+        found = lookup.result(timeout=10)
+
+    # The holder still has the serial, and its context comes from the type that the other session committed.
+    assert (found.object, found.object and found.object.device_type) == (holder, new_type)
