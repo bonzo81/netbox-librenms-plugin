@@ -24,7 +24,7 @@
     </div>
 </div>
 {% if cable_sync.table %}{% include "netbox_librenms_plugin/inc/_sync_filter_form.html" with owner=cable_sync.object content_id="cable-sync-content" server_key=cable_sync.server_key filters=cable_sync.filters prefix="cables_" tab="cables" section_id="cableFilterSection" label="Filter cables" %}
-{% elif cable_sync.filters.form.errors %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" with form=cable_sync.filters.form prefix="cables_" tab="cables" %}{% endif %}
+{% else %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" with form=cable_sync.filters.form prefix="cables_" tab="cables" %}{% endif %}
 {% if cable_sync.table %}{% include "netbox_librenms_plugin/inc/_sync_filter_panel.html" with owner=cable_sync.object content_id="cable-sync-content" server_key=cable_sync.server_key filters=cable_sync.filters prefix="cables_" tab="cables" section_id="cableFilterSection" label="Filter cables" %}{% endif %}
 
 <div id="cable-sync-content-results">

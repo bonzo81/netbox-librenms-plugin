@@ -596,3 +596,33 @@ def test_table_cells_wrap_only_at_phone_width(page, width, wrapping):
         "e => e.innerHTML = '<div class=d-flex><span>100</span><span>Users</span></div>'"
     )
     assert page.locator("#librenms-vlan-table .d-flex").evaluate("e => getComputedStyle(e).flexWrap") == wrapping
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+@pytest.mark.parametrize(("tab", "key"), TABS[:-1])
+def test_a_filter_answer_without_a_snapshot_shows_only_its_own_errors(page, tab, key, invalid):
+    from test_sync_cache_browser import _state
+
+    tab_id = {"ipaddress": "ipaddresses"}.get(tab, f"{tab}s")
+    contract = {"tabs": {tab_id: {"content_id": f"{tab}-sync-content", "label": tab}}, "states": ["ready", "missing"]}
+    answer = render_tab(tab, key, cached=False, partial=True, filter_errors=["Too long."] if invalid else ())
+    page.route("https://plugin.example.com/**", lambda route: route.fulfill(content_type="text/html", body=""))
+    page.route("**/endpoint/sync_tab_filter/**", lambda route: route.fulfill(content_type="text/html", body=answer))
+    page.goto("https://plugin.example.com/sync/")
+    page.set_content(f"""<style>{CSS}</style><div id="librenms-sync-cache-state"></div>
+        <script id="librenms-sync-cache-initial" type="application/json">{json.dumps({tab_id: _state("ready")})}</script>
+        <script id="librenms-sync-cache-contract" type="application/json">{json.dumps(contract)}</script>
+        <div id="librenms-sync-tabs" data-active-tab="{tab_id}"><div class="tab-pane" data-tab-id="{tab_id}">
+        {render_tab(tab, key, filter_errors=() if invalid else ["Old error."])}</div></div>""")
+    _add_page_scripts(page)
+    page.evaluate("initializeScripts()")
+
+    page.locator("input[type=search]").fill("x")
+
+    # The snapshot expired since the page loaded, so the answer has no table and no filter form.
+    expect(page.locator(f"#{tab}-sync-content[data-cache-empty='true']")).to_have_count(1)
+    alert = page.locator(f"#{tab_id}_filter-errors")
+    expect(alert).to_have_count(1 if invalid else 0)
+    if invalid:
+        expect(alert).to_contain_text("Too long.")
+        expect(alert.locator("a.sync-filter-clear")).to_be_visible()

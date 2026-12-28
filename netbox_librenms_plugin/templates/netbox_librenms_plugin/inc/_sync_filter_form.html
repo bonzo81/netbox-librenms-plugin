@@ -21,8 +21,6 @@ Takes: filters (SyncFilters), prefix, tab, owner, content_id, server_key.
     {# No server_key input: the sync scripts read the first one on the page, which must be the sync form's. #}
     {% sync_tab_query_items prefix=prefix tab=tab reset="page filters server_key" as hidden_items %}
     {% for key, value in hidden_items %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
-    <div id="{{ prefix }}filter-validation">
-    {% if form.errors %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" %}{% endif %}
-    </div>
+    {% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" %}
 </form>
 {% endwith %}

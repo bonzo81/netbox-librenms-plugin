@@ -26,7 +26,7 @@
     </div>
 </div>
 {% if interface_sync.table %}{% include "netbox_librenms_plugin/inc/_sync_filter_form.html" with owner=interface_sync.object content_id="interface-sync-content" server_key=interface_sync.server_key filters=interface_sync.filters prefix="interfaces_" tab="interfaces" section_id="interfaceFilterSection" label="Filter interfaces" %}
-{% elif interface_sync.filters.form.errors %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" with form=interface_sync.filters.form prefix="interfaces_" tab="interfaces" %}{% endif %}
+{% else %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" with form=interface_sync.filters.form prefix="interfaces_" tab="interfaces" %}{% endif %}
 {% if interface_sync.table %}{% include "netbox_librenms_plugin/inc/_sync_filter_panel.html" with owner=interface_sync.object content_id="interface-sync-content" server_key=interface_sync.server_key filters=interface_sync.filters prefix="interfaces_" tab="interfaces" section_id="interfaceFilterSection" label="Filter interfaces" %}{% endif %}
 
 <div id="interface-sync-content-results">

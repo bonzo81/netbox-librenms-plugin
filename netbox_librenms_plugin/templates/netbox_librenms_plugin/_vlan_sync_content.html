@@ -21,7 +21,7 @@
     </div>
 </div>
 {% if vlan_sync.vlan_table %}{% include "netbox_librenms_plugin/inc/_sync_filter_form.html" with owner=vlan_sync.object content_id="vlan-sync-content" server_key=vlan_sync.server_key filters=vlan_sync.filters prefix="vlans_" tab="vlans" section_id="vlanFilterSection" label="Filter VLANs" %}
-{% elif vlan_sync.filters.form.errors %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" with form=vlan_sync.filters.form prefix="vlans_" tab="vlans" %}{% endif %}
+{% else %}{% include "netbox_librenms_plugin/inc/_sync_filter_errors.html" with form=vlan_sync.filters.form prefix="vlans_" tab="vlans" %}{% endif %}
 {% if vlan_sync.vlan_table %}{% include "netbox_librenms_plugin/inc/_sync_filter_panel.html" with owner=vlan_sync.object content_id="vlan-sync-content" server_key=vlan_sync.server_key filters=vlan_sync.filters prefix="vlans_" tab="vlans" section_id="vlanFilterSection" label="Filter VLANs" %}{% endif %}
 
 <div id="vlan-sync-content-results">
