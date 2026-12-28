@@ -763,21 +763,42 @@ def test_no_filter_submits_by_itself_while_a_request_runs(page, button, outcome)
     assert query == {"tab": ["interfaces"], "interfaces_q": [kept], "interfaces_sync_state": ["mismatched"]}
 
 
-def test_a_submit_of_another_form_cancels_the_pending_search(page):
-    held, navigations = _serve_sync_request_page(page)
+@pytest.mark.parametrize(
+    "control",
+    [
+        '<form method="post" action="/leave/"><button id="leave">Sync</button></form>',
+        '<a href="/leave/" id="leave">Clear filters</a>',
+    ],
+    ids=["native-form", "link"],
+)
+def test_no_filter_submits_by_itself_while_the_page_loads_another_one(page, control):
+    _held, navigations = _serve_sync_request_page(page)
+    leaving = []
+    page.route("https://plugin.example.com/leave/", lambda route: leaving.append(route))
+    # The page runs the steps itself, because Playwright cannot act on a page that loads another one.
     page.evaluate(
-        """() => {
-            document.body.insertAdjacentHTML('beforeend', '<form id="sync-name" method="post"><button>Sync</button></form>');
-            // The answer of the server is still on its way: the page stays.
-            document.getElementById('sync-name').addEventListener('submit', event => event.preventDefault());
-        }"""
+        """html => {
+            document.body.insertAdjacentHTML('beforeend', html);
+            const search = document.getElementById('search');
+            const state = document.getElementById('state');
+            const type = text => {
+                search.value = text;
+                search.dispatchEvent(new InputEvent('input', {bubbles: true}));
+            };
+            setTimeout(() => { type('eth'); document.getElementById('leave').click(); }, 0);
+            setTimeout(() => type('eth0'), 600);
+            setTimeout(() => {
+                state.value = 'mismatched';
+                state.dispatchEvent(new Event('change', {bubbles: true}));
+            }, 1200);
+        }""",
+        control,
     )
+    page.wait_for_timeout(1500)
+    for route in leaving:
+        route.fulfill(status=200, content_type="text/html", body="<p>left</p>")
 
-    page.fill("#search", "eth")
-    page.click("#sync-name button")
-    page.wait_for_timeout(600)
-
-    assert (held, navigations) == ([], [])
+    assert navigations == ["https://plugin.example.com/leave/"]
 
 
 def test_no_filter_submits_by_itself_during_a_name_field_save(page):

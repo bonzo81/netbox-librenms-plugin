@@ -4260,6 +4260,7 @@ function applyFilterDisclosureState(section, button, expanded) {
 
 let liveSearchTimer;
 let runningRequests = 0;
+let pageLeaves = false;
 
 /**
  * Hold the automatic filter submits while a request runs: a submit loads the page and loses the response.
@@ -4273,7 +4274,7 @@ function holdAutomaticFilter() {
 }
 
 function automaticFilterHeld() {
-    return runningRequests > 0 || interfaceNameFieldSaving;
+    return pageLeaves || runningRequests > 0 || interfaceNameFieldSaving;
 }
 
 function initializeSyncFilters() {
@@ -4302,8 +4303,12 @@ function initializeSyncFilters() {
     });
 }
 
-// A submit of any form loads a page, which a later search must not replace.
-document.addEventListener('submit', () => clearTimeout(liveSearchTimer));
+// A form or link that loads a page starts here; a later filter submit would replace that load.
+window.addEventListener('beforeunload', () => {
+    clearTimeout(liveSearchTimer);
+    pageLeaves = true;
+});
+window.addEventListener('pageshow', () => { pageLeaves = false; });
 
 // Every sent request ends with loadend, also when it fails, stops, or its response throws in htmx.
 document.addEventListener('htmx:beforeSend', (event) => {
