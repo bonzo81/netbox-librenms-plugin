@@ -86,7 +86,7 @@ The validation details read the LibreNMS device when you open them. The search t
 Each action, and each **Link** action, reads the LibreNMS device again when you submit it. The action writes nothing and shows the reason when one of these is true:
 
 - The LibreNMS device no longer matches the NetBox device by its name, serial number or IP address.
-- The match is not certain. More than one NetBox object has the LibreNMS ID, the name, the serial number or the IP address, the hostname and the sysName name different objects, or a NetBox lookup failed.
+- The match is not certain. More than one NetBox object has the LibreNMS ID, the name, the serial number or the IP address, or a NetBox lookup failed. The plugin first looks for the name that your naming options give the device. When a NetBox object has that name, the plugin uses it and does not compare the other LibreNMS name. When no object has it, and the hostname and the sysName name different objects, the match is not certain.
 - The LibreNMS device answers at the out-of-band IP address of a different NetBox device. The address of a member of the same Virtual Chassis, or of a device that was merged into this one, is not a different device.
 - The LibreNMS device would become the host, but it looks like a controller. The rule applies to the NetBox device before the action and with the device type and the platform that the action writes.
 - Another NetBox object already has the LibreNMS ID.
