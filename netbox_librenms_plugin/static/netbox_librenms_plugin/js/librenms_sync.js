@@ -4351,7 +4351,7 @@ document.addEventListener('htmx:historyRestore', function () {
     });
 });
 
-// The tabs are busy while a request or a fetch write of the tabs runs, and while a dialog is open.
+// The tabs are busy while a request or a fetch write of the tabs or of the shared dialog runs, and while a dialog is open.
 // The start of busy stops the running filter, so no filter answer replaces the results that are in use.
 let runningSyncTabWork = 0;
 let lastSyncTabWorkAt = -Infinity;
@@ -4382,7 +4382,7 @@ document.addEventListener('htmx:beforeSend', function (event) {
     const tabs = document.getElementById('librenms-sync-tabs');
     if (elt.matches('.sync-filter-form')) {
         runningFilter = { xhr, sentAt: performance.now() };
-    } else if (tabs?.contains(elt) || tabs?.contains(target)) {
+    } else if (tabs?.contains(elt) || tabs?.contains(target) || target?.id === 'htmx-modal-content') {
         // The request itself reports its end, also when its element left the page.
         xhr.addEventListener('loadend', startSyncTabWork(), { once: true });
     }

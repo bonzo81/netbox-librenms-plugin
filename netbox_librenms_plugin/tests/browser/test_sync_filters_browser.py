@@ -1487,6 +1487,39 @@ def test_a_search_typed_before_or_during_a_fetch_write_keeps_the_answer_of_the_w
     assert parse_qs(urlsplit(_next_request(page, held, 1).request.url).query)["interfaces_q"] == ["eth0"]
 
 
+def test_a_filter_waits_for_a_vlan_save_whose_editor_the_user_closed(page):
+    held, writes = _serve_write_page(page)
+    state = page.locator("#id_interfaces_sync_state")
+    _start_write(page, "#saveVlanGroups")
+    write = _next_request(page, writes, 1)
+    page.click("#cancel-vlans")
+    expect(page.locator(".modal.show")).to_have_count(0)
+    state.select_option("mismatched")
+    expect(state).to_have_value("")
+    write.fulfill(status=500, content_type="application/json", body='{"error": "refused"}')
+    page.wait_for_function("runningSyncTabWork === 0")
+    assert held == []
+
+    state.select_option("mismatched")
+    _next_request(page, held, 1)
+
+
+def test_a_filter_waits_for_a_confirmed_sync_whose_dialog_the_user_closed(page):
+    held, writes = _serve_write_page(page)
+    state = page.locator("#id_interfaces_sync_state")
+    page.click("#sync-vlans")
+    confirmation = f"""<form hx-post="{SYNC_ROUTE}" hx-target="#htmx-modal-content">
+        <button id="confirm-conflicts">Confirm</button></form>"""
+    _next_request(page, writes, 1).fulfill(status=200, content_type="text/html", body=confirmation)
+    page.click("#confirm-conflicts")
+    _next_request(page, writes, 2)
+    page.evaluate("closeHtmxModal()")
+    expect(page.locator(".modal.show")).to_have_count(0)
+    state.select_option("mismatched")
+    expect(state).to_have_value("")
+    assert held == []
+
+
 @pytest.mark.parametrize("ended", [False, True])
 def test_a_filter_answer_does_not_replace_the_rows_of_a_fetch_write_that_started_after_it(page, ended):
     held, writes = _serve_write_page(page)
