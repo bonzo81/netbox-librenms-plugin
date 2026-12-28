@@ -432,7 +432,7 @@ class TestTheButtonFollowsTheRowState:
         html = _render_tab(device, [_row(differs)])
 
         # The filter form is a separate GET form before the sync form, so the sync form's own end counts.
-        form_start = html.index('<form method="post"')
+        form_start = html.index('<form method="post" id="interface-sync-form"')
         assert form_start < html.index('name="sync_one"') < html.index("</form>", form_start)
 
     def test_a_migrated_donor_renders_no_button(self):

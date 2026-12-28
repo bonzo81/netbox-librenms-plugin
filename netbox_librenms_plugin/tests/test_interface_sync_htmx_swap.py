@@ -103,8 +103,7 @@ class TestHtmxSync:
         assert "Showing 11-20 of 30" in html
         assert _row_names(html) == [f"eth{index:02d}" for index in range(10, 20)]
         # The page state lives in the URL only, never in a hidden input the sync form would post.
-        sync_form_start = html.index('<form method="post"')
-        sync_form = html[sync_form_start : html.index("</form>", sync_form_start)]
+        sync_form = re.search(r'<form[^>]*id="interface-sync-form".*?</form>', html, re.S).group(0)
         assert _hidden_value(sync_form, "interfaces_page") is None
         assert _hidden_value(sync_form, "interfaces_per_page") is None
         # The swapped form posts over htmx to the same page query, so the next sync also stays on this page.
