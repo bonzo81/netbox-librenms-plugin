@@ -70,6 +70,8 @@ function showModal(el) {
         el._syncDismissHandlersBound = true;
     }
 
+    stopFilters();
+
     // Try Bootstrap 5 native (preferred — handles dismiss, backdrop, keyboard)
     if (typeof bootstrap !== 'undefined' && bootstrap.Modal) {
         const instance = bootstrap.Modal.getInstance(el) || new bootstrap.Modal(el);
@@ -3223,7 +3225,7 @@ function initializeVlanModalSave() {
                 alertEl.textContent = 'Failed to save VLAN group overrides: CSRF token not found.';
                 return;
             }
-            const endWrite = startSyncTabWrite();
+            const endWrite = startSyncTabWork();
             fetch('/plugins/librenms_plugin/save-vlan-group-overrides/', {
                 method: 'POST',
                 headers: {
@@ -4349,23 +4351,43 @@ document.addEventListener('htmx:historyRestore', function () {
     });
 });
 
-// A live filter never replaces the results while something that the user started in the tabs needs them:
-// a request in the tabs, a fetch write from its start to its end, or an open dialog in the results.
-let lastSyncTabRequestAt = -Infinity;
-let lastSyncTabWriteAt = -Infinity;
-let runningSyncTabWrites = 0;
-const openDialogs = new Set();
+// The tabs are busy while a request or a fetch write of the tabs runs, and while a dialog is open.
+// The start of busy stops the running filter, so no filter answer replaces the results that are in use.
+let runningSyncTabWork = 0;
+let lastSyncTabWorkAt = -Infinity;
+let runningFilter = null;
 const filterActedAt = new WeakMap();
 
-document.addEventListener('htmx:beforeRequest', function (event) {
-    const tabs = document.getElementById('librenms-sync-tabs');
-    if (event.detail.elt.matches?.('.sync-filter-form') || !tabs) return;
-    if (tabs.contains(event.detail.elt) || tabs.contains(event.detail.target)) lastSyncTabRequestAt = performance.now();
-});
+function stopFilters() {
+    lastSyncTabWorkAt = performance.now();
+    runningFilter?.xhr.abort();
+}
 
-// Bootstrap adds the class ``show`` only after its backdrop is in.
-document.addEventListener('show.bs.modal', event => openDialogs.add(event.target));
-document.addEventListener('hidden.bs.modal', event => openDialogs.delete(event.target));
+/**
+ * Keep the results in place for a request or a fetch write of the tabs.
+ *
+ * @returns {function(): void} Call it when the page shows the answer.
+ */
+function startSyncTabWork() {
+    runningSyncTabWork += 1;
+    stopFilters();
+    return () => {
+        runningSyncTabWork -= 1;
+        lastSyncTabWorkAt = performance.now();
+    };
+}
+
+document.addEventListener('htmx:beforeSend', function (event) {
+    const { elt, target, xhr } = event.detail;
+    const tabs = document.getElementById('librenms-sync-tabs');
+    if (elt.matches('.sync-filter-form')) {
+        runningFilter = { xhr, sentAt: performance.now() };
+    } else if (tabs?.contains(elt) || tabs?.contains(target)) {
+        // The request itself reports its end, also when its element left the page.
+        xhr.addEventListener('loadend', startSyncTabWork(), { once: true });
+    }
+});
+document.addEventListener('show.bs.modal', stopFilters);
 
 ['input', 'change', 'submit'].forEach(type => document.addEventListener(type, function (event) {
     const form = type === 'submit' ? event.target : event.target.form;
@@ -4374,39 +4396,26 @@ document.addEventListener('hidden.bs.modal', event => openDialogs.delete(event.t
     if (filters) filterActedAt.set(form, event.timeStamp);
 }, true));
 
-/**
- * Keep the results in place for a fetch write of the tabs.
- *
- * @returns {function(): void} Call it when the page shows the answer of the write.
- */
-function startSyncTabWrite() {
-    runningSyncTabWrites += 1;
-    lastSyncTabWriteAt = performance.now();
-    return () => {
-        runningSyncTabWrites -= 1;
-        lastSyncTabWriteAt = performance.now();
-    };
-}
-
-function filterResultsInUse(target) {
-    const dialogs = [...target.querySelectorAll('.modal.show'), ...openDialogs];
-    return runningSyncTabWrites > 0 || dialogs.some(dialog => target.contains(dialog));
-}
-
 // The last search, choice or Apply of the user decides, because its request sends every field.
-function filterMayStart(form, target) {
-    return !filterResultsInUse(target)
-        && (filterActedAt.get(form) ?? Infinity) >= Math.max(lastSyncTabRequestAt, lastSyncTabWriteAt);
+function filterMayStart(form) {
+    return runningSyncTabWork === 0 && !document.querySelector('.modal.show')
+        && (filterActedAt.get(form) ?? Infinity) >= lastSyncTabWorkAt;
 }
 
-// The search text stays, and Enter applies it. The select shows the state of the shown rows again.
-function cancelFilter(form, target) {
-    if (filterMayStart(form, target)) return;
+// For a filter that did not change the table: the search text stays, and the select shows the state of the rows.
+function endFilter(form, target) {
+    // A newer search or choice still sends the select as it is.
+    if (filterMayStart(form) && filterActedAt.get(form) > runningFilter?.sentAt) return;
     pendingFilterApplies.delete(form);
     const results = target.querySelector('[data-filter-search]');
     const state = [...form.elements].find(control => control.tagName === 'SELECT');
     if (results && state) state.value = results.dataset.filterState;
 }
+
+document.addEventListener('htmx:afterRequest', function (event) {
+    const { elt, target, successful } = event.detail;
+    if (!successful && elt.matches('.sync-filter-form')) endFilter(elt, target);
+});
 
 // An empty field means no filter, so it stays out of the page URL that the response pushes.
 document.addEventListener('htmx:configRequest', function (event) {
@@ -4414,16 +4423,9 @@ document.addEventListener('htmx:configRequest', function (event) {
         const form = event.detail.elt;
         const target = event.detail.target;
         if (!initializedFilterTargets.has(target)) {
-            // Refresh can replace this target before the response arrives, so reject its stale swap and URL.
+            // Cache expiry or Back can replace this target before the response arrives, so reject its stale swap and URL.
             target.addEventListener('htmx:beforeSwap', function (swap) {
-                const request = swap.detail.requestConfig;
-                const filter = request?.elt.matches('.sync-filter-form') ? request.elt : null;
-                if (!target.isConnected) {
-                    swap.preventDefault();
-                } else if (filter && (filterResultsInUse(target) || request.filterSentAt < lastSyncTabWriteAt)) {
-                    swap.preventDefault();
-                    cancelFilter(filter, target);
-                }
+                if (!target.isConnected) swap.preventDefault();
             });
             initializedFilterTargets.add(target);
         }
@@ -4433,9 +4435,9 @@ document.addEventListener('htmx:configRequest', function (event) {
             event.preventDefault();
             return;
         }
-        if (!filterMayStart(form, target)) {
+        if (!filterMayStart(form)) {
             event.preventDefault();
-            cancelFilter(form, target);
+            endFilter(form, target);
             return;
         }
         // A cancelled automatic choice must not apply column edits made after that choice.
@@ -4447,7 +4449,6 @@ document.addEventListener('htmx:configRequest', function (event) {
             }
         }
         pendingFilterApplies.delete(form);
-        event.detail.filterSentAt = performance.now();
         const parameters = event.detail.parameters;
         [...parameters.keys()].filter(key => parameters.getAll(key).every(value => value === '')).forEach(key => parameters.delete(key));
     }
@@ -4881,7 +4882,7 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
     deleteButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Deleting...';
     deleteButton.disabled = true;
 
-    const endWrite = startSyncTabWrite();
+    const endWrite = startSyncTabWork();
     fetch(deleteUrl, {
         method: 'POST',
         body: formData,
@@ -5504,7 +5505,7 @@ document.addEventListener('click', function (e) {
     btn.disabled = true;
     btn.innerHTML = '<i class="mdi mdi-loading mdi-spin"></i>';
 
-    const endWrite = startSyncTabWrite();
+    const endWrite = startSyncTabWork();
     fetch(url, {
         method: 'POST',
         headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded' },

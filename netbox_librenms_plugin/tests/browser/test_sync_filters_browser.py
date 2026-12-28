@@ -830,6 +830,14 @@ def _answer(route):
     )
 
 
+def _answer_if_running(page, route):
+    """Answer a held filter request, unless the page stopped it."""
+    page.wait_for_timeout(200)
+    if route.request.failure is None:
+        _answer(route)
+    page.wait_for_timeout(300)
+
+
 def test_typing_in_the_search_filters_the_tab_without_a_submit(page):
     held = _serve_filter_tab(page)
     search = page.locator("#id_interfaces_q")
@@ -1132,6 +1140,22 @@ def test_cache_expiry_discards_a_delayed_search_before_a_new_form_appears(page):
     assert len(held) == 2
 
 
+def test_a_filter_response_after_cache_expiry_does_not_change_the_page_url(page):
+    held = _serve_filter_tab(page)
+    url = page.url
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    page.evaluate("""() => {
+        document.body.insertAdjacentHTML('beforeend', '<div id="librenms-sync-cache-state"></div>');
+        document.getElementById('librenms-sync-cache-state')._controller = {
+            contract: {interfaces: {content_id: 'interface-sync-content'}}
+        };
+        clearSyncTabContent('interfaces');
+    }""")
+    _answer_if_running(page, search)
+    assert page.url == url
+
+
 def test_a_filter_response_keeps_the_same_form_and_controls(page):
     held = _serve_filter_tab(page)
     page.evaluate(
@@ -1366,12 +1390,11 @@ def test_a_queued_state_choice_that_a_sync_request_cancels_returns_to_the_shown_
     page.select_option("#id_interfaces_sync_state", "mismatched")
     page.click("#sync-vlans")
     _next_request(page, synced, 1)
-    _answer(search)
-    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
-    page.wait_for_timeout(300)
+    _answer_if_running(page, search)
 
     assert len(held) == 1
     expect(page.locator("#id_interfaces_sync_state")).to_have_value("")
+    synced[0].fulfill(status=200, content_type="text/html", body="")
     # The same choice filters again, because the select shows the state of the rows.
     page.select_option("#id_interfaces_sync_state", "mismatched")
     query = parse_qs(urlsplit(_next_request(page, held, 2).request.url).query)
@@ -1400,7 +1423,8 @@ def _write_page():
             <table><tbody id="vlanDetailTableBody"></tbody></table>
             <input type="checkbox" id="applyVlanGroupToAll"></div>
             <button type="button" id="saveVlanGroups">Save</button>
-            <button type="button" id="cancel-vlans" data-bs-dismiss="modal">Cancel</button></div></div>"""
+            <button type="button" id="cancel-vlans" data-bs-dismiss="modal">Cancel</button></div></div>
+        <button type="submit" id="create-vrf" name="create_vrf" value="1" data-confirm="Create the VRF?">VRF</button>"""
     return _sync_request_page().replace(f'<table id="{TABLE}"', f'{controls}<table id="{TABLE}"', 1)
 
 
@@ -1477,8 +1501,7 @@ def test_a_filter_answer_does_not_replace_the_rows_of_a_fetch_write_that_started
         _expect_write_failure_shown(page, "#sync-lag")
         # This choice is newer than the write, so it still filters.
         page.select_option("#id_interfaces_sync_state", "mismatched")
-    _answer(search)
-    page.wait_for_timeout(300)
+    _answer_if_running(page, search)
 
     if ended:
         query = parse_qs(urlsplit(_next_request(page, held, 2).request.url).query)
@@ -1492,15 +1515,18 @@ def test_a_filter_answer_does_not_replace_the_rows_of_a_fetch_write_that_started
     assert page.url == url
 
 
-@pytest.mark.parametrize("pending", ["typed", "sent"])
+@pytest.mark.parametrize("pending", ["typed", "sent", "during"])
 def test_a_filter_does_not_replace_the_open_vlan_editor(page, pending):
     held, _writes = _serve_write_page(page)
-    page.fill("#id_interfaces_q", "eth")
+    if pending != "during":
+        page.fill("#id_interfaces_q", "eth")
     if pending == "sent":
         search = _next_request(page, held, 1)
     page.click(".vlan-edit-btn")
+    if pending == "during":
+        page.locator("#id_interfaces_q").press_sequentially("eth")
     if pending == "sent":
-        _answer(search)
+        _answer_if_running(page, search)
     page.wait_for_timeout(900)
 
     assert len(held) == (1 if pending == "sent" else 0)
@@ -1523,8 +1549,7 @@ def test_a_filter_answer_does_not_replace_a_dialog_that_bootstrap_still_opens(pa
         "name => document.getElementById('vlanDetailModal').dispatchEvent(new CustomEvent(name, {bubbles: true}))"
     )
     page.evaluate(announce, "show.bs.modal")
-    _answer(search)
-    page.wait_for_timeout(300)
+    _answer_if_running(page, search)
     expect(page.locator("#vlanDetailModal")).to_have_count(1)
 
     page.evaluate(announce, "hidden.bs.modal")
@@ -1544,26 +1569,117 @@ def test_a_cancelled_search_that_replaced_a_queued_state_choice_returns_the_choi
     page.wait_for_timeout(700)
     page.click("#sync-vlans")
     _next_request(page, writes, 1)
-    _answer(search)
-    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
-    page.wait_for_timeout(300)
+    _answer_if_running(page, search)
 
     assert len(held) == 1
     expect(page.locator("#id_interfaces_q")).to_have_value("eth0")
     expect(page.locator("#id_interfaces_sync_state")).to_have_value("")
 
 
-def test_a_state_choice_after_a_sync_request_is_sent_when_an_older_search_takes_its_place(page):
+def test_a_state_choice_during_a_sync_request_is_not_sent_and_a_choice_after_it_is(page):
+    held, writes = _serve_write_page(page)
+    state = page.locator("#id_interfaces_sync_state")
+    page.click("#sync-vlans")
+    write = _next_request(page, writes, 1)
+    state.select_option("mismatched")
+    expect(state).to_have_value("")
+    write.fulfill(status=500, content_type="text/html", body="refused")
+    page.wait_for_function("runningSyncTabWork === 0")
+    assert held == []
+
+    page.evaluate("closeHtmxModal()")
+    state.select_option("mismatched")
+    query = parse_qs(urlsplit(_next_request(page, held, 1).request.url).query)
+    assert query["interfaces_sync_state"] == ["mismatched"]
+
+
+@pytest.mark.parametrize("pending", ["typed", "sent"])
+def test_a_filter_keeps_the_row_that_waits_for_a_confirmation(page, pending):
     held, writes = _serve_write_page(page)
     page.fill("#id_interfaces_q", "eth")
-    search = _next_request(page, held, 1)
-    page.locator("#id_interfaces_q").press("End")
-    page.locator("#id_interfaces_q").press_sequentially("0")
-    page.click("#sync-vlans")
-    page.select_option("#id_interfaces_sync_state", "mismatched")
+    if pending == "sent":
+        search = _next_request(page, held, 1)
+    page.click("#create-vrf")
+    expect(page.locator("#librenms-confirm-modal")).to_be_visible()
+    if pending == "sent":
+        _answer_if_running(page, search)
     page.wait_for_timeout(700)
-    _answer(search)
+    assert len(held) == (1 if pending == "sent" else 0)
+    page.click("[data-confirm-accept]")
 
-    query = parse_qs(urlsplit(_next_request(page, held, 2).request.url).query)
-    assert (query["interfaces_q"], query["interfaces_sync_state"]) == (["eth0"], ["mismatched"])
-    expect(page.locator("#id_interfaces_sync_state")).to_have_value("mismatched")
+    write = _next_request(page, writes, 1)
+    assert parse_qs(write.request.post_data)["create_vrf"] == ["1"]
+    expect(page.locator("#id_interfaces_q")).to_have_value("eth")
+
+
+@pytest.mark.parametrize("outcome", ["success", "refused", "network"])
+def test_a_filter_that_runs_when_a_sync_starts_does_not_change_the_page(page, outcome):
+    held, writes = _serve_write_page(page)
+    url = page.url
+    table = f"document.getElementById('{TABLE}')"
+    page.evaluate(f"writeStoredSelection({table}, {{'900': {{inputs: {{}}}}}})")
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    page.click("#sync")
+    write = _next_request(page, writes, 1)
+    assert parse_qs(write.request.post_data)["select"] == ["900"]
+    _answer_if_running(page, search)
+    assert page.url == url
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "")
+
+    if outcome == "success":
+        write.fulfill(status=200, content_type="text/html", body=_filter_tab({}))
+        expect(page.locator("#id_interfaces_q")).to_have_value("")
+    elif outcome == "refused":
+        write.fulfill(status=500, content_type="text/html", body="refused")
+    else:
+        write.abort()
+    if outcome != "success":
+        page.wait_for_function(f"offPageSelectionKeys({table}).join() === '900'")
+        expect(page.locator("#id_interfaces_q")).to_have_value("eth")
+    page.wait_for_timeout(700)
+    assert len(held) == 1
+    assert page.url == url
+
+
+@pytest.mark.parametrize("failure", ["network", "status"])
+@pytest.mark.parametrize("newer", [None, "choice", "search"])
+def test_a_failed_filter_shows_the_state_of_the_rows_unless_a_newer_filter_follows(page, failure, newer):
+    held = _serve_filter_tab(page)
+    state = page.locator("#id_interfaces_sync_state")
+    if newer == "choice":
+        page.fill("#id_interfaces_q", "eth")
+        first = _next_request(page, held, 1)
+        state.select_option("mismatched")
+    else:
+        state.select_option("mismatched")
+        first = _next_request(page, held, 1)
+    if newer == "search":
+        page.locator("#id_interfaces_q").press_sequentially("eth")
+    if failure == "network":
+        first.abort()
+    else:
+        first.fulfill(status=500, content_type="text/html", body="failed")
+
+    if newer:
+        query = parse_qs(urlsplit(_next_request(page, held, 2).request.url).query)
+        assert (query["interfaces_q"], query["interfaces_sync_state"]) == (["eth"], ["mismatched"])
+        expect(state).to_have_value("mismatched")
+        return
+    expect(state).to_have_value("")
+    # The same choice filters again.
+    state.select_option("mismatched")
+    _answer(_next_request(page, held, 2))
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-sync_state", "mismatched")
+
+
+def test_a_filter_that_fails_after_a_write_started_shows_the_state_of_the_rows(page):
+    held, _writes = _serve_write_page(page)
+    state = page.locator("#id_interfaces_sync_state")
+    state.select_option("mismatched")
+    choice = _next_request(page, held, 1)
+    page.click("#sync-lag")
+    page.wait_for_timeout(200)
+    if choice.request.failure is None:
+        choice.abort()
+    expect(state).to_have_value("")
