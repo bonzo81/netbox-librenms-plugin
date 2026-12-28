@@ -261,22 +261,16 @@ def _freeze_payload(event):
     Serialize the pending payload of *event* now, as a copy, so a later rollback or change of the instance cannot change it.
 
     When the instance holds a change that was not saved, the payload comes from a new read of the row.
-    The payload stays lazy, as NetBox queues it, when that row does not match the last save either.
+    When that row does not match the last save either, the event keeps the payload that it has, or stays lazy.
     Return False only in that case, so a later freeze checks the event again.
     """
     if not _refreshes_payload(event):
         return True
     # The UserDict backing dict: this read does not serialize the payload.
     cached = event.data.get("data")
-    if (
-        cached is not None
-        and event._serialization_source is not None
-        and getattr(event, _DETACHED_PAYLOAD, None) is not cached
-    ):
-        # A payload read in the block can share a value that the instance changed later without a save.
-        del event.data["data"]
-        cached = None
-    if cached is None:
+    # A payload read in the block can share a value that the instance changed later without a save.
+    unverified = event._serialization_source is not None and getattr(event, _DETACHED_PAYLOAD, None) is not cached
+    if cached is None or unverified:
         # EventContext reads this source for the payload; the public "object" can be an older instance.
         source = event._serialization_source or event["object"]
         if not _holds_saved_state(event, source):
@@ -284,6 +278,7 @@ def _freeze_payload(event):
             if saved is None or not _holds_saved_state(event, saved):
                 return False
             event.refresh_serialization_source(saved)
+        event.data.pop("data", None)
     data = event["data"]
     if getattr(event, _DETACHED_PAYLOAD, None) is not data:
         # The serializer returns mutable values of the instance itself, for example the dict of a JSON field.

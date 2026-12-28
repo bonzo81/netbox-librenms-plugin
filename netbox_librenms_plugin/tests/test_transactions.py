@@ -744,6 +744,32 @@ def test_a_dropped_block_keeps_another_sessions_later_values_out_of_a_committed_
     assert payload["description"] == "kept"
 
 
+@needs_payload_freeze
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner"])
+def test_a_payload_read_after_a_save_stays_when_neither_the_instance_nor_the_row_holds_that_save(entry):
+    """A consumer reads the payload, the instance changes without a save, another session changes the row."""
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    site = _site(f"payload-read-{entry}")
+    with _netbox_request_context():
+        _write_site(site, "saved")
+        assert _the_one_event(site)["data"]["description"] == "saved"
+        site.description = "unsaved"
+        with second_connection() as other:
+            commit_row_change(other, Site, site.pk, {"description": "other session"})
+        if entry == "runner":
+            run_transaction(lambda: None)
+        else:
+            with atomic_with_events():
+                pass
+
+        payload = _the_one_event(site)["data"]
+    assert payload["description"] == "saved"
+
+
 @needs_payload_refresh
 @pytest.mark.django_db
 def test_a_block_that_drops_inside_the_open_writer_keeps_the_writers_payload():
