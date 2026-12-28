@@ -841,6 +841,9 @@ class TestNameFallbackSkipsTheControllersHost:
 
         assert response.status_code == 200
         row = response.json()["formatted_row"]
+        # The default row has neither value, so these two show that the endpoint read the cached row.
+        assert row["expected_local_device_id"] == local.pk
+        assert "eth0" in row["local_port"]
         assert all(device.get_absolute_url() not in row["remote_device"] for device in named)
         assert row["can_create_cable"] is False
 
