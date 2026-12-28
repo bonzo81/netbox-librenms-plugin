@@ -1376,3 +1376,194 @@ def test_a_queued_state_choice_that_a_sync_request_cancels_returns_to_the_shown_
     page.select_option("#id_interfaces_sync_state", "mismatched")
     query = parse_qs(urlsplit(_next_request(page, held, 2).request.url).query)
     assert query["interfaces_sync_state"] == ["mismatched"]
+
+
+WRITE_ROUTES = {
+    "#sync-lag": f"{PAGE_URL}lag/",
+    "#confirm-delete-interfaces": "**/delete-netbox-interfaces/",
+    "#saveVlanGroups": "**/save-vlan-group-overrides/",
+}
+
+
+def _write_page():
+    """Return the tab with its fetch writes and the VLAN editor in the results, where the real tab has them."""
+    controls = f"""
+        <button type="button" class="lag-sync-btn" id="sync-lag" data-port-id="1" data-lag-port-id="2" data-object-id="3"
+          data-sync-url="{PAGE_URL}lag/">LAG</button>
+        <input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
+        <button type="button" id="confirm-delete-interfaces">Delete</button>
+        <button type="button" class="vlan-edit-btn" data-row-key="101" data-device-id="1" data-interface-name="eth0"
+          data-vlans='[{{"vid": 100, "type": "T", "group_id": "7", "css": "", "missing": false}}]'
+          data-vlan-groups='[{{"id": 7, "name": "campus", "scope": ""}}]'>Edit VLANs</button>
+        <div class="modal" id="vlanDetailModal" style="display: none">
+          <div class="modal-dialog"><div class="modal-body"><strong id="vlanModalInterfaceName"></strong>
+            <table><tbody id="vlanDetailTableBody"></tbody></table>
+            <input type="checkbox" id="applyVlanGroupToAll"></div>
+            <button type="button" id="saveVlanGroups">Save</button>
+            <button type="button" id="cancel-vlans" data-bs-dismiss="modal">Cancel</button></div></div>"""
+    return _sync_request_page().replace(f'<table id="{TABLE}"', f'{controls}<table id="{TABLE}"', 1)
+
+
+def _serve_write_page(page):
+    """Serve the page with its scripts bound; return the held filter requests and the held writes."""
+    held, writes = [], []
+    page.route(f"{PAGE_URL}**", lambda route: route.fulfill(status=200, content_type="text/html", body=_write_page()))
+    page.route(f"{FILTER_ENDPOINT}**", lambda route: held.append(route))
+    for url in (SYNC_ROUTE, *WRITE_ROUTES.values()):
+        page.route(url, lambda route: writes.append(route))
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.goto(f"{PAGE_URL}?tab=interfaces&server_key=primary")
+    _add_page_scripts(page)
+    page.evaluate("initializeScripts()")
+    return held, writes
+
+
+def _start_write(page, button):
+    if button == "#saveVlanGroups":
+        page.click(".vlan-edit-btn")
+        page.check("#applyVlanGroupToAll")
+    page.click(button)
+
+
+def _expect_write_failure_shown(page, button):
+    if button == "#sync-lag":
+        expect(page.locator("#sync-lag .mdi-alert")).to_have_count(1)
+        expect(page.locator("#sync-lag")).to_have_attribute("title", "refused")
+    elif button == "#saveVlanGroups":
+        expect(page.locator("#vlanDetailModal .vlan-override-error")).to_contain_text("refused")
+        page.click("#cancel-vlans")
+        expect(page.locator(".modal-backdrop")).to_have_count(0)
+    else:
+        expect(page.locator("#confirm-delete-interfaces")).to_be_enabled()
+
+
+@pytest.mark.parametrize("button", list(WRITE_ROUTES))
+def test_a_search_typed_before_or_during_a_fetch_write_keeps_the_answer_of_the_write(page, button):
+    held, writes = _serve_write_page(page)
+    search = page.locator("#id_interfaces_q")
+    state = page.locator("#id_interfaces_sync_state")
+
+    search.press_sequentially("eth")
+    _start_write(page, button)
+    write = _next_request(page, writes, 1)
+    # The script types, because an open dialog covers the search.
+    type_text = """([id, value]) => { const field = document.getElementById(id); field.value = value;
+        field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', {bubbles: true})); }"""
+    page.evaluate(type_text, ["id_interfaces_sync_state", "mismatched"])
+    expect(state).to_have_value("")
+    page.wait_for_timeout(700)
+    page.evaluate(type_text, ["id_interfaces_q", "eth0"])
+    write.fulfill(status=500, content_type="application/json", body='{"error": "refused"}')
+    page.wait_for_timeout(900)
+
+    assert held == []
+    _expect_write_failure_shown(page, button)
+    expect(search).to_have_value("eth0")
+    search.press("Enter")
+    assert parse_qs(urlsplit(_next_request(page, held, 1).request.url).query)["interfaces_q"] == ["eth0"]
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_a_filter_answer_does_not_replace_the_rows_of_a_fetch_write_that_started_after_it(page, ended):
+    held, writes = _serve_write_page(page)
+    url = page.url
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    page.click("#sync-lag")
+    write = _next_request(page, writes, 1)
+    refusal = {"status": 500, "content_type": "application/json", "body": '{"error": "refused"}'}
+    if ended:
+        write.fulfill(**refusal)
+        _expect_write_failure_shown(page, "#sync-lag")
+        # This choice is newer than the write, so it still filters.
+        page.select_option("#id_interfaces_sync_state", "mismatched")
+    _answer(search)
+    page.wait_for_timeout(300)
+
+    if ended:
+        query = parse_qs(urlsplit(_next_request(page, held, 2).request.url).query)
+        assert (query["interfaces_q"], query["interfaces_sync_state"]) == (["eth"], ["mismatched"])
+        expect(page.locator("#id_interfaces_sync_state")).to_have_value("mismatched")
+    else:
+        write.fulfill(**refusal)
+        assert len(held) == 1
+    _expect_write_failure_shown(page, "#sync-lag")
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "")
+    assert page.url == url
+
+
+@pytest.mark.parametrize("pending", ["typed", "sent"])
+def test_a_filter_does_not_replace_the_open_vlan_editor(page, pending):
+    held, _writes = _serve_write_page(page)
+    page.fill("#id_interfaces_q", "eth")
+    if pending == "sent":
+        search = _next_request(page, held, 1)
+    page.click(".vlan-edit-btn")
+    if pending == "sent":
+        _answer(search)
+    page.wait_for_timeout(900)
+
+    assert len(held) == (1 if pending == "sent" else 0)
+    expect(page.locator("#vlanDetailModal")).to_be_visible()
+    page.click("#cancel-vlans")
+    expect(page.locator(".modal-backdrop")).to_have_count(0)
+    expect(page.locator("#id_interfaces_q")).to_have_value("eth")
+    count = len(held)
+    page.press("#id_interfaces_q", "Enter")
+    _answer(_next_request(page, held, count + 1))
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
+
+
+def test_a_filter_answer_does_not_replace_a_dialog_that_bootstrap_still_opens(page):
+    held, _writes = _serve_write_page(page)
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    # Bootstrap announces the dialog first, and adds the class ``show`` after the backdrop is in.
+    announce = (
+        "name => document.getElementById('vlanDetailModal').dispatchEvent(new CustomEvent(name, {bubbles: true}))"
+    )
+    page.evaluate(announce, "show.bs.modal")
+    _answer(search)
+    page.wait_for_timeout(300)
+    expect(page.locator("#vlanDetailModal")).to_have_count(1)
+
+    page.evaluate(announce, "hidden.bs.modal")
+    page.press("#id_interfaces_q", "Enter")
+    _answer(_next_request(page, held, 2))
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
+
+
+def test_a_cancelled_search_that_replaced_a_queued_state_choice_returns_the_choice_to_the_shown_state(page):
+    held, writes = _serve_write_page(page)
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    # The search after the choice takes its place in the queue, and then the sync request starts.
+    page.select_option("#id_interfaces_sync_state", "mismatched")
+    page.locator("#id_interfaces_q").press("End")
+    page.locator("#id_interfaces_q").press_sequentially("0")
+    page.wait_for_timeout(700)
+    page.click("#sync-vlans")
+    _next_request(page, writes, 1)
+    _answer(search)
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
+    page.wait_for_timeout(300)
+
+    assert len(held) == 1
+    expect(page.locator("#id_interfaces_q")).to_have_value("eth0")
+    expect(page.locator("#id_interfaces_sync_state")).to_have_value("")
+
+
+def test_a_state_choice_after_a_sync_request_is_sent_when_an_older_search_takes_its_place(page):
+    held, writes = _serve_write_page(page)
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    page.locator("#id_interfaces_q").press("End")
+    page.locator("#id_interfaces_q").press_sequentially("0")
+    page.click("#sync-vlans")
+    page.select_option("#id_interfaces_sync_state", "mismatched")
+    page.wait_for_timeout(700)
+    _answer(search)
+
+    query = parse_qs(urlsplit(_next_request(page, held, 2).request.url).query)
+    assert (query["interfaces_q"], query["interfaces_sync_state"]) == (["eth0"], ["mismatched"])
+    expect(page.locator("#id_interfaces_sync_state")).to_have_value("mismatched")
