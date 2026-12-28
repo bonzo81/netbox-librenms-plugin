@@ -238,7 +238,7 @@ A VC Member Numbering Rule decides the NetBox position (`vc_position`) of each s
 A rule has:
 
 - An optional manufacturer, matched against the manufacturer of the device type that the device imports as. A manufacturer with a rule cannot be deleted.
-- An optional Python regular expression, full-matched against the device type model. The match is case-sensitive.
+- An optional Python regular expression, full-matched against the device type model. The match is case-sensitive. The plugin stores the expression as typed and does not trim it, so a CSV import that carries a `device_type_pattern` column is refused: import these rules as YAML or JSON. An expression that contains only spaces is stored as blank.
 - A numbering mode. **Number from 1** adds 1 to every member number when the stack is numbered from 0 (`0, 1, 2` gives `1, 2, 3`). A stack that is numbered from another number keeps its numbers. **Reported numbers** keeps the numbers that LibreNMS reports.
 
 Without a matching rule, the import keeps the numbers that LibreNMS reports. When several rules match, the rule with a manufacturer and a pattern wins, then a rule with a pattern only, then a rule with a manufacturer only, then a rule without either. When two rules of one group match, the rule with the lowest ID wins. The list shows the ID. Two rules cannot have the same manufacturer and pattern. A stored pattern that does not compile stops the import of every stack that the rule can apply to, also when another rule would match. A rule with a manufacturer stops the stacks of that manufacturer. A rule without a manufacturer stops the stacks of every manufacturer, so check the rules without a manufacturer first when stack imports fail for more than one manufacturer.

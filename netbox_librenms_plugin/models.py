@@ -1766,7 +1766,9 @@ class VCMemberNumberingRule(FullCleanOnSaveMixin, NetBoxModel):
     def clean(self):
         super().clean()
         self.__dict__.pop("_compiled_device_type_pattern", None)
-        self.device_type_pattern = (self.device_type_pattern or "").strip()
+        # Spaces are part of a regex, so the pattern is kept as typed; a pattern of spaces alone is no pattern.
+        pattern = self.device_type_pattern or ""
+        self.device_type_pattern = pattern if pattern.strip() else ""
         if self.device_type_pattern:
             validate_regex_field(self.device_type_pattern, "device_type_pattern")
 

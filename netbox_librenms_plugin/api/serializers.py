@@ -220,6 +220,7 @@ class VCMemberNumberingRuleSerializer(NetBoxModelSerializer):
 
         model = VCMemberNumberingRule
         fields = ["id", "url", "display", "manufacturer", "device_type_pattern", "numbering_mode", "description"]
+        extra_kwargs = {"device_type_pattern": {"trim_whitespace": False}}
         brief_fields = ("id", "url", "display", "device_type_pattern", "numbering_mode")
 
 

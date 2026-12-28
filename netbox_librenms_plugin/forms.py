@@ -965,8 +965,10 @@ class CarrierAutoInstallRuleFilterForm(NetBoxModelFilterSetForm):
     model = CarrierAutoInstallRule
 
 
-class VCMemberNumberingRuleForm(NetBoxModelForm):
+class VCMemberNumberingRuleForm(_VerbatimPatternMixin, NetBoxModelForm):
     """Form for creating and editing VC member numbering rules."""
+
+    verbatim_fields = ("device_type_pattern",)
 
     manufacturer = DynamicModelChoiceField(
         queryset=Manufacturer.objects.all(),
@@ -981,8 +983,10 @@ class VCMemberNumberingRuleForm(NetBoxModelForm):
         fields = ["manufacturer", "device_type_pattern", "numbering_mode", "description"]
 
 
-class VCMemberNumberingRuleImportForm(NetBoxModelImportForm):
+class VCMemberNumberingRuleImportForm(_VerbatimPatternMixin, NetBoxModelImportForm):
     """Form for bulk importing VC member numbering rules."""
+
+    verbatim_fields = ("device_type_pattern",)
 
     manufacturer = CSVModelChoiceField(
         queryset=Manufacturer.objects.all(),

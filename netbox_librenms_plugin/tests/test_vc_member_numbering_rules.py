@@ -130,6 +130,59 @@ def api():
     return api_client
 
 
+def _bulk_import(ui, data, data_format):
+    return ui.post(_url("bulk_import"), {"data": data, "format": data_format, "csv_delimiter": ","})
+
+
+def _saved_patterns():
+    return list(VCMemberNumberingRule.objects.values_list("device_type_pattern", flat=True))
+
+
+def _write_through_the_form(ui, api, pattern):
+    return ui.post(_url("add"), {"numbering_mode": "one_based", "device_type_pattern": pattern}).status_code == 302
+
+
+def _write_through_the_api(ui, api, pattern):
+    data = {"numbering_mode": "one_based", "device_type_pattern": pattern}
+    return api.post(reverse(API_LIST), data, format="json").status_code == 201
+
+
+def _write_through_yaml(ui, api, pattern):
+    data = yaml.dump([{"numbering_mode": "one_based", "device_type_pattern": pattern}])
+    return _bulk_import(ui, data, "yaml").status_code == 302
+
+
+@pytest.mark.parametrize("write", [_write_through_the_form, _write_through_the_api, _write_through_yaml])
+class TestThePatternIsKeptAsTyped:
+    """Whitespace is part of a regex; only a pattern of spaces alone means that the rule has no pattern."""
+
+    def test_a_pattern_with_a_space_at_its_end_matches_only_what_was_typed(self, ui, api, cisco, write):
+        assert write(ui, api, ".* ")
+
+        assert _saved_patterns() == [".* "]
+        assert _winner(_type(cisco, "C9300-48P")) is None
+
+    def test_a_pattern_that_ends_in_an_escaped_space_is_saved(self, ui, api, write):
+        assert write(ui, api, "EX\\ ")
+
+        assert _saved_patterns() == ["EX\\ "]
+
+    def test_a_pattern_of_spaces_alone_means_no_pattern(self, ui, api, cisco, write):
+        assert write(ui, api, "  ")
+
+        assert _saved_patterns() == [""]
+        assert _winner(_type(cisco, "C9300-48P")) == VCMemberNumberingRule.objects.get()
+
+
+@pytest.mark.parametrize("cell", ["EX.*", '".* "', ""], ids=["plain", "padded", "empty"])
+def test_a_csv_import_with_a_pattern_column_saves_no_rule(ui, cell):
+    """The CSV parser strips each cell, so the import cannot keep the pattern as typed."""
+    response = _bulk_import(ui, f"device_type_pattern,numbering_mode\n{cell},reported", "csv")
+
+    assert response.status_code == 200
+    assert not VCMemberNumberingRule.objects.exists()
+
+
 class TestTheOperatorSurface:
     """A7: list, detail, add, edit, delete, bulk delete, import, YAML export, change log and REST API."""
 
@@ -166,18 +219,11 @@ class TestTheOperatorSurface:
         rule.refresh_from_db()
         assert (rule.numbering_mode, rule.device_type_pattern) == ("reported", "C.*")
 
-    def test_a_yaml_export_imports_again_and_a_csv_imports(self, ui, cisco):
+    def test_a_yaml_export_imports_again_and_a_csv_without_a_pattern_imports(self, ui, cisco):
         exported = VCMemberNumberingRule(manufacturer=cisco, device_type_pattern="C9300-.*", numbering_mode="one_based")
 
-        from_yaml = ui.post(_url("bulk_import"), {"data": exported.to_yaml(), "format": "yaml", "csv_delimiter": ","})
-        from_csv = ui.post(
-            _url("bulk_import"),
-            {
-                "data": "manufacturer,device_type_pattern,numbering_mode\n,EX.*,reported",
-                "format": "csv",
-                "csv_delimiter": ",",
-            },
-        )
+        from_yaml = _bulk_import(ui, exported.to_yaml(), "yaml")
+        from_csv = _bulk_import(ui, "manufacturer,numbering_mode\n,reported", "csv")
 
         assert from_yaml.status_code == 302, from_yaml.content.decode()
         assert from_csv.status_code == 302, from_csv.content.decode()
@@ -185,7 +231,7 @@ class TestTheOperatorSurface:
             VCMemberNumberingRule.objects.values_list("manufacturer_id", "device_type_pattern", "numbering_mode")
         ) == {
             (cisco.pk, "C9300-.*", "one_based"),
-            (None, "EX.*", "reported"),
+            (None, "", "reported"),
         }
 
     def test_the_selected_rules_export_as_yaml_and_delete_in_bulk(self, ui, cisco):

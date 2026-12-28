@@ -817,11 +817,14 @@ class VCMemberNumberingRuleCreateView(LibreNMSGenericWritePermissionMixin, gener
 
 
 @register_model_view(VCMemberNumberingRule, "bulk_import", path="import", detail=False)
-class VCMemberNumberingRuleBulkImportView(LibreNMSGenericWritePermissionMixin, generic.BulkImportView):
+class VCMemberNumberingRuleBulkImportView(
+    _RefuseCsvRegexColumnsMixin, LibreNMSGenericWritePermissionMixin, generic.BulkImportView
+):
     """Provides a view for bulk importing VCMemberNumberingRule objects."""
 
     queryset = VCMemberNumberingRule.objects.all()
     model_form = VCMemberNumberingRuleImportForm
+    verbatim_fields = ("device_type_pattern",)
 
 
 class VCMemberNumberingRuleView(LibreNMSGenericPermissionMixin, generic.ObjectView):
