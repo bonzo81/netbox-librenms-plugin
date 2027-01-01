@@ -1224,6 +1224,27 @@ def test_history_restores_the_filter_controls_with_the_results(page):
     expect(page.locator("#id_interfaces_q")).to_have_value("xe")
 
 
+def test_history_reloads_rows_that_were_waiting_for_member_verification(page):
+    held = _serve_filter_tab(page)
+    pending = []
+    page.route("**/verify", lambda route: pending.append(route))
+    page.locator("#interface-sync-content-results").evaluate(
+        "(target, html) => target.insertAdjacentHTML('beforeend', html)", _cable_row_page(filter_active=True)
+    )
+    page.evaluate("handleCableChange(document.getElementById('member-select'), '8')")
+    expect(page.locator("[data-verify-locked]")).to_have_count(1)
+    page.fill("#id_interfaces_q", "eth")
+    _answer(_next_request(page, held, 1))
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
+
+    with page.expect_request(lambda request: request.is_navigation_request() and request.url.startswith(PAGE_URL)):
+        page.go_back()
+    page.wait_for_load_state()
+
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "")
+    expect(page.locator("[data-verify-locked]")).to_have_count(0)
+
+
 def test_history_restore_binds_the_restored_select_all_control_again(page):
     held = _serve_filter_tab(page)
     page.evaluate(

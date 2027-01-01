@@ -4343,6 +4343,11 @@ document.addEventListener('htmx:historyCacheHit', function (event) {
 });
 
 document.addEventListener('htmx:historyRestore', function () {
+    // A verification request can only update its original controls. Fetch fresh rows for the restored URL.
+    if (document.querySelector('[data-verify-locked], [data-verify-pending]')) {
+        window.location.reload();
+        return;
+    }
     const parameters = new URLSearchParams(window.location.search);
     document.querySelectorAll('.sync-filter-form').forEach(form => {
         [...form.elements].filter(control => control.id && control.name).forEach(control => {
