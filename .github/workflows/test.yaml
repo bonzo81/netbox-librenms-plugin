@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test-netbox:
     runs-on: ubuntu-latest
@@ -25,21 +29,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Each NetBox version runs on the Python version of its netbox-docker image.
           # Floor: min_version = 4.4.0 (gating regression guard).
           - netbox-ref: "v4.4.0"
             python-version: "3.12"
             experimental: false
-          # Current stable (gating).
-          - netbox-ref: "v4.6.5"
-            python-version: "3.12"
+          # Last release of the previous minor version (gating).
+          - netbox-ref: "v4.6.10"
+            python-version: "3.14"
             experimental: false
-          - netbox-ref: "v4.6.5"
-            python-version: "3.13"
+          # Current stable (gating). The end-to-end job uses the same version through the anchor.
+          - netbox-ref: &netbox-stable "v4.7.8"
+            python-version: "3.14"
             experimental: false
-          # Unreleased NetBox — non-gating.
-          - netbox-ref: "main"
-            python-version: "3.13"
-            experimental: true
+            upload-coverage: true
+          # Unreleased NetBox (non-gating).
           - netbox-ref: "main"
             python-version: "3.14"
             experimental: true
@@ -70,11 +74,6 @@ jobs:
           path: netbox-librenms-plugin
           persist-credentials: false
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-
       - name: Checkout NetBox
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,20 +82,20 @@ jobs:
           ref: ${{ matrix.netbox-ref }}
           persist-credentials: false
 
-      - name: Install NetBox LibreNMS Plugin
+      - name: Install uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          activate-environment: true
+
+      - name: Install NetBox and the plugin
         working-directory: netbox-librenms-plugin
-        run: |
-          pip install -e .
-          pip install -r requirements_dev.txt
+        # One resolution: a development requirement that conflicts with a pin of NetBox fails here.
+        run: uv pip install -r ../netbox/requirements.txt -r requirements_dev.txt -e .
 
       - name: Set up configuration
         working-directory: netbox
-        run: |
-          ln -s "$(pwd)/../netbox-librenms-plugin/media/configuration.testing.py" netbox/netbox/configuration.py
-
-          python -m pip install --upgrade pip
-          python -m pip install tblib
-          pip install -r requirements.txt -U
+        run: ln -s "$(pwd)/../netbox-librenms-plugin/media/configuration.testing.py" netbox/netbox/configuration.py
 
       - name: Run tests
         working-directory: netbox-librenms-plugin
@@ -115,7 +114,7 @@ jobs:
       - name: Upload coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         # Upload from exactly one job so the artifact name doesn't collide.
-        if: matrix.netbox-ref == 'v4.6.5' && matrix.python-version == '3.12'
+        if: matrix.upload-coverage
         with:
           name: coverage-report
           path: netbox-librenms-plugin/coverage_html/
@@ -131,15 +130,16 @@ jobs:
           path: netbox-librenms-plugin
           persist-credentials: false
 
-      - name: Set up Python 3.13
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Install uv and Python 3.13
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
+          activate-environment: true
 
       - name: Install Playwright
         working-directory: netbox-librenms-plugin
         run: |
-          pip install -r requirements_dev.txt
+          uv pip install -r requirements_dev.txt
           python -m playwright install --with-deps chromium
 
       - name: Run browser tests
@@ -161,8 +161,7 @@ jobs:
           # Floor: min_version = 4.4.0.
           - netbox: "v4.4.0"
             experimental: false
-          # Latest stable netbox-docker image.
-          - netbox: "v4.7"
+          - netbox: *netbox-stable
             experimental: false
           - netbox: "snapshot"
             experimental: true
@@ -173,11 +172,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
+      - name: Install uv and Python 3.13
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
@@ -186,11 +182,11 @@ jobs:
         # Playwright downloads its own Chromium, so the Google Chrome source is not needed.
         run: |
           sudo rm -f /etc/apt/sources.list.d/google-chrome.list /etc/apt/sources.list.d/google-chrome.sources
-          uv run --system-certs --no-project --with-requirements tests/e2e/requirements.txt \
+          uv run --no-project --with-requirements tests/e2e/requirements.txt \
             playwright install --with-deps chromium
 
       - name: Build the plugin wheel
-        run: uv build --system-certs --wheel
+        run: uv build --wheel
 
       - name: Start the end-to-end stack
         run: tests/e2e/setup.sh
@@ -199,7 +195,7 @@ jobs:
 
       - name: Run end-to-end tests
         run: >-
-          uv run --system-certs --no-project --with-requirements tests/e2e/requirements.txt
+          uv run --no-project --with-requirements tests/e2e/requirements.txt
           pytest -c tests/e2e/pytest.ini tests/e2e -v
 
       - name: Upload Playwright traces

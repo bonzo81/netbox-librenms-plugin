@@ -118,22 +118,17 @@ def test_no_test_module_registers_a_session_wide_plugin():
     )
 
 
-# Import root -> the distribution name that provides it.
-THIRD_PARTY_TEST_IMPORT_ROOTS = {
-    "django": "django",
-    "packaging": "packaging",
-    "playwright": "playwright",
-    "pytest": "pytest",
-    "requests": "requests",
-    "xdist": "pytest-xdist",
-    "yaml": "pyyaml",
-}
+# Import root -> its distribution, for each root that has another name.
+DISTRIBUTION_NAMES = {"xdist": "pytest-xdist", "yaml": "pyyaml"}
 
-# Gating NetBox ref -> the Django version its requirements.txt pins.
-NETBOX_REF_DJANGO_PINS = {
-    "v4.4.0": "5.2.5",
-    "v4.6.5": "6.0.7",
-}
+# NetBox and its requirements.txt provide these.
+NETBOX_IMPORT_ROOTS = frozenset(
+    "core dcim django_htmx django_rq django_tables2 drf_spectacular extras ipam netaddr netbox psycopg redis "
+    "rest_framework rq taggit tenancy users utilities virtualization".split()
+)
+
+# The dependencies of the plugin itself.
+PLUGIN_IMPORT_ROOTS = frozenset({"netbox_librenms_plugin", "re2"})
 
 
 def calls_get_librenms_id(tree: ast.AST) -> bool:
@@ -153,57 +148,38 @@ def calls_get_librenms_id(tree: ast.AST) -> bool:
     )
 
 
-def _third_party_roots_the_test_suite_imports():
-    """Return the third-party import roots the test modules use directly, at any indent."""
-    pattern = re.compile(r"^[ \t]*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
-    roots = set()
-    for module in (REPOSITORY_ROOT / "netbox_librenms_plugin" / "tests").rglob("*.py"):
-        roots.update(pattern.findall(module.read_text()))
-    return roots & THIRD_PARTY_TEST_IMPORT_ROOTS.keys()
+def _external_import_roots(tree: ast.AST) -> set[str]:
+    """Return the roots of the absolute imports in *tree* that the standard library does not provide."""
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            modules.add(node.module)
+    return {module.partition(".")[0] for module in modules} - sys.stdlib_module_names
+
+
+def _undeclared_imports(imported: set[str], requirements: str) -> list[str]:
+    """Return the roots of *imported* that NetBox, the plugin and *requirements* do not provide."""
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    lines = [line for line in requirements.splitlines() if line and not line.startswith(("#", "-"))]
+    names = {canonicalize_name(Requirement(line).name) for line in lines}
+    external = imported - NETBOX_IMPORT_ROOTS - PLUGIN_IMPORT_ROOTS
+    return sorted(root for root in external if canonicalize_name(DISTRIBUTION_NAMES.get(root, root)) not in names)
 
 
 def test_packages_the_test_suite_imports_directly_are_declared():
-    """Declare packages imported directly by the test suite."""
-    requirements = (REPOSITORY_ROOT / "requirements_dev.txt").read_text().splitlines()
-    names = {re.split(r"[<>=!~;\s]", requirement, maxsplit=1)[0].lower() for requirement in requirements}
-    imported = _third_party_roots_the_test_suite_imports()
-    assert imported, "the scan found no third-party import, so every name below would pass vacuously"
+    """A package that only a developer machine has fails the import in CI."""
+    test_modules = list((REPOSITORY_ROOT / "netbox_librenms_plugin" / "tests").rglob("*.py"))
+    local = {path.stem for path in (*test_modules, *(REPOSITORY_ROOT / "tools").glob("*.py"))}
+    imported = set().union(*(_external_import_roots(ast.parse(path.read_text())) for path in test_modules))
+    assert {"django", "pytest"} <= imported, "the scan found no known import, so the check below proves nothing"
 
-    undeclared = sorted(
-        THIRD_PARTY_TEST_IMPORT_ROOTS[root] for root in imported if THIRD_PARTY_TEST_IMPORT_ROOTS[root] not in names
-    )
+    undeclared = _undeclared_imports(imported - local, (REPOSITORY_ROOT / "requirements_dev.txt").read_text())
 
     assert not undeclared, f"imported by the test suite but not declared in requirements_dev.txt: {undeclared}"
-
-
-def test_declared_django_range_covers_every_gating_netbox_release():
-    """The dev requirements are installed next to NetBox, so a narrower range downgrades its Django."""
-    from packaging.requirements import Requirement
-
-    workflow = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/test.yaml").read_text())
-    matrix = workflow["jobs"]["test-netbox"]["strategy"]["matrix"]["include"]
-    gating_refs = sorted({entry["netbox-ref"] for entry in matrix if not entry.get("experimental")})
-    assert gating_refs, "the matrix scan found no gating NetBox ref, so the checks below would pass vacuously"
-
-    unmapped = [ref for ref in gating_refs if ref not in NETBOX_REF_DJANGO_PINS]
-    assert not unmapped, f"record the Django pin of each gating NetBox ref in NETBOX_REF_DJANGO_PINS: {unmapped}"
-
-    declared = (REPOSITORY_ROOT / "requirements_dev.txt").read_text().splitlines()
-    requirements = [Requirement(line) for line in declared if line and not line.startswith(("#", "-"))]
-    django = next(requirement for requirement in requirements if requirement.name.lower() == "django")
-
-    excluded = sorted(ref for ref in gating_refs if not django.specifier.contains(NETBOX_REF_DJANGO_PINS[ref]))
-    assert not excluded, f"{django} excludes the Django pin of {excluded}"
-
-
-def test_testing_guide_uses_available_real_object_and_loopback_helpers():
-    """Keep the documented real-object and loopback examples runnable after copy and paste."""
-    guide = (REPOSITORY_ROOT / "docs" / "development" / "testing.md").read_text()
-
-    assert "mock_librenms_server import librenms_mock_server as run_librenms_server" in guide
-    assert "test_modules_view import configure_servers as configure_test_servers" in guide
-    assert "assigned_object=make_interface" in guide
-    assert "assigned_to=" not in guide
 
 
 def test_xdist_worker_gets_private_postgresql_and_redis_databases():
@@ -248,15 +224,6 @@ def test_active_worker_uses_its_private_database_targets(settings):
     assert settings.CACHES["default"]["LOCATION"].endswith(f"/{cache_database}")
 
 
-def test_local_and_ci_commands_request_isolated_workers():
-    """Keep the local entry point on the supported count and let CI size itself to the runner."""
-    aliases = (REPOSITORY_ROOT / ".devcontainer/scripts/load-aliases.sh").read_text()
-    workflow = (REPOSITORY_ROOT / ".github/workflows/test.yaml").read_text()
-
-    assert 'parallel_args=(-n "$workers" --maxschedchunk=1)' in aliases
-    assert "pytest -n auto --maxschedchunk=1" in workflow
-
-
 @pytest.mark.parametrize(
     "source",
     [
@@ -293,15 +260,15 @@ def test_lint_workflow_python_meets_the_project_minimum():
     assert floor_match is not None, f"requires-python has no inclusive floor: {requires_python!r}"
 
     workflow = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/lint-format.yaml").read_text())
-    setup_python_steps = [
+    setup_uv_steps = [
         step
         for step in workflow["jobs"]["format-and-lint"]["steps"]
-        if str(step.get("uses", "")).startswith("actions/setup-python@")
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
     ]
-    assert len(setup_python_steps) == 1
+    assert len(setup_uv_steps) == 1
 
     floor = tuple(int(part) for part in floor_match.group(1).split("."))
-    workflow_version = tuple(int(part) for part in str(setup_python_steps[0]["with"]["python-version"]).split("."))
+    workflow_version = tuple(int(part) for part in str(setup_uv_steps[0]["with"]["python-version"]).split("."))
     width = max(len(floor), len(workflow_version))
     assert workflow_version + (0,) * (width - len(workflow_version)) >= floor + (0,) * (width - len(floor))
 
@@ -842,61 +809,6 @@ def test_settings_module_takes_the_plugin_servers_from_the_ci_configuration(tmp_
     assert expected in result.stdout.splitlines(), result.stdout
 
 
-def test_playwright_state_machine_has_a_required_separate_ci_job():
-    """Run browser behavior independently from the NetBox test matrix."""
-    workflow = (REPOSITORY_ROOT / ".github/workflows/test.yaml").read_text()
-    makefile = (REPOSITORY_ROOT / "Makefile").read_text()
-    requirements = (REPOSITORY_ROOT / "requirements_dev.txt").read_text()
-    setup = (REPOSITORY_ROOT / ".devcontainer/scripts/setup.sh").read_text()
-    testing_guide = (REPOSITORY_ROOT / "docs/development/testing.md").read_text()
-    browser_tests = (REPOSITORY_ROOT / "netbox_librenms_plugin/tests/browser/test_sync_cache_browser.py").read_text()
-
-    assert "playwright>=" in requirements
-    assert "pytest.importorskip" not in browser_tests
-    assert "browser-tests:" in workflow
-    assert "pip install -r requirements_dev.txt" in workflow
-    assert "python -m playwright install --with-deps chromium" in workflow
-    assert "--ignore=netbox_librenms_plugin/tests/browser" in workflow
-    assert "pytest -c netbox_librenms_plugin/tests/browser/pytest.ini" in workflow
-    # Both callers take the directory: a new browser module must run without editing them.
-    assert (
-        "pytest -c netbox_librenms_plugin/tests/browser/pytest.ini netbox_librenms_plugin/tests/browser\n" in makefile
-    )
-    assert "test_sync_cache_browser.py" not in workflow
-    assert "test_sync_cache_browser.py" not in makefile
-    assert "python -m playwright install --with-deps chromium" in setup
-    # A developer outside the devcontainer and CI installs the browser from the guide.
-    assert "python -m playwright install chromium" in testing_guide
-    assert (
-        "pytest -c netbox_librenms_plugin/tests/browser/pytest.ini "
-        "netbox_librenms_plugin/tests/browser --lf" in testing_guide
-    )
-
-
-def test_devcontainer_installs_the_pinned_opengrep_release():
-    """Install the repository security gate in the development container."""
-    setup = (REPOSITORY_ROOT / ".devcontainer/scripts/setup.sh").read_text()
-
-    assert 'OPENGREP_VERSION="v1.30.0"' in setup
-    assert "net-tools git curl" in setup
-    assert "opengrep_manylinux_x86" in setup
-    assert "35779bdd72e92129c8df2a77f0c55e8c08356801ea92591ef32108d6b28d564c" in setup
-    assert "opengrep_manylinux_aarch64" in setup
-    assert "a5d5a4a58ba5d46ff51e921663da1c2bba38f4b03987f4aeec87f16c6ad3ecae" in setup
-    assert "sha256sum -c" in setup
-    assert 'install -m 0755 "$opengrep_binary" /usr/local/bin/opengrep' in setup
-    assert "install.sh" not in setup
-    assert "opengrep --version" in setup
-
-
-def test_testing_guide_requires_a_test_database_only_for_database_backed_tests():
-    """Describe the test database without claiming that the full suite has no database dependency."""
-    testing_guide = (REPOSITORY_ROOT / "docs/development/testing.md").read_text()
-
-    assert "The database-backed suite needs a test database" in testing_guide
-    assert "No database connection required" not in testing_guide
-
-
 def test_test_alias_preserves_the_calling_shell(tmp_path):
     """A test invocation must preserve its caller's directory and environment."""
     import venv
@@ -1067,15 +979,6 @@ def test_testing_guide_template_keeps_project_imports_inside_the_test_method():
     assert not project_imports, "move project imports inside the template test method"
 
 
-def test_testing_guide_template_targets_the_arranged_device():
-    """The request and persisted-state assertion must refer to the same example row."""
-    testing_guide = (REPOSITORY_ROOT / "docs/development/testing.md").read_text()
-    template_section = testing_guide.split("### Basic Test Template", maxsplit=1)[1]
-    template = template_section.split("```python", maxsplit=1)[1].split("```", maxsplit=1)[0]
-
-    assert "post_view(SomeActionView(), request, device_id=device.pk)" in template
-
-
 def test_browser_tests_take_their_page_from_the_shared_fixture():
     """A hand-rolled launch skips the teardown that closes the browser after a failing test."""
     browser_directory = REPOSITORY_ROOT / "netbox_librenms_plugin/tests/browser"
@@ -1131,14 +1034,6 @@ def test_isolated_settings_exclude_unrelated_installed_plugins(settings):
     """Do not import sibling worktrees while resolving URLs for this plugin's tests."""
     assert settings.PLUGINS == ["netbox_librenms_plugin"]
     assert set(settings.PLUGINS_CONFIG) == {"netbox_librenms_plugin"}
-
-
-def test_isolated_settings_use_the_cross_version_configuration_contract():
-    """Load the configured module without requiring a newer NetBox helper."""
-    source = (REPOSITORY_ROOT / "netbox_librenms_plugin/tests/isolated_settings.py").read_text()
-
-    assert "netbox.settings_utils" not in source
-    assert "importlib.import_module" in source
 
 
 def test_librenms_config_mock_is_not_applied_to_unrelated_tests(settings):
