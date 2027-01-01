@@ -1001,6 +1001,21 @@ class TestWriters:
             (legacy,),
         )
 
+    @pytest.mark.parametrize(("stored", "incoming"), [("XABC", "XXABC"), ("XXABC", "XABC")])
+    def test_a_repeated_prefix_refuses_a_device_assignment_in_either_order(self, stored, incoming):
+        from netbox_librenms_plugin.serial_identity import UNCERTAIN_HOLDER, SerialRules, device_assignment
+
+        maker = _manufacturer("repeated-prefix")
+        _rules_only((r"^X(.+)$", r"\1", None))
+        holder = _device_of(maker, "prefix-holder", stored)
+        writer = _device_of(maker, "prefix-writer", "")
+
+        assignment = device_assignment(writer, incoming, rules=SerialRules.load())
+
+        assert assignment.value is None
+        assert assignment.conflict.reason == UNCERTAIN_HOLDER
+        assert assignment.conflict.uncertain == (holder,)
+
     def test_the_write_lookup_refuses_an_unavailable_writer_context(self):
         from netbox_librenms_plugin.serial_identity import (
             ResolutionKind,
@@ -1156,18 +1171,18 @@ def test_a_locked_lookup_keeps_a_holder_whose_device_type_changed_during_the_loc
     from dcim.models import Device
     from django.db import transaction
 
-    from netbox_librenms_plugin.serial_identity import resolve_device
+    from netbox_librenms_plugin.serial_identity import resolve_devices
 
-    _rules_only((SEEDED, r"\1", None))
     holder = _device_of(_manufacturer("lock-wait"), "lock-wait-holder", "LOCKWAIT-SN1")
     new_type = _device_of(_manufacturer("lock-wait-new"), "lock-wait-other", "").device_type
+    _rules_only((r"^LOCKWAIT-(SN1)$", r"\1", new_type.manufacturer))
     pid = SimpleQueue()
 
     def locked_lookup():
         try:
             pid.put(backend_pid(connection))
             with transaction.atomic():
-                return resolve_device("LOCKWAIT-SN1", lock=True)
+                return resolve_devices(["LOCKWAIT-SN1", "SN1"], lock=True)
         finally:
             connection.close()
 
@@ -1182,4 +1197,5 @@ def test_a_locked_lookup_keeps_a_holder_whose_device_type_changed_during_the_loc
         found = lookup.result(timeout=10)
 
     # The holder still has the serial, and its context comes from the type that the other session committed.
-    assert (found.object, found.object and found.object.device_type) == (holder, new_type)
+    assert found["LOCKWAIT-SN1"].object.device_type == new_type
+    assert found["SN1"].object == holder

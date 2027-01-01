@@ -533,6 +533,14 @@ def _row_candidates(stored, context, by_key, by_own_key, writer) -> tuple:
     return tuple(dict.fromkeys(candidates))
 
 
+def _uncertain_candidates(stored, context, writer, by_own_key, uncertain):
+    """Either row can store the other row's key when a rule changes its own output."""
+    possible = by_own_key.get(stored, ())
+    if writer is not None and (key := context._key(stored)) in uncertain and key not in possible:
+        return (*possible, key)
+    return possible
+
+
 def _drop_settled(value, probes, by_key, by_own_key):
     """Remove *value* from its key lists: two holders settle it as Ambiguous, so a later row does not read it."""
     for bucket in (by_key, by_own_key):
@@ -609,7 +617,7 @@ def _resolve(
                         _drop_settled(value, probes, by_key, by_own_key)
                     if writer is not None and _writer_only_match(stored, value, context, writer):
                         uncertain[value].append(row)
-            for value in by_own_key.get(stored, ()):
+            for value in _uncertain_candidates(stored, context, writer, by_own_key, uncertain):
                 if row.pk not in matched_pks[value]:
                     uncertain[value].append(row)
             # The read goes on after the count is settled: a later row can have an Unavailable context.
