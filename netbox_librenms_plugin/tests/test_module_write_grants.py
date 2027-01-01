@@ -3896,6 +3896,7 @@ def _flag_guard_records():
         {
             "status": "No Bay",
             "holder_hint_present": True,
+            "carrier_rule_manufacturer": 4,
             "device_empty_bay_names": ["RE0"],
             "mappable_bay_names": ["RE0"],
             "mapping_source_name": "Routing Engine 0",

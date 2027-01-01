@@ -95,7 +95,6 @@ def _fix_link_manufacturers(html, index, *paths):
         for path in paths
         for href in re.findall(rf'href="([^"]*{path}[^"]*)"', row)
     ]
-    assert len(queries) == len(paths), row
     return [query.get("manufacturer", []) for query in queries]
 
 
@@ -135,7 +134,7 @@ def test_the_no_bay_link_carries_the_device_manufacturer_only_with_view_or_chang
 
 @pytest.mark.parametrize("maker_grant", [None, "view", "change", "view-others"])
 def test_the_rule_links_carry_the_device_manufacturer_only_with_view_or_change_on_it(maker_grant):
-    """Add Carrier Rule omits a hidden maker; Mark Built-in needs it, because it limits the rule that hides units."""
+    """Offer a manufacturer-specific rule only when the user can see its manufacturer."""
     from dcim.models import Interface, ModuleBay
 
     from netbox_librenms_plugin.models import CarrierAutoInstallRule, InventoryIgnoreRule
@@ -152,6 +151,7 @@ def test_the_rule_links_carry_the_device_manufacturer_only_with_view_or_change_o
 
     maker = str(device.device_type.manufacturer_id)
     seen = maker_grant in {"view", "change"}
-    assert _fix_link_manufacturers(html, SLOT_A, "carrier-auto-install-rules/add") == [[maker] if seen else []]
+    assert "see actions to add a rule" not in html
+    assert _fix_link_manufacturers(html, SLOT_A, "carrier-auto-install-rules/add") == ([[maker]] if seen else [])
     assert (reverse("plugins:netbox_librenms_plugin:inventoryignorerule_add") in html) is seen
     assert f"manufacturer={maker}" in html if seen else "manufacturer=" not in html

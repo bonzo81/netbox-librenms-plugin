@@ -581,7 +581,7 @@ class LibreNMSModuleTable(tables.Table):
         if record.get("holder_hint_present") and not record.get("carrier_install_options"):
             possible_carrier_html = mark_safe(
                 ' <span class="badge bg-info text-white"'
-                ' title="Possible missing carrier/holder module — see actions to add a rule">'
+                ' title="Possible missing carrier/holder module">'
                 '<i class="mdi mdi-puzzle-outline"></i> Possible Carrier?</span>'
             )
         else:
@@ -1181,13 +1181,12 @@ class LibreNMSModuleTable(tables.Table):
             and record.get("holder_hint_present")
             and not record.get("carrier_install_options")
             and getattr(self, "can_add_carrier_rule", False)
+            and (manufacturer_pk := record.get("carrier_rule_manufacturer"))
             and offered("add-carrier-rule")
         ):
             base_url = reverse("plugins:netbox_librenms_plugin:carrierautoinstallrule_add")
             return_url = getattr(self, "return_url", "") or ""
-            params = {}
-            if manufacturer_pk := record.get("carrier_rule_manufacturer"):
-                params["manufacturer"] = manufacturer_pk
+            params = {"manufacturer": manufacturer_pk}
             phys_class = (record.get("item_class") or "").strip()
             if phys_class:
                 params["librenms_child_class"] = phys_class
