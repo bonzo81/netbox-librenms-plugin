@@ -533,10 +533,10 @@ def _row_candidates(stored, context, by_key, by_own_key, writer) -> tuple:
     return tuple(dict.fromkeys(candidates))
 
 
-def _uncertain_candidates(stored, context, writer, by_own_key, uncertain):
+def _uncertain_candidates(stored, context, writer, by_own_key, unsettled):
     """Either row can store the other row's key when a rule changes its own output."""
     possible = by_own_key.get(stored, ())
-    if writer is not None and (key := context._key(stored)) in uncertain and key not in possible:
+    if writer is not None and (key := context._key(stored)) in unsettled and key not in possible:
         return (*possible, key)
     return possible
 
@@ -586,7 +586,7 @@ def _resolve(
     matched_pks = {value: set() for value in open_values}
     uncertain = {value: [] for value in open_values}
     by_key = _values_by_key(open_values, probes)
-    saturated = 0
+    unsettled = set(open_values)
     unavailable = {}
     complete = True
     # One client-side read: a server-side cursor plans for its first rows and can leave the trigram index.
@@ -613,15 +613,15 @@ def _resolve(
                     matches[value].append(row)
                     matched_pks[value].add(row.pk)
                     if len(matches[value]) == _AMBIGUOUS_AT:
-                        saturated += 1
+                        unsettled.remove(value)
                         _drop_settled(value, probes, by_key, by_own_key)
                     if writer is not None and _writer_only_match(stored, value, context, writer):
                         uncertain[value].append(row)
-            for value in _uncertain_candidates(stored, context, writer, by_own_key, uncertain):
+            for value in _uncertain_candidates(stored, context, writer, by_own_key, unsettled):
                 if row.pk not in matched_pks[value]:
                     uncertain[value].append(row)
             # The read goes on after the count is settled: a later row can have an Unavailable context.
-            complete = saturated < len(open_values)
+            complete = bool(unsettled)
     for value in open_values:
         if value in unavailable:
             results[value] = Resolution(ResolutionKind.UNAVAILABLE, reason=unavailable[value])
@@ -720,7 +720,13 @@ def assignment_lock(serials: Iterable, *, model, rules: SerialRules) -> None:
     label = model._meta.label_lower
     # Text first: the probe map keys on the value, and the JSON numbers 123 and 123.0 are one Python key.
     texts = [_text(serial) for serial in serials]
-    identities = {f"{_LOCK_PREFIX}:{label}:{key}" for keys in _probe_keys(texts, rules).values() for key in keys}
+    # A legacy row can store another serial's key, so its original text must share that lock.
+    identities = {
+        f"{_LOCK_PREFIX}:{label}:{key}"
+        for text, keys in _probe_keys(texts, rules).items()
+        if keys
+        for key in keys | {text}
+    }
     for identity in sorted(identities, key=advisory_lock_key):
         acquire_advisory_transaction_lock(identity)
 

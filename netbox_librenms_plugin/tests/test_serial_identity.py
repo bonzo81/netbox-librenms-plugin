@@ -634,6 +634,7 @@ class TestLookup:
             (found[spelling].kind, len(found[spelling].matches), found[spelling].complete) for spelling in spellings
         } == {(ResolutionKind.AMBIGUOUS, 2, False)}
         assert found["UNHELD-SN9"].kind is ResolutionKind.NO_MATCH
+        assert all(not found[value].uncertain for value in spellings)
         assert sum(read) <= 2 * len(spellings), sum(read)
 
     def test_the_query_and_every_trigram_index_use_one_trimmed_expression(self):
@@ -1000,6 +1001,33 @@ class TestWriters:
             UNCERTAIN_HOLDER,
             (legacy,),
         )
+
+    def test_repeated_prefix_writers_share_a_transaction_lock(self):
+        from dcim.models import Device
+        from django.db import OperationalError, transaction
+
+        from netbox_librenms_plugin.serial_identity import SerialRules, assignment_lock
+        from netbox_librenms_plugin.tests.lock_conflict_helpers import lock_timeout, raised_sqlstates
+
+        _rules_only((r"^X(.+)$", r"\1", None))
+        rules = SerialRules.load()
+        assignment_lock(["XABC"], model=Device, rules=rules)
+
+        def second_writer():
+            try:
+                with (
+                    lock_timeout(500),
+                    raised_sqlstates() as states,
+                    pytest.raises(OperationalError),
+                    transaction.atomic(),
+                ):
+                    assignment_lock(["XXABC"], model=Device, rules=rules)
+                return states
+            finally:
+                connection.close()
+
+        with bounded_executor(max_workers=1) as executor:
+            assert executor.submit(second_writer).result(timeout=5) == ["55P03"]
 
     @pytest.mark.parametrize(("stored", "incoming"), [("XABC", "XXABC"), ("XXABC", "XABC")])
     def test_a_repeated_prefix_refuses_a_device_assignment_in_either_order(self, stored, incoming):
