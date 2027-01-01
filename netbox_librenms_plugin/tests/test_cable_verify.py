@@ -776,6 +776,7 @@ def _controller_advertises_its_host(tag, neighbour):
     Return a local device and the devices that the name of OOB controller 42 matches over LLDP.
 
     *neighbour* adds an unrelated device with a matching name, or puts the controller link on the chassis master.
+    In "same-name-other-site", duplicate names alone block the lookup. The other cases isolate the controller check.
     "host-not-named" gives the host another name, so only the unrelated device matches the advertised name.
     "vm-holds-link" puts the controller link on a VM, so the device with the advertised name is unrelated.
     """
