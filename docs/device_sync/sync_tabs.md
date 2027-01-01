@@ -12,9 +12,9 @@ The Interfaces, Cables, IP Addresses and VLANs tabs have a filter above the tabl
 
 - **Search** finds the rows where any column shows the text: the cell text, the selected option of a dropdown, and the status and action labels. It does not search tooltips or options that are not selected. Upper and lower case and extra spaces do not matter.
 - **Sync state** shows the matching, the mismatched, or the not-in-NetBox rows. Each tab below says what these states mean for its rows. A row in no state shows only under **All**.
-- **Filters** opens one field for each column. Search, Sync state and the column fields must all match.
+- **Filters** opens fields for supported columns. **Search** also checks columns without a field, such as VRF and status on IP Addresses and status on VLANs. Search, Sync state and the column fields must all match.
 
-Search submits the filters automatically 400 ms after your last input. Sync state submits the filters when you select a state. Select **Apply** or press Enter to apply column filters. Enter in a filter field never starts a sync. While the page waits for the response to a request, for example a sync, no filter submits by itself: press Enter to apply the search text. **Sync state** goes back to its last value, so select the state again after the response. **Clear filters** removes the filters of that tab.
+Search submits the filters automatically 400 ms after your last input. Sync state submits the filters when you select a state. Select **Apply** or press Enter to apply column filters. Enter in a filter field never starts a sync. While the page waits for the response to a request, for example a sync, no filter submits by itself. Wait for the response before you press Enter. If the response replaced the form, enter the search text again. **Sync state** goes back to its last value, so select the state again after the response. **Clear filters** removes the filters of that tab.
 
 The filters are part of the page URL. Paging, sorting, the page size, refreshing, syncing and the confirmation dialogs keep the filters of every tab. A refresh or a sync also keeps the page, or shows the last page when the page no longer exists. A new filter starts at the first page. These changes reset more:
 
@@ -64,7 +64,7 @@ A VLAN without a group matches only when it has no site or the device's site, as
 
 Interface VLAN assignments are handled by the Interfaces tab rather than this tab.
 
-In the [filter](#filters), **Sync state** shows the VLANs that NetBox has with the same name, with another name, or does not have. A VLAN with an invalid or duplicate VID is in no state. On the Interfaces tab, the VLAN modal option that applies the groups to all interfaces saves them for the whole device, on every page and in every filter.
+In the [filter](#filters), **Sync state** shows the VLANs that NetBox has with the same name, with another name, or does not have. A VLAN with an invalid or duplicate VID is in no state. On the Interfaces tab, the VLAN modal option that applies the groups to all interfaces saves them for the whole device, on every page and in every filter. If a group is outside the scope of an interface, that interface keeps its automatic selection.
 
 ## Modules
 
