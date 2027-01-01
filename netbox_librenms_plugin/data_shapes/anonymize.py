@@ -17,7 +17,9 @@ Use find_pii to check the result for residual identifying data.
 import hashlib
 import ipaddress
 import re
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import NamedTuple
 
 from netbox_librenms_plugin.constants import (
@@ -281,7 +283,7 @@ _IP_EXEMPT_KEYS = (
     | MODEL_KEYS
 )
 
-# Known interface-name prefixes (junos / cisco ios-xe-xr / nokia / cumulus-arcos / linux). A name
+# Known interface-name prefixes (junos / cisco ios-xe-xr / nokia / cumulus-arcos / linux / routeros). A name
 # is a "real port" iff it's slot notation (1/1/c31/3, A/1) or one of these prefixes immediately
 # followed by an optional '-' and a digit. Anything else (custom names like "AORTA-SSP-CUSTOMER-1",
 # "to_core-rtr", "IXIA") is pseudonymized. Alternation backtracks, so prefix order doesn't matter.
@@ -292,9 +294,10 @@ _IF_PREFIXES = (
     "ge|xe|et|fe|ae|irb|lo|em|fxp|gr|ip|lt|mt|pp|st|vcp|vme|fab|gre|ipip|pime|pimd|cbp|pip|esi|"
     "fti|sp|dsc|lsi|mtun|vt|esa|lag|demux|"
     "swp|bond|eth|ens|eno|enp|veth|mgmt|vni|br|"
-    "Gi|Te|Fa|Hu|Fo|Twe|Eth|Po|BE|Lo|Tu|Se|nve|BVI|Null"
+    "Gi|Te|Fa|Hu|Fo|Twe|Eth|Po|BE|Lo|Tu|Se|nve|BVI|Null|"
+    "ether|sfp|sfp-sfpplus|sfpplus|qsfpplus|qsfp28|qsfp56-dd|combo|wlan|wifi|lte"
 )
-# Junos pseudo-interfaces whose base name carries no slot/digit (irb, jsrv, dsc, ...). Without a
+# Junos pseudo-interfaces whose base name carries no slot/digit. Without a
 # dedicated rule the general "prefix + digit" shape below never matches them, so a base/sub-unit
 # pair like jsrv <-> jsrv.1 anonymizes to two unrelated iface-<hash> values and the resolver's
 # name-based sub-unit pairing (low_name startswith high_name + '.') is lost. Match the bare base
@@ -323,14 +326,42 @@ _LINUX_PREDICTABLE_IF_RE = r"(?:eno\d+|ens\d+(?:f\d+)?|enp\d+s\d+(?:f\d+)?)(?:np
 # dropped the ambiguous token. The rest (sit0, tunl0, erspan0) matched no rule at all and were
 # hashed, losing the pairing a tunnel name carries. Matched first so the full name survives.
 _LINUX_TUNNEL_IF_RE = r"(?:ip6gretap|ip6gre|ip6tnl|gretap|erspan|tunl|sit|ipip|gre)\d+"
+# XOS port number, slot:port or Mgmt as a complete token; the bounds keep circuit IDs, MACs and IPv6 out.
+_XOS_PORT_RE = r"(?:[1-9]\d{0,2}(?::[1-9]\d{0,2})?|Mgmt)(?![\w/.:-])"
 
 _PORT_TOKEN_RE = re.compile(
     rf"^(?:(?:{_DIGITLESS_IF_NAMES})(?:\.\d+)?(?![\w/.:-])"
     rf"|(?:swp\d+s\d+)[\d/.:-]*"
     rf"|(?:{_LINUX_TUNNEL_IF_RE})[\d/.:-]*"
     rf"|(?:{_LINUX_PREDICTABLE_IF_RE})[\d/.:-]*"
-    rf"|(?:[A-Za-z]?\d+(?:/[A-Za-z]*\d+)+|[A-Za-z]/\d+|(?:{_IF_PREFIXES})-?\d)[\d/.:-]*)"
+    rf"|(?:[A-Za-z]?\d+(?:/[A-Za-z]*\d+)+|[A-Za-z]/\d+|(?:{_IF_PREFIXES})-?\d)[\d/.:-]*"
+    rf"|{_XOS_PORT_RE})"
 )
+_XOS_PORT_TOKEN_RE = re.compile(_XOS_PORT_RE)
+
+# The complete list of token forms that a recording keeps; _PORT_TOKEN_RE only finds where a token ends.
+# The 10-digit limit fits an ifIndex and excludes a MAC without separators.
+_NUM = r"\d{1,10}"
+_BOUNDED_LINUX_IF_RE = rf"(?:swp\d+s\d+|{_LINUX_TUNNEL_IF_RE}|{_LINUX_PREDICTABLE_IF_RE})".replace(r"\d+", _NUM)
+_PREFIXED = rf"(?:{_IF_PREFIXES})-?{_NUM}"
+_KEPT_PORT_FORM_RE = re.compile(
+    rf"(?:{_DIGITLESS_IF_NAMES})(?:\.{_NUM})?"
+    rf"|{_XOS_PORT_RE}"
+    # Port and lane: sfp28-1, qsfp28-1-1.
+    rf"|{_PREFIXED}-\d{{1,2}}(?:-[1-8])?"
+    # Check Point slot and port with a VLAN: eth1-01.100. The leading zero excludes an IPv4 octet.
+    rf"|{_PREFIXED}-0[1-9]\.{_NUM}"
+    # A name without a slot path, with one sub-unit, one channel, or an alias of a sub-unit.
+    rf"|(?:{_BOUNDED_LINUX_IF_RE}|{_PREFIXED})"
+    rf"(?:\.{_NUM})?(?::\d{{1,3}})?[/.:]?"
+    # Nokia LAG SAP: lag-1:10.100.
+    rf"|lag-?{_NUM}:{_NUM}(?:\.{_NUM})?"
+    # A slot path, with one channel and one sub-unit: xe-0/0/0:1.100, ge100-0/0/38, 1/1/c31/3, A/1.
+    rf"|(?:[A-Za-z]?{_NUM}|[A-Za-z]|{_PREFIXED}(?:-{_NUM})?)(?:/[A-Za-z]?{_NUM})+(?::{_NUM})?(?:\.{_NUM})?[/.:]?"
+)
+# Text that continues an address that the token cut: a hex letter that touches the last digit
+# ("lte0011" + "aaz"), or a whole hex group after a separator ("lte00-11-" + "aa").
+_HEX_CONTINUATION_RE = re.compile(r"(?<=\d)[0-9A-Fa-f]|[0-9A-Fa-f]+(?![0-9A-Za-z])")
 
 
 def _anon_oui(value, salt):
@@ -455,9 +486,38 @@ def _synthetic_mac(value, salt):
 # untrusted), so a sloppy one like "^.+$" would otherwise preserve every free-text label verbatim.
 # Aggregate-numbered, no spaces and no '_' (both mark free text like "to_core-rtr Customer A").
 _LAG_NAME_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./:-]{0,30}\d$")
+# Dotted numbers, alone or after an XOS slot:port, can hold IPv4 octets: the ".N" split must keep no part.
+_DOTTED_NUMBER_RE = re.compile(r"(?:\d+:)?\d+(?:\.\d+)+")
+# A name keeps at most one ".N" sub-unit part: two or more trailing parts can hold IPv4 octets.
+_TWO_SUB_UNITS_RE = re.compile(r"\.\d+\.\d+\Z")
+# Final check: no kept name may hold two or more ".N" parts, or MAC or IPv6 text, anywhere.
+_TWO_DOTTED_PARTS_RE = re.compile(r"\.\d.*\.\d", re.DOTALL)
+_SUB_UNIT_RE = re.compile(rf"(.+)\.({_NUM})", re.DOTALL)
+# No start boundary: a prefix such as "lte" ends in a hex letter, so a boundary would hide "lte2001:...".
+_COLON_RUN_RE = re.compile(r"[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}")
+_INTERFACE_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
+
+
+def _split_sub_unit(name):
+    """Return the base and the number of a name with one ".N" sub-unit part, or None."""
+    match = _SUB_UNIT_RE.fullmatch(name)
+    return match.groups() if match and not _TWO_DOTTED_PARTS_RE.search(name) else None
+
+
+def _interface_token(name, rules):
+    """Return the ``iface-<hash>`` pseudonym of a port name, one for all its upper and lower case spellings."""
+    return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(name.casefold(), rules.salt)}"
 
 
 def _anon_interface_name(value, rules):
+    """Anonymize an ifName/ifDescr, and hash it whole when the result still holds address text."""
+    name = _anon_interface_name_parts(value, rules)
+    if _TWO_DOTTED_PARTS_RE.search(name) or _COLON_RUN_RE.search(name) or _INTERFACE_MAC_RE.search(name):
+        return _interface_token(value, rules)
+    return name
+
+
+def _anon_interface_name_parts(value, rules):
     """
     Anonymize an ifName/ifDescr while preserving the logic-bearing port-name token.
 
@@ -475,13 +535,18 @@ def _anon_interface_name(value, rules):
         str: The preserved token, or a stable pseudonym.
 
     """
+    if _TWO_SUB_UNITS_RE.search(value):
+        return _interface_token(value, rules)
     if ANON_INTERFACE_NAME_RE.fullmatch(value):
         return value
-    if _INTERFACE_IPV4_RE.search(value):
-        return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
+    if _INTERFACE_IPV4_RE.search(value) or _DOTTED_NUMBER_RE.fullmatch(value):
+        return _interface_token(value, rules)
     match = _PORT_TOKEN_RE.match(value)
     if match:
-        token = match.group(0)
+        # The slot-path run can end on the '-' of a free-text tail ("ether1-customer").
+        token = match.group(0).rstrip("-")
+        if not _KEPT_PORT_FORM_RE.fullmatch(token) or _HEX_CONTINUATION_RE.match(value, match.end()):
+            return _interface_token(value, rules)
         # Whole value is a port name → keep it; otherwise it had a free-text tail → keep only
         # the token (e.g. "lag2, IP interface, ** core-rtr ae42 **" → "lag2").
         return token
@@ -491,10 +556,13 @@ def _anon_interface_name(value, rules):
     # stops seeing the aggregate at all — the shape the recording exists to reproduce.
     if _LAG_NAME_SHAPE_RE.match(value) and name_matches_lag_pattern(value, rules.lag_patterns):
         return value
-    base, separator, suffix = value.rpartition(".")
-    if separator and suffix.isdigit() and base:
-        return f"{_anon_interface_name(base, rules)}.{suffix}"
-    return f"{ANON_INTERFACE_NAME_PREFIX}{_hash(value, rules.salt)}"
+    if sub_unit := _split_sub_unit(value):
+        base, unit = sub_unit
+        kept_base = _anon_interface_name(base, rules)
+        # XOS has no ".N" sub-unit, so an XOS base does not keep one.
+        if not _XOS_PORT_TOKEN_RE.fullmatch(kept_base):
+            return f"{kept_base}.{unit}"
+    return _interface_token(value, rules)
 
 
 # A default Avocent serial-port label is a generic, device-agnostic port name: a known serial/console
@@ -819,8 +887,6 @@ def _anon_value(key, value, rules, container=None):  # noqa: C901
         # Pseudonym/scrub rules below operate on real string values; leave empties/sentinels
         # and non-strings (ints, bools, null) untouched so logic-bearing numerics survive.
         return value
-    if key in INTERFACE_NAME_KEYS:
-        return _anon_interface_name(value, rules)
     if key in SERIAL_LABEL_KEYS:
         return _anon_serial_label(value, rules)
     if key in VRF_NAME_KEYS:
@@ -878,6 +944,10 @@ class _Rules(NamedTuple):
     # across recordings: anonymize_recording always passes a fresh dict, and None means "no
     # recording context", which only a direct _Rules() in a test produces.
     doc_ips: dict | None = None
+    # The LibreNMS IDs of the devices whose responses the recording holds.
+    recorded_devices: frozenset = frozenset()
+    # For each device (see _name_owner), the anonymized name of each of its raw port names.
+    interface_names: Mapping[int | str | tuple | None, Mapping[str, str]] = MappingProxyType({})
 
 
 # A serial port_name_pattern is a short template like "ttyS{N}" / "Line {N}" (the model caps it at
@@ -919,13 +989,165 @@ def _compile_serial_default_labels(recording):
     return tuple(compiled)
 
 
+def _is_interface_name(key, value):
+    """Return whether *value* is a port name to anonymize, not an empty value or the "-" sentinel."""
+    return key in INTERFACE_NAME_KEYS and isinstance(value, str) and value not in ("", "-")
+
+
+def _name_owner(key, row, recorded_devices):
+    """
+    Identify the device whose port a name in *row* names.
+
+    Args:
+        key (str): The interface-name key.
+        row (dict): The row that holds the name.
+        recorded_devices (frozenset[int]): The LibreNMS IDs of the devices that the recording holds.
+
+    Returns:
+        int | str | tuple | None: The LibreNMS device ID of a neighbour, or its hostname when LibreNMS
+            does not know it, or the row itself when it has neither. None for a recorded device: a host
+            and its OOB controller share one NetBox device.
+
+    """
+    if key != "remote_port":
+        return None
+    device = _database_id(row.get("remote_device_id"))
+    if device in recorded_devices:
+        return None
+    return device or str(row.get("remote_hostname") or "").strip().casefold() or ("row", id(row))
+
+
+def _collect_interface_names(obj, recorded_devices, found):
+    """Add the ports that hold each raw name to *found*, by device and name; a link adds only the name."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if _is_interface_name(key, value):
+                ports = found[_name_owner(key, obj, recorded_devices)][value]
+                if key != "remote_port":
+                    ports.add(_database_id(obj.get("port_id")) or f"row-{id(obj)}")
+            else:
+                _collect_interface_names(value, recorded_devices, found)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_interface_names(item, recorded_devices, found)
+
+
+def _respell(token, index):
+    """
+    Return *token* with a pattern of upper case letters that is unique to spelling number *index*.
+
+    Raises:
+        RuntimeError: When the letters of *token* cannot spell that many different patterns.
+
+    """
+    chars = []
+    for char in token:
+        if char.isalpha():
+            index, upper = divmod(index, 2)
+            char = char.upper() if upper else char
+        chars.append(char)
+    if index:
+        raise RuntimeError("Cannot keep the spellings of one port name apart; the recording has too many of them")
+    return "".join(chars)
+
+
+def _anon_spellings(names, rules):
+    """
+    Anonymize the spellings of one port name, which differ only in case, so that they still do.
+
+    Args:
+        names (Iterable[str]): The raw spellings.
+        rules (_Rules): The recording-derived rules.
+
+    Returns:
+        dict[str, str]: The anonymized name of each spelling.
+
+    """
+    names = sorted(names)
+    kept = [_anon_interface_name(name, rules) for name in names]
+    # The port-name prefixes are case-sensitive: when one spelling keeps its token, each spelling keeps it.
+    lengths = [len(token) for name, token in zip(names, kept, strict=True) if name.startswith(token)]
+    if lengths:
+        cut = {name: name[: max(lengths)] for name in names}
+        if len({token.casefold() for token in cut.values()}) == 1:
+            return cut
+    # The ".N" of a hashed name stays only when the rules of each spelling keep it.
+    token = kept[0] if len(set(kept)) == 1 else _interface_token(names[0], rules)
+    return {name: _respell(token, index) for index, name in enumerate(names)}
+
+
+def _map_interface_names(ports_by_name, rules):
+    """
+    Map each raw port name of one device to its anonymized name.
+
+    Lookups by name relate two ports that hold one name, and a port "X" to its sub-unit "X.N". The
+    cables tab ignores case and the port relationships do not. So names that differ only in case are
+    spellings of one name: the map keeps them equal without regard to case, and different with it.
+
+    The map must not add a relation, so a shortened name that would have one with another port is
+    hashed whole. A port and its sub-units keep their names only when the recording can keep all of
+    them. Otherwise the port is hashed whole, and each sub-unit takes that pseudonym and its own ".N".
+
+    Args:
+        ports_by_name (dict[str, set]): The ports that hold each raw name. A name that only a link
+            advertises, in each spelling, has no port, and counts as a port of its own.
+        rules (_Rules): The recording-derived rules.
+
+    Returns:
+        dict[str, str]: The anonymized name of each raw name.
+
+    """
+    spellings, ports = defaultdict(set), defaultdict(set)
+    for name, holders in ports_by_name.items():
+        spellings[name.casefold()].add(name)
+        ports[name.casefold()] |= holders
+    sub_units = {}
+    for name in ports_by_name:
+        sub_unit = _split_sub_unit(name)
+        if sub_unit and sub_unit[0].casefold() in ports:
+            sub_units[name] = sub_unit
+            # A sub-unit can spell its port in its own way, so a port and its sub-units share their spellings.
+            spellings[sub_unit[0].casefold()].add(sub_unit[0])
+    for name, (base, unit) in sub_units.items():
+        spellings[name.casefold()] |= {f"{spelling}.{unit}" for spelling in spellings[base.casefold()]}
+    mapped = {}
+    for names in spellings.values():
+        mapped.update(_anon_spellings(names, rules))
+    names_by_kept, sub_units_by_base = defaultdict(set), defaultdict(set)
+    for name, kept in mapped.items():
+        names_by_kept[kept.casefold()].add(name)
+        if sub_unit := _split_sub_unit(kept):
+            sub_units_by_base[sub_unit[0].casefold()].add(name)
+    hashed = set()
+    for kept, names in names_by_kept.items():
+        related = names | sub_units_by_base[kept]
+        holders = set().union(*(ports[name.casefold()] or {name.casefold()} for name in related))
+        # Two spellings of one name are related in the raw names too, so only one exact name for both is new.
+        added = len({name.casefold() for name in related}) > 1 or len({mapped[name] for name in related}) < len(related)
+        if added and len(holders) > 1:
+            hashed |= {name.casefold() for name in related if mapped[name] != name}
+    for name, (base, unit) in sub_units.items():
+        if mapped[name] != f"{mapped[base]}.{unit}":
+            hashed.add(base.casefold())
+    for name in hashed:
+        token = _interface_token(name, rules)
+        mapped.update({spelling: _respell(token, index) for index, spelling in enumerate(sorted(spellings[name]))})
+    mapped.update({name: f"{mapped[base]}.{unit}" for name, (base, unit) in sub_units.items()})
+    return mapped
+
+
 def _walk(obj, rules, container=None):
     """Recursively anonymize a parsed JSON body (dict/list/scalar)."""
     if isinstance(obj, dict):
-        return {
-            k: (_walk(v, rules, k) if isinstance(v, (dict, list)) else _anon_value(k, v, rules, container))
-            for k, v in obj.items()
-        }
+        anonymized = {}
+        for key, value in obj.items():
+            if isinstance(value, (dict, list)):
+                anonymized[key] = _walk(value, rules, key)
+            elif _is_interface_name(key, value):
+                anonymized[key] = rules.interface_names[_name_owner(key, obj, rules.recorded_devices)][value]
+            else:
+                anonymized[key] = _anon_value(key, value, rules, container)
+        return anonymized
     if isinstance(obj, list):
         return [_walk(item, rules, container) for item in obj]
     return obj
@@ -966,9 +1188,16 @@ def anonymize_recording(recording, *, salt="", serial_key=None):
         serial_default_labels=_compile_serial_default_labels(recording),
         doc_ips={},
     )
-    out["responses"] = {
-        database_ids.route(key): _walk(body, rules) for key, body in recording.get("responses", {}).items()
-    }
+    responses = recording.get("responses", {})
+    routes = filter(None, map(_DEVICE_ROUTE_RE.search, responses))
+    recorded_devices = frozenset({_database_id(recording["device_id"]), *(int(route[2]) for route in routes)} - {None})
+    ports_by_name = defaultdict(lambda: defaultdict(set))
+    _collect_interface_names(responses, recorded_devices, ports_by_name)
+    rules = rules._replace(
+        recorded_devices=recorded_devices,
+        interface_names={device: _map_interface_names(names, rules) for device, names in ports_by_name.items()},
+    )
+    out["responses"] = {database_ids.route(route): _walk(body, rules) for route, body in responses.items()}
     expected = recording.get("expected")
     if isinstance(expected, dict):
         out["expected"] = dict(expected)
