@@ -74,7 +74,7 @@ def test_usable_vlan_vid_spellings_round_trip_through_rendered_controls(client, 
     comparison_view = DeviceVLANTableView()
     compared_rows = comparison_view.compare_vlans(
         source_rows,
-        comparison_view._build_vlan_lookup_maps([group]),
+        comparison_view._build_vlan_lookup_maps([group], devices=[]),
         device=device,
     )
     table = LibreNMSVLANTable(compared_rows, vlan_groups=[group])
@@ -95,7 +95,7 @@ def test_usable_vlan_vid_spellings_round_trip_through_rendered_controls(client, 
     client.force_login(make_superuser(f"vid-round-trip-{suffix}-user"))
     verify_response = client.post(
         reverse("plugins:netbox_librenms_plugin:verify_vlan_sync_group"),
-        data=json.dumps({"vid": source_vid, "name": existing.name, "vlan_group_id": group.pk}),
+        data=json.dumps({"device_id": device.pk, "vid": source_vid, "name": existing.name, "vlan_group_id": group.pk}),
         content_type="application/json",
     )
     response = client.post(
@@ -157,7 +157,7 @@ def test_invalid_vlan_vid_rows_render_as_inert_escaped_diagnostics(source_vid, d
                 "vlan_state": "active",
             }
         ],
-        comparison_view._build_vlan_lookup_maps([]),
+        comparison_view._build_vlan_lookup_maps([], devices=[]),
     )
     table = LibreNMSVLANTable(compared_rows)
     request = RequestFactory().get("/")
@@ -199,7 +199,7 @@ def test_duplicate_canonical_vlan_vid_rows_are_blocked_on_render_and_post(client
         {"vlan_vlan": "0501", "vlan_name": "Second duplicate"},
     ]
     comparison_view = DeviceVLANTableView()
-    compared_rows = comparison_view.compare_vlans(source_rows, comparison_view._build_vlan_lookup_maps([]))
+    compared_rows = comparison_view.compare_vlans(source_rows, comparison_view._build_vlan_lookup_maps([], devices=[]))
     table = LibreNMSVLANTable(compared_rows)
     request = RequestFactory().get("/")
     request.user = AnonymousUser()
@@ -601,7 +601,7 @@ def test_vlan_table_renders_each_per_row_action_state():
             {"vlan_vlan": 402, "vlan_name": "Updated name"},
             {"vlan_vlan": 403, "vlan_name": "Already synced"},
         ],
-        comparison_view._build_vlan_lookup_maps([]),
+        comparison_view._build_vlan_lookup_maps([], devices=[]),
     )
     request = RequestFactory().get("/")
     request.user = AnonymousUser()
@@ -639,7 +639,7 @@ def test_vlan_table_row_without_usable_vid_has_no_action(vid):
     comparison_view = DeviceVLANTableView()
     compared_row = comparison_view.compare_vlans(
         [{"vlan_vlan": vid, "vlan_name": "Missing identity"}],
-        comparison_view._build_vlan_lookup_maps([]),
+        comparison_view._build_vlan_lookup_maps([], devices=[]),
     )[0]
     table = LibreNMSVLANTable([compared_row])
 
@@ -724,9 +724,10 @@ def test_verify_vlan_group_returns_the_shared_status_cell(client, sync_actions, 
     from django.urls import reverse
     from ipam.models import VLAN, VLANGroup
 
-    from netbox_librenms_plugin.tests.conftest import make_superuser
+    from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
     from netbox_librenms_plugin.utils import render_vlan_sync_action
 
+    device = make_device(f"verify-per-row-{sync_actions}")
     group = VLANGroup.objects.create(
         name=f"Verify per-row {sync_actions}",
         slug=f"verify-per-row-{str(sync_actions).lower()}",
@@ -735,6 +736,7 @@ def test_verify_vlan_group_returns_the_shared_status_cell(client, sync_actions, 
     client.force_login(make_superuser(f"verify-per-row-{sync_actions}"))
 
     payload = {
+        "device_id": device.pk,
         "vid": "501",
         "name": "Updated name",
         "vlan_group_id": group.pk,

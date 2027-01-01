@@ -245,13 +245,14 @@ class TestSingleInterfaceVerifyEndpoint:
 @pytest.mark.django_db
 class TestVLANVerifyEndpoints:
     def test_vlan_sync_verify_reports_global_name_match(self, client):
+        device = make_device("verify-vlan-global")
         VLAN.objects.create(vid=3201, name="Application", status="active")
         _login(client, "verify-vlan-global-user")
 
         response = _json_post(
             client,
             "verify_vlan_sync_group",
-            {"vid": 3201, "name": "Application", "vlan_group_id": ""},
+            {"device_id": device.pk, "vid": 3201, "name": "Application", "vlan_group_id": ""},
         )
 
         assert response.status_code == 200
@@ -268,12 +269,13 @@ class TestVLANVerifyEndpoints:
         first = VLANGroup.objects.create(name="First Group", slug="first-group")
         second = VLANGroup.objects.create(name="Second Group", slug="second-group")
         VLAN.objects.create(vid=3202, name="Application", group=first, status="active")
+        device = make_device("verify-vlan-group")
         _login(client, "verify-vlan-group-user")
 
         response = _json_post(
             client,
             "verify_vlan_sync_group",
-            {"vid": 3202, "name": "Application", "vlan_group_id": second.pk},
+            {"device_id": device.pk, "vid": 3202, "name": "Application", "vlan_group_id": second.pk},
         )
 
         assert response.status_code == 200

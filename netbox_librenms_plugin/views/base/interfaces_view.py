@@ -736,7 +736,7 @@ class BaseInterfaceTableView(
         # ids plus each group's id and name, so read IPAM as the caller.
         vlan_scope_user = self.vlan_scope_user(request)
         vlan_groups = self.get_vlan_groups_for_devices(vlan_scope_devices, user=vlan_scope_user)
-        lookup_maps = self._build_vlan_lookup_maps(vlan_groups, user=vlan_scope_user)
+        lookup_maps = self._build_vlan_lookup_maps(vlan_groups, devices=vlan_scope_devices, user=vlan_scope_user)
         unscoped_groups = (
             vlan_groups
             if vlan_scope_user is None or vlan_scope_user.is_superuser
@@ -757,12 +757,15 @@ class BaseInterfaceTableView(
         # Restrict a member's maps on first use. Most rows resolve to one member, so rebuilding
         # every lookup dictionary for each member of a large chassis repeated the same indexing.
         restricted_lookup_maps = {}
+        vlan_scope_devices_by_id = {device.pk: device for device in vlan_scope_devices}
 
         def member_lookup_maps(device_id):
             if device_id not in restricted_lookup_maps:
                 device_vlan_groups = vlan_groups_by_device.get(device_id)
                 restricted_lookup_maps[device_id] = (
-                    self.restrict_vlan_lookup_maps(lookup_maps, device_vlan_groups)
+                    self.restrict_vlan_lookup_maps(
+                        lookup_maps, device_vlan_groups, device=vlan_scope_devices_by_id[device_id]
+                    )
                     if device_vlan_groups is not None
                     else {}
                 )

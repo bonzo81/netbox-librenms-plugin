@@ -56,7 +56,9 @@ from ..mixins import (
     NetBoxObjectPermissionMixin,
     VlanAssignmentMixin,
     extract_cached_ports,
+    groupless_vlan_q,
     parse_request_json,
+    preferred_groupless_vlans,
 )
 
 
@@ -263,7 +265,9 @@ class SingleInterfaceVerifyView(
                 # Scope the IPAM reads to the caller: the gate above only checked view_device, and
                 # the response serializes VLAN ids plus each group's id, name and scope.
                 vlan_groups = self.get_vlan_groups_for_device(selected_device, user=request.user)
-                vlan_lookup_maps = self._build_vlan_lookup_maps(vlan_groups, user=request.user)
+                vlan_lookup_maps = self._build_vlan_lookup_maps(
+                    vlan_groups, devices=[selected_device], user=request.user
+                )
                 vlan_group_overrides = cache.get(self.get_vlan_overrides_key(primary_device, server_key)) or {}
                 # Set before the selection call: it validates overrides against this row's groups.
                 port_data["vlan_groups"] = vlan_groups
@@ -596,17 +600,15 @@ class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
         if vlan_group_id not in (None, "") and selected_gid is None:
             return JsonResponse({"status": "error", "message": "Invalid VLAN group ID"}, status=400)
 
-        # Build lookup for the selected group
+        # The VLANs in the selected group, and the VLANs without a group that the device may use.
         visible_vlans = self.restricted_queryset(VLAN)
+        groupless_vids = set(visible_vlans.filter(groupless_vlan_q([device])).values_list("vid", flat=True))
         if selected_gid:
             vlan_group = self.restrict_object_or_404(VLANGroup, pk=selected_gid)
-            # Get VLANs in selected group + global VLANs
             group_vids = set(visible_vlans.filter(group=vlan_group).values_list("vid", flat=True))
-            global_vids = set(visible_vlans.filter(group__isnull=True).values_list("vid", flat=True))
-            available_vids = group_vids | global_vids
+            available_vids = group_vids | groupless_vids
         else:
-            # No group selected - use global VLANs only
-            available_vids = set(visible_vlans.filter(group__isnull=True).values_list("vid", flat=True))
+            available_vids = groupless_vids
 
         # Compute whether VID is missing from selected group
         is_missing = vid not in available_vids
@@ -715,10 +717,9 @@ class VerifyVlanSyncGroupView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
     # A fetch() caller reads the answer, so the middleware answers with a JSON error.
     answers_json = True
 
-    # Read-only verify endpoint that surfaces NetBox VLAN existence + names — require
-    # object-view permission on VLAN (there is no device in scope here, unlike the other
-    # verify views), so an unauthorized caller can't enumerate VLANs/groups.
-    required_object_permissions = {"POST": [("view", VLAN), ("view", VLANGroup)]}
+    # Read-only verify endpoint that surfaces NetBox VLAN existence + names, so an unauthorized
+    # caller can't enumerate VLANs/groups. The device selects the VLANs without a group.
+    required_object_permissions = {"POST": [("view", Device), ("view", VLAN), ("view", VLANGroup)]}
 
     def post(self, request):
         data, err = parse_request_json(request)
@@ -742,14 +743,17 @@ class VerifyVlanSyncGroupView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
         if vlan_group_id not in (None, "") and selected_gid is None:
             return JsonResponse({"status": "error", "message": "Invalid VLAN group ID"}, status=400)
 
-        # Check if VLAN exists in the selected group (or globally)
+        device_id = coerce_model_pk(data.get("device_id"))
+        if device_id is None:
+            return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
+        device = self.restrict_object_or_404(Device, pk=device_id)
+
         visible_vlans = self.restricted_queryset(VLAN)
         if selected_gid:
             vlan_group = self.restrict_object_or_404(VLANGroup, pk=selected_gid)
             netbox_vlan = visible_vlans.filter(vid=vid, group=vlan_group).first()
         else:
-            # No group = global VLANs
-            netbox_vlan = visible_vlans.filter(vid=vid, group__isnull=True).first()
+            netbox_vlan = preferred_groupless_vlans(visible_vlans.filter(groupless_vlan_q([device]), vid=vid)).first()
 
         exists_in_netbox = bool(netbox_vlan)
         name_matches = netbox_vlan.name == librenms_name if netbox_vlan else False

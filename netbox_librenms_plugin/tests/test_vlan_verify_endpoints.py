@@ -243,7 +243,7 @@ class TestVerifyVlanSyncGroupBranches:
     """The VLAN sync tab endpoint gates on IPAM permissions and validates the group id."""
 
     def test_missing_vlan_permissions_are_reported(self, client):
-        """A plugin writer without the IPAM view grants gets 403 before any VLAN is read."""
+        """A plugin writer without the device and IPAM view grants gets 403 before any VLAN is read."""
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
         client.force_login(make_user_with_perms("vlan-sync-verify-gate-user", []))
@@ -251,7 +251,9 @@ class TestVerifyVlanSyncGroupBranches:
         response = _json_post(client, "verify_vlan_sync_group", {"vid": "120", "name": "Users"})
 
         assert response.status_code == 403
-        assert response.json() == {"error": "Missing permissions: ipam.view_vlan, ipam.view_vlangroup"}
+        assert response.json() == {
+            "error": "Missing permissions: dcim.view_device, ipam.view_vlan, ipam.view_vlangroup"
+        }
 
     def test_non_numeric_vlan_group_id_is_rejected(self, client):
         """A VLAN group id that is not an integer returns a structured 400."""
