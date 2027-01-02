@@ -318,7 +318,7 @@ class TestSyncPageRouting:
         assert response.context["serial_stored_form_differs"] is matches
         sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": device.pk})
         assert sync_serial_url in response.content.decode()
-        badge = re.search(rb'<span class="badge text-bg-info ms-1" title=', response.content)
+        badge = re.search(rb'<span class="text-info ms-1" title="NetBox stores ', response.content)
         assert (badge is not None) is matches
 
     @pytest.mark.parametrize(("librenms_serial", "matches"), [("S/N VM-SYNC", True), ("XYZ-VM-SYNC", False)])
@@ -1060,7 +1060,7 @@ class TestVirtualChassisInventory:
         assert response.status_code == 200
         assert response.context["serial_stored_form_differs"] is True
         assert response.context["vc_inventory_serials"] == []
-        badge = re.search(rb'<span class="badge text-bg-info ms-1"[^>]*>', response.content)
+        badge = re.search(rb'<span class="text-info ms-1" title="NetBox stores [^>]*>', response.content)
         assert badge is not None
         # The VC Serials dialog assigns a member serial, so the badge offers no direct sync.
         assert b"Sync to store" not in badge.group()
