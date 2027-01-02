@@ -6,6 +6,7 @@ import pytest
 from django.core.cache import cache
 from django.db import connection
 
+from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     ip_on,
@@ -14,68 +15,68 @@ from netbox_librenms_plugin.tests.conftest import (
     make_ip,
     make_virtual_chassis,
     make_vm,
+    transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown
 
 SERVER_KEY = "test-server"
 
 
+def _broken_serial_rule(tag, *, manufacturer=None):
+    """Store a serial rule whose chain refuses every decision."""
+    from dcim.models import Manufacturer
+
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    vendor = manufacturer or Manufacturer.objects.create(
+        name=f"Broken rule vendor {tag}", slug=f"broken-rule-vendor-{tag}"
+    )
+    rule = NormalizationRule.objects.create(
+        scope="serial", manufacturer=vendor, match_pattern=r"^(.+)-BROKEN$", replacement=r"\1"
+    )
+    # A QuerySet.update() skips clean(), as a rule stored before the replacement check did.
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+    rule.refresh_from_db()
+    return rule
+
+
+def _member_of_a_broken_rule_vendor(device, tag):
+    """Give *device* a type of the vendor whose broken serial rule refuses every decision."""
+    from dcim.models import Device, DeviceType
+
+    vendor = _broken_serial_rule(tag).manufacturer
+    device_type = DeviceType.objects.create(manufacturer=vendor, model=f"Broken {tag}", slug=f"broken-{tag}")
+    Device.objects.filter(pk=device.pk).update(device_type=device_type)
+
+
+def _stray_chassis_member(tag, serial):
+    """Return a chassis member whose chassis names a master outside it, so its serial lookup is Unavailable."""
+    from dcim.models import Device, VirtualChassis
+
+    master = make_device(f"{tag}-master", serial=f"{serial}-MASTER")
+    member = make_device(f"{tag}-member", serial=serial)
+    chassis = make_virtual_chassis(f"{tag}-chassis", member)
+    other = VirtualChassis.objects.create(name=f"{tag}-other")
+    # NetBox refuses this link in clean(), so only a write that skips it stores it.
+    Device.objects.filter(pk=master.pk).update(virtual_chassis=other, vc_position=1)
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+    return member
+
+
 @pytest.mark.django_db
 def test_a_padded_duplicate_serial_is_reported_alongside_the_exact_match():
-    """The caller blocks an import on len(matches) > 1, so a padded twin must not stay hidden."""
-    from netbox_librenms_plugin.utils import find_devices_by_serial
+    """The caller blocks an import on an Ambiguous match, so a padded twin must not stay hidden."""
+    from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
 
     exact = make_device("serial-exact", serial="DUP-SERIAL")
     padded = make_device("serial-padded", serial="  DUP-SERIAL  ")
 
-    matches = find_devices_by_serial("DUP-SERIAL")
+    matches = resolve_device("DUP-SERIAL")
 
-    assert {device.pk for device in matches} == {exact.pk, padded.pk}, (
-        "an exact hit returned early and hid the whitespace-only duplicate"
-    )
-
-
-@pytest.mark.django_db
-def test_trimmed_serial_lookup_uses_expression_index():
-    from netbox_librenms_plugin.utils import find_devices_by_serial
-
-    device = make_device("padded-serial", serial=" \t\n\r\v\fSERIAL-TRIM \t\n\r\v\f")
-    queries = []
-
-    def capture_query(execute, sql, params, many, context):
-        queries.append((sql, params))
-        return execute(sql, params, many, context)
-
-    with connection.execute_wrapper(capture_query):
-        assert find_devices_by_serial("SERIAL-TRIM") == [device]
-
-    fallback_queries = [(sql, params) for sql, params in queries if "BTRIM(" in sql]
-    assert len(fallback_queries) == 1
-    sql, params = fallback_queries[0]
-    # The trim characters come from the captured query, not a literal, so this compares what the
-    # ORM actually sends against what the index stores. Asserting on an EXPLAIN plan instead would
-    # be unsound: on a near-empty table the planner picks any index it likes, so the assertion
-    # passes or fails on table statistics rather than on the index being correct.
-    trim_characters = params[0]
-    index_name = "nblp_dcim_device_serial_trim_idx"
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT indisvalid, indrelid = to_regclass('dcim_device'),
-                   pg_get_expr(indexprs, indrelid)
-            FROM pg_index
-            WHERE indexrelid = to_regclass(%s)
-            """,
-            [index_name],
-        )
-        index = cursor.fetchone()
-    assert index is not None, f"{index_name} is missing; migration 0018 did not run"
-    valid, on_device, expression = index
-    assert valid
-    assert on_device
-    # A drifted expression leaves the index present but unusable for this predicate.
-    assert expression == f"btrim((serial)::text, '{trim_characters}'::text)", expression
+    assert matches.kind is ResolutionKind.AMBIGUOUS
+    assert {device.pk for device in matches.matches} == {exact.pk, padded.pk}
 
 
 @pytest.mark.django_db
@@ -187,6 +188,7 @@ def _validation(*, site=None, device_type=None, role=None, resolved_name="import
         "device_role": {"role": role},
         "platform": {"platform": None},
         "rack": {"rack": None},
+        "write_refusals": [],
     }
     result.update(overrides)
     return result
@@ -279,6 +281,10 @@ class TestLinkNotes:
             ({"host_id": None, "oob_id": 7}, "currently linked to LibreNMS as an OOB controller"),
             ({"host_id": 42, "oob_id": 7}, "currently linked to LibreNMS device #42"),
             ({"host_id": None, "oob_id": None}, "not linked to LibreNMS"),
+            (
+                {"host_id": None, "oob_id": None, "held_elsewhere": True},
+                "linked to LibreNMS through another member of its virtual chassis",
+            ),
             (None, "not linked to LibreNMS"),
         ],
     )
@@ -300,6 +306,7 @@ class TestLinkNotes:
             "host_id": 42,
             "oob_id": 7,
             "oob_type": "idrac",
+            "held_elsewhere": False,
         }
 
 
@@ -514,7 +521,7 @@ class TestDeviceFetching:
         assert cache.get(get_import_device_cache_key(5205, "other-server")) is None
 
     def test_http_fallback_populates_the_import_cache(self, librenms_api):
-        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT, get_import_device_cache_key
         from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
 
         api, server = librenms_api
@@ -523,7 +530,9 @@ class TestDeviceFetching:
         result = fetch_device_with_cache(5206, api)
 
         assert result["hostname"] == "cache-after-live"
-        assert cache.get(get_import_device_cache_key(5206, SERVER_KEY)) == result
+        stored = cache.get(get_import_device_cache_key(5206, SERVER_KEY))
+        assert stored[DEVICE_ROW_FETCHED_AT] > 0
+        assert stored == result
 
 
 @pytest.mark.django_db
@@ -573,14 +582,14 @@ class TestSerialRoleDecision:
             _describe_existing_librenms_link,
             _detect_serial_match_role,
         )
-        from netbox_librenms_plugin.utils import normalize_serial
+        from netbox_librenms_plugin.serial_identity import display
 
         link = _describe_existing_librenms_link(device, SERVER_KEY)
         return _detect_serial_match_role(
             device,
             link,
             payload["hostname"],
-            normalize_serial(payload.get("serial")),
+            display(payload.get("serial")),
             payload,
             SERVER_KEY,
         )
@@ -686,9 +695,14 @@ class TestValidateDeviceForImport:
             "existing_device",
             "existing_match_type",
             "ambiguous_librenms_id",
+            "match_refusal",
             "serial_action",
             "serial_confirmed",
+            "legacy_id_serial_confirmed",
+            "legacy_id_serial_unavailable",
+            "legacy_id_serial_shared",
             "serial_duplicate",
+            "serial_unavailable",
             "serial_conflict",
             "serial_role_choice_available",
             "librenms_id_needs_migration",
@@ -698,10 +712,14 @@ class TestValidateDeviceForImport:
             "name_matches",
             "name_sync_available",
             "suggested_name",
+            "member_name_refusal",
             "device_type_mismatch",
             "naming_criteria",
             "virtual_chassis",
             "issues",
+            "write_refusals",
+            "creates_chassis",
+            "netbox_failed",
             "warnings",
             "site",
             "region",
@@ -774,6 +792,32 @@ class TestValidateDeviceForImport:
         assert result["rack"]["found"] is True
         assert result["cluster"]["found"] is True
         assert result["is_ready"] is False
+
+    @pytest.mark.parametrize(
+        "serial", [True, "S" * 51, "ABC\ud800DEF", "ABC\x00DEF"], ids=["boolean", "too-long", "surrogate", "nul"]
+    )
+    def test_a_serial_that_the_create_refuses_keeps_a_new_device_from_being_ready(self, serial):
+        """The create refuses a serial that is not text or a number, that the database cannot hold, or too long."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_validation_helpers import apply_role_to_validation
+        from netbox_librenms_plugin.serial_identity import stored_form_refusal
+
+        infrastructure = make_device("refused-serial-infrastructure")
+        payload = _device_payload(
+            5406,
+            hostname="refused-serial-device",
+            sysName="refused-serial-device",
+            location=infrastructure.site.name,
+            hardware=infrastructure.device_type.model,
+            serial=serial,
+        )
+
+        result = self._validate(payload)
+        apply_role_to_validation(result, infrastructure.role)
+
+        assert (result["can_import"], result["is_ready"]) == (False, False)
+        assert stored_form_refusal(serial, Device) in result["issues"]
 
     def test_new_vm_skips_device_fields_and_requires_valid_placement(self):
         cluster = make_cluster("Validation available cluster")
@@ -950,7 +994,7 @@ class TestValidateDeviceForImport:
         [
             (" SERIAL-TRIM ", "SERIAL-TRIM"),
             (123456, "123456"),
-            (0, "0"),
+            (1000, "1000"),
         ],
     )
     def test_serial_matching_normalizes_real_payload_values(self, incoming, stored):
@@ -1008,6 +1052,23 @@ class TestValidateDeviceForImport:
         assert result["serial_confirmed"] is (match == "librenms_id")
         assert result["serial_action"] is None
 
+    @pytest.mark.parametrize(("stored", "incoming"), [("S/N ABC-KEYED", "ABC-KEYED"), ("ABC-KEYED", "S/N ABC-KEYED")])
+    def test_a_serial_that_matches_only_under_the_serial_rules_finds_the_device(self, stored, incoming):
+        """A stored "S/N ABC" and an incoming "ABC" name one device, so validation binds it and offers no import."""
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        device = make_device("validation-keyed-serial", serial=stored)
+
+        result = self._validate(
+            _device_payload(5430, hostname="unmatched-keyed", sysName="unmatched-keyed", serial=incoming)
+        )
+
+        assert result["existing_device"] == device
+        assert result["existing_match_type"] == "serial"
+
     @pytest.mark.parametrize("serial", ["unknown", " N/A ", "none"])
     def test_a_placeholder_serial_binds_no_device_that_stores_it(self, serial):
         make_device(f"validation-placeholder-{serial.strip()}", serial=serial.strip())
@@ -1018,16 +1079,19 @@ class TestValidateDeviceForImport:
         assert result["existing_match_type"] is None
 
     def test_a_serial_that_the_rules_make_a_placeholder_binds_no_device(self):
-        """A rule that turns a vendor value into N/A makes that value no hardware identity."""
+        """A rule that leaves no identity for a vendor value makes that value no hardware identity."""
         from netbox_librenms_plugin.models import NormalizationRule
 
-        NormalizationRule.objects.create(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER$", replacement="N/A")
+        # The group takes no part in the match, so the rule ends the chain without an identity.
+        NormalizationRule.objects.create(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER(X)?$", replacement=r"\1")
         make_device("validation-rule-placeholder", serial="VENDOR-PLACEHOLDER")
+        # Validation goes on past the absent serial to the IP match, so the serial lookup did not stop it.
+        ip_holder = make_device("validation-rule-placeholder-ip-holder")
+        ip_on(ip_holder, "198.18.20.29/24", "management")
 
-        result = self._validate(_device_payload(5429, serial="VENDOR-PLACEHOLDER"))
+        result = self._validate(_device_payload(5429, serial="VENDOR-PLACEHOLDER", ip="198.18.20.29"))
 
-        assert result["existing_device"] is None
-        assert result["existing_match_type"] is None
+        assert (result["existing_device"], result["existing_match_type"]) == (ip_holder, "primary_ip")
 
     def test_a_match_that_its_rules_reject_hides_no_duplicate(self):
         """The serial rules filter the exact matches before they are counted, so a rejected first match hides no twin."""
@@ -1042,7 +1106,7 @@ class TestValidateDeviceForImport:
         )
         rejected.save()
         NormalizationRule.objects.create(
-            scope="serial", manufacturer=vendor, match_pattern=r"^SHARED-SERIAL$", replacement="N/A"
+            scope="serial", manufacturer=vendor, match_pattern=r"^SHARED-SERIAL(X)?$", replacement=r"\1"
         )
         make_device("validation-rule-b-accepted", serial="SHARED-SERIAL")
         make_device("validation-rule-c-accepted", serial="SHARED-SERIAL")
@@ -1051,6 +1115,151 @@ class TestValidateDeviceForImport:
 
         assert result["existing_device"] is None
         assert result["serial_duplicate"] is True
+
+    def test_a_match_that_its_rules_reject_is_not_counted_beside_one_valid_holder(self):
+        """One rejected and one valid holder: the resolver counts only the valid one, so validation binds it."""
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        rejected = make_device("validation-rule-one-rejected", serial="PAIRED-SERIAL")
+        vendor = Manufacturer.objects.create(name="Paired Placeholder Vendor", slug="paired-placeholder-vendor")
+        rejected.device_type = DeviceType.objects.create(
+            manufacturer=vendor, model="Paired Placeholder Model", slug="paired-placeholder-model"
+        )
+        rejected.save()
+        NormalizationRule.objects.create(
+            scope="serial", manufacturer=vendor, match_pattern=r"^PAIRED-SERIAL(X)?$", replacement=r"\1"
+        )
+        accepted = make_device("validation-rule-one-accepted", serial="PAIRED-SERIAL")
+
+        result = self._validate(_device_payload(5433, serial="PAIRED-SERIAL"))
+
+        assert (result["existing_device"], result["existing_match_type"]) == (accepted, "serial")
+        assert not result.get("serial_duplicate")
+
+    @pytest.mark.parametrize(("serial", "octet"), [(None, 41), ("", 42), ("-", 43)])
+    def test_a_missing_serial_validates_beside_a_broken_rule_of_another_manufacturer(self, serial, octet):
+        """No serial identity is compared, so the broken rule does not block the row, and the IP match binds it."""
+        from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+
+        _broken_serial_rule("validate")
+        ip_holder = make_device(f"validation-missing-serial-ip-holder-{octet}")
+        ip_on(ip_holder, f"198.18.20.{octet}/24", "management")
+
+        result = self._validate(_device_payload(5434, serial=serial, ip=f"198.18.20.{octet}"))
+
+        assert not [issue for issue in result["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
+        assert (result["existing_device"], result["existing_match_type"]) == (ip_holder, "primary_ip")
+
+    def test_a_selected_role_removes_only_the_role_issue(self):
+        """A hardware name that contains "role" keeps its missing-type issue after a role is selected."""
+        from dcim.models import DeviceRole
+
+        from netbox_librenms_plugin.import_validation_helpers import ROLE_SELECTION_ISSUE, apply_role_to_validation
+
+        result = self._validate(_device_payload(5437, hardware="AeroLeaf 9000", serial="-", ip=""))
+        issues = list(result["issues"])
+        assert ROLE_SELECTION_ISSUE in issues
+
+        apply_role_to_validation(result, DeviceRole.objects.create(name="Role 5437", slug="role-5437"), is_vm=False)
+
+        assert result["issues"] == [issue for issue in issues if issue != ROLE_SELECTION_ISSUE]
+        assert any("AeroLeaf 9000" in issue for issue in result["issues"])
+        assert result["can_import"] is False
+
+    def test_an_unavailable_serial_binds_no_device_by_its_ip(self):
+        """The chassis link hides the serial holder, so validation stops before the IP fallback binds an OOB holder."""
+        from netbox_librenms_plugin.import_utils.device_operations import serial_unavailable_issue
+        from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
+
+        _stray_chassis_member("validation-stray", "STRAY-5436")
+        holder = make_device("validation-stray-oob-holder")
+        holder.oob_ip = make_ip("198.18.20.36/32")
+        holder.save()
+        payload = _device_payload(
+            5436, hostname="unmatched-stray", sysName="unmatched-stray", serial="STRAY-5436", ip="198.18.20.36"
+        )
+
+        result = self._validate(payload)
+
+        assert (result["existing_device"], result["oob_candidate"], result["serial_action"]) == (None, None, None)
+        assert (result["can_import"], result["is_ready"], result["serial_unavailable"]) == (
+            False,
+            False,
+            UNAVAILABLE_MASTER_LINK,
+        )
+        assert serial_unavailable_issue("STRAY-5436", UNAVAILABLE_MASTER_LINK) in result["issues"]
+
+    def test_a_real_serial_still_fails_closed_on_a_broken_rule(self):
+        from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+
+        _broken_serial_rule("validate-real")
+
+        result = self._validate(_device_payload(5435, serial="REAL-5435"))
+
+        assert result["can_import"] is False
+        assert [issue for issue in result["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
+
+    @pytest.mark.parametrize("pattern", ["-{serial}", "-M{position}"], ids=["serial", "position"])
+    def test_a_linked_member_of_a_broken_chassis_shows_why_it_gets_no_name(self, pattern):
+        """A ``{serial}`` name needs the chassis rules, which a broken master link hides; a position name does not."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import MEMBER_NAME_RULES_UNAVAILABLE
+        from netbox_librenms_plugin.models import LibreNMSSettings
+
+        member = _stray_chassis_member(f"name-stray-{pattern[2]}", "NAME-STRAY-1")
+        seed_mapping(member, SERVER_KEY, own=5438)
+        settings_row = LibreNMSSettings.objects.first() or LibreNMSSettings()
+        settings_row.vc_member_name_pattern = pattern
+        settings_row.save()
+
+        result = self._validate(_device_payload(5438, hostname="stack", sysName="stack", serial="NAME-STRAY-1"))
+
+        assert result["existing_device"] == member
+        if pattern == "-{serial}":
+            assert (result["name_sync_available"], result["member_name_refusal"]) == (
+                False,
+                MEMBER_NAME_RULES_UNAVAILABLE,
+            )
+        else:
+            assert (result["suggested_name"], result["member_name_refusal"]) == ("stack-M1", "")
+
+    def test_an_uncertain_holder_of_the_written_serial_is_no_duplicate(self, librenms_api):
+        """A peer stores the write's key of the serial, unconfirmed: the row stays blocked as unavailable, not duplicate."""
+        from netbox_librenms_plugin.import_utils.device_operations import import_single_device
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import UNCERTAIN_HOLDER
+
+        NormalizationRule.objects.create(scope="serial", match_pattern=r"^[XY](.+)$", replacement=r"\1")
+        matched = make_device("uncertain-matched", serial="YXABC1")
+        make_device("uncertain-peer", serial="XABC1")
+        # A weaker IP match must not bind the row that the serial lookup leaves unresolved.
+        ip_on(make_device("uncertain-ip-holder"), "198.18.21.37/24", "management")
+        payload = _device_payload(
+            5437, hostname="uncertain-new-name", sysName="uncertain-new-name", serial="XXABC1", ip="198.18.21.37"
+        )
+
+        result = self._validate(payload)
+
+        assert (result["existing_device"], result["existing_match_type"]) == (None, None)
+        assert (result["serial_duplicate"], result["serial_unavailable"]) == (False, UNCERTAIN_HOLDER)
+        assert result["can_import"] is False
+        assert UNCERTAIN_HOLDER in result["match_refusal"]
+        assert [issue for issue in result["issues"] if UNCERTAIN_HOLDER in issue]
+        assert not [issue for issue in result["issues"] if "duplicate" in issue]
+        imported = import_single_device(
+            5437,
+            SERVER_KEY,
+            result,
+            manual_mappings={
+                "site_id": matched.site_id,
+                "device_type_id": matched.device_type_id,
+                "device_role_id": matched.role_id,
+            },
+            libre_device=payload,
+        )
+        assert imported["success"] is False
+        assert UNCERTAIN_HOLDER in imported["error"]
 
     def test_linked_serial_drift_and_duplicate_are_distinguished(self):
         linked = make_device(
@@ -1090,16 +1299,29 @@ class TestValidateDeviceForImport:
         assert collision["serial_duplicate"] is True
 
     def test_duplicate_serial_without_a_unique_owner_is_terminal(self):
-        make_device("validation-duplicate-serial-a", serial="DUPLICATE-ONLY-SERIAL")
-        make_device("validation-duplicate-serial-b", serial="DUPLICATE-ONLY-SERIAL")
+        owner = make_device("validation-duplicate-serial-a", serial="DUPLICATE-ONLY-SERIAL")
+        duplicate = make_device("validation-duplicate-serial-b", serial=owner.serial)
+        ip_owner = make_device("validation-duplicate-serial-ip")
+        ip_on(ip_owner, "198.18.20.7/24", "management")
+        payload = _device_payload(5427, hostname="unmatched-duplicate-serial", serial=owner.serial, ip="198.18.20.7")
 
-        result = self._validate(
-            _device_payload(5427, hostname="unmatched-duplicate-serial", serial="DUPLICATE-ONLY-SERIAL")
-        )
+        result = self._validate(payload)
 
         assert result["existing_device"] is None
+        assert result["existing_match_type"] is None
         assert result["serial_duplicate"] is True
-        assert any("Multiple NetBox devices share serial" in issue for issue in result["issues"])
+        assert result["can_import"] is False
+        assert result["is_ready"] is False
+        assert len(result["issues"]) == 1
+        assert "resolve the duplicate serial" in result["issues"][0]
+
+        duplicate.delete()
+        result = self._validate(payload)
+
+        assert result["existing_device"] == owner
+        assert result["existing_match_type"] == "serial"
+        assert result["serial_duplicate"] is False
+        assert result["issues"] == []
 
     def test_primary_ip_match_forces_device_mode(self):
         device = make_device("validation-primary-ip")
@@ -1164,6 +1386,37 @@ class TestValidateDeviceForImport:
         assert result["existing_match_type"] == "primary_ip"
         assert result["serial_action"] == "oob_candidate"
         assert result["oob_candidate"]["type"] == "idrac"
+
+    def test_the_serial_role_reads_the_oob_link_of_the_chassis_owner(self):
+        """The member's own name looks like a controller's; the chassis owner already holds an OOB link."""
+        owner = make_device("validation-role-owner-master")
+        member = make_device("validation-role-owner-idrac", serial="A175-SN")
+        make_virtual_chassis("validation-role-owner-chassis", owner, member)
+        seed_mapping(owner, SERVER_KEY, own=7175, oob=7176, oob_type="idrac")
+        payload = _device_payload(7177, hostname="validation-role-owner-row", serial="A175-SN", ip="")
+
+        result = self._validate(payload)
+
+        assert (result["existing_device"], result["existing_match_type"]) == (member, "serial")
+        assert result["oob_candidate"] is None
+        assert result["serial_action"] != "oob_candidate"
+
+    @pytest.mark.parametrize("owner_oob", [None, 7276], ids=["free", "taken"])
+    def test_an_oob_ip_match_reads_and_offers_the_link_owner_of_the_chassis(self, owner_oob):
+        owner = make_device("validation-ip-owner-master")
+        member = make_device("validation-ip-owner-member")
+        make_virtual_chassis("validation-ip-owner-chassis", owner, member)
+        seed_mapping(owner, SERVER_KEY, own=7275, oob=owner_oob, oob_type="idrac" if owner_oob else None)
+        member.oob_ip = make_ip("198.18.20.6/32")
+        member.save()
+
+        result = self._validate(
+            _device_payload(7277, hostname="validation-ip-owner-row", os="idrac", serial="-", ip="198.18.20.6")
+        )
+
+        assert (result["existing_device"], result["existing_match_type"]) == (member, "primary_ip")
+        candidate = result["oob_candidate"]
+        assert (candidate and candidate["device"]) == (None if owner_oob else owner)
 
     def test_linked_oob_ip_is_informational_instead_of_a_new_candidate(self):
         device = make_device(
@@ -1365,6 +1618,35 @@ class TestValidateDeviceForImport:
         assert result["name_sync_available"] is True
         assert result["suggested_name"] == "validation-new-stack-SERIAL-VC-DRIFT"
 
+    def test_virtual_chassis_member_name_refuses_visibly_on_a_broken_serial_rule(self):
+        from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+        from netbox_librenms_plugin.models import HIDDEN_RULE_ERROR_MESSAGE, LibreNMSSettings, NormalizationRule
+
+        settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
+        settings_row.vc_member_name_pattern = "-{serial}"
+        settings_row.save()
+        device = make_device("validation-broken-rule-member", serial="SERIAL-VC-BROKEN", librenms_cf={SERVER_KEY: 5433})
+        make_virtual_chassis("validation-member-broken-rule-vc", device)
+        rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)$", replacement=r"\1")
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+
+        # No LibreNMS serial: only the member name reads the serial rules.
+        result = self._validate(
+            _device_payload(
+                5433,
+                hostname="validation-broken-rule-stack",
+                sysName="validation-broken-rule-stack",
+                serial="-",
+                hardware=device.device_type.model,
+                location=device.site.name,
+            )
+        )
+
+        # The cached validation has no viewer, so the text does not name the rule.
+        assert result["issues"] == [f"{VALIDATION_ERROR_ISSUE_PREFIX} {HIDDEN_RULE_ERROR_MESSAGE}"]
+        assert result["netbox_failed"] is True
+        assert result["name_sync_available"] is False
+
     def test_ambiguous_device_types_are_a_terminal_prerequisite(self):
         from dcim.models import DeviceType, Manufacturer
 
@@ -1431,6 +1713,37 @@ class TestValidateDeviceForImport:
         assert result["device_type_mismatch"] is True
         assert any("Device type mismatch" in warning for warning in result["warnings"])
 
+    def test_a_broken_rule_in_the_legacy_holder_lookup_keeps_the_device_type_mismatch(self):
+        """The holder lookup reads every maker's rules; its failure marks the serial Unavailable, not the type."""
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+
+        device = make_device("validation-legacy-type-drift", serial="LEGACY-TYPE-SN", librenms_cf=5438)
+        _broken_serial_rule("legacy-type-drift")
+        manufacturer = Manufacturer.objects.create(name="Legacy drift maker", slug="legacy-drift-maker")
+        reported_type = DeviceType.objects.create(
+            manufacturer=manufacturer, model="Legacy drift type", slug="legacy-drift-type"
+        )
+
+        result = self._validate(
+            _device_payload(
+                5438,
+                hostname=device.name,
+                sysName=device.name,
+                hardware=reported_type.model,
+                location=device.site.name,
+                serial="LEGACY-TYPE-SN",
+            )
+        )
+
+        assert result["librenms_id_needs_migration"] is True
+        flags = ("legacy_id_serial_confirmed", "legacy_id_serial_unavailable", "legacy_id_serial_shared")
+        assert tuple(result[flag] for flag in flags) == (False, True, False)
+        assert result["device_type_mismatch"] is True
+        # The legacy ID names the Device, so the result is complete and the bulk precheck keeps the row.
+        assert not [issue for issue in result["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
+
 
 @pytest.mark.django_db
 class TestValidationWithRealLibreNMS:
@@ -1464,6 +1777,86 @@ class TestValidationWithRealLibreNMS:
         assert result["virtual_chassis"]["is_stack"] is True
         assert result["virtual_chassis"]["member_count"] == 2
         assert [member["position"] for member in result["virtual_chassis"]["members"]] == [1, 2]
+
+    def test_a_member_serial_that_the_chassis_create_refuses_keeps_the_stack_from_being_ready(self, librenms_api):
+        """The chassis create stores each non-master member serial, so a too-long one would roll the row back."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+        from netbox_librenms_plugin.import_validation_helpers import apply_role_to_validation
+        from netbox_librenms_plugin.serial_identity import stored_form_refusal
+
+        api, server = librenms_api
+        infrastructure = make_device("vc-refused-member-infrastructure")
+        payload = _device_payload(
+            5503,
+            hostname="vc-refused-member-master",
+            sysName="vc-refused-member-master",
+            serial="MEMBER-OK",
+            location=infrastructure.site.name,
+            hardware=infrastructure.device_type.model,
+        )
+        server.device_info_response(device_id=5503, hostname=payload["hostname"], serial="MEMBER-OK")
+        long_serial = "M" * 51
+        server.vc_inventory_callable(
+            5503, [_stack_root()], {100: [_chassis(101, "MEMBER-OK", 1), _chassis(102, long_serial, 2)]}
+        )
+
+        result = validate_device_for_import(payload, api=api, include_vc_detection=True)
+        apply_role_to_validation(result, infrastructure.role)
+
+        assert (result["can_import"], result["is_ready"]) == (False, False)
+        assert any(stored_form_refusal(long_serial, Device) in issue for issue in result["issues"])
+
+    @pytest.mark.parametrize("serial", ["ABC\x00DEF", "ABC\ud800DEF"], ids=["nul", "surrogate"])
+    def test_a_member_serial_that_no_lookup_can_read_blocks_the_stack(self, librenms_api, serial):
+        """The database cannot hold the member text, so no lookup can read it and the stack refuses before any lookup."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+        from netbox_librenms_plugin.serial_identity import stored_form_refusal
+
+        api, server = librenms_api
+        infrastructure = make_device("vc-unreadable-member-infrastructure")
+        payload = _device_payload(
+            5504,
+            hostname="vc-unreadable-member-master",
+            sysName="vc-unreadable-member-master",
+            serial="MEMBER-OK",
+            location=infrastructure.site.name,
+            hardware=infrastructure.device_type.model,
+        )
+        server.device_info_response(device_id=5504, hostname=payload["hostname"], serial="MEMBER-OK")
+        server.vc_inventory_callable(
+            5504, [_stack_root()], {100: [_chassis(101, "MEMBER-OK", 1), _chassis(102, serial, 2)]}
+        )
+
+        result = validate_device_for_import(payload, api=api, include_vc_detection=True)
+
+        assert result["can_import"] is False
+        assert f"Stack member 2: {stored_form_refusal(serial, Device)}" in result["issues"]
+
+    @pytest.mark.parametrize("serial", [True, ["SECOND-CARD"]], ids=["boolean", "list"])
+    def test_a_member_serial_that_is_not_text_blocks_the_stack_whatever_device_holds_its_text(self, serial):
+        """A Device stores the text of the value; the value is no serial, so the stack refuses before any lookup."""
+        from netbox_librenms_plugin.import_utils.device_operations import _stack_import
+        from netbox_librenms_plugin.import_utils.virtual_chassis import stack_members, unreadable_member_serials
+        from netbox_librenms_plugin.serial_identity import MALFORMED_SERIAL, SerialRules
+
+        infrastructure = make_device("vc-malformed-member-infrastructure")
+        make_device("vc-malformed-member-text-holder", serial=str(serial))
+        members = [{"serial": "MEMBER-OK", "position": 1}, {"serial": serial, "position": 2}]
+        result = {
+            "virtual_chassis": {"is_stack": True, "members": members},
+            "device_type": {"device_type": infrastructure.device_type},
+            "resolved_name": "vc-malformed-member",
+        }
+
+        unreadable = unreadable_member_serials(stack_members(members, members[0]))
+        stack = _stack_import(result, "MEMBER-OK", SerialRules.load(), infrastructure.device_type)
+
+        assert unreadable == [(members[1], 2, MALFORMED_SERIAL)]
+        assert stack == (True, f"Stack member 2: {MALFORMED_SERIAL}")
 
     def test_chassis_inventory_recovers_an_unmatched_hardware_string(self, librenms_api):
         from dcim.models import DeviceType, Manufacturer
@@ -1533,6 +1926,51 @@ class TestImportSingleDevice:
         assert missing_role["error"] == "Device role is required but not provided"
         assert role is not None
 
+    @pytest.mark.parametrize("name_lookup_fails", [True, False], ids=["stopped", "control"])
+    def test_a_validation_that_stopped_early_refuses_the_import_of_a_stack(
+        self, librenms_api, monkeypatch, name_lookup_fails
+    ):
+        """A NetBox error before the stack detection leaves the stack unknown, so manual selections import nothing."""
+        from dcim.models import Device
+        from django.db import OperationalError
+
+        from netbox_librenms_plugin.import_utils import device_operations
+        from netbox_librenms_plugin.import_utils.device_operations import (
+            VALIDATION_ERROR_ISSUE_PREFIX,
+            import_single_device,
+        )
+
+        _api, server = librenms_api
+        site, device_type, role = self._infrastructure(f"stopped-{name_lookup_fails}")
+        payload = _device_payload(5620, hostname="stopped-stack", sysName="stopped-stack", serial="STOPPED-A")
+        server.device_info_response(device_id=5620, hostname=payload["hostname"], serial="STOPPED-A")
+        server.vc_inventory_callable(
+            5620, [_stack_root()], {100: [_chassis(101, "STOPPED-A", 1), _chassis(102, "STOPPED-B", 2)]}
+        )
+        if name_lookup_fails:
+
+            def fail(*_args, **_kwargs):
+                raise OperationalError("canceling statement due to statement timeout")
+
+            monkeypatch.setattr(device_operations, "_name_match", fail)
+
+        result = import_single_device(
+            5620,
+            SERVER_KEY,
+            manual_mappings={"site_id": site.pk, "device_type_id": device_type.pk, "device_role_id": role.pk},
+            sync_options={"sync_interfaces": False, "sync_cables": False},
+            libre_device=payload,
+        )
+
+        imported = Device.objects.filter(serial__in=["STOPPED-A", "STOPPED-B"])
+        if name_lookup_fails:
+            assert result["success"] is False
+            assert result["error"].startswith(VALIDATION_ERROR_ISSUE_PREFIX)
+            assert not imported.exists()
+        else:
+            assert result["success"] is True, result["error"]
+            assert list(imported) == [result["device"]]
+
     def test_real_import_persists_normalized_identity_and_location(self, librenms_api):
         from dcim.models import Location
 
@@ -1601,6 +2039,33 @@ class TestImportSingleDevice:
         assert result["success"] is True
         result["device"].refresh_from_db()
         assert result["device"].serial == stored
+
+    @pytest.mark.parametrize("incoming", [None, "", "-"])
+    def test_a_missing_serial_imports_with_a_broken_rule_of_the_selected_manufacturer(self, librenms_api, incoming):
+        """The import locks and looks up no serial identity, so the broken rule does not refuse it."""
+        from netbox_librenms_plugin.import_utils.device_operations import import_single_device
+
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+
+        site, device_type, role = self._infrastructure("broken-rule")
+        _broken_serial_rule("import", manufacturer=device_type.manufacturer)
+        validation = _validation(site=site, device_type=device_type, role=role, resolved_name="broken-rule-import")
+
+        result = import_single_device(
+            5604,
+            SERVER_KEY,
+            validation,
+            sync_options={"sync_interfaces": False, "sync_cables": False},
+            libre_device=_device_payload(5604, serial=incoming),
+        )
+
+        assert (result["success"], result["error"]) == (True, None)
+        device = result["device"]
+        device.refresh_from_db()
+        assert device.device_type_id == device_type.pk
+        assert device.serial == ""
+        assert device.virtual_chassis_id is None
+        assert stored_mapping_for_test(device) == {SERVER_KEY: 5604}
 
     def test_manual_mappings_use_real_objects(self, librenms_api):
         from dcim.models import Platform, Rack
@@ -1821,7 +2286,7 @@ class TestImportSingleDevice:
 
         assert result["success"] is False
         # The claim search is unrestricted and this path takes no user, so the owner stays unnamed.
-        assert result["error"] == "LibreNMS ID 5605 is already assigned to another NetBox object."
+        assert result["error"] == LIBRENMS_ID_OWNED_MESSAGE
         assert owner.name not in result["error"]
 
     def test_vm_assignment_conflict_does_not_name_the_owner_model(self, librenms_api):
@@ -1841,7 +2306,7 @@ class TestImportSingleDevice:
 
         assert result["success"] is False
         # The model type alone would tell the caller that a VM outside its scope exists.
-        assert result["error"] == "LibreNMS ID 5609 is already assigned to another NetBox object."
+        assert result["error"] == LIBRENMS_ID_OWNED_MESSAGE
         assert owner.name not in result["error"]
 
     def test_empty_resolved_name_recomputes_from_sync_preferences(self, librenms_api):
@@ -1935,6 +2400,31 @@ class TestImportSingleDevice:
 
         assert result["success"] is False
         assert result["device"] is None
+        assert result["error"] == "Device role is required but not provided"
+
+    def test_lazy_validation_uses_the_supplied_serial_rules(self, librenms_api):
+        """A caller's rule snapshot decides the validation too, so a newer stored rule does not match a Device."""
+        from netbox_librenms_plugin.import_utils.device_operations import import_single_device
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        _api, server = librenms_api
+        infrastructure = make_device("supplied-rules-holder", serial="ABC-5609")
+        NormalizationRule.objects.create(
+            scope="serial", manufacturer=None, match_pattern=r"^TAG-(.+)$", replacement=r"\1"
+        )
+        server.device_info_response(
+            device_id=5609,
+            hostname="supplied-rules-import",
+            hardware=infrastructure.device_type.model,
+            serial="TAG-ABC-5609",
+            location=infrastructure.site.name,
+        )
+        server.vc_inventory_callable(5609, [], {})
+
+        result = import_single_device(5609, SERVER_KEY, serial_rules=SerialRules(()))
+
+        assert (result["success"], result["device"]) == (False, None)
         assert result["error"] == "Device role is required but not provided"
 
     def _import_location_payload(self, location, *, pattern, validation, manual_mappings=None):
@@ -2073,3 +2563,158 @@ def test_lazy_bulk_import_export_and_unknown_attributes():
     assert callable(operations.bulk_import_devices_shared)
     with pytest.raises(AttributeError):
         _ = operations.unknown_device_operation
+
+
+@transactional_db_with_all_apps()
+def test_an_import_reads_its_device_type_again_under_the_type_row_lock(librenms_api):
+    """Another session moves the type to a maker whose rule keys "XABC" to the holder's "ABC" before the import locks."""
+    from dcim.models import Device, DeviceType, Manufacturer
+
+    from netbox_librenms_plugin.import_utils.device_operations import _serial_taken_message, import_single_device
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import Resolution, ResolutionKind
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import commit_row_change, second_connection
+
+    holder = make_device("type-race-holder", serial="ABC-TYPE-RACE")
+    plain_maker = Manufacturer.objects.create(name="Type race plain maker", slug="type-race-plain-maker")
+    rule_maker = Manufacturer.objects.create(name="Type race rule maker", slug="type-race-rule-maker")
+    NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=rule_maker
+    )
+    device_type = DeviceType.objects.create(manufacturer=plain_maker, model="Type race model", slug="type-race-model")
+    validation = _validation(site=holder.site, device_type=device_type, role=holder.role, resolved_name="type-race")
+    changed = []
+
+    def change_before_the_first_lock(execute, sql, params, many, context):
+        if "pg_advisory_xact_lock" in sql and not changed:
+            with second_connection() as other:
+                commit_row_change(other, DeviceType, device_type.pk, {"manufacturer_id": rule_maker.pk})
+            # Only a committed change counts: a lock wait that timed out would also leave no device.
+            changed.append(True)
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(change_before_the_first_lock):
+        result = import_single_device(
+            5605,
+            SERVER_KEY,
+            validation,
+            sync_options={"sync_interfaces": False, "sync_cables": False},
+            libre_device=_device_payload(5605, serial="XABC-TYPE-RACE"),
+        )
+
+    assert changed
+    assert result["success"] is False
+    assert result["error"] == _serial_taken_message(5605, "XABC-TYPE-RACE", Resolution(ResolutionKind.UNIQUE))
+    assert not Device.objects.filter(name="type-race").exists()
+
+
+@transactional_db_with_all_apps()
+def test_an_import_holds_its_device_type_row_until_the_device_exists(librenms_api):
+    """A maker change after the import read the type must wait, or the import decides under a maker it does not save."""
+    from dcim.models import Device, DeviceType, Manufacturer
+    from django.db import OperationalError
+
+    from netbox_librenms_plugin.import_utils.device_operations import import_single_device
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import second_connection
+
+    holder = make_device("type-hold-holder", serial="ABC-TYPE-HOLD")
+    plain_maker = Manufacturer.objects.create(name="Type hold plain maker", slug="type-hold-plain-maker")
+    rule_maker = Manufacturer.objects.create(name="Type hold rule maker", slug="type-hold-rule-maker")
+    NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=rule_maker
+    )
+    device_type = DeviceType.objects.create(manufacturer=plain_maker, model="Type hold model", slug="type-hold-model")
+    validation = _validation(site=holder.site, device_type=device_type, role=holder.role, resolved_name="type-hold")
+    attempts = []
+
+    def change_after_the_type_read(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        # The serial lookup comes after the type read, so the import has read the type by now.
+        if not attempts and "BTRIM" in sql and connection.in_atomic_block:
+            with second_connection() as other, other.cursor() as cursor:
+                cursor.execute("SET lock_timeout = '200ms'")
+                try:
+                    cursor.execute(
+                        'UPDATE "dcim_devicetype" SET "manufacturer_id" = %s WHERE id = %s',
+                        [rule_maker.pk, device_type.pk],
+                    )
+                except OperationalError as exc:
+                    if getattr(exc.__cause__, "sqlstate", None) != "55P03":
+                        raise
+                    attempts.append("waited")
+                else:
+                    other.commit()
+                    attempts.append("committed")
+        return result
+
+    with connection.execute_wrapper(change_after_the_type_read):
+        result = import_single_device(
+            5606,
+            SERVER_KEY,
+            validation,
+            sync_options={"sync_interfaces": False, "sync_cables": False},
+            libre_device=_device_payload(5606, serial="XABC-TYPE-HOLD"),
+        )
+
+    assert attempts == ["waited"]
+    assert result["success"] is True
+    assert DeviceType.objects.get(pk=device_type.pk).manufacturer_id == plain_maker.pk
+    assert Device.objects.get(name="type-hold").serial == "XABC-TYPE-HOLD"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("os", "linked"), [("idrac", False), ("linux", True)], ids=["controller", "host"])
+def test_a_raw_hostname_links_a_host_row_but_never_a_controller_row(client, live_librenms, os, linked):
+    """A controller row that only its raw hostname matches gets no host link; a host row keeps the raw name match."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import make_superuser
+    from netbox_librenms_plugin.tests.test_import_warm_search import _row, _search, _serve
+
+    host = make_device("edge-raw.example")
+    _serve(live_librenms, _row(5547, "edge-raw.example", sysName="edge-raw-controller", os=os, serial=""))
+
+    validation = _search(live_librenms, clear_cache=True, use_sysname=True)[5547]
+
+    assert (validation["existing_device"], validation["existing_match_type"]) == (
+        (host, "hostname") if linked else (None, None)
+    )
+    client.force_login(make_superuser(f"raw-hostname-{os}-linker"))
+    client.post(
+        reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[5547]),
+        with_shown(
+            client,
+            5547,
+            {"server_key": "default", "action": "link", "existing_device_id": str(host.pk), "use-sysname-toggle": "on"},
+        ),
+        HTTP_HX_REQUEST="true",
+    )
+    host.refresh_from_db()
+    expected = ("edge-raw-controller", 5547) if linked else ("edge-raw.example", None)
+    assert (host.name, read_mapping(host).own_id("default")) == expected
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("serial", ["NUL\x00BATCH2", "NUL\ud800BATCH2"], ids=["nul-byte", "lone-surrogate"])
+def test_a_serial_that_postgresql_cannot_store_has_no_identity_and_leaves_the_other_rows_matched(live_librenms, serial):
+    """PostgreSQL text holds no NUL byte and no lone surrogate; the batch serial lookup of the search sends neither."""
+    from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+    from netbox_librenms_plugin.tests.test_import_warm_search import _row, _search, _serve
+
+    holder = make_device("nul-batch-holder", serial="NULBATCH1")
+    # Without a serial identity the row falls back to its management IP; an Unavailable lookup would stop before it.
+    ip_holder = make_device("nul-batch-ip-holder")
+    ip_on(ip_holder, "198.18.55.48/24", "management")
+    _serve(
+        live_librenms,
+        _row(5548, "nul-batch-row", serial=serial, ip="198.18.55.48"),
+        _row(5549, "nul-batch-match", serial="NULBATCH1", ip=""),
+    )
+
+    validations = _search(live_librenms, clear_cache=True)
+
+    assert (validations[5549]["existing_device"], validations[5549]["existing_match_type"]) == (holder, "serial")
+    assert (validations[5548]["existing_device"], validations[5548]["existing_match_type"]) == (ip_holder, "primary_ip")
+    assert validations[5548]["serial_unavailable"] == ""
+    assert not [issue for issue in validations[5548]["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]

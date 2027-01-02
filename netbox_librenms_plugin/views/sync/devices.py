@@ -7,12 +7,21 @@ from django.views import View
 from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
+from netbox_librenms_plugin.identity_rule import Discovery
 from netbox_librenms_plugin.views.mixins import (
     LibreNMSAPIMixin,
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
 )
 from netbox_librenms_plugin.views.sync.device_fields import _device_sync_redirect
+
+
+def _push_location(api, location, *, checked):
+    """Set the location of the LibreNMS device of *checked*, and return ``(success, message)``."""
+    if checked.host_id is None:
+        raise ValueError("Only a checked host row names the LibreNMS device to change.")
+    field_data = {"field": ["location", "override_sysLocation"], "data": [location, "1"]}
+    return api.update_device_field(checked.host_id, field_data)
 
 
 class AddDeviceToLibreNMSView(
@@ -168,22 +177,14 @@ class UpdateDeviceLocationView(LibreNMSPermissionMixin, NetBoxObjectPermissionMi
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return _device_sync_redirect(request, pk, server_key)
 
-        self.librenms_id, lookup_error = self.resolve_librenms_id(device)
-        if lookup_error is not None:
-            messages.error(request, self.scoped_lookup_message(lookup_error))
-            return _device_sync_redirect(request, pk, server_key)
-
-        if not self.librenms_id:
-            messages.error(request, "Device not found in LibreNMS")
+        # The request reads the device and writes nothing to NetBox, so it stores no discovered ID.
+        checked = self.live_host_row(device, discovery=Discovery.READ)
+        if refusal := self.host_row_refusal(device, checked):
+            messages.error(request, refusal)
             return _device_sync_redirect(request, pk, server_key)
 
         if device.site:
-            librenms_api = self.librenms_api
-            field_data = {
-                "field": ["location", "override_sysLocation"],
-                "data": [device.site.name, "1"],
-            }
-            success, message = librenms_api.update_device_field(self.librenms_id, field_data)
+            success, message = _push_location(self.librenms_api, device.site.name, checked=checked)
 
             if success:
                 messages.success(

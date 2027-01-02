@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from netbox_librenms_plugin.tests.claim_race_helpers import DEVICE_CLAIM_SQL, held_device_claim
+from netbox_librenms_plugin.tests.view_test_helpers import shown_values, with_shown
 from netbox_librenms_plugin.tests.conftest import (
     make_device,
     make_interface,
@@ -143,7 +144,7 @@ def test_device_link_adds_secondary_mapping_and_prefers_the_previous_sole_mappin
 
     response = client.post(
         _action_url(48201),
-        _link_payload(device),
+        with_shown(client, 48201, _link_payload(device)),
         headers={"HX-Request": "true"},
     )
 
@@ -171,7 +172,7 @@ def test_device_link_replacing_unusable_entry_prefers_the_previous_sole_mapping(
 
     response = client.post(
         _action_url(48202),
-        _link_payload(device),
+        with_shown(client, 48202, _link_payload(device)),
         headers={"HX-Request": "true"},
     )
 
@@ -197,7 +198,7 @@ def test_vm_link_uses_the_same_second_server_mapping_contract(client, servers):
 
     response = client.post(
         _action_url(48401),
-        _link_payload(vm),
+        with_shown(client, 48401, _link_payload(vm)),
         headers={"HX-Request": "true"},
     )
 
@@ -269,7 +270,7 @@ def test_primary_ip_match_changes_only_after_explicit_update_and_link(client, se
 
     response = client.post(
         _action_url(device_id),
-        _link_payload(target, action="update"),
+        with_shown(client, device_id, _link_payload(target, action="update")),
         headers={"HX-Request": "true"},
     )
 
@@ -305,7 +306,7 @@ def test_serial_match_changes_only_after_explicit_update_and_link(client, server
 
     response = client.post(
         _action_url(49201),
-        _link_payload(device, action="update"),
+        with_shown(client, 49201, _link_payload(device, action="update")),
         headers={"HX-Request": "true"},
     )
 
@@ -340,7 +341,7 @@ def test_link_reloads_locked_mapping_state_before_adding_the_active_server(clien
     with connection.execute_wrapper(add_mapping_before_target_lock), CaptureQueriesContext(connection) as queries:
         response = client.post(
             _action_url(49201),
-            _link_payload(device),
+            with_shown(client, 49201, _link_payload(device)),
             headers={"HX-Request": "true"},
         )
 
@@ -384,7 +385,7 @@ def test_vm_link_rechecks_device_id_collisions_after_validation(client, servers)
     with connection.execute_wrapper(add_device_mapping_before_target_lock):
         response = client.post(
             _action_url(49601),
-            _link_payload(vm),
+            with_shown(client, 49601, _link_payload(vm)),
             headers={"HX-Request": "true"},
         )
 
@@ -404,6 +405,14 @@ def test_device_and_vm_links_serialize_one_cross_model_id_claim(servers):
     device = make_device("concurrent-cross-model-device", librenms_cf={"primary": 49701})
     vm = make_vm("concurrent-cross-model-vm")
     seed_mapping(vm, "primary", own=49702)
+    user = make_superuser("concurrent-cross-model-linker")
+    forms = {}
+    for target in (device, vm):
+        _register_import_device(servers.secondary, librenms_device(49801, target.name))
+        forms[target.pk, target._meta.model_name] = _link_payload(target) | shown_values(
+            user, 49801, {"server_key": "secondary"}
+        )
+    servers.secondary.requests.clear()
     first_fetch_completed = Event()
     fetch_barrier = Barrier(2, timeout=10)
     response_names = iter((device.name, vm.name))
@@ -423,7 +432,6 @@ def test_device_and_vm_links_serialize_one_cross_model_id_claim(servers):
             f"/api/v0/inventory/49801{suffix}",
             {"status": "ok", "inventory": []},
         )
-    user = make_superuser("concurrent-cross-model-linker")
     claim_barrier = Barrier(2, timeout=10)
     wrappers = [_MappingClaimBarrier(claim_barrier) for _target in range(2)]
 
@@ -440,14 +448,7 @@ def test_device_and_vm_links_serialize_one_cross_model_id_claim(servers):
             with connection.execute_wrapper(wrapper):
                 response = thread_client.post(
                     _action_url(49801),
-                    {
-                        "action": "link",
-                        "existing_device_id": target_pk,
-                        "existing_device_type": target_type,
-                        "server_key": "secondary",
-                        "use-sysname-toggle": "on",
-                        "strip-domain-toggle": "off",
-                    },
+                    forms[target_pk, target_type],
                     headers={"HX-Request": "true"},
                 )
             return response.status_code, response.content
@@ -466,8 +467,8 @@ def test_device_and_vm_links_serialize_one_cross_model_id_claim(servers):
     mappings = [stored_mapping_for_test(device), stored_mapping_for_test(vm)]
     owners = [mapping for mapping in mappings if mapping.get("secondary") == 49801]
     assert [status for status, _content in outcomes] == [200, 200]
-    # Two racing lookups plus the winner's post-action re-read; a fourth would be an unnoticed refetch.
-    assert [request["path"] for request in servers.secondary.requests].count("/api/v0/devices/49801") == 3
+    # Two racing lookups; the row after the action reuses the live read, so a third would be an unnoticed refetch.
+    assert [request["path"] for request in servers.secondary.requests].count("/api/v0/devices/49801") == 2
     assert not any(b"Device not found after action" in content for _status, content in outcomes)
     assert len(owners) == 1
     assert all(wrapper.claim_seen for wrapper in wrappers)
@@ -499,7 +500,9 @@ def test_a_link_that_meets_a_held_claim_answers_try_again_and_writes_nothing(cli
     client.force_login(make_superuser("held-claim-linker"))
 
     with held_device_claim("secondary", 49902):
-        response = client.post(_action_url(49902), _link_payload(device), headers={"HX-Request": "true"})
+        response = client.post(
+            _action_url(49902), with_shown(client, 49902, _link_payload(device)), headers={"HX-Request": "true"}
+        )
 
     assert response.status_code == 200
     assert TRY_AGAIN_MESSAGE in response.content.decode()
@@ -524,7 +527,7 @@ def test_link_preserves_established_preference_and_every_other_mapping(client, s
 
     response = client.post(
         _action_url(49401),
-        _link_payload(device),
+        with_shown(client, 49401, _link_payload(device)),
         headers={"HX-Request": "true"},
     )
 

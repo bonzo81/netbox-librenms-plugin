@@ -612,6 +612,22 @@ def test_removing_mapping_clears_preference_when_removed_or_only_one_mapping_rem
 
 
 @pytest.mark.django_db
+def test_removing_an_orphaned_mapping_keeps_a_stored_key_the_reader_cannot_read(client, servers):
+    """A key that the reader skips, such as one that ends with '_', can still hold an ID that the operator must keep."""
+    owner = make_device("remove-keeps-unread-key", librenms_cf={"retired": 17, "east_": 42})
+    client.force_login(make_superuser("remove-keeps-unread-key-writer"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:remove_server_mapping", args=[owner.pk]),
+        {"object_type": "device", "server_key": "retired"},
+    )
+
+    assert response.status_code == 302
+    owner.refresh_from_db()
+    assert stored_mapping_for_test(owner) == {"east_": 42}
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("stored_preference", ["secondary", "retired", 123])
 def test_preference_without_mappings_does_not_block_default_server(client, servers, stored_preference):
     """Orphaned preference metadata must leave an unmapped object usable."""

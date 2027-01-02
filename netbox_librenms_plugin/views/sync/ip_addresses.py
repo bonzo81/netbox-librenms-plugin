@@ -1,5 +1,4 @@
 import logging
-from urllib.parse import quote_plus
 
 import netaddr
 
@@ -31,6 +30,7 @@ from netbox_librenms_plugin.sync_cache import (
     render_sync_cache_miss,
     schedule_request_cache_mutation,
 )
+from netbox_librenms_plugin.sync_query import page_query_url
 from netbox_librenms_plugin.transactions import classify_conflict, run_transaction, saved_in_scope, update_existing_row
 from netbox_librenms_plugin.utils import (
     acquire_advisory_transaction_lock,
@@ -205,7 +205,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         raise Http404("Invalid object type.")
 
     def get_ip_tab_url(self, obj):
-        """Return the URL for the IP addresses sync tab."""
+        """Return the URL for the IP addresses sync tab, with the page query the request carries."""
         if isinstance(obj, Device):
             url_name = "plugins:netbox_librenms_plugin:device_librenms_sync"
         else:
@@ -222,10 +222,10 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 server_key = self.librenms_api.server_key
             except Exception:  # a redirect helper must degrade, never 500 (misconfigured default)
                 server_key = None
-        url = f"{reverse(url_name, args=[obj.pk])}?tab=ipaddresses"
-        if server_key:
-            url += f"&server_key={quote_plus(server_key)}"
-        return url
+        # The action URL carries the page query, so the tab comes back with every tab's filters and page.
+        return page_query_url(
+            self.request, reverse(url_name, args=[obj.pk]), {"tab": "ipaddresses", "server_key": server_key}
+        )
 
     def redirect_to_ip_tab(self, request, obj):
         """Reload the full sync page for HTMX requests, or redirect a normal request."""
@@ -253,6 +253,10 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return self.redirect_to_ip_tab(request, obj)
         self._post_server_key = post_server_key
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(obj)) is not None:
+            messages.error(request, refusal)
+            return self.redirect_to_ip_tab(request, obj)
 
         cached_snapshot = self.get_cached_ip_snapshot(
             obj,
@@ -1477,6 +1481,10 @@ class CreateVRFFromIPRowView(SyncIPAddressesView):
         self._post_server_key = server_key
         if isinstance(obj, Device) and build_migrated_context(obj, server_key).get("migrated_to_marker"):
             messages.error(request, "This LibreNMS source has been migrated and is read-only.")
+            return self.redirect_to_ip_tab(request, obj)
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(obj)) is not None:
+            messages.error(request, refusal)
             return self.redirect_to_ip_tab(request, obj)
         snapshot = self.get_cached_ip_snapshot(obj)
         if snapshot is None:

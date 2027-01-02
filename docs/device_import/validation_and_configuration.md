@@ -61,6 +61,25 @@ The confirmation applies to that one object, server, action, and pair of host ID
 
 When an incoming LibreNMS device looks like an out-of-band controller (iDRAC, iLO, BMC, …) and matches an existing NetBox device, the validation details show an **OOB Detected** panel instead of a plain import button. Rather than creating a duplicate device, the plugin offers the appropriate reconciliation action — **Add as OOB**, **Promote to host**, or **Merge NetBox devices**. See [Out-of-Band (OOB) Management](oob_management.md) for the full flow.
 
+### Import a controller as its own device
+
+A controller that matches no NetBox object can be imported as a new Device or Virtual Machine. The import is available only when NetBox models the new object as a controller: its platform, a parent of that platform or its device type must have one of these words in its name: `idrac`, `ilo`, `ipmi`, `bmc`, `drac`, `cimc`. A Virtual Machine has no device type, so it needs the platform.
+
+If the validation details show that the import is withheld, use **Create Platform** with such a name, for example `Dell iDRAC`, or map the LibreNMS OS to a platform with such a name. The details then offer the import. A platform without one of these words does not change the result.
+
+The import is also withheld when the device answers at the out-of-band IP address of another NetBox device.
+
+### Import a device without an IP address
+
+When LibreNMS reports no IP address for a device, the plugin cannot tell a host from an out-of-band controller. If the row is not linked to a NetBox object yet, the import row shows a choice. The import confirmation shows it for a new object, and the validation details show it for a row that matches a NetBox object:
+
+- **Host** (preselected): the import continues. A device that has the operating system or the hardware of a controller is still withheld.
+- **Out-of-band controller**: the import needs a controller platform or device type, as [above](#import-a-controller-as-its-own-device).
+
+For a row that matches a NetBox object, the choice decides which actions the validation details offer. A **Host** can be linked to the object or promoted to its host. An **Out-of-band controller** can be added as the controller of the object. The choice answers only for the missing address: every other rule still applies. When you change the choice in the validation details, the details show the actions for the new choice.
+
+A device with an IP address has no such choice.
+
 ## Next Steps
 
 - [Import Settings](../configuration/import_settings.md) - Configure device naming and import options

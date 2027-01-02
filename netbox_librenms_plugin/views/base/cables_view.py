@@ -16,6 +16,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import escape
 from django.views import View
+from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin.breakout_cables import (
     HIDDEN_REASONS,
@@ -29,10 +30,15 @@ from netbox_librenms_plugin.breakout_cables import (
 )
 from netbox_librenms_plugin.constants import (
     INTERFACE_NAME_FIELDS,
+    MATCHING,
+    MISMATCHED,
+    NOT_IN_NETBOX,
     OOB_INVENTORY_SOURCE,
     SERIAL_INVENTORY_SOURCE,
+    UNCLASSIFIED,
 )
 from netbox_librenms_plugin.interface_rules import PORT_RECORD_KEYS, interface_rules_for_request, row_rule_block
+from netbox_librenms_plugin.librenms_api import stored_librenms_id
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
@@ -41,10 +47,14 @@ from netbox_librenms_plugin.server_mappings import (
     identity_q,
     name_match_may_be_port,
     read_mapping,
+    read_mappings,
     resolve_device_port,
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, request_actor_id
+from netbox_librenms_plugin.sync_filters import filter_sync_table, parse_table_filters
+from netbox_librenms_plugin.sync_query import SyncQuery
+from netbox_librenms_plugin.tables.cables import SYNC_CABLE_LABEL
 from netbox_librenms_plugin.utils import (
     apply_cable_manual_picks,
     assign_cable_row_ids,
@@ -70,6 +80,7 @@ from netbox_librenms_plugin.views.mixins import (
     NetBoxObjectPermissionMixin,
     extract_cached_ports,
     parse_request_json,
+    NotLinkedError,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,6 +91,20 @@ def _remote_name_candidates(hostname):
     if not isinstance(hostname, str) or not (hostname := hostname.strip()):
         return ()
     return hostname, hostname.split(".")[0]
+
+
+def _controller_ids(remote_ids, server_key) -> set:
+    """Return which LibreNMS IDs of *remote_ids* a Device or VM holds as its OOB controller on *server_key*."""
+    remote_ids = {remote_id for remote_id in remote_ids if remote_id is not None}
+    if not remote_ids:
+        return set()
+    held = set()
+    for model in (Device, VirtualMachine):
+        holders = model.objects.filter(
+            identity_q(model, server=server_key, identities=remote_ids, roles=(MappingRole.OOB,))
+        )
+        held.update(record.mapping.oob_id(server_key) for record in read_mappings(holders, fields=()))
+    return held
 
 
 def _serial_remote_labels(links):
@@ -341,6 +366,29 @@ def _extract_cached_links(cached, cache_key=None):
 # re-enrichment — derived fields (netbox_*_id, *_url, cable_status, …) are dropped so stale
 # IDs/URLs can't cause DoesNotExist after the underlying NetBox objects are deleted. Defined
 # once so the strip in _prepare_context and in SingleCableVerifyView stay in lock-step.
+# The query keys that only the remote picker and the remote create modal read: every other key is the page query.
+CABLE_MODAL_QUERY_KEYS = ("row_id", "expected_local_id", "action", "source", "q", "device_id")
+
+
+def _set_cable_state(link, status, comparison):
+    """
+    Set the cable status text of a row and its comparison with the desired connection.
+
+    The comparison is the row's sync-state filter value: ``MATCHING`` (the desired connection is
+    present, also through a patch path), ``MISMATCHED`` (it reaches another endpoint, or the cable
+    still needs adoption), ``NOT_IN_NETBOX`` (the cable is confirmed absent) or ``UNCLASSIFIED``
+    (the evidence is hidden, unresolved or refused). Every status write sets both, so they cannot drift.
+
+    Args:
+        link (dict): The cable row, updated in place.
+        status (str): The text of the Cable Status cell.
+        comparison (str): One of the four comparison values.
+
+    """
+    link["cable_status"] = status
+    link["cable_comparison"] = comparison
+
+
 _RAW_LINK_KEYS = frozenset(
     {
         "local_port",
@@ -532,7 +580,7 @@ class BaseCableTableView(
             normal_links, server_key
         )
         remote_device_by_link = self._resolve_remote_devices(
-            normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids
+            normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids, server_key
         )
         remote_owner_by_link = self._resolve_remote_owners(normal_links, remote_device_by_link)
         chassis_members, local_owner_by_link = self._resolve_local_owners(normal_links, obj)
@@ -588,8 +636,13 @@ class BaseCableTableView(
                 devices_by_librenms_id[device_librenms_id].append(device)
         return devices_by_name, devices_by_librenms_id, visible_device_ids
 
-    def _resolve_remote_devices(self, normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids):
+    def _resolve_remote_devices(
+        self, normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids, server_key
+    ):
         """Resolve each row's remote device, LibreNMS id first, then exact name, then stripped name."""
+        controller_ids = _controller_ids(
+            (coerce_librenms_id(link.get("remote_device_id")) for link in normal_links), server_key
+        )
         remote_device_by_link = {}
         for link in normal_links:
             remote_device = None
@@ -600,7 +653,8 @@ class BaseCableTableView(
                     devices_by_librenms_id.get(remote_id, []), visible_device_ids
                 )
             candidates = _remote_name_candidates(link.get("remote_device"))
-            if not blocked and candidates:
+            # A controller can have the name of its host or of any device, so its name shows no neighbour.
+            if not blocked and candidates and remote_id not in controller_ids:
                 remote_device, blocked = self._first_catalog_match(
                     devices_by_name.get(candidates[0].lower(), []), visible_device_ids
                 )
@@ -1264,6 +1318,15 @@ class BaseCableTableView(
         links_data.extend(self._collect_cable_links(oob_links, oob_map, oob_alt_map, OOB_INVENTORY_SOURCE))
         return True
 
+    @staticmethod
+    def _links_only_controller(device, server_key):
+        """Whether *device* has a stored controller and no host ID, so each row of another source is of a former host."""
+        host_id = coerce_librenms_id(stored_librenms_id(device, server_key))
+        return host_id is None and read_mapping(device).oob_id(server_key) is not None
+
+    # The refusal of the host discovery in the last fetch, for post() to show.
+    _host_refusal = None
+
     def get_links_data(self, obj, server_key=None, sync_device=None):
         """Fetch links data from LibreNMS for the device and add local port names."""
         # Scope DB lookups (sync device / OOB) and the ports cache to the POST-resolved
@@ -1295,9 +1358,12 @@ class BaseCableTableView(
         # passed to get_device_links()/get_ports() as device id 1 (int(True)) — fetching a
         # stranger's links. Mirrors the GET/interfaces-POST contract.
         self.librenms_id, lookup_error = self.resolve_librenms_id(lookup_device)
-        self._librenms_id_unresolved = lookup_error is not None
-        if lookup_error is not None:
-            self._links_fetch_error = lookup_error.message
+        # A device that links only its OOB controller has cable rows for every user.
+        if isinstance(lookup_error, NotLinkedError) and read_mapping(lookup_device).oob_id(server_key):
+            lookup_error = None
+        # A refused discovery is a device without a host ID: its OOB rows stay, and post() shows the refusal.
+        self._host_refusal = self.scoped_lookup_message(lookup_error) if lookup_error is not None else None
+        self._links_fetch_error = self._host_refusal
         if self.librenms_id is None:
             # OOB-only / unmapped device: skip the host LLDP call. get_device_links(None) would
             # GET /devices/None/links and always 404 for no benefit. Synthesize the same not-ok
@@ -1350,6 +1416,10 @@ class BaseCableTableView(
             links_data, lookup_device, server_key, interface_name_field, alt_name_field
         )
 
+        if self._oob_links_fetch_failed and self.librenms_id is None:
+            failure = "The out-of-band controller gave no usable links. See server logs for details."
+            self._links_fetch_error = " ".join(filter(None, (self._host_refusal, failure)))
+
         # Both name fields of each remote port, so the far end resolves as widely as the near one.
         self._attach_remote_port_aliases(links_data)
 
@@ -1363,7 +1433,10 @@ class BaseCableTableView(
             else set()
         )
         if isinstance(lookup_device, Device) and not viewable_serial_port_names:
-            self._serial_source_skipped = ConsoleServerPort.objects.filter(device=lookup_device).exists()
+            self._serial_source_skipped = (
+                not self._links_only_controller(lookup_device, server_key)
+                and ConsoleServerPort.objects.filter(device=lookup_device).exists()
+            )
         if self.librenms_id is not None and viewable_serial_port_names:
             from netbox_librenms_plugin.serial_utils import map_sensors_to_serial_links
 
@@ -1402,13 +1475,13 @@ class BaseCableTableView(
         # that as a successful empty refresh would overwrite the cache with [] and drop the
         # very rows we couldn't re-fetch. So fall back to None (failure) in that case.
         host_mapping_absent_but_oob_scoped = (
-            self.librenms_id is None and lookup_error is None and oob_linked and not self._oob_links_fetch_failed
+            self.librenms_id is None and oob_linked and not self._oob_links_fetch_failed
         )
         if (
             not links_data
             and self._links_fetch_error
             and not host_mapping_absent_but_oob_scoped
-            and not self._serial_source_skipped
+            and (self._host_refusal or not self._serial_source_skipped)
         ):
             return None
         return links_data
@@ -1446,7 +1519,8 @@ class BaseCableTableView(
                 return result[:3]
 
         candidates = _remote_name_candidates(hostname)
-        if not candidates:
+        # A controller can have the name of its host or of any device, so its name shows no neighbour.
+        if not candidates or _controller_ids({coerce_librenms_id(remote_device_id)}, server_key):
             return None, False, None
 
         # Fall back to name matching if no device found by ID. LibreNMS reports the neighbour
@@ -1675,14 +1749,14 @@ class BaseCableTableView(
                     or local_interface.pk not in visible_interface_ids
                     or remote_interface.pk not in visible_interface_ids
                 ):
-                    link["cable_status"] = "Interface Not Available"
+                    _set_cable_state(link, "Interface Not Available", UNCLASSIFIED)
                     return link
             else:
                 try:
                     local_interface = self._viewable_queryset(Interface).get(pk=local_interface_id)
                     remote_interface = self._viewable_queryset(Interface).get(pk=remote_interface_id)
                 except Interface.DoesNotExist:
-                    link["cable_status"] = "Interface Not Available"
+                    _set_cable_state(link, "Interface Not Available", UNCLASSIFIED)
                     return link
             if self._is_breakout_row(link, local_interface, remote_interface, actionable):
                 return link
@@ -1698,7 +1772,7 @@ class BaseCableTableView(
                     cable is not None and not self._object_is_viewable(cable) for cable in {local_cable, remote_cable}
                 )
             if cable_state_hidden:
-                link["cable_status"] = "Cable State Not Available"
+                _set_cable_state(link, "Cable State Not Available", UNCLASSIFIED)
                 return link
 
             unsupported_cable = next(
@@ -1710,28 +1784,22 @@ class BaseCableTableView(
                 None,
             )
             if unsupported_cable is not None:
-                link.update(
-                    {
-                        "cable_status": "Multi-termination Cable Not Supported",
-                        "cable_url": reverse("dcim:cable", args=[unsupported_cable.pk]),
-                        "_multi_termination_unsupported": True,
-                    }
-                )
+                _set_cable_state(link, "Multi-termination Cable Not Supported", UNCLASSIFIED)
+                link["cable_url"] = reverse("dcim:cable", args=[unsupported_cable.pk])
+                link["_multi_termination_unsupported"] = True
                 return link
 
             if local_cable is None and remote_cable is None:
-                link["cable_status"] = "No Cable"
+                _set_cable_state(link, "No Cable", NOT_IN_NETBOX)
                 link["can_create_cable"] = actionable
             elif local_cable is not None and local_cable == remote_cable:
                 # The desired connection is already cabled directly. Offer a sync only while
                 # the cable is untagged — it then just adopts (tags) the cable, never recreates.
-                link.update(
-                    {
-                        "cable_status": "Cable Found",
-                        "cable_url": reverse("dcim:cable", args=[local_cable.pk]),
-                    }
-                )
-                link["can_create_cable"] = actionable and not self._cable_has_provenance(local_cable)
+                adopted = self._cable_has_provenance(local_cable)
+                # An untagged cable still needs the sync to adopt it, so it does not match yet.
+                _set_cable_state(link, "Cable Found", MATCHING if adopted else MISMATCHED)
+                link["cable_url"] = reverse("dcim:cable", args=[local_cable.pk])
+                link["can_create_cable"] = actionable and not adopted
             elif local_cable is not None and remote_cable is not None:
                 path = (
                     normal_context["trace_paths"].get(local_interface.pk)
@@ -1742,43 +1810,32 @@ class BaseCableTableView(
                     path,
                     (normal_context or {}).get("trace_visibility"),
                 ):
-                    link["cable_status"] = "Cable State Not Available"
+                    _set_cable_state(link, "Cable State Not Available", UNCLASSIFIED)
                     return link
                 if cable_path_reaches(local_interface, remote_termination=remote_interface, path=path):
                     # A remodeled multi-segment path (through patch panels) that still reaches
                     # the LibreNMS target: the link is correct, just modeled in more detail.
-                    link.update(
-                        {
-                            "cable_status": "Connected via Patch Path",
-                            "cable_url": reverse("dcim:cable", args=[local_cable.pk]),
-                        }
-                    )
+                    _set_cable_state(link, "Connected via Patch Path", MATCHING)
                 else:
-                    link.update(
-                        {
-                            "cable_status": "Cable Mismatch",
-                            "cable_url": reverse("dcim:cable", args=[local_cable.pk]),
-                        }
-                    )
+                    _set_cable_state(link, "Cable Mismatch", MISMATCHED)
                     link["can_create_cable"] = actionable
+                link["cable_url"] = reverse("dcim:cable", args=[local_cable.pk])
             else:
                 # Cabled somewhere that does not reach the LibreNMS target: offer a re-sync,
                 # gated by classify_cable_action and explicit confirmation of the current cable.
                 occupying_cable = local_cable or remote_cable
-                link.update(
-                    {
-                        "cable_status": "Cable Mismatch",
-                        "cable_url": reverse("dcim:cable", args=[occupying_cable.pk]),
-                    }
-                )
+                _set_cable_state(link, "Cable Mismatch", MISMATCHED)
+                link["cable_url"] = reverse("dcim:cable", args=[occupying_cable.pk])
                 link["can_create_cable"] = actionable
         else:
-            link["cable_status"] = (
+            _set_cable_state(
+                link,
                 "Both Interfaces Not Found in Netbox"
                 if not (local_interface_id or remote_interface_id)
                 else "Local Interface Not Found in Netbox"
                 if not local_interface_id
-                else "Remote Interface Not Found in Netbox"
+                else "Remote Interface Not Found in Netbox",
+                UNCLASSIFIED,
             )
             # LibreNMS gave only one end, so the row can never be synced. Reporting the cable
             # the resolved end already has keeps a cabled port from reading as unconnected.
@@ -1824,11 +1881,11 @@ class BaseCableTableView(
 
         # The gate's view step comes first: a channel's connector state belongs to its parent's cable.
         if is_channel(interface) and (refusal := hidden_breakout_refusal(interface, self._may)) is not None:
-            link["cable_status"] = f"Breakout Not Synced: {refusal.reason}"
+            _set_cable_state(link, f"Breakout Not Synced: {refusal.reason}", UNCLASSIFIED)
             return
         # A parent cable on another profile is visible here, so the row links it, as the two-sided path does.
         if is_channel(interface) and (refusal := unread_breakout_cable_refusal(interface)) is not None:
-            link["cable_status"] = f"Breakout Not Synced: {refusal.reason}"
+            _set_cable_state(link, f"Breakout Not Synced: {refusal.reason}", UNCLASSIFIED)
             link["cable_url"] = reverse("dcim:cable", args=[interface.parent.cable.pk])
             return
         cable = interface.cable
@@ -1841,12 +1898,14 @@ class BaseCableTableView(
         else:
             cable_visible = self._object_is_viewable(cable)
         if not cable_visible:
-            link["cable_status"] = "Cable State Not Available"
+            _set_cable_state(link, "Cable State Not Available", UNCLASSIFIED)
             return
 
         link["cable_url"] = reverse("dcim:cable", args=[cable.pk])
         peer_device = self._viewable_cable_peer_device(interface, cable, normal_context)
-        link["cable_status"] = f"Cabled to {peer_device.name}" if peer_device is not None else "Cabled in Netbox"
+        _set_cable_state(
+            link, f"Cabled to {peer_device.name}" if peer_device is not None else "Cabled in Netbox", UNCLASSIFIED
+        )
 
     def _is_breakout_row(self, link, local_interface, remote_interface, actionable):
         """Return whether an end of the row is a channel; the row then shows the breakout gate's decision."""
@@ -1859,11 +1918,11 @@ class BaseCableTableView(
         if cable is not None and decision.reason not in HIDDEN_REASONS:
             link["cable_url"] = reverse("dcim:cable", args=[cable.pk])
         if decision.action == "matching":
-            link["cable_status"] = "Cable Found"
+            _set_cable_state(link, "Cable Found", MATCHING)
         elif decision.action == "refuse":
-            link["cable_status"] = f"Breakout Not Synced: {decision.reason}"
+            _set_cable_state(link, f"Breakout Not Synced: {decision.reason}", UNCLASSIFIED)
         else:
-            link["cable_status"] = "No Cable"
+            _set_cable_state(link, "No Cable", NOT_IN_NETBOX)
             link["can_create_cable"] = actionable
         return True
 
@@ -1933,13 +1992,13 @@ class BaseCableTableView(
         csp_id = link.get("netbox_local_interface_id")
         link["can_create_cable"] = False
         if not csp_id:
-            link["cable_status"] = "Console Server Port Not Found in NetBox"
+            _set_cable_state(link, "Console Server Port Not Found in NetBox", UNCLASSIFIED)
             return link
         if csp is None or csp.pk != csp_id:
             try:
                 csp = self._viewable_queryset(ConsoleServerPort).get(pk=csp_id)
             except ConsoleServerPort.DoesNotExist:
-                link["cable_status"] = "Console Server Port Not Found in NetBox"
+                _set_cable_state(link, "Console Server Port Not Found in NetBox", UNCLASSIFIED)
                 return link
         if csp.cable:
             visible_cable_ids = (remote_context or {}).get("visible_cable_ids")
@@ -1949,20 +2008,17 @@ class BaseCableTableView(
                 else self._object_is_viewable(csp.cable)
             )
             if not cable_is_visible:
-                link["cable_status"] = "Cable State Not Available"
+                _set_cable_state(link, "Cable State Not Available", UNCLASSIFIED)
                 link["_serial_cable_hidden"] = True
                 return link
-            link.update(
-                {
-                    "cable_status": "Cable Found",
-                    "cable_url": reverse("dcim:cable", args=[csp.cable.pk]),
-                }
-            )
+            # The local end alone does not show the desired connection: enrich_serial_remote decides it.
+            _set_cable_state(link, "Cable Found", UNCLASSIFIED)
+            link["cable_url"] = reverse("dcim:cable", args=[csp.cable.pk])
             if not cable_is_point_to_point(csp.cable):
-                link["cable_status"] = "Multi-termination Cable Not Supported"
+                _set_cable_state(link, "Multi-termination Cable Not Supported", UNCLASSIFIED)
                 link["_multi_termination_unsupported"] = True
         else:
-            link["cable_status"] = "No Cable"
+            _set_cable_state(link, "No Cable", UNCLASSIFIED)
         return link
 
     def enrich_serial_remote(self, link, claimed_cp_ids=None, csp=None, remote_context=None):
@@ -2102,13 +2158,8 @@ class BaseCableTableView(
                 .first()
             )
         if manual_cp is None:
-            link.update(
-                {
-                    "manual_remote": True,
-                    "cable_status": "Selected remote port is no longer available",
-                    "can_create_cable": False,
-                }
-            )
+            _set_cable_state(link, "Selected remote port is no longer available", UNCLASSIFIED)
+            link.update({"manual_remote": True, "can_create_cable": False})
             return
         manual_is_actionable = remote_context is None or (
             csp.pk in remote_context["changeable_console_server_port_ids"]
@@ -2156,7 +2207,7 @@ class BaseCableTableView(
                 .first()
             )
         if not uncabled_cp:
-            link["cable_status"] = "Console Port Not Found in NetBox"
+            _set_cable_state(link, "Console Port Not Found in NetBox", UNCLASSIFIED)
             return
         can_create = remote_context is None or (
             csp.pk in remote_context["changeable_console_server_port_ids"]
@@ -2168,6 +2219,11 @@ class BaseCableTableView(
         link["remote_port_name"] = uncabled_cp.name
         link["remote_port_url"] = reverse("dcim:consoleport", args=[uncabled_cp.pk])
         link["can_create_cable"] = can_create
+        # A cabled local end reaches here only after _resolve_cabled_serial_row found a mismatch.
+        if csp.cable is not None:
+            _set_cable_state(link, "Cable Mismatch", MISMATCHED)
+        else:
+            _set_cable_state(link, "No Cable", NOT_IN_NETBOX)
 
     def _resolve_cabled_serial_row(self, link, csp, device, remote_context=None) -> bool:
         """
@@ -2208,7 +2264,10 @@ class BaseCableTableView(
             link["netbox_remote_interface_id"] = far_cp.pk
             link["remote_port_name"] = far_cp.name
             link["remote_port_url"] = reverse("dcim:consoleport", args=[far_cp.pk])
-            link["can_create_cable"] = not self._cable_has_provenance(csp.cable)
+            adopted = self._cable_has_provenance(csp.cable)
+            # An untagged cable still needs the sync to adopt it, so it does not match yet.
+            _set_cable_state(link, "Cable Found", MATCHING if adopted else MISMATCHED)
+            link["can_create_cable"] = not adopted
             return True
         # Trace once and reuse it for both the reach check and the far-end display — trace()
         # walks the full cable path in the DB, so the reach+display branches would otherwise
@@ -2219,7 +2278,7 @@ class BaseCableTableView(
             path = csp.trace()
         trace_visibility = (remote_context or {}).get("trace_visibility")
         if not self._trace_is_viewable(path, trace_visibility):
-            link["cable_status"] = "Cable State Not Available"
+            _set_cable_state(link, "Cable State Not Available", UNCLASSIFIED)
             link["can_create_cable"] = False
             link["_serial_cable_hidden"] = True
             return True
@@ -2231,7 +2290,7 @@ class BaseCableTableView(
         ):
             # Show the END of the traced path (the real console), not the panel port the
             # first segment lands on.
-            link["cable_status"] = "Connected via Patch Path"
+            _set_cable_state(link, "Connected via Patch Path", MATCHING)
             self._display_serial_cable_far_end(
                 link,
                 csp,
@@ -2243,6 +2302,8 @@ class BaseCableTableView(
             # Trust rule: a plugin-tagged cable was placed deliberately; the wrong-name label
             # must not flip it to a mismatch offering a re-point. Display where it
             # really goes (overriding the label-device link the caller set).
+            # The trace does not reach the label device, and the tag does not prove another endpoint.
+            _set_cable_state(link, "Cable Found", UNCLASSIFIED)
             self._display_serial_cable_far_end(
                 link,
                 csp,
@@ -2250,7 +2311,7 @@ class BaseCableTableView(
                 visible_ids=trace_visibility,
             )
             return True
-        link["cable_status"] = "Cable Mismatch"
+        _set_cable_state(link, "Cable Mismatch", MISMATCHED)
         return False
 
     def _display_serial_cable_far_end(self, link, csp, path=None, visible_ids=None):
@@ -2273,7 +2334,7 @@ class BaseCableTableView(
         if path is None:
             path = csp.trace()
         if path and not self._trace_is_viewable(path, visible_ids):
-            link["cable_status"] = "Cable State Not Available"
+            _set_cable_state(link, "Cable State Not Available", UNCLASSIFIED)
             link["can_create_cable"] = False
             link["_serial_cable_hidden"] = True
             return
@@ -2347,7 +2408,7 @@ class BaseCableTableView(
             for current in (cable, target_cable)
         )
         if cable_state_hidden:
-            link["cable_status"] = "Cable State Not Available"
+            _set_cable_state(link, "Cable State Not Available", UNCLASSIFIED)
             link["can_create_cable"] = False
             return
         unsupported_cable = next(
@@ -2359,18 +2420,21 @@ class BaseCableTableView(
             None,
         )
         if unsupported_cable is not None:
-            link["cable_status"] = "Multi-termination Cable Not Supported"
+            _set_cable_state(link, "Multi-termination Cable Not Supported", UNCLASSIFIED)
             link["cable_url"] = reverse("dcim:cable", args=[unsupported_cable.pk])
             link["can_create_cable"] = False
             link["_multi_termination_unsupported"] = True
             link.pop("picker_url", None)
             return
         if cable is None and target_cable is None:
-            link["can_create_cable"] = True  # status is already "No Cable"
+            _set_cable_state(link, "No Cable", NOT_IN_NETBOX)
+            link["can_create_cable"] = True
             return
         if cable is not None and any(termination == target_cp for termination in cable_far_terminations(cable, csp)):
             # The desired connection already exists — offer adopt while untagged.
-            link["can_create_cable"] = not self._cable_has_provenance(cable)
+            adopted = self._cable_has_provenance(cable)
+            _set_cable_state(link, "Cable Found", MATCHING if adopted else MISMATCHED)
+            link["can_create_cable"] = not adopted
             return
         if cable is not None:
             if remote_context is not None and csp.pk in remote_context["trace_paths"]:
@@ -2378,13 +2442,13 @@ class BaseCableTableView(
             else:
                 path = csp.trace()
             if not self._trace_is_viewable(path, (remote_context or {}).get("trace_visibility")):
-                link["cable_status"] = "Cable State Not Available"
+                _set_cable_state(link, "Cable State Not Available", UNCLASSIFIED)
                 link["can_create_cable"] = False
                 return
             if cable_path_reaches(csp, remote_termination=target_cp, path=path):
-                link["cable_status"] = "Connected via Patch Path"
+                _set_cable_state(link, "Connected via Patch Path", MATCHING)
                 return
-        link["cable_status"] = "Cable Mismatch"
+        _set_cable_state(link, "Cable Mismatch", MISMATCHED)
         link["can_create_cable"] = True
 
     def _set_remote_picker_affordance(self, link, obj, server_key):
@@ -2469,7 +2533,7 @@ class BaseCableTableView(
         if is_channel(local):
             decision = self._breakout_decision(local, None)
             if decision.action not in ("create", "extend"):
-                link["cable_status"] = f"Breakout Not Synced: {decision.reason}"
+                _set_cable_state(link, f"Breakout Not Synced: {decision.reason}", UNCLASSIFIED)
                 return
         url = reverse("plugins:netbox_librenms_plugin:cable_remote_create", args=[obj.pk])
         query = f"row_id={quote_plus(str(link.get('row_id', '')))}"
@@ -2644,13 +2708,8 @@ class BaseCableTableView(
                 normal_context=normal_context,
             )
 
-        link.update(
-            {
-                "remote_port_name": link["remote_port"],
-                "cable_status": error_message if error_message else "Device Not Found in NetBox",
-                "can_create_cable": False,
-            }
-        )
+        _set_cable_state(link, error_message if error_message else "Device Not Found in NetBox", UNCLASSIFIED)
+        link.update({"remote_port_name": link["remote_port"], "can_create_cable": False})
         return link
 
     def _apply_manual_interface_target(self, link, normal_context=None):
@@ -2673,13 +2732,8 @@ class BaseCableTableView(
                 .first()
             )
         if manual_iface is None:
-            link.update(
-                {
-                    "manual_remote": True,
-                    "cable_status": "Selected remote port is no longer available",
-                    "can_create_cable": False,
-                }
-            )
+            _set_cable_state(link, "Selected remote port is no longer available", UNCLASSIFIED)
+            link.update({"manual_remote": True, "can_create_cable": False})
             return True
         link.update(
             {
@@ -2905,6 +2959,8 @@ class BaseCableTableView(
                 link["can_create_cable"] = False
                 link.pop("remote_create_url", None)
                 link["rule_block"] = row_rule_block(*blocked)
+                # A row the rules refuse is in no sync state, as on the other tabs.
+                link["cable_comparison"] = UNCLASSIFIED
 
     def get_table(self, data, obj):
         """Return the cable table for *data*; concrete subclasses choose the table class."""
@@ -2926,14 +2982,10 @@ class BaseCableTableView(
             snapshot = self._read_cached_cable_snapshot(cache_key)
         if snapshot is None:
             return None
-        if snapshot.get("refresh_incomplete"):
-            return {
-                "table": None,
-                "object": obj,
-                "cache_expiry": None,
-                "server_key": server_key,
-                "refresh_incomplete": True,
-            }
+        # A page without a usable server has no server key.
+        if server_key and self._links_only_controller(cache_device, server_key):
+            snapshot["links"] = [link for link in snapshot["links"] if link.get("_source") == OOB_INVENTORY_SOURCE]
+            snapshot["incomplete_sources"] = [source for source in snapshot["incomplete_sources"] if source == "OOB"]
 
         raw_links = self._store_raw_cable_links(snapshot, cache_key, fetch_fresh)
         if raw_links is None:
@@ -2960,8 +3012,12 @@ class BaseCableTableView(
             self._disable_actions_for_migrated_owners(links_data, obj, cache_device, server_key)
 
         cache_expiry = self._cable_cache_expiry(cache_key)
+        table, filters, filtered_from = self._build_cable_table(request, links_data, obj, server_key)
         return {
-            "table": self._build_cable_table(request, links_data, obj, server_key),
+            "table": table,
+            "filters": filters,
+            # The row count before the filter, shown only while a filter narrows the table.
+            "filtered_from": filtered_from,
             "object": obj,
             "cache_expiry": cache_expiry,
             "server_key": server_key,
@@ -2972,9 +3028,8 @@ class BaseCableTableView(
         """
         Fetch a live snapshot of the device's cable rows.
 
-        Returns None when the fetch truly failed, ``{"refresh_incomplete": True}`` when the
-        device's LibreNMS identity could not be resolved, else the snapshot with the list of
-        sources that came back incomplete.
+        Returns None when the fetch truly failed, else the snapshot with the list of sources that
+        came back incomplete.
         """
         cached_before_refresh = cache.get(cache_key)
         links_data = self.get_links_data(obj, server_key=server_key, sync_device=cache_device)
@@ -2986,9 +3041,6 @@ class BaseCableTableView(
         if links_data is None:
             cache.delete(cache_key)
             return None
-        if getattr(self, "_librenms_id_unresolved", False):
-            cache.delete(cache_key)
-            return {"refresh_incomplete": True}
 
         incomplete_sources = []
         if getattr(self, "_links_fetch_error", None) and getattr(self, "librenms_id", None) is not None:
@@ -3090,20 +3142,23 @@ class BaseCableTableView(
         return timezone.now() + timezone.timedelta(seconds=cache_ttl)
 
     def _build_cable_table(self, request, links_data, obj, server_key):
-        """Build the row table, scoping its pagination/sort URL to the RESOLVED server."""
-        table = self.get_table(links_data, obj)
-        # Build the follow-up HTMX URL (pagination/sorting) on the RESOLVED server scope —
-        # not the lazy session client, which can point at a different server after a failed
-        # rebind or a global switch, silently swapping the dataset mid-view. Set here rather
-        # than in a get_table override: DeviceCableTableView overrides get_table without
-        # calling super, so a base-class override never ran for the device tab (htmx_url
-        # stayed None). quote_plus mirrors ip_addresses_view (a key isn't a guaranteed slug).
-        table.htmx_url = f"{request.path}?tab=cables" + (f"&server_key={quote_plus(server_key)}" if server_key else "")
+        """
+        Build the table of the rows that match the tab's filters, ordered and paginated for the request.
+
+        The rows carry their row IDs and comparisons from the whole snapshot, so the filter runs after them.
+
+        Returns:
+            tuple[Table, SyncFilters, int | None]: The table, its bound filters, and the row count before them.
+
+        """
+        table, filters, filtered_from = filter_sync_table(request, links_data, lambda rows: self.get_table(rows, obj))
         table.configure(request)
-        return table
+        return table, filters, filtered_from
 
     def get_context_data(self, request, obj):
         """Get the context data for the cable sync view."""
+        # The filters show their errors also when no snapshot is cached.
+        filters = parse_table_filters(request.GET, lambda rows: self.get_table(rows, obj))
         # GET render: rebind + scope the cache read to ?server_key (shared helper) so a
         # non-default-server tab reads that server's cache, not the default's.
         scoped, unresolved = self.resolve_get_render_server_key(request)
@@ -3112,11 +3167,12 @@ class BaseCableTableView(
             # links snapshot may still be cached until TTL — render empty scoped to the
             # requested key instead of serving a removed server's cable rows as a live table
             # (mirrors the interfaces/modules/IP tabs' unresolved guards).
-            return {"table": None, "object": obj, "cache_expiry": None, "server_key": scoped}
+            return {"table": None, "filters": filters, "object": obj, "cache_expiry": None, "server_key": scoped}
         context = self._prepare_context(request, obj, fetch_fresh=False, server_key=scoped)
         if context is None:
             # No data found; return context with empty table
             context = {"table": None, "object": obj, "cache_expiry": None, "server_key": scoped}
+        context.setdefault("filters", filters)
         return context
 
     def post(self, request, pk):
@@ -3170,18 +3226,6 @@ class BaseCableTableView(
                 {"cable_sync": {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}},
             )
 
-        if context.get("refresh_incomplete"):
-            messages.warning(
-                request,
-                "Cable refresh was incomplete. No cable rows were loaded. Refresh Cables to try again.",
-            )
-            SyncCacheConsistency(obj).mark_refresh_failure(
-                SyncTab.CABLES,
-                server_key,
-                actor_id=request_actor_id(request),
-            )
-            return self.render_sync_partial(request, obj, server_key, {"cable_sync": context})
-
         # Decide the outcome before announcing it. cache.set() does not confirm that the
         # snapshot exists, and an eviction can remove it before this check.
         coordinator = SyncCacheConsistency(obj)
@@ -3202,9 +3246,9 @@ class BaseCableTableView(
         # as "successful"), so warn when the host fetch failed but we had a host id to query —
         # otherwise host-side cables are silently omitted under a success banner. Skip for an
         # OOB-only device (librenms_id is None), where a host fetch failure is expected.
-        if getattr(self, "_links_fetch_error", None) and (
-            getattr(self, "librenms_id", None) is not None or getattr(self, "_librenms_id_unresolved", False)
-        ):
+        if self._host_refusal:
+            messages.error(request, self._host_refusal)
+        if getattr(self, "_links_fetch_error", None) and getattr(self, "librenms_id", None) is not None:
             logger.warning(
                 "Host links fetch failed for device %s: %s",
                 self.librenms_id,
@@ -3472,7 +3516,7 @@ class SingleCableVerifyView(BaseCableTableView):
                                         class="btn btn-sm btn-primary"
                                         name="sync_one"
                                         value="{escape(str(row_id))}">
-                                    Sync Cable
+                                    {SYNC_CABLE_LABEL}
                                 </button>
                             """
                     else:
@@ -3726,8 +3770,8 @@ class CableRemotePickerView(BaseCableTableView):
         initial_devices = []
         label = (row or {}).get("remote_device")
         if row and label:
-            device, found, _ = self.get_device_by_id_or_name(None, label)
-            # The label match runs against the plain manager (it is shared with the render path),
+            device, found, _ = self.get_device_by_id_or_name(row.get("remote_device_id"), label, server_key)
+            # The match runs against the plain manager (it is shared with the render path),
             # so keep the prefill inside the user's own scope.
             if found and self.restricted_queryset(Device).filter(pk=device.pk).exists():
                 initial_devices = [device]
@@ -3738,7 +3782,10 @@ class CableRemotePickerView(BaseCableTableView):
                 "object": obj,
                 "row": row,
                 "server_key": server_key,
-                "post_url": base_url,
+                # The modal posts with the page query, so the re-rendered tab keeps every tab's filters and page.
+                "post_url": SyncQuery.from_request(request).url(
+                    base_url, {"server_key": server_key}, reset=CABLE_MODAL_QUERY_KEYS
+                ),
                 "search_url": f"{base_url}?{base_query}&action=search",
                 "ports_url": f"{base_url}?{base_query}&action=ports",
                 "initial_devices": initial_devices,
@@ -3814,10 +3861,5 @@ class CableRemotePickerView(BaseCableTableView):
         context = view._prepare_context(request, obj, fetch_fresh=False, server_key=resolved_key)
         if context is None:
             context = {"table": None, "object": obj, "cache_expiry": None, "server_key": resolved_key}
-        elif context.get("table") is not None:
-            tab_url = reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[obj.pk])
-            context["table"].htmx_url = f"{tab_url}?tab=cables" + (
-                f"&server_key={quote_plus(resolved_key)}" if resolved_key else ""
-            )
         context["close_modal"] = True
         return view.render_sync_partial(request, obj, resolved_key, {"cable_sync": context})

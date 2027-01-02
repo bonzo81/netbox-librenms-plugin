@@ -289,6 +289,33 @@ class TestModuleInterfaceTypeTab:
         opened = response.status_code == 200 and not response.has_header("HX-Redirect")
         assert (button is not None, opened) == (missing_view is None, missing_view is None)
 
+    @pytest.mark.parametrize("type_visible", [True, False], ids=["type-in-view-scope", "type-outside-view-scope"])
+    def test_the_preview_names_the_module_type_only_in_the_view_scope(self, client, settings, type_visible):
+        """The preview loads the module through the Module scope; its type needs the ModuleType scope to be named."""
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+        from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        configure_default_librenms_server(settings)
+        device, module = _module_with_templates(f"type-scope-{type_visible}", [("Ethernet1", "10gbase-x-sfpp")])
+        Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
+        user = make_user_with_perms(
+            f"type-scope-{type_visible}",
+            [("view", Device), ("view", Module), ("view", Interface), ("view", ModuleBay), ("change", Interface)],
+        )
+        user = grant(user, "view", ModuleType, constraints=None if type_visible else {"model": "NOT-THIS-TYPE"})
+        preview_url = reverse("plugins:netbox_librenms_plugin:module_interface_type_preview", kwargs={"pk": device.pk})
+        preview_url += f"?module_id={module.pk}&server_key=default&selected_device_id={device.pk}"
+        client.force_login(user)
+
+        response = client.get(preview_url, HTTP_HX_REQUEST="true")
+
+        assert response.status_code == 200
+        content = response.content.decode()
+        assert "Ethernet1" in content
+        assert (module.module_type.model in content) is type_visible
+
     @pytest.mark.parametrize("template_type", ["", "1000base-t"], ids=["untyped-template", "matching-type"])
     def test_real_tab_omits_action_when_no_template_type_differs(self, settings, template_type):
         from dcim.models import Interface
@@ -1052,3 +1079,41 @@ def test_module_type_apply_records_the_type_before_and_after(client, settings):
     )
     assert change.prechange_data["type"] == "1000base-t"
     assert change.postchange_data["type"] == "10gbase-x-sfpp"
+
+
+@pytest.mark.parametrize("broken", [False, True], ids=["working-rules", "broken-mapping"])
+def test_an_open_interface_type_review_refuses_under_a_broken_rule(client, settings, broken):
+    """The review signs no row, but a bay mapping that breaks after the render still stops the apply."""
+    import re
+    from html import unescape
+
+    from dcim.models import Interface
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.module_grants import GrantRefusal
+    from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_superuser
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    configure_default_librenms_server(settings)
+    device, module = _module_with_templates(f"type-rule-{broken}", [("Ethernet1", "10gbase-x-sfpp")])
+    interface = Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
+    _seed_module_tab(device, module)
+    user = make_superuser(f"type-rule-{broken}-user")
+    button = re.search(r'<button[^>]*data-action="review-interface-types"[^>]*>', _render_module_tab(device, user))
+    client.force_login(user)
+    preview = client.get(unescape(re.search(r'hx-get="([^"]+)"', button.group(0)).group(1)), HTTP_HX_REQUEST="true")
+    apply_url = reverse("plugins:netbox_librenms_plugin:apply_module_interface_types", kwargs={"pk": device.pk})
+    (form,) = [form for form in module_tab_forms(preview.content.decode()).forms if apply_url in form["action"]]
+    if broken:
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 1", is_regex=True)]
+        )
+
+    response = client.post(form["action"], form["fields"])
+
+    interface.refresh_from_db()
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert interface.type == ("1000base-t" if broken else "10gbase-x-sfpp")
+    assert (GrantRefusal.RULE_ERROR.message in texts) is broken

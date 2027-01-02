@@ -104,13 +104,17 @@ class TestUpdateInterfaceAdoption:
         seed_mapping(device, "default", own=83)
         module_type = make_module_type("BREAKOUT-ADOPT-OPTIC")
         module = Module.objects.create(
-            device=device, module_bay=device.modulebays.get(name="Slot 1"), module_type=module_type, status="active"
+            device=device,
+            module_bay=device.modulebays.get(name="Slot 1"),
+            module_type=module_type,
+            serial="SN-BREAKOUT-ADOPT-OPTIC",
+            status="active",
         )
         # Added after the install, so the rows stay standalone.
         InterfaceTemplate.objects.create(module_type=module_type, name=PARENT, type="10gbase-x-sfpp")
         parent = make_interface(device, PARENT)
         channels = [make_interface(device, name) for name in CHANNELS]
-        row = _item(20, module_type.model, "Slot 1")
+        row = _item(20, module_type.model, "Slot 1", entPhysicalSerialNum=module.serial)
         user = make_superuser()
 
         with _predicts({PARENT: [PARENT, *CHANNELS]}):
@@ -146,13 +150,24 @@ class TestOneRender:
         seed_mapping(device, "default", own=84)
         module_type = make_module_type("ADOPTABLE-ONCE-OPTIC")
         module = Module.objects.create(
-            device=device, module_bay=device.modulebays.get(name="Slot 1"), module_type=module_type, status="active"
+            device=device,
+            module_bay=device.modulebays.get(name="Slot 1"),
+            module_type=module_type,
+            serial="SN-ADOPTABLE-ONCE-OPTIC",
+            status="active",
         )
         # Added after the install, so the rows stay standalone.
         InterfaceTemplate.objects.create(module_type=module_type, name=PARENT, type="10gbase-x-sfpp")
         bound = make_interface(device, PARENT)
         seed_mapping(bound, "default", own=6704)
-        row = _item(30, module_type.model, "Slot 1", _librenms_port_id=6704, _librenms_ifname=PARENT)
+        row = _item(
+            30,
+            module_type.model,
+            "Slot 1",
+            entPhysicalSerialNum=module.serial,
+            _librenms_port_id=6704,
+            _librenms_ifname=PARENT,
+        )
         seed_inventory(DeviceModuleTableView(), device, [row], librenms_id=84)
         real = modules_view.get_module_adoptable_interface_names
 

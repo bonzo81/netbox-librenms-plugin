@@ -7,6 +7,7 @@ waits (and fails with ``55P03`` under ``lock_timeout``) or fails at once with ``
 only committed rows: a test that locks a row it created itself must be transactional.
 """
 
+import re
 import time
 from contextlib import contextmanager
 
@@ -23,6 +24,59 @@ def second_connection():
     finally:
         other.rollback()
         other.close()
+
+
+def _locked_reads(sql, model):
+    """Return the name or alias of each read of the *model* table that a row lock of *sql* covers."""
+    table = re.escape(model._meta.db_table)
+    keyword = r"(?:WHERE|ON|USING|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|ORDER|LIMIT|FOR)\b"
+    # The target table can come after FROM or after any JOIN.
+    source = re.compile(rf'\b(?:FROM|JOIN) (?:"{table}"|{table}\b)(?: (?:AS )?(?!{keyword})("?)(\w+)\1)?')
+    row_lock = re.compile(r'\bFOR (?:UPDATE|NO KEY UPDATE|SHARE|KEY SHARE)\b(?: OF ("?\w+"?(?:, "?\w+"?)*))?')
+    # A clause without OF locks every table; OF locks only the tables it names.
+    clauses = row_lock.findall(sql)
+    # A self-join reads the table more than once, so every alias must be checked.
+    reads = (read.group(2) for read in source.finditer(sql))
+    locked = (
+        name
+        for name in reads
+        if any(not of or (name or model._meta.db_table) in of.replace('"', "").split(", ") for of in clauses)
+    )
+    return list(locked)
+
+
+def locks_table(sql, model):
+    """Return whether the SQL statement *sql* locks rows of the *model* table, by any predicate."""
+    return bool(_locked_reads(sql, model))
+
+
+def locks_row(sql, model, pk):
+    """Return whether the SQL statement *sql* locks the *model* row *pk*, at any lock strength.
+
+    It reads the id predicates of the WHERE clause and of the JOIN ... ON clauses.
+    Limit: it reads only positive id predicates; a locking statement with NOT after FROM raises AssertionError.
+    """
+    table = re.escape(model._meta.db_table)
+    # An inner join can select the row in its ON clause, so the predicates start after FROM.
+    where = sql.partition(" FROM ")[2]
+    # A NOT can select a row without naming it, as NOT (id = 3) selects row 7.
+    if locks_table(sql, model) and re.search(r"\bNOT\b", where):
+        raise AssertionError(f"locks_row reads no locking statement with NOT: {sql}")
+    for name in _locked_reads(sql, model):
+        qualifier = rf'"{re.escape(name)}"|(?<![\w"]){re.escape(name)}' if name else rf'"{table}"|(?<![\w"]){table}'
+        # The key is qualified by the table or its alias, or it stands alone (not after another qualifier).
+        key = rf'(?:(?:{qualifier})\.|(?<![\w."]))"?id"? (?:= (-?\d+)\b|IN \(([^)]*)\))'
+        for match in re.finditer(key, where):
+            # Each list item is a whole value: 7 is not in IN (17, -7).
+            values = [match.group(1)] if match.group(1) is not None else match.group(2).split(",")
+            if str(pk) in (value.strip() for value in values):
+                return True
+    return False
+
+
+def first_row_lock(statements, model, pk):
+    """Return the index of the first captured SQL statement that locks the *model* row *pk*, at any lock strength."""
+    return next(i for i, sql in enumerate(statements) if locks_row(sql, model, pk))
 
 
 def lock_row(other, model, pk):

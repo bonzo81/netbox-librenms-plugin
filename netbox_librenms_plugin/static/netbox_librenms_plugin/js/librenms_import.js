@@ -408,12 +408,14 @@
             sysname.addEventListener('change', function () {
                 savePref('use_sysname', this.checked);
                 updateImportNameDisplay();
+                reloadLoadingDialog();
             });
         }
         if (strip) {
             strip.addEventListener('change', function () {
                 savePref('strip_domain', this.checked);
                 updateImportNameDisplay();
+                reloadLoadingDialog();
             });
         }
         reset?.addEventListener('click', () => {
@@ -426,10 +428,45 @@
                 savePref('strip_domain', false);
             }
             updateImportNameDisplay();
+            reloadLoadingDialog();
         });
         columnToggles.forEach((toggle) => toggle.addEventListener('change', () => updateColumns(true)));
         updateColumns(false);
         updateImportNameDisplay();
+    }
+
+    // ============================================
+    // LOADING DIALOG OF AN IMPORT ROW
+    // ============================================
+
+    const DIALOG_BUTTON_SELECTOR = '[hx-target="#htmx-modal-content"]';
+    let loadingDialog = null;
+
+    const dialogPath = (button) => button.getAttribute('hx-get')?.split('?')[0];
+
+    /**
+     * Remember the dialog that loads now, until its request ends.
+     */
+    function trackDialogRequest(rowId, path, xhr) {
+        const dialog = { rowId, path };
+        loadingDialog = dialog;
+        xhr.addEventListener('loadend', function () {
+            if (loadingDialog === dialog) {
+                loadingDialog = null;
+            }
+        });
+    }
+
+    /**
+     * Load the dialog again, because a choice that it shows changed before its answer came.
+     */
+    function reloadLoadingDialog() {
+        if (!loadingDialog) return;
+        const { rowId, path } = loadingDialog;
+        // An answer can have replaced the row, so take the button that the row has now.
+        const buttons = document.getElementById(rowId)?.querySelectorAll(DIALOG_BUTTON_SELECTOR) ?? [];
+        // The hx-sync of the button ends the older request.
+        [...buttons].find((item) => dialogPath(item) === path)?.click();
     }
 
     // ============================================
@@ -1020,7 +1057,8 @@
      * @returns {NodeList} List of checkbox elements
      */
     function getCheckboxes() {
-        return document.querySelectorAll('input[name="select"]');
+        // A closed confirmation keeps hidden inputs with the same name.
+        return document.querySelectorAll('input[type="checkbox"][name="select"]');
     }
 
     /**
@@ -1083,7 +1121,6 @@
      */
     function initializeBulkImport() {
         const bulkImportBtn = document.getElementById('bulk-import-btn');
-        let pendingRowImport = null;
 
         // Initialize selection display
         updateSelectionDisplay();
@@ -1129,7 +1166,7 @@
                 return;
             }
 
-            if (!bulkImportBtn || pendingRowImport) {
+            if (!bulkImportBtn) {
                 return;
             }
 
@@ -1140,25 +1177,20 @@
 
             event.preventDefault();
 
-            const previousSelections = captureSelectionState();
-            pendingRowImport = { previousSelections };
-
-            const checkboxes = getCheckboxes();
-            checkboxes.forEach(cb => {
-                cb.checked = false;
-            });
-
-            const targetCheckbox = Array.from(checkboxes).find(cb => cb.value === deviceId);
-            if (!targetCheckbox) {
-                restoreSelectionState(previousSelections);
-                pendingRowImport = null;
+            const checkboxes = Array.from(getCheckboxes());
+            if (!checkboxes.some(cb => cb.value === deviceId)) {
                 return;
             }
 
-            targetCheckbox.checked = true;
+            const previousSelections = captureSelectionState();
+            checkboxes.forEach(cb => {
+                cb.checked = cb.value === deviceId;
+            });
             updateSelectionDisplay();
 
+            // htmx reads the checked rows during the click, so the selection can come back at once.
             bulkImportBtn.click();
+            restoreSelectionState(previousSelections);
         });
 
         // Restore selection after HTMX updates
@@ -1182,19 +1214,7 @@
             }
         });
 
-        document.body.addEventListener('htmx:afterRequest', function (event) {
-            if (event.target === bulkImportBtn && pendingRowImport) {
-                restoreSelectionState(pendingRowImport.previousSelections);
-                pendingRowImport = null;
-            }
-        });
-
         document.body.addEventListener('htmx:responseError', function (event) {
-            if (event.target === bulkImportBtn && pendingRowImport) {
-                restoreSelectionState(pendingRowImport.previousSelections);
-                pendingRowImport = null;
-                return;
-            }
             // Fallback for genuine 5xx / unexpected 4xx responses that bypass
             // the server-side _htmx_error_response helper (which returns 200 +
             // an OOB toast for expected validation errors).
@@ -1247,6 +1267,14 @@
         }
 
         /**
+         * Close the dialog and end its open request, because a late answer would show it again.
+         */
+        function closeDialog() {
+            modalContent?.dispatchEvent(new CustomEvent('htmx:abort', { bubbles: true, detail: {} }));
+            hideModal(modalElement, fallbackBackdropRef);
+        }
+
+        /**
          * Ensure modal is visible after HTMX swap.
          */
         function ensureModalVisible(event) {
@@ -1273,6 +1301,16 @@
 
         document.body.addEventListener('htmx:afterSwap', ensureModalVisible);
 
+        document.body.addEventListener('htmx:beforeSend', function (event) {
+            const { elt, xhr } = event.detail;
+            const row = elt.closest('tr[id^="device-row-"]');
+            if (row && elt.matches(DIALOG_BUTTON_SELECTOR)) {
+                trackDialogRequest(row.id, dialogPath(elt), xhr);
+            } else if (row && elt.matches('select') && loadingDialog?.rowId === row.id) {
+                reloadLoadingDialog();
+            }
+        });
+
         // Handle modal dismiss buttons
         document.body.addEventListener('click', function (event) {
             if (!modalElement) {
@@ -1291,7 +1329,7 @@
                 const nearestModal = dismissTrigger.closest('.modal');
                 if (nearestModal === modalElement) {
                     event.preventDefault();
-                    hideModal(modalElement, fallbackBackdropRef);
+                    closeDialog();
                 } else if (
                     nearestModal &&
                     !(typeof bootstrap !== 'undefined' && bootstrap.Modal) &&
@@ -1376,7 +1414,7 @@
         // Handle backdrop clicks for HTMX modal
         modalElement?.addEventListener('click', function (event) {
             if (event.target === modalElement) {
-                hideModal(modalElement, fallbackBackdropRef);
+                closeDialog();
             }
         });
 
@@ -1415,13 +1453,14 @@
                     return;
                 }
                 if (modalElement?.classList.contains('show')) {
-                    hideModal(modalElement, fallbackBackdropRef);
+                    closeDialog();
                 }
             }
         });
 
         // Listen for HTMX closeModal trigger to close the modal programmatically
         document.body.addEventListener('closeModal', function () {
+            // The user can already load another dialog, so this keeps the open request.
             hideModal(modalElement, fallbackBackdropRef);
         });
     }
@@ -1593,7 +1632,7 @@
                 }
                 cacheInfoDisplay.classList.remove('text-muted');
                 cacheInfoDisplay.classList.add('text-danger');
-                cacheInfoDisplay.title = 'Cache expired - refresh page to reload data';
+                cacheInfoDisplay.title = 'Cache expired - apply the filters again to reload data';
             },
             iconElement
         );

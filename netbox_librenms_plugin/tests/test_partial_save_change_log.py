@@ -21,6 +21,7 @@ from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     bounded_executor,
     configure_default_librenms_server,
+    ip_on,
     make_device,
     make_interface,
     make_module_bay,
@@ -28,11 +29,20 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_virtual_chassis,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import mapping_from_change_record, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import (
+    checked_host,
+    mapping_from_change_record,
+    merge_change,
+    merge_verdicts,
+    own_id_change,
+    stored_mapping_for_test,
+)
 from netbox_librenms_plugin.tests.view_test_helpers import (
     make_request,
     render_module_tab,
     rendered_module_form,
+    STACK_ROOT_INDEX,
+    stack_inventory,
     trusted_module_inventory_payload,
 )
 from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
@@ -57,7 +67,7 @@ def test_partial_device_save_validates_the_current_manufacturer():
     Device.objects.filter(pk=stale.pk).update(device_type=other_type)
     stale.platform = platform
 
-    response = _save_device(stale, ["platform"])
+    response = _save_device(stale, ["platform"], checked=checked_host(stale))
 
     assert response is not None
     stale.refresh_from_db()
@@ -80,7 +90,7 @@ def test_partial_device_save_validates_the_current_rack_position():
     Device.objects.filter(pk=stale.pk).update(position=42)
     stale.device_type = taller
 
-    response = _save_device(stale, ["device_type"])
+    response = _save_device(stale, ["device_type"], checked=checked_host(stale))
 
     assert response is not None
     stale.refresh_from_db()
@@ -124,14 +134,16 @@ def _inventory_row(module_type, bay_name, **extra):
         "entPhysicalDescr": bay_name,
         "entPhysicalClass": "module",
         "entPhysicalContainedIn": 0,
-        "entPhysicalSerialNum": "",
+        "entPhysicalSerialNum": f"SN-{module_type.model}",
         **extra,
     }
 
 
-def _seed_inventory(device, row, librenms_id):
-    """Put *row* in the module tab snapshot of *device*, as a refresh of the tab does."""
-    payload = trusted_module_inventory_payload(device, [row], server_key=SERVER_KEY, librenms_id=librenms_id)
+def _seed_inventory(device, row, librenms_id, members=()):
+    """Put *row* in the module tab snapshot of *device*, as a refresh of the tab does; *members* adds their stack."""
+    # Directly under the stack root, the row belongs to the open page device.
+    rows = stack_inventory([{**row, "entPhysicalContainedIn": STACK_ROOT_INDEX}], members) if members else [row]
+    payload = trusted_module_inventory_payload(device, rows, server_key=SERVER_KEY, librenms_id=librenms_id)
     cache.set(DeviceModuleTableView().get_cache_key(device, "inventory", server_key=SERVER_KEY), payload, 300)
 
 
@@ -145,9 +157,13 @@ def _post_module_action(client, url_name, device, row, action_target, **data):
     return client.post(url, {**fields, **{name: str(value) for name, value in data.items()}})
 
 
-def _installed_module(device, model):
+def _installed_module(device, model, serial=None):
+    """Install a module; without *serial*, it has the serial that ``_inventory_row`` reports for its type."""
     bay = make_module_bay(device, "Slot 1")
-    return Module.objects.create(device=device, module_bay=bay, module_type=make_module_type(model), status="active")
+    serial = f"SN-{model}" if serial is None else serial
+    return Module.objects.create(
+        device=device, module_bay=bay, module_type=make_module_type(model), serial=serial, status="active"
+    )
 
 
 def test_adopting_a_standalone_template_interface_records_its_module(client):
@@ -193,7 +209,7 @@ def test_binding_a_port_to_a_module_interface_records_the_module_and_the_port(cl
 
 def test_a_module_serial_update_records_the_serial(client):
     device = make_device("partial-save-serial")
-    module = _installed_module(device, "PARTIAL-SAVE-SERIAL-CARD")
+    module = _installed_module(device, "PARTIAL-SAVE-SERIAL-CARD", serial="")
     before = _stored_last_updated(module)
     row = _inventory_row(module.module_type, "Slot 1", entPhysicalSerialNum="SER-NEW-1")
     _seed_inventory(device, row, librenms_id=73)
@@ -249,7 +265,7 @@ def test_installing_a_module_on_a_second_member_records_the_rename_and_the_adopt
     standalone = make_interface(member, "Te2/1/2")
     standalone_before = _stored_last_updated(standalone)
     row = _inventory_row(module_type, "Slot 1", entPhysicalSerialNum="SER-VC-1")
-    _seed_inventory(member, row, librenms_id=74)
+    _seed_inventory(member, row, librenms_id=74, members=[first, member])
     client.force_login(make_superuser("partial-save-vc-user"))
 
     _post_module_action(
@@ -304,7 +320,7 @@ def test_a_device_save_of_some_columns_records_the_stored_before_state():
     device.name = "partial-save-device-renamed"
 
     with _change_logging("partial-save-device-user"):
-        response = _save_device(device, update_fields=["name"])
+        response = _save_device(device, ["name"], checked=checked_host(device))
 
     assert response is None
     assert _stored_last_updated(device) > before
@@ -319,16 +335,16 @@ def test_a_mapping_change_saves_with_the_other_columns_in_one_record():
     """The import actions save a mapping change and the other columns in one save, so in one change record."""
     from django.db import transaction
 
-    from netbox_librenms_plugin.server_mappings import link_import
+    from netbox_librenms_plugin.tests.mapping_fixtures import import_change
     from netbox_librenms_plugin.views.imports.actions import _save_device
 
     device = make_device("partial-save-mapping", librenms_cf={"other": 7301})
 
     with _change_logging("partial-save-mapping-user"), transaction.atomic():
         locked = type(device).objects.select_for_update().get(pk=device.pk)
-        change = link_import(locked, SERVER_KEY, 7302, configured_servers=[SERVER_KEY, "other"])
+        change = import_change(locked, SERVER_KEY, 7302, configured_servers=[SERVER_KEY, "other"])
         locked.name = "partial-save-mapping-linked"
-        response = _save_device(locked, update_fields=["name"], mapping=change)
+        response = _save_device(locked, ["name"], checked=checked_host(locked), mapping=change)
 
     assert response is None
     change = _update(device)
@@ -348,7 +364,6 @@ def test_a_refused_targeted_check_saves_neither_the_columns_nor_the_mapping():
     """The partial save keeps its targeted checks: a refusal writes no mapping and records no change."""
     from dcim.models import Device, DeviceType, Manufacturer, Platform
 
-    from netbox_librenms_plugin.server_mappings import assign_own
     from netbox_librenms_plugin.views.imports.actions import _save_device
 
     stale = make_device("partial-save-mapping-refused")
@@ -364,7 +379,8 @@ def test_a_refused_targeted_check_saves_neither_the_columns_nor_the_mapping():
     stale.platform = platform
 
     with _change_logging("partial-save-mapping-refused-user"):
-        response = _save_device(stale, ["platform"], mapping=assign_own(stale, SERVER_KEY, 7303))
+        change = own_id_change(stale, SERVER_KEY, 7303)
+        response = _save_device(stale, ["platform"], checked=checked_host(stale), mapping=change)
 
     assert response is not None
     assert _changes(stale, "update") == []
@@ -373,38 +389,45 @@ def test_a_refused_targeted_check_saves_neither_the_columns_nor_the_mapping():
     assert read_mapping(stale).own_id(SERVER_KEY) is None
 
 
-def test_a_merge_saves_each_side_once_and_a_refusal_rolls_the_group_back():
-    """The donor saves first; a refusal of a later row rolls back the donor's marker too."""
+def _save_merge(winner, donor, *, oob_ip_moved=False):
+    """Merge *donor* into *winner* through the merge writer."""
     from django.db import transaction
 
-    from netbox_librenms_plugin.server_mappings import merge_links, persist_merge
-    from netbox_librenms_plugin.views.imports.actions import _save_device
+    from netbox_librenms_plugin.views.imports.actions import _save_merge_group
+
+    with _change_logging("partial-save-merge-user"), transaction.atomic():
+        _save_merge_group(
+            merge_change(winner, donor, SERVER_KEY),
+            verdicts=merge_verdicts(winner, donor, SERVER_KEY),
+            winner=winner,
+            donor=donor,
+            winner_sync=winner,
+            donor_sync=donor,
+            oob_ip_moved=oob_ip_moved,
+            request=None,
+        )
+
+
+def test_a_merge_saves_each_side_once_and_a_refusal_rolls_the_group_back():
+    """The donor saves first; a refusal of the winner's row rolls back the donor's marker too."""
+    from netbox_librenms_plugin.views.imports.actions import _MergeRefused
 
     winner = make_device("partial-save-merge-winner", librenms_cf={SERVER_KEY: {"id": 7304}})
     donor = make_device("partial-save-merge-donor", librenms_cf={SERVER_KEY: {"id": 7305}})
+    holder = make_device("partial-save-merge-ip-holder")
+    holder.oob_ip = ip_on(holder, "198.18.40.20/24", "mgmt0")
+    holder.save()
 
-    class _Refused(Exception):
-        pass
-
-    def save_donor_then_refuse():
-        assert _save_device(donor, update_fields=[], mapping=merge.change_for(donor)) is None
-        raise _Refused
-
-    with _change_logging("partial-save-merge-user"), transaction.atomic():
-        merge = merge_links(winner, donor, SERVER_KEY)
-        with pytest.raises(_Refused):
-            persist_merge(merge, write=save_donor_then_refuse)
+    # The database refuses the second holder of one OOB IP.
+    winner.oob_ip = holder.oob_ip
+    with pytest.raises(_MergeRefused):
+        _save_merge(winner, donor, oob_ip_moved=True)
+    winner.refresh_from_db()
     donor.refresh_from_db()
     assert read_mapping(donor).own_id(SERVER_KEY) == 7305
     assert _changes(donor, "update") == []
 
-    def save_both():
-        for row in (donor, winner):
-            assert _save_device(row, update_fields=[], mapping=merge.change_for(row)) is None
-
-    with _change_logging("partial-save-merge-user"), transaction.atomic():
-        merge = merge_links(winner, donor, SERVER_KEY)
-        persist_merge(merge, write=save_both)
+    _save_merge(winner, donor)
     donor_mapping = mapping_from_change_record(_update(donor), before=False)
     assert donor_mapping[SERVER_KEY]["_migrated_to"]["device_id"] == winner.pk
     assert mapping_from_change_record(_update(winner), before=False) == {
@@ -453,6 +476,7 @@ def test_partial_device_save_protects_the_audit_snapshot_from_a_concurrent_edit(
     from netbox_librenms_plugin.views.imports.actions import _save_device
 
     device = make_device("audit-lock-device")
+    checked = checked_host(device)
     device.name = "audit-lock-renamed"
     concurrent_edits = []
 
@@ -477,7 +501,7 @@ def test_partial_device_save_protects_the_audit_snapshot_from_a_concurrent_edit(
         return result
 
     with _change_logging("audit-lock-user"), connection.execute_wrapper(edit_after_snapshot_read):
-        response = _save_device(device, update_fields=["name"])
+        response = _save_device(device, ["name"], checked=checked)
 
     assert response is None
     assert concurrent_edits == [False]

@@ -264,6 +264,34 @@ def test_compression_preserves_ambiguous_name_parent_outcome(recording_server):
     }
 
 
+def test_compression_keeps_each_row_of_a_shared_port_id(recording_server):
+    """Two rows of one port ID make the resolver drop that ID, so compression keeps both rows."""
+    rec = {
+        "schema_version": 1,
+        "name": "shared-port-id",
+        "device_id": 7,
+        "responses": {
+            "GET /api/v0/devices/7/ports": {
+                "status": "ok",
+                "ports": [
+                    _port(1, "x", "ethernetCsmacd"),
+                    _port("01", "x", "ethernetCsmacd"),
+                    _port(2, "x.1", "l2vlan"),
+                ],
+            },
+            "GET /api/v0/devices/7/port_stack": {"status": "ok", "mappings": []},
+        },
+    }
+
+    full_lag, full_sub = _resolve(rec, recording_server)
+    compressed = compress_recording(rec)
+    compressed_lag, compressed_sub = _resolve(compressed, recording_server)
+
+    assert full_lag == compressed_lag == {}
+    assert full_sub == compressed_sub == {}
+    assert [port["port_id"] for port in compressed["responses"]["GET /api/v0/devices/7/ports"]["ports"]] == [1, "01", 2]
+
+
 def test_compression_keeps_name_indexes_separate_by_field(recording_server):
     """An ifDescr collision must not hide the unambiguous ifName parent."""
     rec = {

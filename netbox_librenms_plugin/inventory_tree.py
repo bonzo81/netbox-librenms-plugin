@@ -7,6 +7,30 @@ from netbox_librenms_plugin.constants import JUNOS_FPC_LOCATOR_RE, JUNOS_PIC_LOC
 # Row keys the repair sets; the modules table reads them.
 DANGLING_PARENT_KEY = "_dangling_parent"
 REPORTED_PARENT_KEY = "_reported_parent"
+# The key that marks a row the transceiver merge adds; its index comes from the transceiver API, not ENTITY-MIB.
+TRANSCEIVER_API_ROW_KEY = "_from_transceiver_api"
+
+
+def entity_number(value) -> int | None:
+    """Return an ENTITY-MIB number (position, index, containment) as an int, or None; the one coercion of them."""
+    # int() truncates 1.5 to 1, which would name another slot or parent.
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def entity_index(value) -> int | None:
+    """Return *value* as an ENTITY-MIB or IF-MIB index (1 or more), or None; the one index rule."""
+    number = entity_number(value)
+    return number if number is not None and number >= 1 else None
+
+
+def is_entity_index(value) -> bool:
+    """Return whether *value* is an ENTITY-MIB index: 1 or more."""
+    return entity_index(value) is not None
 
 
 def _locator(pattern, row):

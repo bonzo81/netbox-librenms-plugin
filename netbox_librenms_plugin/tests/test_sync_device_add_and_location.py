@@ -228,6 +228,7 @@ class TestUpdateDeviceLocationBranches:
             {"status": "error", "message": "Location is read-only"},
             method="PATCH",
         )
+        librenms_server.register_device_row(88, 88, hostname=device.name)
         client.force_login(make_superuser("location-update-failure-user"))
 
         response = client.post(_location_url(device), {"server_key": SERVER_KEY})

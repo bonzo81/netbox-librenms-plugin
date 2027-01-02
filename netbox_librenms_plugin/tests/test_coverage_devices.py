@@ -86,7 +86,6 @@ class TestDeviceTables:
         table = view.get_table([_port()], device, "ifName")
 
         assert isinstance(table, LibreNMSInterfaceTable)
-        assert table.htmx_url == "/sync/?tab=interfaces&server_key=default"
 
     def test_chassis_member_uses_virtual_chassis_interface_table(self, live_librenms):
         _chassis, (device, _sibling) = make_virtual_chassis_members("device-interface-vc")
@@ -96,7 +95,6 @@ class TestDeviceTables:
         table = view.get_table([_port()], device, "ifName")
 
         assert isinstance(table, VCInterfaceTable)
-        assert table.htmx_url == "/sync/?tab=interfaces&server_key=default"
 
     def test_cable_table_type_follows_virtual_chassis_membership(self, live_librenms):
         plain = make_device("device-cable-standard")
@@ -119,8 +117,7 @@ class TestDeviceTables:
 
         assert isinstance(plain_table, LibreNMSModuleTable)
         assert isinstance(chassis_table, VCModuleTable)
-        assert plain_table.htmx_url == "/sync/?tab=modules&server_key=default"
-        assert plain_table.can_add_module is True
+        assert plain_table.can_install_module is True
         assert plain_table.can_change_interface is True
 
     def test_module_table_uses_the_active_render_server(self, live_librenms):
@@ -132,7 +129,6 @@ class TestDeviceTables:
         table = view.get_table([], device)
 
         assert table.server_key == "secondary"
-        assert table.htmx_url == "/sync/?tab=modules&server_key=secondary"
 
     def test_read_only_user_gets_no_module_mutation_flags(self, live_librenms):
         device = make_device("device-module-read-only")
@@ -143,9 +139,10 @@ class TestDeviceTables:
         table = view.get_table([], device)
 
         assert table.has_write_permission is False
-        assert table.can_add_module is False
-        assert table.can_change_module is False
-        assert table.can_delete_module is False
+        assert table.can_install_module is False
+        assert table.can_update_module_serial is False
+        assert table.can_replace_module is False
+        assert table.can_move_module is False
 
 
 @pytest.mark.django_db

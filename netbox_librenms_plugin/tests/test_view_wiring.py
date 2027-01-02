@@ -7,6 +7,7 @@ hierarchies and attribute presence.
 
 import json
 import os
+import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,8 @@ import pytest
 from netbox_librenms_plugin.tests.conftest import configured_server_key
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, stored_mapping_for_test
 from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
+from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
+from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
 
 
 class TestSlashlessRouteAliases:
@@ -421,9 +424,7 @@ class TestStatusListsShowABusyClaimAsUnknown:
         busy, found, missing = (make(f"{prefix}-{suffix}.example.test") for suffix in ("busy", "found", "missing"))
         seed_mapping(found, "default", own=5302, save=False)
         found.save()
-        live_librenms.server.register(
-            f"/api/v0/devices/{busy.name}", {"status": "ok", "devices": [{"device_id": 5301}]}
-        )
+        live_librenms.server.register_device_row(busy.name, 5301)
         live_librenms.server.register(f"/api/v0/devices/{missing.name}", {"status": "error"}, status=404)
         client.force_login(make_superuser(f"{prefix}-user"))
         url_name = "device_status_list" if object_type == "device" else "vm_status_list"
@@ -1744,6 +1745,7 @@ class TestModuleMoveRequiresNetBoxRelocation:
                 "server_key": "default",
                 "conflict_module_id": str(module.pk),
                 "target_bay_id": str(target_bay.pk),
+                **move_offer_fields(None, module, target_bay.pk),
             },
             user=make_superuser(f"move-gate-{module.pk}"),
             path="/x/",
@@ -1774,27 +1776,26 @@ class TestModuleMoveRequiresNetBoxRelocation:
 
     @staticmethod
     def _render_move_actions(device, conflict_module, version):
-        """Render the action column for a row that otherwise qualifies for the Move control."""
-        from netbox_librenms_plugin.tables.modules import LibreNMSModuleTable
+        """Render the Modules tab of *device* for a row whose serial *conflict_module* holds on another device."""
+        from django.core.cache import cache
 
-        table = LibreNMSModuleTable(
-            [],
-            device=device,
-            server_key="default",
-            has_write_permission=True,
-            can_add_module=True,
-            can_change_module=True,
-            can_delete_module=True,
-        )
-        record = {
-            "can_move_from": True,
-            "serial_conflict_module": conflict_module,
-            "serial_conflict_visible": True,
-            "module_bay_id": conflict_module.module_bay_id,
-            "ent_physical_index": 100,
+        from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, trusted_module_inventory_payload
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+        row = {
+            "entPhysicalIndex": 100,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Slot 1",
+            "entPhysicalModelName": conflict_module.module_type.model,
+            "entPhysicalSerialNum": conflict_module.serial,
         }
-        with patch("netbox_librenms_plugin.utils._get_netbox_version_tuple", return_value=version):
-            return str(table.render_actions(None, record))
+        key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+        cache.set(key, trusted_module_inventory_payload(device, [row]), 300)
+        try:
+            with patch("netbox_librenms_plugin.utils._get_netbox_version_tuple", return_value=version):
+                return render_module_tab(device)
+        finally:
+            cache.delete(key)
 
     def test_move_control_is_hidden_below_netbox_4_7(self):
         """A control the POST refuses must not be offered."""
@@ -1948,6 +1949,7 @@ class TestInstallRefusesADuplicateSerial:
             render_module_tab,
             rendered_module_form,
         )
+        from netbox_librenms_plugin.views.base.modules_view import INSTALL_HELD
         from netbox_librenms_plugin.views.sync.modules import InstallSelectedView
 
         device = make_device("bulkdup", librenms_cf={"default": 77})
@@ -1981,7 +1983,7 @@ class TestInstallRefusesADuplicateSerial:
             cache.delete(key)
 
         assert Module.objects.filter(device=device).count() == 1, "the bulk path created a duplicate serial"
-        assert any("serial already installed on this device" in text for text in message_texts(request))
+        assert any(INSTALL_HELD.format(serial="BULK-DUP") in text for text in message_texts(request))
 
     def test_a_blank_inventory_serial_still_installs(self):
         """Blank and placeholder serials carry no identity, so they must not collide with each other."""
@@ -1992,6 +1994,30 @@ class TestInstallRefusesADuplicateSerial:
         self._post_install(device, module_type, installed, empty_bay, "")
 
         assert Module.objects.filter(module_bay=empty_bay).exists(), "a blank serial was treated as identity"
+
+    @pytest.mark.parametrize(("stored", "refused"), [("S/N LEGACY-SN1", True), ("OTHER-SN1", False)])
+    def test_a_legacy_row_that_stores_the_rule_output_refuses_the_install(self, stored, refused):
+        """An earlier release stored "S/N S/N LEGACY-SN1" as its rule output "S/N LEGACY-SN1", which keys again."""
+        from dcim.models import Module
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        device, module_type, installed, empty_bay = self._device_with_installed_serial(
+            f"dupserial-legacy-{refused}", stored
+        )
+
+        texts = self._post_install(device, module_type, installed, empty_bay, "S/N S/N LEGACY-SN1")
+
+        if refused:
+            assert texts == ["Serial 'S/N S/N LEGACY-SN1' is already installed on this device. Nothing was installed."]
+            assert Module.objects.filter(device=device).count() == 1, "a second Module was created for one serial"
+        else:
+            assert Module.objects.get(module_bay=empty_bay).serial == "S/N S/N LEGACY-SN1"
+        installed.refresh_from_db()
+        assert installed.serial == stored
 
 
 @pytest.mark.django_db
@@ -2162,8 +2188,8 @@ class TestModuleCreationIsGuarded:
     # qualified function -> why it may create a Module without the device-scoped guard
     EXEMPT = {
         "ReplaceModuleView.post": (
-            "runs its own global serial-conflict resolution under select_for_update, including the "
-            "permission-masked count refusal; deliberately not narrowed to the device"
+            "runs its own global serial-conflict resolution inside the complete Device scope, including "
+            "the permission-masked count refusal; deliberately not narrowed to the device"
         ),
     }
 
@@ -2432,6 +2458,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
                 "server_key": "default",
                 "conflict_module_id": str(foreign_module.pk),
                 "target_bay_id": str(target_bay.pk),
+                **move_offer_fields(None, foreign_module, target_bay.pk),
             },
         )
         view.setup(request)
@@ -2443,8 +2470,10 @@ class TestGatedViewsRefuseOutOfScopeObjects:
 
     def test_module_serial_update_refuses_a_module_outside_the_grant(self):
         """UpdateModuleSerialView writes the serial of a module whose pk comes from the POST, filtered only by device."""
-        from dcim.models import Device, Module
+        from dcim.models import Device, Module, ModuleBay
+        from django.contrib.auth import get_user_model
         from django.core.cache import cache
+        from users.models import ObjectPermission
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
         from netbox_librenms_plugin.tests.view_test_helpers import (
@@ -2453,7 +2482,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             rendered_module_form,
             trusted_module_inventory_payload,
         )
-        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
+        from netbox_librenms_plugin.views.sync.modules import MODULE_GONE, UpdateModuleSerialView
 
         page_device = make_device("scope-modserial-page")
         mtype = make_module_type("MT-scope-modserial")
@@ -2468,7 +2497,9 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             "scope-modserial",
             [
                 (Device, "view", {"pk": page_device.pk}),
-                (Module, "change", {"pk": decoy.pk}),
+                (Module, "view", None),
+                (Module, "change", {"pk__in": [decoy.pk, module.pk]}),
+                (ModuleBay, "view", {"pk": bay.pk}),
             ],
         )
         view = UpdateModuleSerialView()
@@ -2500,11 +2531,13 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             ),
             timeout=300,
         )
-        # A model-level change grant renders the update for every row; the writer then checks the object.
+        # The table offers the update in the change scope; the scope then loses the module before the POST.
         _action, fields = rendered_module_form(
             render_module_tab(page_device, user=user, server_key=server_key), "update-module-serial", 4001
         )
         assert fields["module_id"] == str(module.pk)
+        ObjectPermission.objects.filter(name="scope-modserial-change-2").update(constraints={"pk": decoy.pk})
+        user = get_user_model().objects.get(pk=user.pk)
         request = self._request(user, fields)
         view.setup(request)
         try:
@@ -2515,7 +2548,155 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         module.refresh_from_db()
         assert module.serial == "ORIGINAL"
         # Names the reason, so a row the view never resolved cannot pass this test.
-        assert "Module no longer exists." in message_texts(request, "error")
+        assert MODULE_GONE in message_texts(request, "error")
+
+    @staticmethod
+    def _locks_device(queries, pk):
+        """Return whether a captured statement locks the Device row *pk*, by equality or ``IN``, at any strength."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.lock_conflict_helpers import locks_row
+
+        return any(locks_row(query["sql"], Device, pk) for query in queries)
+
+    @pytest.mark.parametrize("single", [True, False])
+    def test_the_device_lock_check_sees_a_single_and_a_batch_device_lock(self, single):
+        """Positive control: the check finds the Device lock that the writers take, for one row and for a batch."""
+        from dcim.models import Device
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        locked = make_device("scope-lock-control-locked")
+        other = make_device("scope-lock-control-other")
+        rows = Device.objects.select_for_update(no_key=True)
+        with CaptureQueriesContext(connection) as queries:
+            if single:
+                rows.get(pk=locked.pk)
+            else:
+                list(rows.filter(pk__in=[locked.pk, other.pk]))
+        assert len(queries) == 1
+        assert self._locks_device(queries, locked.pk)
+
+    @pytest.mark.parametrize("named", ["hidden", "missing"])
+    def test_module_move_answers_a_hidden_module_as_a_missing_one(self, named):
+        """A module outside the change grant gets the answer of a missing pk, before its device is locked."""
+        from dcim.models import Device, Manufacturer, Module, ModuleBay, ModuleType
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from netbox_librenms_plugin.tests.conftest import make_device
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+        from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+        from netbox_librenms_plugin.views.sync.modules import MoveModuleView
+
+        if not netbox_relocates_module_subtree():
+            pytest.skip("NetBox moves a module from 4.7.")
+        page_device = make_device("scope-move-hidden-page")
+        other_device = make_device("scope-move-hidden-other")
+        mfr, _ = Manufacturer.objects.get_or_create(name="Mfr-scope-move-hidden", slug="mfr-scope-move-hidden")
+        mtype = ModuleType.objects.create(manufacturer=mfr, model="MT-scope-move-hidden")
+        target_bay = ModuleBay.objects.create(device=page_device, name="Slot 1")
+        foreign_bay = ModuleBay.objects.create(device=other_device, name="Slot 9")
+        hidden = Module.objects.create(device=other_device, module_bay=foreign_bay, module_type=mtype)
+        module_id = hidden.pk if named == "hidden" else hidden.pk + 1000
+        user = self._user(
+            f"scope-move-{named}",
+            [
+                (Device, "view", None),
+                (ModuleBay, "view", None),
+                (Module, "change", {"device__name": "scope-move-hidden-page"}),
+                (Module, "delete", {"device__name": "scope-move-hidden-page"}),
+            ],
+        )
+        view = MoveModuleView()
+        request = self._request(user, {"conflict_module_id": str(module_id), "target_bay_id": str(target_bay.pk)})
+        view.setup(request)
+
+        with CaptureQueriesContext(connection) as queries:
+            view.post(request, pk=page_device.pk)
+
+        assert message_texts(request, "error") == ["Module no longer exists."]
+        assert self._locks_device(queries, other_device.pk) is False
+        # The serials of the posted module and its subtree are read only after the grant admits it.
+        posted_pk = re.compile(rf"\b{module_id}\b")
+        serial_reads = [
+            query["sql"]
+            for query in queries.captured_queries
+            if '"dcim_module"."serial"' in query["sql"] and posted_pk.search(query["sql"])
+        ]
+        assert serial_reads == []
+        hidden.refresh_from_db()
+        assert (hidden.device_id, hidden.module_bay_id) == (other_device.pk, foreign_bay.pk)
+
+    @pytest.mark.parametrize("named", ["hidden", "missing"])
+    def test_module_serial_update_answers_a_hidden_module_as_a_missing_one(self, named):
+        """A module outside the change grant gets the answer of a missing pk, before its device is locked."""
+        from dcim.models import Device, Module, ModuleBay
+        from django.core.cache import cache
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import (
+            message_texts,
+            render_module_tab,
+            rendered_module_form,
+            trusted_module_inventory_payload,
+        )
+        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
+
+        page_device = make_device(f"scope-modserial-{named}-page")
+        other_device = make_device(f"scope-modserial-{named}-other")
+        mtype = make_module_type(f"MT-scope-modserial-{named}")
+        bay = make_module_bay(page_device, "Slot 1")
+        Module.objects.create(device=page_device, module_bay=bay, module_type=mtype, serial="ORIGINAL")
+        hidden = Module.objects.create(
+            device=other_device, module_bay=make_module_bay(other_device, "Slot 9"), module_type=mtype, serial="KEEP"
+        )
+        user = self._user(
+            f"scope-modserial-{named}",
+            [
+                (Device, "view", {"pk": page_device.pk}),
+                (ModuleBay, "view", {"pk": bay.pk}),
+                (Module, "change", {"device_id": page_device.pk}),
+            ],
+        )
+        view = UpdateModuleSerialView()
+        request = self._request(user, {"server_key": "default"})
+        view.setup(request)
+        server_key = view.resolve_posted_server_key_or_none(request.POST)
+        assert server_key is not None, "this test needs a resolvable server namespace"
+        inventory_item = {
+            "entPhysicalIndex": 4002,
+            "entPhysicalClass": "module",
+            "entPhysicalName": bay.name,
+            "entPhysicalModelName": mtype.model,
+            "entPhysicalSerialNum": "REPORTED123",
+        }
+        cache_key = view.get_cache_key(page_device, "inventory", server_key=server_key)
+        cache.set(
+            cache_key,
+            trusted_module_inventory_payload(page_device, [inventory_item], server_key=server_key, librenms_id=902),
+            timeout=300,
+        )
+        _action, fields = rendered_module_form(
+            render_module_tab(page_device, user=user, server_key=server_key), "update-module-serial", 4002
+        )
+        fields["module_id"] = str(hidden.pk if named == "hidden" else hidden.pk + 1000)
+        request = self._request(user, fields)
+        view.setup(request)
+        try:
+            with CaptureQueriesContext(connection) as queries:
+                view.post(request, pk=page_device.pk)
+        finally:
+            cache.delete(cache_key)
+
+        assert message_texts(request, "error") == ["Module no longer exists."]
+        assert self._locks_device(queries, other_device.pk) is False
+        hidden.refresh_from_db()
+        assert hidden.serial == "KEEP"
 
     def test_module_replace_refuses_to_delete_the_target_outside_the_delete_grant(self):
         """Replace deletes its target, so change access alone must not authorize the operation."""
@@ -2589,10 +2770,11 @@ class TestGatedViewsRefuseOutOfScopeObjects:
 
     def test_module_replace_fails_closed_on_a_hidden_serial_conflict(self):
         """An existing serial outside delete scope must block replacement, not become a duplicate."""
-        from dcim.models import Device, Interface, Module, ModuleType
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.module_grants import GrantRefusal
         from netbox_librenms_plugin.tests.view_test_helpers import message_texts, rendered_modal_form
         from netbox_librenms_plugin.views.sync.modules import ReplaceModuleView
 
@@ -2615,6 +2797,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             "scope-replace-conflict",
             [
                 (Device, "view", {"pk": device.pk}),
+                (ModuleBay, "view", {"pk": target.module_bay_id}),
                 (ModuleType, "view", {"pk": module_type.pk}),
                 (Module, "view", {"pk": target.pk}),
                 (Module, "add", None),
@@ -2660,11 +2843,135 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         assert target.serial == "OLD-CONFLICT"
         assert hidden.serial == "INCOMING-CONFLICT"
         assert Module.objects.filter(serial="INCOMING-CONFLICT").count() == 1
-        assert any("cannot remove" in text for text in message_texts(request, "error"))
+        # The preview showed no holder of the serial, so the grant refuses the holder that appeared since.
+        assert message_texts(request, "error") == [GrantRefusal.STALE.message]
+
+    def test_module_replace_keeps_a_previewed_serial_holder_outside_delete_scope(self):
+        """A preview inside the delete scope signs the Replace; once the scope misses the holder, the POST refuses."""
+        from types import SimpleNamespace
+
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+        from django.contrib.auth import get_user_model
+        from django.core.cache import cache
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from users.models import ObjectPermission
+
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+        from netbox_librenms_plugin.serial_identity import module_subtrees
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import (
+            get,
+            make_request,
+            make_view,
+            message_texts,
+            module_tab_forms,
+            rendered_modal_form,
+            rendered_preview_query,
+        )
+        from netbox_librenms_plugin.views.sync.modules import (
+            ModuleMismatchPreviewView,
+            ReplaceModuleView,
+            REPLACE_HOLDER_UNAVAILABLE,
+        )
+
+        device = make_device("scope-replace-kept")
+        other_device = make_device("scope-replace-kept-holder")
+        module_type = make_module_type("MT-scope-replace-kept")
+        target = Module.objects.create(
+            device=device,
+            module_bay=make_module_bay(device, "Slot 1"),
+            module_type=module_type,
+            serial="OLD-KEPT",
+        )
+        holder = Module.objects.create(
+            device=other_device,
+            module_bay=make_module_bay(other_device, "Holder Slot"),
+            module_type=module_type,
+            serial="INCOMING-KEPT",
+        )
+        # The viewer sees the holder, its Device and its bay, so the preview signs the Replace with the holder.
+        user = self._user(
+            "scope-replace-kept",
+            [
+                (Device, "view", {"pk__in": [device.pk, other_device.pk]}),
+                (ModuleBay, "view", {"pk__in": [target.module_bay_id, holder.module_bay_id]}),
+                (ModuleType, "view", {"pk": module_type.pk}),
+                (Module, "view", {"pk__in": [target.pk, holder.pk]}),
+                (Module, "add", None),
+                (Module, "change", {"pk": target.pk}),
+                (Module, "delete", {"pk__in": [target.pk, holder.pk]}),
+                (Interface, "add", None),
+                (Interface, "change", None),
+                (Interface, "delete", None),
+            ],
+        )
+        view = ReplaceModuleView()
+        server_key = configured_server_key()
+        view._librenms_api = LibreNMSAPI(server_key=server_key)
+        inventory_item = {
+            "entPhysicalIndex": 100,
+            "entPhysicalClass": "module",
+            "entPhysicalName": target.module_bay.name,
+            "entPhysicalModelName": module_type.model,
+            "entPhysicalSerialNum": "INCOMING-KEPT",
+        }
+        cache_key = view.get_cache_key(device, "inventory", server_key=server_key)
+        cache.set(cache_key, trusted_module_inventory_payload(device, [inventory_item], server_key=server_key))
+        _action, fields = rendered_modal_form(device, 100, "replace-module", user=user, server_key=server_key)
+        assert fields["conflict_module_id"] == str(holder.pk)
+        # The delete scope now covers only the target, so a new preview offers no Replace.
+        assert (
+            ObjectPermission.objects.filter(name="scope-replace-kept-delete-6").update(constraints={"pk": target.pk})
+            == 1
+        )
+        user = get_user_model().objects.get(pk=user.pk)
+        query = rendered_preview_query(device, 100, user=user, server_key=server_key)
+        preview_request = make_request("get", query, user=user)
+        preview_view = make_view(
+            ModuleMismatchPreviewView, preview_request, librenms_api=SimpleNamespace(server_key=server_key)
+        )
+        preview = get(preview_view, preview_request, pk=device.pk)
+        assert preview.status_code == 200, preview.content
+        assert [
+            form for form in module_tab_forms(preview.content.decode()).forms if "replace-module" in form["action"]
+        ] == []
+        request = self._request(user, fields)
+        view.setup(request)
+        try:
+            with CaptureQueriesContext(connection) as queries:
+                view.post(request, pk=device.pk)
+        finally:
+            cache.delete(cache_key)
+
+        target.refresh_from_db()
+        holder.refresh_from_db()
+        assert (target.serial, holder.serial) == ("OLD-KEPT", "INCOMING-KEPT")
+        # The refusal of the holder's delete scope, not an earlier refusal of the preview.
+        assert message_texts(request, "error") == [REPLACE_HOLDER_UNAVAILABLE.format(serial="INCOMING-KEPT")]
+        assert other_device.name not in " ".join(message_texts(request, "error"))
+        # The delete scope refuses before the write locks the holder's Device or walks the holder's subtree.
+        assert self._locks_device(queries, other_device.pk) is False
+        holder_subtree = re.compile(
+            rf'"dcim_module"\."id" (?:= {holder.pk}\b|IN \([^)]*\b{holder.pk}\b)|"module_id" IN \([^)]*\b{holder.pk}\b'
+        )
+
+        def subtree_reads(captured):
+            return [
+                query["sql"]
+                for query in captured.captured_queries
+                if '"dcim_module"."serial"' in query["sql"] and holder_subtree.search(query["sql"])
+            ]
+
+        assert subtree_reads(queries) == []
+        # Positive control: the pattern matches the real root read of the subtree walk.
+        with CaptureQueriesContext(connection) as walk:
+            module_subtrees([holder.pk])
+        assert subtree_reads(walk), walk.captured_queries
 
     def test_module_preview_does_not_expose_a_hidden_serial_conflict(self):
         """The preview must not render the location or id of a conflict outside view scope."""
-        from dcim.models import Device, Module
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
@@ -2690,10 +2997,16 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             "scope-preview-conflict",
             [
                 (Device, "view", {"pk": device.pk}),
+                (ModuleBay, "view", {"pk": target.module_bay_id}),
                 (Module, "view", {"pk": target.pk}),
                 (Module, "add", None),
                 (Module, "change", {"pk": target.pk}),
                 (Module, "delete", {"pk": target.pk}),
+                # The rest of the Replace grants, so the table offers the dialog.
+                (ModuleType, "view", None),
+                (Interface, "add", None),
+                (Interface, "change", None),
+                (Interface, "delete", None),
             ],
         )
         view = ModuleMismatchPreviewView()
@@ -2740,7 +3053,359 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         assert hidden.module_bay.name not in html
         assert f'name="conflict_module_id" value="{hidden.pk}"' not in html
         assert "cannot view" in html
-        assert "Update Serial Only" not in html
+        # Serial identity is device-scoped, so a holder on another device leaves the serial update offered.
+        assert "update-module-serial" in html
+
+    def test_module_preview_does_not_name_a_conflict_bay_outside_view_scope(self):
+        """The viewer sees the conflicting Module and its Device but not its bay, so the preview must not name the bay."""
+        from dcim.models import Device, Module, ModuleBay
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import rendered_preview_query
+        from netbox_librenms_plugin.views.sync.modules import ModuleMismatchPreviewView
+
+        device = make_device("scope-preview-bay-target")
+        holder_device = make_device("scope-preview-bay-holder")
+        module_type = make_module_type("MT-scope-preview-bay")
+        target = Module.objects.create(
+            device=device,
+            module_bay=make_module_bay(device, "Visible Slot"),
+            module_type=module_type,
+            serial="OLD-PREVIEW-BAY",
+        )
+        holder = Module.objects.create(
+            device=holder_device,
+            module_bay=make_module_bay(holder_device, "Unlisted Bay"),
+            module_type=module_type,
+            serial="INCOMING-PREVIEW-BAY",
+        )
+        user = self._user(
+            "scope-preview-bay",
+            [
+                (Device, "view", {"pk__in": [device.pk, holder_device.pk]}),
+                (ModuleBay, "view", {"pk": target.module_bay_id}),
+                (Module, "view", {"pk__in": [target.pk, holder.pk]}),
+                (Module, "add", None),
+                (Module, "change", {"pk": target.pk}),
+                (Module, "delete", {"pk": target.pk}),
+            ],
+        )
+        view = ModuleMismatchPreviewView()
+        server_key = configured_server_key()
+        view._librenms_api = LibreNMSAPI(server_key=server_key)
+        item = {
+            "entPhysicalIndex": 100,
+            "entPhysicalClass": "module",
+            "entPhysicalName": target.module_bay.name,
+            "entPhysicalModelName": module_type.model,
+            "entPhysicalSerialNum": holder.serial,
+        }
+        cache_key = view.get_cache_key(device, "inventory", server_key=server_key)
+        cache.set(cache_key, trusted_module_inventory_payload(device, [item], server_key=server_key))
+        query = rendered_preview_query(device, 100, user=user, server_key=server_key)
+        request = self._request(user, query, method="get")
+        view.setup(request)
+        try:
+            response = view.get(request, pk=device.pk)
+        finally:
+            cache.delete(cache_key)
+
+        html = response.content.decode()
+        assert response.status_code == 200
+        assert holder.module_bay.name not in html
+        assert f'name="conflict_module_id" value="{holder.pk}"' not in html
+
+    def test_module_preview_does_not_name_an_installed_bay_outside_view_scope(self):
+        """The viewer loses the target bay after the table rendered, so the preview must not name that bay."""
+        from dcim.models import Device, Module, ModuleBay
+        from django.contrib.auth import get_user_model
+        from django.core.cache import cache
+        from django.http import Http404
+        from users.models import ObjectPermission
+
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import rendered_preview_query
+        from netbox_librenms_plugin.views.sync.modules import ModuleMismatchPreviewView
+
+        device = make_device("scope-preview-installed-bay")
+        module_type = make_module_type("MT-scope-preview-installed-bay")
+        target = Module.objects.create(
+            device=device,
+            module_bay=make_module_bay(device, "Unlisted Installed Bay"),
+            module_type=module_type,
+            serial="OLD-INSTALLED-BAY",
+        )
+        user = self._user(
+            "scope-preview-installed-bay",
+            [
+                (Device, "view", {"pk": device.pk}),
+                (ModuleBay, "view", {"pk": target.module_bay_id}),
+                (Module, "view", {"pk": target.pk}),
+                (Module, "add", None),
+                (Module, "change", {"pk": target.pk}),
+                (Module, "delete", {"pk": target.pk}),
+            ],
+        )
+        view = ModuleMismatchPreviewView()
+        server_key = configured_server_key()
+        view._librenms_api = LibreNMSAPI(server_key=server_key)
+        item = {
+            "entPhysicalIndex": 100,
+            "entPhysicalClass": "module",
+            "entPhysicalName": target.module_bay.name,
+            "entPhysicalModelName": module_type.model,
+            "entPhysicalSerialNum": "NEW-INSTALLED-BAY",
+        }
+        cache_key = view.get_cache_key(device, "inventory", server_key=server_key)
+        cache.set(cache_key, trusted_module_inventory_payload(device, [item], server_key=server_key))
+        query = rendered_preview_query(device, 100, user=user, server_key=server_key)
+        # The ModuleBay grant loses the target bay after the table rendered.
+        ObjectPermission.objects.filter(name="scope-preview-installed-bay-view-1").update(constraints={"pk": 0})
+        user = get_user_model().objects.get(pk=user.pk)
+        request = self._request(user, query, method="get")
+        view.setup(request)
+        try:
+            html = view.get(request, pk=device.pk).content.decode()
+        except Http404:
+            html = ""
+        finally:
+            cache.delete(cache_key)
+
+        assert target.module_bay.name not in html
+
+    def test_module_table_does_not_name_a_conflict_bay_outside_view_scope(self):
+        """The table names the holder of a serial, and its bay only when the viewer may see the bay."""
+        from dcim.models import Device, Module, ModuleBay
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab
+        from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+        device = make_device("scope-table-bay-target")
+        holder_device = make_device("scope-table-bay-holder")
+        module_type = make_module_type("MT-scope-table-bay")
+        holder = Module.objects.create(
+            device=holder_device,
+            module_bay=make_module_bay(holder_device, "Unlisted Bay"),
+            module_type=module_type,
+            serial="INCOMING-TABLE-BAY",
+        )
+        user = self._user(
+            "scope-table-bay",
+            [
+                (Device, "view", {"pk__in": [device.pk, holder_device.pk]}),
+                (ModuleBay, "view", {"device_id": device.pk}),
+                (Module, "view", None),
+            ],
+        )
+        server_key = configured_server_key()
+        item = {
+            "entPhysicalIndex": 100,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Slot 9",
+            "entPhysicalModelName": module_type.model,
+            "entPhysicalSerialNum": holder.serial,
+        }
+        cache_key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key=server_key)
+        cache.set(cache_key, trusted_module_inventory_payload(device, [item], server_key=server_key))
+        try:
+            html = render_module_tab(device, user=user, server_key=server_key)
+        finally:
+            cache.delete(cache_key)
+
+        assert holder.module_bay.name not in html
+        assert RESTRICTED_BAY_LABEL in html
+
+    def test_module_replace_refuses_a_bay_outside_view_scope(self):
+        """The viewer loses the target bay after the preview; Replace writes nothing and names no bay."""
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+        from django.contrib.auth import get_user_model
+        from django.core.cache import cache
+        from django.http import Http404
+        from users.models import ObjectPermission
+
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts, rendered_modal_form
+        from netbox_librenms_plugin.views.sync.modules import ReplaceModuleView
+
+        device = make_device("scope-replace-target-bay")
+        module_type = make_module_type("MT-scope-replace-target-bay")
+        target = Module.objects.create(
+            device=device,
+            module_bay=make_module_bay(device, "Unlisted Target Bay"),
+            module_type=module_type,
+            serial="OLD-TARGET-BAY",
+        )
+        user = self._user(
+            "scope-replace-target-bay",
+            [
+                (Device, "view", {"pk": device.pk}),
+                (ModuleBay, "view", {"pk": target.module_bay_id}),
+                (ModuleType, "view", None),
+                (Module, "view", None),
+                (Module, "add", None),
+                (Module, "change", None),
+                (Module, "delete", None),
+                (Interface, "add", None),
+                (Interface, "change", None),
+                (Interface, "delete", None),
+            ],
+        )
+        view = ReplaceModuleView()
+        server_key = configured_server_key()
+        view._librenms_api = LibreNMSAPI(server_key=server_key)
+        inventory_item = {
+            "entPhysicalIndex": 100,
+            "entPhysicalClass": "module",
+            "entPhysicalName": target.module_bay.name,
+            "entPhysicalModelName": module_type.model,
+            "entPhysicalSerialNum": "NEW-TARGET-BAY",
+        }
+        cache_key = view.get_cache_key(device, "inventory", server_key=server_key)
+        cache.set(cache_key, trusted_module_inventory_payload(device, [inventory_item], server_key=server_key))
+        _action, fields = rendered_modal_form(device, 100, "replace-module", user=user, server_key=server_key)
+        # The ModuleBay grant loses the target bay after the preview.
+        ObjectPermission.objects.filter(name="scope-replace-target-bay-view-1").update(constraints={"pk": 0})
+        user = get_user_model().objects.get(pk=user.pk)
+        request = self._request(user, fields)
+        view.setup(request)
+        try:
+            with pytest.raises(Http404):
+                view.post(request, pk=device.pk)
+        finally:
+            cache.delete(cache_key)
+
+        assert Module.objects.get(pk=target.pk).serial == "OLD-TARGET-BAY"
+        assert all(target.module_bay.name not in text for text in message_texts(request))
+
+    def test_module_replace_does_not_name_a_removed_holder_bay_outside_view_scope(self):
+        """The delete scope removes the holder; the message names its place only when the viewer may see the bay."""
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+        from django.contrib.auth import get_user_model
+        from django.core.cache import cache
+        from users.models import ObjectPermission
+
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts, rendered_modal_form
+        from netbox_librenms_plugin.views.sync.modules import ReplaceModuleView
+
+        device = make_device("scope-replace-named")
+        other_device = make_device("scope-replace-named-holder")
+        module_type = make_module_type("MT-scope-replace-named")
+        target = Module.objects.create(
+            device=device, module_bay=make_module_bay(device, "Slot 1"), module_type=module_type, serial="OLD-NAMED"
+        )
+        holder = Module.objects.create(
+            device=other_device,
+            module_bay=make_module_bay(other_device, "Unlisted Holder Bay"),
+            module_type=module_type,
+            serial="INCOMING-NAMED",
+        )
+        user = self._user(
+            "scope-replace-named",
+            [
+                (Device, "view", {"pk__in": [device.pk, other_device.pk]}),
+                (ModuleBay, "view", {"pk__in": [target.module_bay_id, holder.module_bay_id]}),
+                (ModuleType, "view", None),
+                (Module, "view", None),
+                (Module, "add", None),
+                (Module, "change", None),
+                (Module, "delete", None),
+                (Interface, "add", None),
+                (Interface, "change", None),
+                (Interface, "delete", None),
+            ],
+        )
+        view = ReplaceModuleView()
+        server_key = configured_server_key()
+        view._librenms_api = LibreNMSAPI(server_key=server_key)
+        inventory_item = {
+            "entPhysicalIndex": 100,
+            "entPhysicalClass": "module",
+            "entPhysicalName": target.module_bay.name,
+            "entPhysicalModelName": module_type.model,
+            "entPhysicalSerialNum": holder.serial,
+        }
+        cache_key = view.get_cache_key(device, "inventory", server_key=server_key)
+        cache.set(cache_key, trusted_module_inventory_payload(device, [inventory_item], server_key=server_key))
+        _action, fields = rendered_modal_form(device, 100, "replace-module", user=user, server_key=server_key)
+        assert fields["conflict_module_id"] == str(holder.pk)
+        # The ModuleBay grant loses the holder's bay after the preview.
+        ObjectPermission.objects.filter(name="scope-replace-named-view-1").update(
+            constraints={"pk": target.module_bay_id}
+        )
+        user = get_user_model().objects.get(pk=user.pk)
+        request = self._request(user, fields)
+        view.setup(request)
+        try:
+            view.post(request, pk=device.pk)
+        finally:
+            cache.delete(cache_key)
+
+        assert not Module.objects.filter(pk=holder.pk).exists()
+        assert message_texts(request, "success")
+        assert all(holder.module_bay.name not in text for text in message_texts(request))
+
+    @pytest.mark.skipif(not netbox_relocates_module_subtree(), reason="NetBox moves a module from 4.7.")
+    def test_module_move_does_not_name_a_source_bay_outside_view_scope(self):
+        """The change scope moves the module; the message names its source bay only when the viewer may see it."""
+        from types import SimpleNamespace
+
+        from dcim.models import Device, Module, ModuleBay
+
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import make_view, message_texts, post
+        from netbox_librenms_plugin.views.sync.modules import MoveModuleView
+
+        source_device = make_device("scope-move-named-source")
+        target_device = make_device("scope-move-named-target")
+        source_bay = make_module_bay(source_device, "Unlisted Source Bay")
+        target_bay = make_module_bay(target_device, "Target Bay")
+        moving = Module.objects.create(
+            device=source_device,
+            module_bay=source_bay,
+            module_type=make_module_type("MT-scope-move-named"),
+            serial="SCOPE-MOVE-NAMED",
+        )
+        user = self._user(
+            "scope-move-named",
+            [
+                (Device, "view", {"pk__in": [source_device.pk, target_device.pk]}),
+                (ModuleBay, "view", {"pk": target_bay.pk}),
+                (Module, "view", None),
+                (Module, "change", None),
+                (Module, "delete", None),
+            ],
+        )
+        server_key = configured_server_key()
+        request = self._request(
+            user,
+            {
+                "conflict_module_id": str(moving.pk),
+                "target_bay_id": str(target_bay.pk),
+                "selected_device_id": str(target_device.pk),
+                "server_key": server_key,
+                **move_offer_fields(None, moving, target_bay.pk),
+            },
+        )
+
+        post(
+            make_view(MoveModuleView, request, librenms_api=SimpleNamespace(server_key=server_key)),
+            request,
+            pk=target_device.pk,
+        )
+
+        moving.refresh_from_db()
+        assert moving.module_bay_id == target_bay.pk
+        assert message_texts(request, "success")
+        assert all(source_bay.name not in text for text in message_texts(request))
 
     def test_site_location_push_refuses_a_site_outside_the_grant(self):
         """SyncSiteLocationView is gated by the plugin write permission alone and takes the site pk from the POST body."""
@@ -2858,28 +3523,40 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             resolved, _reason = AddAsOOBView._resolve_oob_interface(request, device)
         assert resolved is None  # outside the grant, so it is not handed back for the OOB attach
 
-    def test_module_move_refuses_to_delete_a_bay_occupant_outside_the_grant(self):
+    @pytest.mark.parametrize("outside", ["occupant", "occupant-child", "occupant-root"])
+    def test_module_move_refuses_to_delete_a_bay_occupant_outside_the_grant(self, outside):
         """MoveModuleView deletes whatever occupies the target bay; the bay filter proves where that row sits, not that the delete grant covers it."""
         from dcim.models import Device, Module, ModuleBay
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
-        from netbox_librenms_plugin.views.sync.modules import MoveModuleView
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+        from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+        from netbox_librenms_plugin.views.base.modules_view import MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE
+        from netbox_librenms_plugin.views.sync.modules import MOVE_STALE, MoveModuleView
 
-        page_device = make_device("scope-moveocc-page")
+        if not netbox_relocates_module_subtree():
+            pytest.skip("NetBox moves a module from 4.7.")
+        page_device = make_device(f"scope-moveocc-page-{outside}")
         mtype = make_module_type("MT-scope-moveocc")
         source_bay = make_module_bay(page_device, "Slot 1")
         target_bay = make_module_bay(page_device, "Slot 2")
-        conflict_module = Module.objects.create(device=page_device, module_bay=source_bay, module_type=mtype)
+        conflict_module = Module.objects.create(
+            device=page_device, module_bay=source_bay, module_type=mtype, serial="SCOPE-MOVEOCC-1"
+        )
         # The bay's current occupant sits on the page device, so only the delete grant excludes it.
         occupant = Module.objects.create(device=page_device, module_bay=target_bay, module_type=mtype)
+        child_bay = ModuleBay.objects.create(device=page_device, module=occupant, name="Sub 1")
+        child = Module.objects.create(device=page_device, module_bay=child_bay, module_type=mtype)
+        # "occupant-root": the grant covers the child below the occupant, but not the occupant itself.
+        deletable = {"occupant": [conflict_module.pk], "occupant-child": [occupant.pk], "occupant-root": [child.pk]}
 
         user = self._user(
-            "scope-moveocc",
+            f"scope-moveocc-{outside}",
             [
                 (Device, "view", {"pk": page_device.pk}),
                 (ModuleBay, "view", None),
                 (Module, "change", None),  # the module being moved IS covered
-                (Module, "delete", {"pk": conflict_module.pk}),  # the occupant is NOT
+                (Module, "delete", {"pk__in": deletable[outside]}),
             ],
         )
         view = MoveModuleView()
@@ -2890,12 +3567,19 @@ class TestGatedViewsRefuseOutOfScopeObjects:
                 "conflict_module_id": str(conflict_module.pk),
                 "target_bay_id": str(target_bay.pk),
                 "module_id": str(occupant.pk),
+                **move_offer_fields(occupant, conflict_module),
             },
         )
         view.setup(request)
         view.post(request, pk=page_device.pk)
 
-        assert Module.objects.filter(pk=occupant.pk).exists()  # outside the delete grant, so kept
+        assert Module.objects.filter(pk__in=[occupant.pk, child.pk]).count() == 2  # outside the delete grant, so kept
+        if outside == "occupant-child":
+            # The occupant is visible to the delete grant, so the token matches and the tree scope decides.
+            assert message_texts(request, "error") == [MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE]
+        if outside == "occupant-root":
+            # The delete grant hides the occupant, so the scoped lookup finds no occupant that the offer signed.
+            assert message_texts(request, "error") == [MOVE_STALE]
 
     def test_interface_delete_refuses_an_interface_outside_the_grant(self):
         """DeleteNetBoxInterfacesView deletes ids straight from the POST; the device check proves ownership, not the grant."""
@@ -3149,3 +3833,393 @@ def test_import_reexports_document_the_active_lint_policy():
     assert "F401" in config["tool"]["ruff"]["lint"]["per-file-ignores"]["__init__.py"]
     assert "per-file ignore" in import_utils.__doc__
     assert callable(import_utils.bulk_import_devices)
+
+
+class TestModuleWriterOwnership:
+    """A narrow participation check for the nine known writer groups.
+
+    This does not prove runtime scope completeness. It does not follow aliases,
+    raw SQL, dynamic dispatch, external writers or arbitrary delegated functions.
+    Real owner and concurrency tests establish the runtime contract.
+    """
+
+    WRITERS = {
+        "InstallModuleView.post",
+        "InstallBranchView._install_branch",
+        "InstallSelectedView.post",
+        "UpdateModuleSerialView.post",
+        "UpdateModuleInterfaceView.post",
+        "ApplyModuleInterfaceTypesView.post",
+        "ReplaceModuleView.post",
+        "MoveModuleView.post",
+        "AddBayTemplateView.post",
+    }
+    TYPE_GUARDS = {
+        "InstallModuleView.post": "lock_module_types",
+        "InstallBranchView._install_branch": "lock_module_types",
+        "InstallSelectedView.post": "lock_module_types",
+        "ReplaceModuleView.post": "lock_module_types",
+        "AddBayTemplateView.post": "lock_template_type",
+    }
+    DOWNSTREAM = {
+        "select_for_update",
+        "save",
+        "delete",
+        "bulk_create",
+        "bulk_update",
+        "queryset.update",
+        "update_existing_row",
+        "_install_single",
+        "_save_module_with_scoped_component_adoption",
+        "_save_module_with_expected_component_adoption",
+        "_instantiate_template_on_existing",
+        "_bind_and_adopt",
+        "_locked_module",
+    }
+
+    @staticmethod
+    def _call_name(node):
+        """Return the called name; an ``update()`` on a queryset or a manager is ``queryset.update``."""
+        import ast
+
+        name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+        receiver = getattr(node.func, "value", None)
+        if name == "update" and (isinstance(receiver, ast.Call) or getattr(receiver, "attr", None) == "objects"):
+            return "queryset.update"
+        return name
+
+    @staticmethod
+    def _evaluation_order(node):
+        """Return the child nodes of *node* in the order that Python evaluates them."""
+        import ast
+
+        # Python evaluates an assignment value before its targets; an AugAssign evaluates its target first.
+        if isinstance(node, ast.Assign):
+            return [node.value, *node.targets]
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            return [node.value, node.target, node.annotation]
+        return ast.iter_child_nodes(node)
+
+    @classmethod
+    def _owner_lock_order(cls, lock, parents, calls, order):
+        """Return the failures of the downstream calls that can run before the owner lock or after it failed."""
+        failures = []
+        if any(call in cls.DOWNSTREAM and order[id(node)] < order[id(lock)] for call, node, _parents in calls):
+            failures.append("downstream lock or write precedes owner lock")
+        if cls._write_after_failed_lock(lock, parents, calls, order):
+            failures.append("a write can run after a failed owner lock")
+        return failures
+
+    @classmethod
+    def _write_after_failed_lock(cls, lock, parents, calls, order):
+        """Return whether a write runs in a handler or ``finally`` of a failed owner lock, or after a fall-through handler."""
+        import ast
+
+        for depth, parent in enumerate(parents):
+            if not isinstance(parent, (ast.Try, ast.TryStar)):
+                continue
+            child = parents[depth + 1] if depth + 1 < len(parents) else lock
+            if not any(statement is child for statement in parent.body):
+                continue
+            falls_through = any(not isinstance(h.body[-1], (ast.Return, ast.Raise)) for h in parent.handlers)
+            for call, node, call_parents in calls:
+                if call not in cls.DOWNSTREAM or order[id(node)] < order[id(lock)]:
+                    continue
+                in_handler = any(any(p is h for h in [*parent.handlers, *parent.finalbody]) for p in call_parents)
+                after = not any(p is parent for p in call_parents)
+                if in_handler or (after and falls_through):
+                    return True
+        return False
+
+    @classmethod
+    def _violations(cls, tree, writers):
+        import ast
+
+        failures = []
+        definitions = dict(TestModuleCreationIsGuarded._definitions(tree))
+        for name in sorted(writers):
+            method = definitions.get(name)
+            if method is None:
+                failures.append(f"{name}: missing writer")
+                continue
+            calls = []
+
+            def walk(node, parents=(), method=method, calls=calls):
+                # A move's mutation callback executes through update_existing_row.
+                if node is not method and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    return
+                for child in cls._evaluation_order(node):
+                    walk(child, (*parents, node))
+                # After its receiver and arguments, so the list is in call order.
+                if isinstance(node, ast.Call):
+                    calls.append((cls._call_name(node), node, parents))
+
+            walk(method)
+            # A conditional expression arm, a short-circuited operand or a match case can skip a lock, as an if can.
+            # A comprehension over an empty iterable skips its element, as a loop does. A handler runs only on an error.
+            conditional = (
+                *(ast.For, ast.AsyncFor, ast.While, ast.If, ast.IfExp, ast.BoolOp, ast.match_case, ast.ExceptHandler),
+                *(ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
+            )
+            order = {id(node): position for position, (_call, node, _parents) in enumerate(calls)}
+            scopes = [(node, parents) for call, node, parents in calls if call == "lock_module_write"]
+            if len(scopes) != 1:
+                failures.append(f"{name}: expected one complete owner lock")
+                continue
+            lock, parents = scopes[0]
+            if any(isinstance(parent, conditional) for parent in parents):
+                failures.append(f"{name}: owner lock is conditional or incremental")
+            if not any(call == "observe_module_write" for call, _node, _parents in calls):
+                failures.append(f"{name}: missing observation")
+            failures += [f"{name}: {failure}" for failure in cls._owner_lock_order(lock, parents, calls, order)]
+            if type_guard := cls.TYPE_GUARDS.get(name):
+                claims = [(node, parents) for call, node, parents in calls if call == type_guard]
+                if len(claims) != 1:
+                    failures.append(f"{name}: expected one complete type lock")
+                    continue
+                claim, parents = claims[0]
+                if order[id(claim)] < order[id(lock)] or any(isinstance(parent, conditional) for parent in parents):
+                    failures.append(f"{name}: type lock precedes Devices or is conditional or incremental")
+                if any(call in cls.DOWNSTREAM and order[id(node)] < order[id(claim)] for call, node, _parents in calls):
+                    failures.append(f"{name}: downstream lock or write precedes type lock")
+                if cls._write_after_failed_lock(claim, parents, calls, order):
+                    failures.append(f"{name}: a write can run after a failed type lock")
+        return failures
+
+    def test_known_writers_take_one_complete_scope_before_downstream_locks(self):
+        import ast
+
+        from netbox_librenms_plugin.views.sync import modules
+
+        tree = ast.parse(Path(modules.__file__).read_text())
+        assert not self._violations(tree, self.WRITERS)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "observe_module_write(device_ids=targets)\nModule().save()",
+            "if indexed:\n    lock_module_write(observe_module_write(device_ids=targets))\nModule().save()",
+            "for target in targets:\n    lock_module_write(observe_module_write(device_ids=[target]))\n    Module().save()",
+            "Module.objects.select_for_update()\nlock_module_write(observe_module_write(device_ids=targets))",
+            "lock_module_write(observe_module_write(device_ids=targets), incoming=[Module.objects.select_for_update()])",
+            "lock_module_write(observe_module_write(device_ids=targets)) if indexed else None\nModule().save()",
+            "indexed and lock_module_write(observe_module_write(device_ids=targets))\nModule().save()",
+            "Module.objects.filter(pk=pk).update(serial=value)\nlock_module_write(observe_module_write(device_ids=targets))",
+            "Module.objects.update(serial=value)\nlock_module_write(observe_module_write(device_ids=targets))",
+            'match action:\n    case "install":\n        lock_module_write(observe_module_write(device_ids=targets))\n'
+            "Module().save()",
+            "target[lock_module_write(observe_module_write(device_ids=targets))] = Module().save()",
+            "target[lock_module_write(observe_module_write(device_ids=targets))]: object = Module().save()",
+            "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nexcept ValidationError:\n"
+            "    log()\nModule().save()",
+            "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nexcept ValidationError:\n"
+            "    Module().save()",
+            "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nfinally:\n    Module().save()",
+            "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nexcept ValidationError:\n"
+            "    return refusal\nfinally:\n    if dirty:\n        Module().save()",
+            "[lock_module_write(observe_module_write(device_ids=[target])) for target in targets]\nModule().save()",
+            "try:\n    prepare()\nexcept ValidationError:\n"
+            "    lock_module_write(observe_module_write(device_ids=targets))\nModule().save()",
+        ],
+        ids=[
+            "missing",
+            "carrier-unguarded",
+            "incremental-bulk",
+            "late-owner",
+            "write-in-owner-argument",
+            "owner-in-conditional-expression",
+            "owner-in-short-circuit",
+            "queryset-update-before-owner",
+            "manager-update-before-owner",
+            "owner-in-match-case",
+            "write-in-assignment-value",
+            "write-in-annotated-assignment-value",
+            "write-after-a-handler-that-falls-through",
+            "write-in-the-handler-of-a-failed-lock",
+            "write-in-the-finally-of-a-failed-lock",
+            "nested-write-in-the-finally-of-a-failed-lock",
+            "owner-in-comprehension",
+            "owner-only-in-an-exception-handler",
+        ],
+    )
+    def test_guard_rejects_known_omissions(self, body):
+        import ast
+        import textwrap
+
+        tree = ast.parse("def writer():\n" + textwrap.indent(body, "    "))
+        assert self._violations(tree, {"writer"})
+
+    @pytest.mark.parametrize("leave", ["return refusal", "raise"])
+    def test_guard_accepts_a_handler_that_leaves_before_the_write(self, leave):
+        import ast
+
+        tree = ast.parse(
+            "def writer():\n"
+            "    try:\n"
+            "        lock_module_write(observe_module_write(device_ids=targets))\n"
+            "    except ValidationError:\n"
+            f"        {leave}\n"
+            "    Module().save()\n"
+        )
+        assert not self._violations(tree, {"writer"})
+
+    @pytest.mark.parametrize(
+        "tail",
+        ["finally:\n    log()\nModule().save()", "except ValidationError:\n    raise\nelse:\n    Module().save()"],
+        ids=["write-after-a-finally-without-write", "write-in-the-else-of-the-lock"],
+    )
+    def test_guard_accepts_a_write_that_runs_only_after_the_lock(self, tail):
+        import ast
+        import textwrap
+
+        body = "try:\n    lock_module_write(observe_module_write(device_ids=targets))\n" + tail
+        tree = ast.parse("def writer():\n" + textwrap.indent(body, "    "))
+        assert not self._violations(tree, {"writer"})
+
+    def test_guard_accepts_complete_scope_outside_the_install_loop(self):
+        import ast
+
+        tree = ast.parse(
+            "def writer():\n"
+            "    lock_module_write(observe_module_write(device_ids=targets))\n"
+            "    for target in targets:\n"
+            "        Module().save()\n"
+        )
+        assert not self._violations(tree, {"writer"})
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "lock_module_write(observe_module_write(device_ids=targets))\nModule().save()",
+            "lock_module_write(observe_module_write(device_ids=targets))\nfor target in targets:\n    scope.lock_module_types([target])\n    Module().save()",
+            "scope.lock_module_types(types)\nlock_module_write(observe_module_write(device_ids=targets))",
+            "lock_module_write(observe_module_write(device_ids=targets)).lock_module_types([Module().save()])",
+            "lock_module_write(observe_module_write(device_ids=targets))\nscope.lock_module_types(types) if types else None\nModule().save()",
+            "lock_module_write(observe_module_write(device_ids=targets))\ntypes or scope.lock_module_types(types)\nModule().save()",
+            "lock_module_write(observe_module_write(device_ids=targets))\n"
+            'match action:\n    case "install":\n        scope.lock_module_types(types)\nModule().save()',
+            "lock_module_write(observe_module_write(device_ids=targets))\n"
+            "try:\n    scope.lock_module_types(types)\nexcept ValidationError:\n    log()\nModule().save()",
+            "lock_module_write(observe_module_write(device_ids=targets))\n"
+            "try:\n    scope.lock_module_types(types)\nexcept ValidationError:\n    Module().save()",
+            "lock_module_write(observe_module_write(device_ids=targets))\n"
+            "{scope.lock_module_types([kind]) for kind in types}\nModule().save()",
+            "lock_module_write(observe_module_write(device_ids=targets))\n"
+            "try:\n    prepare()\nexcept ValidationError:\n    scope.lock_module_types(types)\nModule().save()",
+        ],
+        ids=[
+            "missing-type",
+            "incremental-types",
+            "types-before-devices",
+            "write-in-type-argument",
+            "types-in-conditional-expression",
+            "types-in-short-circuit",
+            "types-in-match-case",
+            "write-after-a-type-handler-that-falls-through",
+            "write-in-the-handler-of-a-failed-type-lock",
+            "types-in-comprehension",
+            "types-only-in-an-exception-handler",
+        ],
+    )
+    def test_guard_rejects_known_type_claim_omissions(self, body):
+        import ast
+        import textwrap
+
+        tree = ast.parse("class InstallSelectedView:\n    def post(self):\n" + textwrap.indent(body, "        "))
+        assert self._violations(tree, {"InstallSelectedView.post"})
+
+    def test_guard_accepts_complete_types_before_the_install_loop(self):
+        import ast
+
+        tree = ast.parse(
+            "class InstallSelectedView:\n"
+            "    def post(self):\n"
+            "        lock_module_write(observe_module_write(device_ids=targets))\n"
+            "        scope.lock_module_types(types)\n"
+            "        for target in targets:\n"
+            "            Module().save()\n"
+        )
+        assert not self._violations(tree, {"InstallSelectedView.post"})
+
+    @pytest.mark.parametrize("leave", ["return refusal", "raise"])
+    def test_guard_accepts_a_type_handler_that_leaves_before_the_write(self, leave):
+        import ast
+
+        tree = ast.parse(
+            "class InstallSelectedView:\n"
+            "    def post(self):\n"
+            "        lock_module_write(observe_module_write(device_ids=targets))\n"
+            "        try:\n"
+            "            scope.lock_module_types(types)\n"
+            "        except ValidationError:\n"
+            f"            {leave}\n"
+            "        Module().save()\n"
+        )
+        assert not self._violations(tree, {"InstallSelectedView.post"})
+
+    def test_guard_accepts_a_type_lock_on_the_owner_lock_result(self):
+        """The receiver takes the owner lock before the type lock runs."""
+        import ast
+
+        tree = ast.parse(
+            "class InstallSelectedView:\n"
+            "    def post(self):\n"
+            "        lock_module_write(observe_module_write(device_ids=targets)).lock_module_types(types)\n"
+            "        Module().save()\n"
+        )
+        assert not self._violations(tree, {"InstallSelectedView.post"})
+
+
+class TestWritersDoNotReadTheDisplayRule:
+    """A writer authorizes with its own scopes; the view-or-change display rule decides only what a page shows."""
+
+    DISPLAY_RULE = {"displayable", "displayable_modules"}
+    # A ``post`` method, and the writer that InstallBranchView.post delegates to.
+    WRITER_METHODS = {"post", "_install_branch"}
+
+    def _calls(self, tree):
+        """Return the line of each direct display-rule call in a writer method, and the count of writer methods."""
+        import ast
+
+        posts = [
+            node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in self.WRITER_METHODS
+        ]
+        lines = [
+            call.lineno
+            for post in posts
+            for call in ast.walk(post)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in self.DISPLAY_RULE
+        ]
+        return lines, len(posts)
+
+    def test_the_guard_finds_a_display_rule_call_in_a_writer(self):
+        import ast
+
+        tree = ast.parse("class W:\n    def post(self):\n        displayable_modules(self).filter(pk=1).delete()\n")
+        assert self._calls(tree) == ([3], 1)
+
+    def test_the_guard_finds_a_display_rule_call_in_the_delegated_branch_writer(self):
+        import ast
+
+        tree = ast.parse(
+            "class InstallBranchView:\n"
+            "    def post(self):\n"
+            "        return self._install_branch()\n"
+            "    def _install_branch(self):\n"
+            "        return displayable(self, ModuleType).filter(pk=1)\n"
+        )
+        assert self._calls(tree) == ([5], 2)
+
+    def test_no_writer_reads_the_display_rule(self):
+        import ast
+
+        views = Path(__file__).resolve().parent.parent / "views"
+        offenders, posts = {}, 0
+        for source_file in sorted(views.rglob("*.py")):
+            lines, count = self._calls(ast.parse(source_file.read_text(encoding="utf-8")))
+            posts += count
+            if lines:
+                offenders[str(source_file.relative_to(views))] = lines
+
+        assert posts > 10
+        assert offenders == {}, f"use authorized_modules or the writer's restricted_queryset: {offenders}"

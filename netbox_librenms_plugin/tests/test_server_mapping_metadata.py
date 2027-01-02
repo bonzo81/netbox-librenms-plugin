@@ -33,7 +33,7 @@ def test_reserved_preference_key_is_rejected_in_server_configuration():
         )
 
 
-@pytest.mark.parametrize("server_key", [" primary ", "dc__west", "contains"])
+@pytest.mark.parametrize("server_key", [" primary ", "dc__west", "east_", "contains"])
 def test_unsafe_server_key_is_rejected_in_server_configuration(server_key):
     """Configured keys must preserve identity and remain one JSON path component."""
     config = SimpleNamespace(name="netbox_librenms_plugin")
@@ -48,6 +48,15 @@ def test_unsafe_server_key_is_rejected_in_server_configuration(server_key):
                 }
             },
         )
+
+
+@pytest.mark.django_db
+def test_a_stored_key_that_ends_in_an_underscore_is_no_server():
+    """Django reads "east___id" as the key "east" and "_id", so no lookup could find such an entry."""
+    device = make_device("underscore-key-servers", librenms_cf={"east_": {"id": 10}, "primary": 42})
+
+    assert [(entry.server, entry.own_id) for entry in read_mapping(device).servers] == [("primary", 42)]
+    assert mapped_device_servers(device) == ("primary",)
 
 
 @pytest.mark.django_db
@@ -69,7 +78,7 @@ def test_identity_reader_and_writer_reject_reserved_metadata_key():
     with pytest.raises(ValueError, match="reserved for object metadata"):
         read_mapping(obj).own_id(PREFERRED_SERVER_FIELD)
     with pytest.raises(ValueError, match="reserved for object metadata"):
-        assign_own(obj, PREFERRED_SERVER_FIELD, 42)
+        assign_own(obj, PREFERRED_SERVER_FIELD, 42, verdict=None)
     assert stored_mapping_for_test(obj) == {PREFERRED_SERVER_FIELD: "primary"}
 
 
