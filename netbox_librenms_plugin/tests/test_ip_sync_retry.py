@@ -24,7 +24,7 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY
 from netbox_librenms_plugin.tests.lock_conflict_helpers import lock_row, lock_timeout, second_connection
 from netbox_librenms_plugin.tests.test_interface_late_write import post_ip_sync, seed_ip_rows
-from netbox_librenms_plugin.tests.view_test_helpers import make_view, messages_on
+from netbox_librenms_plugin.tests.view_test_helpers import make_request, make_view, messages_on
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, database_error_sqlstate
 from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
 
@@ -114,9 +114,7 @@ def test_the_retry_writes_again_the_librenms_id_that_the_first_attempt_discovere
     make_interface(device, "Ethernet1", iface_type="1000base-t")
     second = make_interface(device, "Ethernet2", iface_type="1000base-t")
     seed_ip_rows(device, ROWS)
-    librenms_server.register(
-        f"/api/v0/devices/{device.name}", {"status": "ok", "devices": [{"device_id": 4501, "hostname": device.name}]}
-    )
+    librenms_server.register_device_row(device.name, 4501, ip="198.18.99.1", hostname=device.name)
     librenms_server.register(
         "/api/v0/devices/4501", {"status": "ok", "devices": [{"device_id": 4501, "ip": "198.18.99.1"}]}
     )
@@ -141,10 +139,9 @@ def test_a_lock_conflict_in_the_management_ip_lookup_is_raised_not_read_as_no_ip
     """The lookup's LibreNMS ID discovery writes the device; a lock conflict there must reach the runner."""
     api = bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
     device = make_device("ip-mgmt-busy.example.net")
-    librenms_server.register(
-        f"/api/v0/devices/{device.name}", {"status": "ok", "devices": [{"device_id": 4301, "hostname": device.name}]}
-    )
-    view = make_view(SyncIPAddressesView, librenms_api=api)
+    librenms_server.register_device_row(device.name, 4301, hostname=device.name)
+    request = make_request("post", user=make_superuser("ip-mgmt-busy-user"))
+    view = make_view(SyncIPAddressesView, request, librenms_api=api)
 
     with second_connection() as other:
         lock_row(other, Device, device.pk)

@@ -202,7 +202,9 @@ class TestTransceiverMergeTreatsPlaceholdersAsMissing:
             {"status": "ok", "ports": [{"port_id": 99, "ifName": "Eth2/1"}]},
             method="GET",
         )
-        merged, error = view._merge_transceiver_data(inventory)
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        merged, error = view._merge_transceiver_data(inventory, serial_context=SerialRules.load().context(None))
         assert error is None
         return merged
 
@@ -256,6 +258,87 @@ class TestTransceiverMergeTreatsPlaceholdersAsMissing:
     def test_a_real_model_is_not_overwritten(self, settings, librenms_server):
         """Positive control: the API must not replace a model ENTITY-MIB actually reported."""
         assert self._merge(settings, librenms_server, "SFP-1G-SX")["entPhysicalModelName"] == "SFP-1G-SX"
+
+
+@pytest.mark.django_db
+class TestTransceiverMergeReadsSerialsAsSerials:
+    """The merge read a JSON bool serial as the text "False", which then grouped as a hardware identity."""
+
+    @staticmethod
+    def _merge(settings, server, transceivers, inventory):
+        """Merge *transceivers* (port 90 + position) into ENTITY-MIB rows, through the real HTTP client."""
+        from netbox_librenms_plugin.serial_identity import SerialRules
+        from netbox_librenms_plugin.tests.test_modules_view import _real_api_view
+
+        view = _real_api_view(settings, server, librenms_id=102)
+        ports = [{"port_id": 90 + position, "ifName": f"Eth3/{position}"} for position in range(len(transceivers))]
+        server.register(
+            "/api/v0/devices/102/transceivers",
+            {
+                "status": "ok",
+                "transceivers": [
+                    {**txr, "port_id": port["port_id"]} for txr, port in zip(transceivers, ports, strict=True)
+                ],
+            },
+            method="GET",
+        )
+        server.register("/api/v0/devices/102/ports", {"status": "ok", "ports": ports}, method="GET")
+        merged, error = view._merge_transceiver_data(inventory, serial_context=SerialRules.load().context(None))
+        assert error is None
+        return merged
+
+    def test_two_optics_with_a_bool_serial_keep_their_rows(self, settings, librenms_server):
+        """A bool is no serial, so it gives no identity, and the second optic is not a duplicate of the first."""
+        transceivers = [
+            {"entity_physical_index": index, "model": "SFP-10G-LR", "serial": False, "type": "SFP+"}
+            for index in (310, 311)
+        ]
+
+        merged = self._merge(settings, librenms_server, transceivers, [])
+
+        assert [(row["entPhysicalIndex"], row["entPhysicalSerialNum"]) for row in merged] == [(310, ""), (311, "")]
+
+    def test_a_bool_serial_does_not_fill_an_entity_serial(self, settings, librenms_server):
+        entity = {
+            "entPhysicalIndex": 310,
+            "entPhysicalName": "Transceiver slot",
+            "entPhysicalClass": "port",
+            "entPhysicalModelName": "SFP-10G-LR",
+            "entPhysicalSerialNum": "",
+            "entPhysicalContainedIn": 0,
+        }
+        transceiver = {"entity_physical_index": 310, "model": "SFP-10G-LR", "serial": False, "type": "SFP+"}
+
+        (merged,) = self._merge(settings, librenms_server, [transceiver], [entity])
+
+        assert merged["entPhysicalSerialNum"] == ""
+
+    @pytest.mark.parametrize("serial", [123, "ABC123"])
+    def test_an_entity_with_a_bool_serial_takes_no_optic_data(self, settings, librenms_server, serial):
+        """An entity serial that is a bool proves no part, so a number or text optic serial does not fill it."""
+        entity = {
+            "entPhysicalIndex": 310,
+            "entPhysicalName": "Transceiver slot",
+            "entPhysicalClass": "port",
+            "entPhysicalModelName": "SFP-10G-LR",
+            "entPhysicalSerialNum": False,
+            "entPhysicalContainedIn": 0,
+        }
+        transceiver = {"entity_physical_index": 310, "model": "SFP-10G-LR", "serial": serial, "type": "SFP+"}
+
+        (merged,) = self._merge(settings, librenms_server, [transceiver], [dict(entity)])
+
+        assert merged == entity
+
+
+def test_a_container_with_a_bool_serial_is_a_holder():
+    """A bool is no serial, so a container that reports one only holds hardware."""
+    from netbox_librenms_plugin.views.base.modules_view import _is_holder
+
+    container = {"entPhysicalClass": "container", "entPhysicalModelName": "", "entPhysicalSerialNum": False}
+
+    assert _is_holder(container) is True
+    assert _is_holder({**container, "entPhysicalSerialNum": 0}) is False
 
 
 @pytest.mark.django_db

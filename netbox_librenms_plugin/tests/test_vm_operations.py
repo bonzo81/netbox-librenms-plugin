@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pytest
 
+from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import make_cluster, make_device, make_vm
 from netbox_librenms_plugin.tests.mapping_fixtures import mapping_from_change_record, seed_mapping
@@ -235,9 +236,7 @@ class TestCreateVmFromLibrenms:
             )
         # The claim search is unrestricted and this helper takes no user, so it must not name the
         # owner or its model: an importer without view rights would otherwise learn the object exists.
-        assert str(excinfo.value) == (
-            "VM cannot be imported: LibreNMS ID 6107 is already assigned to another NetBox object."
-        )
+        assert str(excinfo.value) == f"VM cannot be imported: {LIBRENMS_ID_OWNED_MESSAGE}"
         assert owner.name not in str(excinfo.value)
 
         assert not VirtualMachine.objects.filter(name="conflicting-vm").exists()
@@ -254,9 +253,7 @@ class TestCreateVmFromLibrenms:
                 _payload(6108, hostname="second-conflicting-vm"),
                 _validation("vm-conflict"),
             )
-        assert str(excinfo.value) == (
-            "VM cannot be imported: LibreNMS ID 6108 is already assigned to another NetBox object."
-        )
+        assert str(excinfo.value) == f"VM cannot be imported: {LIBRENMS_ID_OWNED_MESSAGE}"
         assert owner.name not in str(excinfo.value)
 
 

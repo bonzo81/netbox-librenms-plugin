@@ -10,12 +10,10 @@ Both are pure functions, so these exercise the real implementations directly wit
 
 import pytest
 
+from netbox_librenms_plugin.librenms_ids import row_identity_matches
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
-from netbox_librenms_plugin.utils import (
-    is_valid_ports_payload,
-    row_identity_matches,
-)
+from netbox_librenms_plugin.utils import is_valid_ports_payload
 
 
 class TestRowIdentityMatches:

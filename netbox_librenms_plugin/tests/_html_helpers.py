@@ -39,3 +39,37 @@ def open_tags(html, tag):
     collector = _Collector()
     collector.feed(html)
     return collector.tags
+
+
+def element_text(html, attribute, value=None):
+    """Return the text of the one element whose *attribute* is *value* (None: it has no value), with single spaces."""
+    from html.parser import HTMLParser
+
+    class _Reader(HTMLParser):
+        _VOID = frozenset({"input", "br", "hr", "img", "meta", "link"})
+
+        def __init__(self):
+            super().__init__()
+            self.found, self.depth = [], 0
+
+        def handle_starttag(self, name, attrs):
+            if name in self._VOID:
+                return
+            if self.depth:
+                self.depth += 1
+            elif (attribute, value) in attrs:
+                self.found.append("")
+                self.depth = 1
+
+        def handle_endtag(self, name):
+            if self.depth and name not in self._VOID:
+                self.depth -= 1
+
+        def handle_data(self, data):
+            if self.depth:
+                self.found[-1] += data
+
+    reader = _Reader()
+    reader.feed(html)
+    (text,) = reader.found
+    return " ".join(text.split())

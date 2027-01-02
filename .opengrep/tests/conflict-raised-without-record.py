@@ -1,5 +1,10 @@
 from netbox_librenms_plugin import server_mappings, transactions
-from netbox_librenms_plugin.server_mappings import IdentityBusy, LibreNMSPortBindingBusy, MappingChanged
+from netbox_librenms_plugin.server_mappings import (
+    ChassisLinksChanged,
+    IdentityBusy,
+    LibreNMSPortBindingBusy,
+    MappingChanged,
+)
 from netbox_librenms_plugin.transactions import (
     ConcurrentRowChange,
     TransactionConflict,
@@ -24,6 +29,9 @@ def raises(row, kind):
     if kind == 5:
         # ruleid: conflict-raised-without-record
         raise LibreNMSPortBindingBusy("busy")
+    if kind == 13:
+        # ruleid: conflict-raised-without-record
+        raise ChassisLinksChanged("held")
     if kind == 6:
         # ruleid: conflict-raised-without-record
         raise IdentityBusy

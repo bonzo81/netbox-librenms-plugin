@@ -7,6 +7,7 @@ master's. Detection replays the bundled capture through the real client and HTTP
 """
 
 import copy
+import uuid
 
 import pytest
 
@@ -47,7 +48,8 @@ def _detect(recording_server, recording):
 
 @pytest.mark.parametrize("anonymized", [False, True])
 def test_fpc_members_carry_their_member_number_serial_and_model(recording_server, anonymized):
-    from netbox_librenms_plugin.import_utils.virtual_chassis import identify_vc_master, vc_serial_key
+    from netbox_librenms_plugin.import_utils.virtual_chassis import identify_vc_master
+    from netbox_librenms_plugin.serial_identity import SerialRules
 
     recording = load_recording(_RECORDING)
     if anonymized:
@@ -72,7 +74,10 @@ def test_fpc_members_carry_their_member_number_serial_and_model(recording_server
     ]
     # The LibreNMS device serial is the root serial, which FPC 0 carries.
     device = unwrap_response(recording["responses"][f"GET /api/v0/devices/{device_id}"])[1]["devices"][0]
-    assert identify_vc_master(result["members"], device["serial"], vc_serial_key()) is result["members"][0]
+    assert (
+        identify_vc_master(result["members"], device["serial"], SerialRules.load().context(None))
+        is result["members"][0]
+    )
     # Junos reports the member model as the FPC name; the model-name field holds a part number.
     assert [member["model"] for member in result["members"]] == [
         fpcs[120]["entPhysicalName"],
@@ -106,14 +111,92 @@ def test_an_incomplete_fpc_shape_is_not_a_stack(recording_server, index, change)
     assert _detect(recording_server, recording) is None
 
 
-def test_two_fpcs_that_share_a_serial_are_not_a_stack(recording_server):
+def test_two_fpcs_that_share_a_serial_refuse_detection(recording_server):
+    """A repeated FPC serial is no proof of a non-stack, so detection refuses and caches no non-stack."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
     recording = copy.deepcopy(load_recording(_RECORDING))
     master_serial = next(row for row in _rows(recording, _CHILDREN_KEY) if row["entPhysicalIndex"] == 120)[
         "entPhysicalSerialNum"
     ]
     _edit_rows(recording, 121, lambda row: row.update(entPhysicalSerialNum=master_serial))
 
-    assert _detect(recording_server, recording) is None
+    detected = _detect(recording_server, recording)
+
+    assert (detected["detection_failed"], detected["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+# "FPC 1" and more text names FPC 1, whatever blanks separate the words; a bare "FPC 1" is an FPC.
+_FPC_ACCESSORIES = [
+    pytest.param("FPC 1\tPower Supply Bay", False, id="tab"),
+    pytest.param("FPC 1  Power Supply Bay", False, id="two-spaces"),
+    pytest.param("FPC\t1 Power Supply Bay", False, id="tab-before-the-slot"),
+    pytest.param("FPC 1 Power Supply Bay", False, id="one-space"),
+    pytest.param("FPC\t1", True, id="bare-fpc"),
+]
+
+
+def _with_fpc_accessory(descr):
+    """Return the recording with FPC 121 replaced by a container under the root that *descr* describes."""
+    recording = copy.deepcopy(load_recording(_RECORDING))
+    _edit_rows(recording, 121, None)
+    accessory = {
+        "entPhysicalIndex": 9001,
+        "entPhysicalClass": "container",
+        "entPhysicalDescr": descr,
+        "entPhysicalName": "Power Supply Bay",
+        "entPhysicalModelName": "",
+        "entPhysicalSerialNum": "PSU-ACCESSORY-9001",
+        "entPhysicalParentRelPos": 1,
+        "entPhysicalContainedIn": 1,
+    }
+    for key in (_CHILDREN_KEY, _ALL_KEY):
+        _rows(recording, key).append(dict(accessory))
+    return recording
+
+
+@pytest.mark.parametrize("anonymized", [False, True], ids=["live", "anonymized-replay"])
+@pytest.mark.parametrize(("descr", "is_fpc"), _FPC_ACCESSORIES)
+def test_an_fpc_accessory_container_gives_no_member_serial(recording_server, descr, is_fpc, anonymized):
+    """The root and one FPC report one serial; only a real FPC row can give the second member serial."""
+    from netbox_librenms_plugin.data_shapes.anonymize import anonymize_recording
+
+    recording = _with_fpc_accessory(descr)
+    if anonymized:
+        # The anonymizer keeps the slot of an "FPC <n>" description with the same parser.
+        recording = anonymize_recording(recording)
+
+    result = _detect(recording_server, recording)
+
+    if is_fpc:
+        assert result["is_stack"] is True
+    else:
+        # A completed detection that finds no stack, not a failed read: the device imports as one device.
+        assert result is None
+
+
+@pytest.mark.parametrize(("descr", "is_fpc"), [param for param in _FPC_ACCESSORIES if not param.values[1]])
+def test_an_fpc_accessory_container_follows_the_fpc_that_it_names(descr, is_fpc):
+    """The accessory has no serial: it is no FPC, so the stack holds and the accessory goes to member 1."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import attribute_inventory
+    from netbox_librenms_plugin.serial_identity import SerialRules
+    from netbox_librenms_plugin.tests.conftest import junos_vc_inventory, make_junos_vc_members
+
+    master, member = make_junos_vc_members(f"fpc-accessory-{uuid.uuid4().hex[:8]}")
+    accessory = {
+        "entPhysicalIndex": 9002,
+        "entPhysicalClass": "container",
+        "entPhysicalDescr": descr,
+        "entPhysicalName": "Power Supply Bay",
+        "entPhysicalSerialNum": "",
+        "entPhysicalParentRelPos": 3,
+        "entPhysicalContainedIn": 1,
+    }
+
+    inventory = [*junos_vc_inventory(), accessory]
+    owners = attribute_inventory(inventory, [master, member], SerialRules.load().for_device(master), "reported")
+
+    assert owners[-1] == (member, "junos-member")
 
 
 @pytest.mark.parametrize("live_capture", [False, True], ids=["offline", "live-capture"])
@@ -121,11 +204,13 @@ def test_anonymization_keeps_a_placeholder_fpc_serial_so_the_shape_stays_rejecte
     """A BUILTIN FPC serial is no member serial; anonymizing it must not turn the shape into a stack."""
     from netbox_librenms_plugin.data_shapes.anonymize import anonymize_recording
     from netbox_librenms_plugin.data_shapes.signature import compute_shape_signature
-    from netbox_librenms_plugin.import_utils.virtual_chassis import vc_serial_key
+    from netbox_librenms_plugin.serial_identity import SerialRules
 
     recording = copy.deepcopy(load_recording(_RECORDING))
     _edit_rows(recording, 121, lambda row: row.update(entPhysicalSerialNum="BUILTIN"))
-    anonymized = anonymize_recording(recording, serial_key=vc_serial_key() if live_capture else None)
+    anonymized = anonymize_recording(
+        recording, serial_context=SerialRules.load().context(None) if live_capture else None
+    )
 
     routes = (f"{anonymized['device_id']}?entPhysicalContainedIn=1", f"{anonymized['device_id']}/all")
     serials = {
@@ -147,7 +232,7 @@ def test_recordings_keep_the_production_serial_equality(recording_server, scoped
 
     from netbox_librenms_plugin.data_shapes.anonymize import anonymize_recording
     from netbox_librenms_plugin.data_shapes.signature import compute_shape_signature
-    from netbox_librenms_plugin.import_utils.virtual_chassis import vc_serial_key
+    from netbox_librenms_plugin.serial_identity import SerialRules
     from netbox_librenms_plugin.models import NormalizationRule
 
     NormalizationRule.objects.filter(scope="serial").delete()
@@ -167,12 +252,12 @@ def test_recordings_keep_the_production_serial_equality(recording_server, scoped
     recording["expected"]["virtual_chassis"]["member_serials"] = ["MEMBER-A", "MEMBER-B"]
     original = copy.deepcopy(recording)
     assert _detect(recording_server, recording)["member_count"] == 2
-    serial_key = vc_serial_key(manufacturer)
+    serial_context = SerialRules.load().context(manufacturer.pk)
 
     if surface == "signature":
-        signature = compute_shape_signature(recording, serial_key=serial_key)
+        signature = compute_shape_signature(recording, serial_context=serial_context)
     else:
-        anonymized = anonymize_recording(recording, serial_key=serial_key)
+        anonymized = anonymize_recording(recording, serial_context=serial_context)
         # A recording must replay on a host that has none of the capture's rules.
         NormalizationRule.objects.filter(scope="serial").delete()
         assert _detect(recording_server, anonymized)["member_count"] == 2
@@ -186,22 +271,27 @@ def test_recordings_keep_the_production_serial_equality(recording_server, scoped
     assert recording == original
 
 
-@pytest.mark.parametrize(("pattern", "replacement"), [(r"^CAPTURE-.+()$", r"\1"), (r"^CAPTURE-.+$", "unknown")])
+@pytest.mark.parametrize(
+    ("pattern", "replacement"), [(r"^CAPTURE-.+()$", r"\1"), (r"^CAPTURE-(X)?.+$", r"\1"), (r"^CAPTURE-(.)$", r"\1")]
+)
 def test_a_serial_rule_that_removes_identity_does_not_publish_the_original_serial(pattern, replacement):
     import json
 
     from netbox_librenms_plugin.data_shapes.anonymize import anonymize_recording
-    from netbox_librenms_plugin.import_utils.virtual_chassis import vc_serial_key
+    from netbox_librenms_plugin.serial_identity import SerialRules, display, is_identity, plain_context
     from netbox_librenms_plugin.models import NormalizationRule
 
     NormalizationRule.objects.filter(scope="serial").delete()
     NormalizationRule.objects.create(scope="serial", match_pattern=pattern, replacement=replacement)
     recording = {"device_id": 1, "responses": {"GET /api/v0/devices/1": {"devices": [{"serial": "CAPTURE-A"}]}}}
+    context = SerialRules.load().context(None)
 
-    anonymized = anonymize_recording(recording, serial_key=vc_serial_key())
+    anonymized = anonymize_recording(recording, serial_context=context)
 
     assert "CAPTURE-A" not in json.dumps(anonymized)
-    assert anonymized["responses"][f"GET /api/v0/devices/{anonymized['device_id']}"]["devices"][0]["serial"] == ""
+    stored = anonymized["responses"][f"GET /api/v0/devices/{anonymized['device_id']}"]["devices"][0]["serial"]
+    # Replay has none of the capture rules, so the pseudonym must have no identity without them.
+    assert display(stored) and not is_identity(stored, plain_context())
     assert recording["responses"]["GET /api/v0/devices/1"]["devices"][0]["serial"] == "CAPTURE-A"
 
 
@@ -219,8 +309,8 @@ def test_capture_download_replays_the_same_normalized_virtual_chassis(client, re
     from netbox_librenms_plugin.import_utils.virtual_chassis import (
         detect_virtual_chassis_from_inventory,
         identify_vc_master,
-        vc_serial_key,
     )
+    from netbox_librenms_plugin.serial_identity import SerialRules
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
     from netbox_librenms_plugin.tests.test_data_shapes_view import _captured_recording, _override_servers
@@ -279,7 +369,10 @@ def test_capture_download_replays_the_same_normalized_virtual_chassis(client, re
     assert detected["member_count"] == 2
     ok, replay_device = replay_api.get_device_info(replay_id)
     assert ok
-    assert identify_vc_master(detected["members"], replay_device["serial"], vc_serial_key()) is detected["members"][0]
+    assert (
+        identify_vc_master(detected["members"], replay_device["serial"], SerialRules.load().context(None))
+        is detected["members"][0]
+    )
 
 
 def _import_named_stack(live_librenms, rule_owner):
@@ -347,6 +440,7 @@ def test_a_non_idempotent_rule_keys_a_member_serial_once_on_every_name_path(clie
 
     from netbox_librenms_plugin.tests.conftest import make_superuser
     from netbox_librenms_plugin.tests.view_test_helpers import messages_on
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
 
     _libre_device, previewed, master = _import_stack(
         live_librenms,
@@ -370,8 +464,8 @@ def test_a_non_idempotent_rule_keys_a_member_serial_once_on_every_name_path(clie
         reverse("plugins:netbox_librenms_plugin:update_device_name", kwargs={"pk": member.pk}),
         {"server_key": "default"},
     )
-    # The name sync writes the name that it computes, so a success that keeps the name proves they agree.
-    assert [level for level, _text in messages_on(synced.wsgi_request)] == ["success"]
+    # The page shows field rows only for the chassis sync member, so the name sync of this member refuses.
+    assert messages_on(synced.wsgi_request) == [("error", CHASSIS_MEMBER_FIELDS_REFUSAL)]
     assert type(member).objects.get(pk=member.pk).name == member.name
 
 
@@ -406,3 +500,47 @@ def test_an_imported_stack_master_already_has_the_name_that_validation_and_the_s
     )
     assert response.status_code == 200
     assert response.context["resolved_name"] == master.name
+
+
+def test_fpc_detection_checks_serial_rules_with_position_names(recording_server):
+    from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
+    from netbox_librenms_plugin.models import LibreNMSSettings, NormalizationRule
+
+    LibreNMSSettings.objects.all().update(vc_member_name_pattern="-M{position}")
+    rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)$", replacement=r"\1")
+    _server, api = recording_server(load_recording(_RECORDING))
+    assert get_virtual_chassis_data(api, _DEVICE_ID, force_refresh=True)["is_stack"] is True
+
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+
+    assert get_virtual_chassis_data(api, _DEVICE_ID, force_refresh=True)["detection_failed"] is True
+
+
+def test_a_cached_no_stack_result_is_detected_again_after_a_serial_rule_change(recording_server):
+    """The root "SERIAL-A" matches FPC "S/N SERIAL-A" only under the extractor that a later rule adds."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).delete()
+    recording = copy.deepcopy(load_recording(_RECORDING))
+    _edit_rows(recording, 1, lambda row: row.update(entPhysicalSerialNum="SERIAL-A"))
+    _edit_rows(recording, 120, lambda row: row.update(entPhysicalSerialNum="S/N SERIAL-A"))
+    _edit_rows(recording, 121, lambda row: row.update(entPhysicalSerialNum="S/N SERIAL-B"))
+    server, api = recording_server(recording, server_key=f"junos-rule-change-{uuid.uuid4().hex}")
+
+    def inventory_reads():
+        return sum(request["path"].startswith("/api/v0/inventory/") for request in server.requests)
+
+    first = get_virtual_chassis_data(api, _DEVICE_ID, serial_rules=SerialRules.load())
+    assert (first["is_stack"], first["detection_failed"]) == (False, False)
+    reads = inventory_reads()
+    assert reads > 0
+    # The no-stack result is cached: the same rules read no inventory again.
+    assert get_virtual_chassis_data(api, _DEVICE_ID, serial_rules=SerialRules.load())["is_stack"] is False
+    assert inventory_reads() == reads
+
+    NormalizationRule.objects.create(scope="serial", match_pattern=r"^S/N\s+(.+)$", replacement=r"\1")
+
+    assert get_virtual_chassis_data(api, _DEVICE_ID, serial_rules=SerialRules.load())["is_stack"] is True
+    assert inventory_reads() > reads

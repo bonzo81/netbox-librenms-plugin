@@ -21,11 +21,16 @@ from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, re
 pytestmark = pytest.mark.django_db
 
 
+def _serial_of(model):
+    """Return the serial that the module of *model* and its cached row share, so the row names that module."""
+    return f"SN-{model}"
+
+
 def _module_with_interfaces(device, bay_name, model, names):
     """Install a module and give it interfaces named *names*."""
     from dcim.models import Interface
 
-    module = install_module(device, bay_name, model)
+    module = install_module(device, bay_name, model, serial=_serial_of(model))
     for name in names:
         Interface.objects.create(device=device, module=module, name=name, type="other")
     return module
@@ -45,7 +50,7 @@ def _adoption_inventory_row(model, name):
         "entPhysicalDescr": name,
         "entPhysicalClass": "module",
         "entPhysicalContainedIn": 0,
-        "entPhysicalSerialNum": "",
+        "entPhysicalSerialNum": _serial_of(model),
     }
 
 
@@ -189,7 +194,7 @@ class TestModuleTableShowsTheWriterChoice:
     ):
         from django.core.cache import cache
 
-        device, module, row, cache_key = self._seed(source[:5], interface_names, identity)
+        device, module, row, cache_key = self._seed(source.split()[0], interface_names, identity)
         user = make_superuser()
         shown = module.interfaces.get(name=expected)
         try:
@@ -354,14 +359,14 @@ class TestModuleTableShowsTheWriterChoice:
 
     def test_an_interface_the_user_may_not_change_offers_no_update(self, live_librenms):
         """The writer skips a choice outside the change scope, so the table offers no Update Interface."""
-        from dcim.models import Device, Interface, Module
+        from dcim.models import Device, Interface, Module, ModuleBay
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
         device, module, _row, cache_key = self._seed("nochange", ["Uplink"], {"_librenms_ifdescr": "Unmatched Label"})
         user = make_user_with_perms(
-            "table-choice-nochange-user", [("view", Device), ("view", Module), ("view", Interface)]
+            "table-choice-nochange-user", [("view", Device), ("view", Module), ("view", ModuleBay), ("view", Interface)]
         )
         user = grant(user, "change", Interface, constraints={"name": "Management1"})
         try:
@@ -494,7 +499,13 @@ class TestUpdateModuleInterfaceAdoption:
         device = make_device(f"{tag}-device", librenms_cf={"default": ADOPTION_LIBRENMS_ID})
         bay = make_module_bay(device, f"{tag} Bay")
         module_type = make_module_type(f"{tag.upper()}-CARD")
-        module = Module.objects.create(device=device, module_bay=bay, module_type=module_type, status="active")
+        module = Module.objects.create(
+            device=device,
+            module_bay=bay,
+            module_type=module_type,
+            serial=_serial_of(module_type.model),
+            status="active",
+        )
         # Templates are added after the install so the interfaces stay standalone.
         for name in template_names:
             InterfaceTemplate.objects.create(module_type=module_type, name=name, type="other")
@@ -569,14 +580,14 @@ class TestUpdateModuleInterfaceAdoption:
         assert any("no matching standalone interfaces found" in text for text in message_texts(request, "warning"))
 
     def test_an_interface_outside_the_change_grant_is_not_adopted(self, live_librenms):
-        from dcim.models import Device, Interface, Module
+        from dcim.models import Device, Interface, Module, ModuleBay
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
 
         device, module = self._module_with_templates("adopt-scoped", ["Ethernet1/1"])
         blocked = make_interface(device, "Ethernet1/1")
-        user = make_user_with_perms("adopt-scoped-user", [("view", Device), ("view", Module)])
+        user = make_user_with_perms("adopt-scoped-user", [("view", Device), ("view", Module), ("view", ModuleBay)])
         user = grant(user, "change", Interface, constraints={"name": "Management1"})
 
         _view, request, response = self._post(UpdateModuleInterfaceView, device, live_librenms, module, user=user)

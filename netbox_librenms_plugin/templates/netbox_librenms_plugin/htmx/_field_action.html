@@ -1,0 +1,22 @@
+{% comment %}
+One-field sync button of the Device Information table, or the reason why it is withheld.
+Expects: action, offer (None: the match does not have the action), title; optional button_class.
+{% endcomment %}
+{% if offer.withheld %}
+<span class="text-danger ms-1" role="img" title="{{ offer.text }}" aria-label="{{ offer.text }}" data-offer-refusal{% if offer.reason %} data-identity-refusal="{{ offer.reason }}"{% endif %}><i class="mdi mdi-cancel"></i></span>
+{% elif offer %}
+<form style="display:inline" class="ms-1"
+      hx-post="{% url 'plugins:netbox_librenms_plugin:device_conflict_action' device_id=libre_device.device_id %}"
+      hx-swap="none">
+  {% csrf_token %}
+  {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+  {% include "netbox_librenms_plugin/inc/_shown_values.html" %}
+  <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
+  <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name }}">
+  <input type="hidden" name="action" value="{{ action }}">
+  {% if offer.force_required %}<input type="hidden" name="force" value="on">{% endif %}
+  <button type="submit" class="btn btn-sm {{ button_class|default:'btn-outline-primary' }} py-0 px-1" title="{{ title }}" aria-label="{{ title }}">
+    <i class="mdi mdi-sync"></i>
+  </button>
+</form>
+{% endif %}

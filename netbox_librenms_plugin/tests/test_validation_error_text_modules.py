@@ -37,6 +37,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
 )
 from netbox_librenms_plugin.tests.view_test_helpers import post as view_post
 from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
 
 HIDDEN = "(only a superuser sees the message)"
 
@@ -259,7 +260,11 @@ class TestAModuleActionShowsNetBoxsMessageOnlyToASuperuser:
         texts = _drive(
             MoveModuleView,
             target,
-            {"conflict_module_id": str(moving.pk), "target_bay_id": str(target_bay.pk)},
+            {
+                "conflict_module_id": str(moving.pk),
+                "target_bay_id": str(target_bay.pk),
+                **move_offer_fields(None, moving, target_bay.pk),
+            },
             _viewer(tag, superuser, source, target),
             live_librenms,
         )
@@ -276,7 +281,11 @@ class TestAModuleActionShowsNetBoxsMessageOnlyToASuperuser:
 
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:add_bay_template", kwargs={"pk": device.pk}),
-            {"target_kind": "device_type", "target_pk": str(device.device_type.pk), "name": "Slot 9"},
+            {
+                "target_kind": "device_type",
+                "target_pk": str(device.device_type.pk),
+                "name": "Slot 9",
+            },
         )
 
         _assert_shown(

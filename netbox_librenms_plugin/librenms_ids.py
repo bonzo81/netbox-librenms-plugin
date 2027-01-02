@@ -7,9 +7,9 @@ _ID_TEXT_SPACE = r"[ \t\r\n\f\v]*"
 _ID_TEXT_SIGN = r"\+?"
 _ID_TEXT_MAX_DIGITS = 19
 _ID_MAX = 2**63 - 1  # The largest PostgreSQL bigint.
-_ASCII_POSITIVE_INTEGER_RE = re.compile(
-    rf"^{_ID_TEXT_SPACE}{_ID_TEXT_SIGN}[0-9]{{1,{_ID_TEXT_MAX_DIGITS}}}{_ID_TEXT_SPACE}$"
-)
+# Python and PostgreSQL both read this pattern. It covers every text that librenms_id_text_pattern() can match.
+LIBRENMS_ID_TEXT_PATTERN = rf"^{_ID_TEXT_SPACE}{_ID_TEXT_SIGN}[0-9]{{1,{_ID_TEXT_MAX_DIGITS}}}{_ID_TEXT_SPACE}$"
+_ASCII_POSITIVE_INTEGER_RE = re.compile(LIBRENMS_ID_TEXT_PATTERN)
 
 
 def coerce_librenms_id(value) -> int | None:
@@ -53,3 +53,28 @@ def librenms_id_text_pattern(*values: int) -> str:
 def normalize_librenms_port_id(value) -> int | None:
     """Normalize a LibreNMS port_id to a positive integer, or None."""
     return coerce_librenms_id(value)
+
+
+def row_identity_matches(row, device_id) -> bool:
+    """
+    Decide whether a LibreNMS device payload verifiably describes *device_id*.
+
+    A real LibreNMS device read always returns a dict carrying its own ``device_id``, so
+    anything else (a non-dict payload, a missing or contradicting id, an un-coercible
+    requested id) fails closed. Shared by the pre-fetched rows, the collision pre-check
+    and the live-fetch fallback so a payload that fails this check is neither imported
+    nor written into the shared cache.
+
+    Args:
+        row: The fetched (or cached) payload to identity-check.
+        device_id: The LibreNMS device id the caller asked for.
+
+    Returns:
+        bool: True when the payload's own device_id equals the requested id.
+
+    """
+    requested_id = coerce_librenms_id(device_id)
+    if requested_id is None:
+        return False
+    row_id = coerce_librenms_id(row.get("device_id")) if isinstance(row, dict) else None
+    return row_id == requested_id

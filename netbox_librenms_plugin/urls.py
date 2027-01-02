@@ -13,6 +13,7 @@ from .models import (
     PlatformMapping,
     PortStackLagPattern,
     SerialSensorTypePattern,
+    VCMemberNumberingRule,
 )
 from .utils import slashless_route_aliases
 from .views import (
@@ -61,6 +62,7 @@ from .views import (
     DeviceValidationDetailsView,
     DeviceVCDetailsView,
     DeviceVLANTableView,
+    IdentityBannerView,
     InstallBranchView,
     InstallModuleView,
     InstallSelectedView,
@@ -203,6 +205,15 @@ from .views import (
     VMIPAddressTableView,
     VMLibreNMSSyncView,
     VMStatusListView,
+    VCMemberNumberingRuleBulkDeleteView,
+    VCMemberNumberingRuleBulkExportYAMLView,
+    VCMemberNumberingRuleBulkImportView,
+    VCMemberNumberingRuleChangeLogView,
+    VCMemberNumberingRuleCreateView,
+    VCMemberNumberingRuleDeleteView,
+    VCMemberNumberingRuleEditView,
+    VCMemberNumberingRuleListView,
+    VCMemberNumberingRuleView,
 )
 
 urlpatterns = [
@@ -216,6 +227,11 @@ urlpatterns = [
         "<str:object_type>/<int:pk>/sync-cache-status/",
         SyncCacheStatusView.as_view(),
         name="sync_cache_status",
+    ),
+    path(
+        "<str:object_type>/<int:pk>/identity-banner/",
+        IdentityBannerView.as_view(),
+        name="identity_banner",
     ),
     path(
         "<str:object_type>/<int:pk>/sync-cache-fragment/<str:tab>/",
@@ -1200,6 +1216,49 @@ urlpatterns = [
         SerialSensorTypePatternChangeLogView.as_view(),
         name="serialsensortypepattern_changelog",
         kwargs={"model": SerialSensorTypePattern},
+    ),
+    # VCMemberNumberingRule
+    path("vc-member-numbering-rules/", VCMemberNumberingRuleListView.as_view(), name="vcmembernumberingrule_list"),
+    path(
+        "vc-member-numbering-rules/<int:pk>/",
+        VCMemberNumberingRuleView.as_view(),
+        name="vcmembernumberingrule_detail",
+    ),
+    path(
+        "vc-member-numbering-rules/add/",
+        VCMemberNumberingRuleCreateView.as_view(),
+        name="vcmembernumberingrule_add",
+    ),
+    path(
+        "vc-member-numbering-rules/import/",
+        VCMemberNumberingRuleBulkImportView.as_view(),
+        name="vcmembernumberingrule_bulk_import",
+    ),
+    path(
+        "vc-member-numbering-rules/<int:pk>/edit/",
+        VCMemberNumberingRuleEditView.as_view(),
+        name="vcmembernumberingrule_edit",
+    ),
+    path(
+        "vc-member-numbering-rules/<int:pk>/delete/",
+        VCMemberNumberingRuleDeleteView.as_view(),
+        name="vcmembernumberingrule_delete",
+    ),
+    path(
+        "vc-member-numbering-rules/delete/",
+        VCMemberNumberingRuleBulkDeleteView.as_view(),
+        name="vcmembernumberingrule_bulk_delete",
+    ),
+    path(
+        "vc-member-numbering-rules/export-yaml/",
+        VCMemberNumberingRuleBulkExportYAMLView.as_view(),
+        name="vcmembernumberingrule_bulk_export_yaml",
+    ),
+    path(
+        "vc-member-numbering-rules/<int:pk>/changelog/",
+        VCMemberNumberingRuleChangeLogView.as_view(),
+        name="vcmembernumberingrule_changelog",
+        kwargs={"model": VCMemberNumberingRule},
     ),
     path("api/", include("netbox_librenms_plugin.api.urls")),
 ]

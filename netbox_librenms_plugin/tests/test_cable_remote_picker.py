@@ -612,6 +612,7 @@ class TestRemotePickerEndpoint:
 
         assert verified.status_code == 200
         formatted = verified.json()["formatted_row"]
+        assert formatted["expected_local_device_id"] == selected.pk
         assert formatted["can_create_cable"] is False
         assert "Pick remote end" not in formatted["actions"]
         assert "sync_one" not in formatted["actions"]
@@ -737,6 +738,7 @@ class TestRemotePickerEndpoint:
 
         assert verified.status_code == 200
         formatted = verified.json()["formatted_row"]
+        assert formatted["expected_local_device_id"] == member.pk
         assert formatted["can_create_cable"] is False
         assert "<form" not in formatted["actions"]
 
@@ -907,6 +909,7 @@ class TestRemotePickerEndpoint:
 
         assert verified.status_code == 200
         formatted = verified.json()["formatted_row"]
+        assert formatted["expected_local_device_id"] == member.pk
         assert formatted["can_create_cable"] is False
         assert "<form" not in formatted["actions"]
 

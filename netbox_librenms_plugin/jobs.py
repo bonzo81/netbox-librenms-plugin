@@ -12,6 +12,12 @@ from netbox.jobs import JobRunner
 
 logger = logging.getLogger(__name__)
 
+# The job log entry of a filter job whose LibreNMS list read expired before the job ended.
+FILTER_JOB_ROWS_EXPIRED = (
+    "The LibreNMS list read of the job expired before the job ended, so the job stored no results. "
+    "Run the search again."
+)
+
 
 def _build_job_api(server_key):
     """Build a client for one exact configured server key."""
@@ -54,7 +60,7 @@ class FilterDevicesJob(JobRunner):
     even if the user navigates away. The key difference is cancellation ability
     and browser responsiveness.
 
-    Results are cached individually per device to avoid exceeding job data size limits.
+    The job stores its raw rows in the cache, not in the job data: a LibreNMS row holds SNMP credentials.
     """
 
     class Meta:
@@ -68,7 +74,7 @@ class FilterDevicesJob(JobRunner):
         vc_detection_enabled,
         clear_cache,
         show_disabled,
-        server_key=None,
+        server_key,
         exclude_existing=False,
         use_sysname=True,
         strip_domain=False,
@@ -85,13 +91,15 @@ class FilterDevicesJob(JobRunner):
             clear_cache: Whether to force cache refresh
             show_disabled: Whether to include disabled devices
             exclude_existing: Whether to exclude devices that already exist in NetBox
-            server_key: Exact configured LibreNMS server key, or None for a legacy queued job
+            server_key: Exact configured LibreNMS server key
             use_sysname: If True, prefer sysName over hostname for device name resolution
             strip_domain: If True, strip domain suffix from device names
             **kwargs: Additional job parameters
 
         """
         from netbox_librenms_plugin.import_utils import process_device_filters
+        from netbox_librenms_plugin.import_utils.cache import store_filter_job_rows
+        from netbox_librenms_plugin.import_utils.device_operations import read_chassis_models
 
         self.logger.info("Starting LibreNMS device filter job")
         self.logger.info(f"Filters: {filters}")
@@ -100,56 +108,65 @@ class FilterDevicesJob(JobRunner):
         self.logger.info(f"Show disabled: {show_disabled}")
         if exclude_existing:
             self.logger.info("Excluding existing devices")
-        if server_key:
-            self.logger.info(f"Using LibreNMS server: {server_key}")
+        self.logger.info(f"Using LibreNMS server: {server_key}")
 
         # Initialize API client
         api = _build_job_api(server_key)
         self.logger.info(f"LibreNMS API initialized (cache timeout: {api.cache_timeout}s)")
 
+        # The results page matches each row by the chassis texts that the job read, and does not read them again.
+        chassis_models = {}
+
+        def read_and_keep_chassis_models(device_id):
+            models = read_chassis_models(api, device_id, use_cache=not clear_cache)
+            # A failed read is not kept, so the results page reads it again.
+            if models is not None:
+                chassis_models[device_id] = models
+            return models
+
         # Process filters using shared function
+        list_reads = []
         validated_devices = process_device_filters(
             api=api,
             filters=filters,
             vc_detection_enabled=vc_detection_enabled,
             clear_cache=clear_cache,
             show_disabled=show_disabled,
-            exclude_existing=exclude_existing,
+            # The results page applies exclude_existing when it validates the rows again, so the job keeps every row.
+            exclude_existing=False,
             job=self,
             use_sysname=use_sysname,
             strip_domain=strip_domain,
+            on_list_read=list_reads.append,
+            chassis_models=read_and_keep_chassis_models,
         )
 
-        # Store device IDs for result retrieval
-        # Note: Validated devices are cached with shared keys by process_device_filters
-        device_ids = [device["device_id"] for device in validated_devices]
+        # The results page reads the rows of this job only, so a newer read of another search cannot change them.
+        rows_stored = False
+        if list_reads:
+            (list_read,) = list_reads
+            rows_stored = store_filter_job_rows(
+                self.job.pk, validated_devices, chassis_models, list_read.fetched_at, list_read.timeout
+            )
+            if not rows_stored:
+                self.logger.warning(FILTER_JOB_ROWS_EXPIRED)
 
-        # Track cache timestamp for frontend expiration warnings
-        from datetime import datetime, timezone
-
-        cached_at = datetime.now(timezone.utc).isoformat()
-
-        # Store only metadata in job data (not the full device list)
-        # Devices are retrieved via shared cache keys in _load_job_results
+        # The job data holds the options of the results page, not the rows.
         self.job.data = {
-            "device_ids": device_ids,
             "total_processed": len(validated_devices),
             "filters": filters,
             "server_key": api.server_key,
             "vc_detection_enabled": vc_detection_enabled,
+            "exclude_existing": exclude_existing,
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
-            "cache_timeout": api.cache_timeout,
-            "cached_at": cached_at,
-            "completed": True,
         }
 
         self.job.save(update_fields=["data"])
 
-        self.logger.info(
-            f"Job completed successfully. Processed {len(validated_devices)} devices. "
-            f"Results available via shared cache for {api.cache_timeout} seconds."
-        )
+        self.logger.info(f"Job completed. Processed {len(validated_devices)} devices.")
+        if rows_stored:
+            self.logger.info("Results stay in the cache until the LibreNMS list read of the job expires.")
 
 
 class ImportDevicesJob(JobRunner):
@@ -184,7 +201,7 @@ class ImportDevicesJob(JobRunner):
 
         name = "LibreNMS Device Import"
 
-    def run(self, request=None, **payload):
+    def run(self, request, **payload):
         """
         Run the import inside the NetBox request processors, as the request that queued it.
 
@@ -196,12 +213,9 @@ class ImportDevicesJob(JobRunner):
             **payload: The import arguments that ``_import`` takes.
 
         Raises:
-            TypeError: The payload has no request. The job was queued before an upgrade.
             PermissionDenied: The user who queued the job no longer exists or is inactive.
 
         """
-        if request is None:
-            raise TypeError("Import job payload has no request. Submit the import again.")
         request.user = _load_job_user(self.job)
         # NetBox before 4.7 keeps the request bound when the body raises; a copied context drops it.
         contextvars.copy_context().run(self._import_as_request, request, payload)
@@ -213,7 +227,7 @@ class ImportDevicesJob(JobRunner):
         with apply_request_processors(request):
             self._import(request.user, **payload)
 
-    def _import(self, user, import_plans, server_key, sync_options=None, libre_devices_cache=None):
+    def _import(self, user, import_plans, server_key, sync_options=None):
         """
         Import the planned devices and VMs and store the result in the job data.
 
@@ -223,7 +237,6 @@ class ImportDevicesJob(JobRunner):
             server_key: Exact configured LibreNMS server key.
             sync_options: Dict with sync_interfaces, sync_cables,
                 use_sysname, strip_domain, and vc_detection_enabled.
-            libre_devices_cache: Optional dict mapping device_id to pre-fetched device data.
 
         """
         from netbox_librenms_plugin.import_plan import deserialize_import_plans, partition_import_plans
@@ -274,6 +287,8 @@ class ImportDevicesJob(JobRunner):
         # gate. device_ids here excludes VM rows (split out upstream), so checking it alone would
         # let a VM-only batch, or a collision involving a VM row, slip through to bulk_import_vms().
         collision_check_ids = list(dict.fromkeys([*device_ids, *vm_imports]))
+        # The pre-check reads each row live and adds it here; the import then uses that row.
+        libre_devices_cache = {}
         # The shared block/skip decision (classify_bulk_precheck); None until the pre-check runs and
         # consulted by the VM section below so devices and VMs apply the SAME skip set.
         precheck_outcome = None
@@ -337,8 +352,7 @@ class ImportDevicesJob(JobRunner):
                     if skipped_device_ids:
                         self.logger.warning(precheck_outcome.skip_message)
                         device_result.setdefault("failed", []).extend(
-                            {"device_id": device_id, "error": precheck_outcome.skip_message}
-                            for device_id in skipped_device_ids
+                            {"device_id": device_id, "error": unresolved[device_id]} for device_id in skipped_device_ids
                         )
 
         # Import VMs
@@ -351,7 +365,7 @@ class ImportDevicesJob(JobRunner):
                 vm_result["failed"] = [{"device_id": device_id, "error": batch_blocked_msg} for device_id in vm_imports]
             else:
                 # Apply the same skip set to VMs: import the collision-checked VM rows, skip the
-                # unresolved ones (surfaced as failures with the shared message).
+                # unresolved ones (surfaced as failures with their reasons).
                 importable_vm_imports = precheck_outcome.importable_vm_imports if precheck_outcome else vm_imports
                 skipped_vm_ids = [d for d in vm_imports if d in skipped_id_set] if precheck_outcome else []
                 if importable_vm_imports:
@@ -364,7 +378,7 @@ class ImportDevicesJob(JobRunner):
                 if skipped_vm_ids:
                     self.logger.warning(precheck_outcome.skip_message)
                     vm_result.setdefault("failed", []).extend(
-                        {"device_id": device_id, "error": precheck_outcome.skip_message} for device_id in skipped_vm_ids
+                        {"device_id": device_id, "error": unresolved[device_id]} for device_id in skipped_vm_ids
                     )
 
         # Combine results — partition device_result successes by model type since

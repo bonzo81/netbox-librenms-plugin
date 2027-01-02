@@ -14,6 +14,7 @@ from netbox_librenms_plugin.data_shapes.envelope import MAX_HTTP_STATUS, MIN_HTT
 from netbox_librenms_plugin.data_shapes.ports import port_has_vrf
 from netbox_librenms_plugin.data_shapes.recordings_store import SERIAL_SENSORS_META_KEY, SERIAL_SENSORS_UNAVAILABLE
 from netbox_librenms_plugin.import_utils.virtual_chassis import select_vc_parent_index
+from netbox_librenms_plugin.inventory_tree import entity_number
 
 SCHEMA_VERSION = 1
 
@@ -155,7 +156,11 @@ def capture_device_recording(api, device_id, *, name=None, description="", meta=
             return items
         filtered = [i for i in record_all_inventory() if isinstance(i, dict)]
         if contained_in is not None:
-            filtered = [i for i in filtered if str(i.get("entPhysicalContainedIn")) == str(contained_in)]
+            # The same number rule as the plugin's own fallback: "01" and 1 name one parent.
+            parent = entity_number(contained_in)
+            filtered = [
+                i for i in filtered if parent is not None and entity_number(i.get("entPhysicalContainedIn")) == parent
+            ]
         if filtered:
             # Overwrite the empty filtered response with the client-filtered entities so the
             # recording looks as if captured from a filter-honoring server.

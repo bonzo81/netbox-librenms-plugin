@@ -501,20 +501,24 @@ def test_capture_records_verbatim_port_body(recording_server):
     assert captured_ports == seed["responses"][f"GET /api/v0/devices/{_SINGLE_RECORDING_ID}/ports"]
 
 
-def test_capture_mirrors_inventory_all_fallback_when_server_ignores_filters(recording_server):
-    """A server that returns empty filtered inventory but populates /all must still capture the VC."""
+@pytest.mark.parametrize("contained_in", [1, "01"], ids=["int", "padded-text"])
+def test_capture_mirrors_inventory_all_fallback_when_server_ignores_filters(recording_server, contained_in):
+    """A server that returns empty filtered inventory but populates /all must still capture the VC.
+
+    The fallback reads containment by the number rule, so members below "01" are below root 1.
+    """
     root = [{"entPhysicalIndex": 1, "entPhysicalClass": "stack", "entPhysicalContainedIn": 0}]
     members = [
         {
             "entPhysicalIndex": 100,
             "entPhysicalClass": "chassis",
-            "entPhysicalContainedIn": 1,
+            "entPhysicalContainedIn": contained_in,
             "entPhysicalParentRelPos": 1,
         },
         {
             "entPhysicalIndex": 200,
             "entPhysicalClass": "chassis",
-            "entPhysicalContainedIn": 1,
+            "entPhysicalContainedIn": contained_in,
             "entPhysicalParentRelPos": 2,
         },
     ]

@@ -252,23 +252,22 @@ class TestGetLibreNMSDevicesForImport:
         assert _last_query(live_librenms) == api_query
 
     def test_force_refresh_replaces_a_real_cached_result(self, live_librenms):
-        from netbox_librenms_plugin.import_utils.filters import get_librenms_devices_for_import
+        from netbox_librenms_plugin.import_utils.filters import (
+            get_librenms_devices_for_import,
+            read_librenms_devices_for_import,
+        )
 
         _register_devices(live_librenms, [{"device_id": 1}])
         first = get_librenms_devices_for_import(live_librenms.api)
         _register_devices(live_librenms, [{"device_id": 2}])
 
-        cached, from_cache = get_librenms_devices_for_import(live_librenms.api, return_cache_status=True)
-        fresh, fresh_from_cache = get_librenms_devices_for_import(
-            live_librenms.api,
-            force_refresh=True,
-            return_cache_status=True,
-        )
+        cached = read_librenms_devices_for_import(live_librenms.api, None, force_refresh=False)
+        fresh = read_librenms_devices_for_import(live_librenms.api, None, force_refresh=True)
 
-        assert first == cached == [{"device_id": 1}]
-        assert from_cache is True
-        assert fresh == [{"device_id": 2}]
-        assert fresh_from_cache is False
+        assert first == cached.devices == [{"device_id": 1}]
+        assert cached.from_cache is True
+        assert fresh.devices == [{"device_id": 2}]
+        assert fresh.from_cache is False
 
     def test_http_failure_raises_and_is_not_cached(self, live_librenms):
         """Caching the fault as [] hid a live outage behind "no devices match your filter"."""
@@ -278,7 +277,7 @@ class TestGetLibreNMSDevicesForImport:
         _register_devices(live_librenms, [], status=500)
 
         with pytest.raises(LibreNMSUnreachable):
-            get_librenms_devices_for_import(live_librenms.api, return_cache_status=True)
+            get_librenms_devices_for_import(live_librenms.api)
 
         # The failure left nothing behind, so the next attempt asks LibreNMS again.
         live_librenms.server.requests.clear()

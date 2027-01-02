@@ -16,6 +16,7 @@ from django.urls import reverse
 from ipam.models import VRF, IPAddress
 
 from netbox_librenms_plugin.models import IPAddressMapping
+from netbox_librenms_plugin.tests.view_test_helpers import with_shown
 from netbox_librenms_plugin.sync_cache import TAB_SPECS, SyncTab, sync_snapshot_key
 from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
@@ -502,12 +503,16 @@ class TestTheImportOobAttachReadsTheMappings:
         live_librenms.server.vc_inventory_callable(self.OOB_DEVICE_ID, [], {})
         return client.post(
             reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[self.OOB_DEVICE_ID]),
-            {
-                "existing_device_id": str(target.pk),
-                "server_key": SERVER_KEY,
-                "oob_interface_id": "__new__",
-                "oob_new_interface_name": "idrac",
-            },
+            with_shown(
+                client,
+                self.OOB_DEVICE_ID,
+                {
+                    "existing_device_id": str(target.pk),
+                    "server_key": SERVER_KEY,
+                    "oob_interface_id": "__new__",
+                    "oob_new_interface_name": "idrac",
+                },
+            ),
             HTTP_HX_REQUEST="true",
         )
 

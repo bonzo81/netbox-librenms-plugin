@@ -1,7 +1,9 @@
 """Integration coverage for import decisions and NetBox background jobs."""
 
 import pickle
+import re
 from copy import deepcopy
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
@@ -60,6 +62,12 @@ def _device_payload(device_id, hostname=None, **overrides):
     return payload
 
 
+def _serve(server, rows):
+    """Answer the ID of each row in *rows* with that row."""
+    for device_id, row in rows.items():
+        server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+
+
 def _job(user, tag):
     from core.models import Job
 
@@ -81,28 +89,6 @@ def _import_user(tag, *, devices=True, vms=True):
     if vms:
         permissions.extend([("add", VirtualMachine), ("view", Cluster)])
     return make_user_with_perms(f"background-import-{tag}", permissions)
-
-
-@pytest.mark.django_db
-def test_legacy_filter_payload_without_server_key_reaches_explicit_validation():
-    """The real NetBox runner must record the missing server instead of a signature error."""
-    from core.choices import JobStatusChoices
-
-    from netbox_librenms_plugin.jobs import FilterDevicesJob
-
-    job = _job(make_superuser("background-legacy-filter-owner"), "legacy-filter")
-
-    FilterDevicesJob.handle(
-        job=job,
-        filters={},
-        vc_detection_enabled=False,
-        clear_cache=False,
-        show_disabled=False,
-    )
-
-    job.refresh_from_db()
-    assert job.status == JobStatusChoices.STATUS_ERRORED
-    assert "The job does not reference one configured LibreNMS server." in job.error
 
 
 @pytest.mark.django_db
@@ -161,7 +147,9 @@ class TestShouldUseBackgroundJob:
 
 @pytest.mark.django_db
 class TestFilterDevicesJob:
-    def test_real_filter_run_persists_only_enabled_unlinked_rows_and_options(self, librenms_server):
+    def test_real_filter_run_persists_every_enabled_row_and_its_options(self, librenms_server):
+        """The results page applies exclude_existing, so the job keeps the linked row too."""
+        from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
         existing = make_device("background-existing", librenms_cf={SERVER_KEY: 6301})
@@ -208,18 +196,19 @@ class TestFilterDevicesJob:
         )
 
         job.refresh_from_db()
-        assert job.data["device_ids"] == [6303]
-        assert job.data["total_processed"] == 1
-        assert job.data["filters"] == {"hostname": ""}
-        assert job.data["server_key"] == SERVER_KEY
-        assert job.data["vc_detection_enabled"] is False
-        assert job.data["use_sysname"] is False
-        assert job.data["strip_domain"] is True
-        assert job.data["cache_timeout"] == 300
-        assert job.data["cached_at"].endswith("+00:00")
-        assert job.data["completed"] is True
+        assert [row["device_id"] for row in filter_job_rows(job.pk)["devices"]] == [6301, 6303]
+        assert job.data == {
+            "total_processed": 2,
+            "filters": {"hostname": ""},
+            "server_key": SERVER_KEY,
+            "vc_detection_enabled": False,
+            "exclude_existing": True,
+            "use_sysname": False,
+            "strip_domain": True,
+        }
 
     def test_empty_live_result_persists_a_completed_empty_job(self, librenms_server):
+        from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
         librenms_server.register("/api/v0/devices", {"status": "ok", "devices": []})
@@ -234,9 +223,8 @@ class TestFilterDevicesJob:
         )
 
         job.refresh_from_db()
-        assert job.data["device_ids"] == []
+        assert filter_job_rows(job.pk)["devices"] == []
         assert job.data["total_processed"] == 0
-        assert job.data["completed"] is True
 
     def test_job_rejects_a_server_key_removed_after_enqueue(self, settings, librenms_server):
         from netbox_librenms_plugin.jobs import FilterDevicesJob
@@ -254,6 +242,375 @@ class TestFilterDevicesJob:
                 show_disabled=False,
                 server_key=SERVER_KEY,
             )
+
+    @pytest.mark.parametrize("page", ["bare", "redirect"])
+    def test_job_results_page_claims_no_countdown_that_outlives_its_rows(self, client, librenms_server, page):
+        """A job reuses a 60-second list read 30 seconds ago, and the timeout is now 300: no countdown of 270."""
+        from core.models import Job
+        from django.core.cache import cache
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_search_cache_key, store_device_rows
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+
+        row = _device_payload(6311)
+        read_at = fetch_time() - 30
+        # The read of the list stored its raw rows.
+        store_device_rows([row], read_at, SERVER_KEY, 60)
+        cache.set(
+            get_import_search_cache_key(SERVER_KEY, {}, {}),
+            {"devices": [row], "fetched_at": read_at, "timeout": 60},
+            timeout=30,
+        )
+        job = _job(make_superuser("background-countdown-owner"), "countdown")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=False, show_disabled=True, server_key=SERVER_KEY
+        )
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        client.force_login(job.user)
+
+        params = {"job_id": job.pk}
+        if page == "redirect":
+            # The job poller opens the page with the search form fields, so the page renders the countdown.
+            params.update(apply_filters="1", server_key=SERVER_KEY)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), params)
+
+        assert response.status_code == 200
+        body = response.content.decode()
+        assert [found["device_id"] for found in response.context["table"].data] == [6311]
+        # The countdown ends with the 60-second list read of the job, not with the current timeout.
+        read_time = datetime.fromtimestamp(read_at, timezone.utc).isoformat()
+        assert response.context["cache_timestamp"] == read_time
+        assert response.context["cache_timeout"] == 60
+        countdown = re.search(
+            r'id="cache-info-display"\s+data-cache-timestamp="([^"]*)" data-cache-timeout="(\d+)"', body
+        )
+        assert (countdown.groups() if countdown else None) == ((read_time, "60") if page == "redirect" else None)
+
+    @pytest.mark.parametrize("page", ["bare", "redirect"])
+    @pytest.mark.parametrize("change", ["newer-read", "forgotten"])
+    def test_job_results_page_shows_exactly_the_rows_of_the_job(self, client, librenms_server, change, page):
+        """
+        A later search replaces or deletes the shared raw row of a job device; the page shows the job's own rows.
+
+        The browser opens the page with the filters of the search, Clear cache included; the page reads no list.
+        """
+        from core.choices import JobStatusChoices
+
+        from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+        from netbox_librenms_plugin.import_utils.cache import cached_device_rows, forget_device_row
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+
+        found = [_device_payload(6331, hostname="edge-6331.example.test"), _device_payload(6332, hostname="edge-6332")]
+        # LibreNMS can match a row that no Python filter matches (its own scopes and collation): the job keeps it.
+        found.append(_device_payload(6333, hostname="core-6333", sysName="core-6333"))
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": found})
+        job = _job(make_superuser(f"background-own-rows-{change}"), f"own-rows-{change}")
+        FilterDevicesJob.handle(
+            job=job,
+            filters={"hostname": "edge"},
+            vc_detection_enabled=False,
+            clear_cache=True,
+            show_disabled=False,
+            server_key=SERVER_KEY,
+        )
+        job.refresh_from_db()
+        assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
+        if change == "newer-read":
+            # LibreNMS disables and renames 6331; a search of another filter reads it, and the job filter fails on it.
+            renamed = {**found[0], "hostname": "core-6331", "disabled": 1}
+            librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [renamed]})
+            process_device_filters(
+                LibreNMSAPI(server_key=SERVER_KEY),
+                {"hardware": "TestDT"},
+                vc_detection_enabled=False,
+                clear_cache=True,
+                show_disabled=True,
+            )
+            assert cached_device_rows([6331], SERVER_KEY)[6331]["hostname"] == "core-6331"
+        else:
+            forget_device_row(6331, SERVER_KEY)
+        client.force_login(job.user)
+        params = {"job_id": job.pk}
+        if page == "redirect":
+            # The query that the job poller opens: the search form fields and the job pk.
+            params.update(librenms_hostname="edge", clear_cache="on", server_key=SERVER_KEY)
+        list_reads = len([seen for seen in librenms_server.requests if seen["path"] == "/api/v0/devices"])
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), params)
+
+        assert response.status_code == 200
+        shown = {row["device_id"]: row["hostname"] for row in response.context["table"].data}
+        assert shown == {6331: "edge-6331.example.test", 6332: "edge-6332", 6333: "core-6333"}
+        assert len([seen for seen in librenms_server.requests if seen["path"] == "/api/v0/devices"]) == list_reads
+
+    def test_the_job_entry_holds_only_the_raw_rows_of_its_own_job(self, librenms_server):
+        """The entry of each job holds its own rows as raw rows: an int ID, the read time, and no validation."""
+        from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT, filter_job_rows
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+
+        user = make_superuser("background-entry-owner")
+        jobs = {}
+        for hostname, device_id in (("edge", 6341), ("core", 6342)):
+            librenms_server.register(
+                "/api/v0/devices",
+                {"status": "ok", "devices": [_device_payload(device_id, hostname=f"{hostname}-{device_id}")]},
+            )
+            jobs[device_id] = _job(user, f"entry-{hostname}")
+            FilterDevicesJob(jobs[device_id]).run(
+                filters={"hostname": hostname},
+                vc_detection_enabled=False,
+                clear_cache=True,
+                show_disabled=True,
+                server_key=SERVER_KEY,
+            )
+
+        for device_id, job in jobs.items():
+            (row,) = filter_job_rows(job.pk)["devices"]
+            assert row["device_id"] == device_id
+            assert isinstance(row[DEVICE_ROW_FETCHED_AT], float)
+            assert "_validation" not in row
+
+    @pytest.mark.parametrize(("read_age", "stored"), [(290, True), (310, False)], ids=["live", "elapsed"])
+    def test_the_job_entry_expires_with_the_list_read_of_the_job(self, librenms_server, monkeypatch, read_age, stored):
+        """A job uses a list read with 300 seconds of lifetime: the entry lives for the rest, or is not stored."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils import filters
+        from netbox_librenms_plugin.import_utils.cache import (
+            DEVICE_ROW_FETCHED_AT,
+            fetch_time,
+            filter_job_rows,
+            get_filter_job_rows_cache_key,
+            get_import_search_cache_key,
+        )
+        from netbox_librenms_plugin.jobs import FILTER_JOB_ROWS_EXPIRED, FilterDevicesJob
+
+        row = _device_payload(6351)
+        read_at = fetch_time() - read_age
+        cache.set(
+            get_import_search_cache_key(SERVER_KEY, {}, {}),
+            {"devices": [row], "fetched_at": read_at, "timeout": 300},
+            timeout=60,
+        )
+        if not stored:
+            # A cached list without lifetime is read again; only a read that outlasts its lifetime stores no entry.
+            librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+            monkeypatch.setattr(f"{filters.__name__}.fetch_time", lambda: read_at)
+        job = _job(make_superuser(f"background-entry-expiry-{read_age}"), f"entry-expiry-{read_age}")
+
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=False, show_disabled=True, server_key=SERVER_KEY
+        )
+
+        if stored:
+            entry = filter_job_rows(job.pk)
+            assert [found["device_id"] for found in entry["devices"]] == [6351]
+            # Each row keeps the time of the list read that the job used, not the time of the store.
+            assert entry["fetched_at"] == entry["devices"][0][DEVICE_ROW_FETCHED_AT] == read_at
+            # The entry lives exactly as long as the rest of the list read; Redis counts whole seconds.
+            remaining = 300 - (fetch_time() - read_at)
+            assert remaining - 1 <= cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= remaining + 1
+        else:
+            assert "/api/v0/devices" in [request["path"] for request in librenms_server.requests]
+            assert filter_job_rows(job.pk) is None
+        # The job log tells that the job stored no results, so the expired results page is no surprise.
+        assert (FILTER_JOB_ROWS_EXPIRED in [entry["message"] for entry in job.log_entries]) is (not stored)
+
+    def test_the_job_page_matches_the_chassis_model_that_the_job_read(self, client, librenms_server):
+        """A row whose hardware matches no DeviceType matches by the job's chassis read; the page reads no inventory."""
+        from core.models import Job
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.models import DeviceTypeMapping
+
+        manufacturer = Manufacturer.objects.create(name="Background chassis", slug="background-chassis")
+        device_type = DeviceType.objects.create(manufacturer=manufacturer, model="CHASSIS-6361", slug="chassis-6361")
+        DeviceTypeMapping.objects.create(librenms_hardware="CHASSIS-6361", netbox_device_type=device_type)
+        librenms_server.register(
+            "/api/v0/devices", {"status": "ok", "devices": [_device_payload(6361, hardware="UNMAPPED-HW-6361")]}
+        )
+        librenms_server.register(
+            "/api/v0/inventory/6361",
+            {"status": "ok", "inventory": [{"entPhysicalClass": "chassis", "entPhysicalName": "CHASSIS-6361"}]},
+        )
+        job = _job(make_superuser("background-chassis-owner"), "chassis")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=True, show_disabled=True, server_key=SERVER_KEY
+        )
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        assert any(seen["path"] == "/api/v0/inventory/6361" for seen in librenms_server.requests)
+        librenms_server.requests.clear()
+        client.force_login(job.user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        (shown,) = response.context["table"].data
+        assert (
+            shown["_validation"]["device_type"]["device_type"],
+            shown["_validation"]["device_type"]["match_type"],
+        ) == (
+            device_type,
+            "chassis",
+        )
+        assert [seen["path"] for seen in librenms_server.requests if seen["path"].startswith("/api/v0/inventory")] == []
+
+    @pytest.mark.parametrize("cached", [True, False], ids=["cached", "left-the-cache"])
+    def test_the_job_page_starts_no_stack_detection(self, client, librenms_server, cached):
+        """The page shows the stack that the job read; after a serial rule edit, it asks for a new search."""
+        from core.models import Job
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [_device_payload(6371)]})
+        chassis = [
+            {"entPhysicalIndex": index, "entPhysicalClass": "chassis", "entPhysicalParentRelPos": index}
+            | {"entPhysicalSerialNum": f"STACK-637{index}", "entPhysicalContainedIn": 9}
+            for index in (1, 2)
+        ]
+        librenms_server.vc_inventory_callable(
+            6371, [{"entPhysicalIndex": 9, "entPhysicalClass": "stack"}], {9: chassis}
+        )
+        job = _job(make_superuser("background-stack-owner"), "stack")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=True, clear_cache=True, show_disabled=True, server_key=SERVER_KEY
+        )
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        if not cached:
+            NormalizationRule.objects.create(scope="serial", match_pattern="^NEW(.+)$", replacement=r"\1")
+        librenms_server.requests.clear()
+        client.force_login(job.user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        (shown,) = response.context["table"].data
+        stack = shown["_validation"]["virtual_chassis"]
+        assert (stack["is_stack"], stack["member_count"], stack["detection_failed"]) == (
+            (True, 2, False) if cached else (False, 0, True)
+        )
+        assert shown["_validation"]["can_import"] is False or cached
+        assert [
+            seen["query"]
+            for seen in librenms_server.requests
+            if seen["path"].startswith("/api/v0/inventory") and "entPhysicalContainedIn" in seen["query"]
+        ] == []
+
+    def test_the_job_page_reads_the_chassis_model_that_the_job_did_not_read(self, client, librenms_server):
+        """The job matched the row by its hardware; the mapping is then deleted, so the page needs the chassis model."""
+        from core.models import Job
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.models import DeviceTypeMapping
+
+        manufacturer = Manufacturer.objects.create(name="Background unread chassis", slug="background-unread-chassis")
+        hardware_type = DeviceType.objects.create(manufacturer=manufacturer, model="HW-6362", slug="hw-6362")
+        chassis_type = DeviceType.objects.create(manufacturer=manufacturer, model="CHASSIS-6362", slug="chassis-6362")
+        hardware_mapping = DeviceTypeMapping.objects.create(
+            librenms_hardware="MAPPED-HW-6362", netbox_device_type=hardware_type
+        )
+        DeviceTypeMapping.objects.create(librenms_hardware="CHASSIS-6362", netbox_device_type=chassis_type)
+        librenms_server.register(
+            "/api/v0/devices", {"status": "ok", "devices": [_device_payload(6362, hardware="MAPPED-HW-6362")]}
+        )
+        librenms_server.register(
+            "/api/v0/inventory/6362",
+            {"status": "ok", "inventory": [{"entPhysicalClass": "chassis", "entPhysicalName": "CHASSIS-6362"}]},
+        )
+        job = _job(make_superuser("background-unread-chassis-owner"), "unread-chassis")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=True, show_disabled=True, server_key=SERVER_KEY
+        )
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        assert not any(seen["path"].startswith("/api/v0/inventory") for seen in librenms_server.requests)
+        hardware_mapping.delete()
+        client.force_login(job.user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        (shown,) = response.context["table"].data
+        assert (
+            shown["_validation"]["device_type"]["device_type"],
+            shown["_validation"]["device_type"]["match_type"],
+        ) == (
+            chassis_type,
+            "chassis",
+        )
+
+    def test_the_job_page_reads_a_chassis_model_again_after_a_failed_job_read(self, client, librenms_server):
+        """LibreNMS fails the chassis read of the job; the page must read it again, not use it as an empty inventory."""
+        from core.models import Job
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.models import DeviceTypeMapping
+
+        manufacturer = Manufacturer.objects.create(name="Background failed chassis", slug="background-failed-chassis")
+        chassis_type = DeviceType.objects.create(manufacturer=manufacturer, model="CHASSIS-6363", slug="chassis-6363")
+        DeviceTypeMapping.objects.create(librenms_hardware="CHASSIS-6363", netbox_device_type=chassis_type)
+        librenms_server.register(
+            "/api/v0/devices", {"status": "ok", "devices": [_device_payload(6363, hardware="UNMAPPED-HW-6363")]}
+        )
+        for path in ("/api/v0/inventory/6363", "/api/v0/inventory/6363/all"):
+            librenms_server.register(path, {"status": "error", "message": "down"}, status=500)
+        job = _job(make_superuser("background-failed-chassis-owner"), "failed-chassis")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=True, show_disabled=True, server_key=SERVER_KEY
+        )
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        assert any(seen["path"] == "/api/v0/inventory/6363" for seen in librenms_server.requests)
+        librenms_server.register(
+            "/api/v0/inventory/6363",
+            {"status": "ok", "inventory": [{"entPhysicalClass": "chassis", "entPhysicalName": "CHASSIS-6363"}]},
+        )
+        client.force_login(job.user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        (shown,) = response.context["table"].data
+        assert (
+            shown["_validation"]["device_type"]["device_type"],
+            shown["_validation"]["device_type"]["match_type"],
+        ) == (
+            chassis_type,
+            "chassis",
+        )
+
+    def test_the_job_page_keeps_an_inventory_that_librenms_reports_as_missing(self, client, librenms_server):
+        """LibreNMS answers 404 for a listed device without inventory; the job keeps no chassis text, not a failure."""
+        from core.models import Job
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+
+        librenms_server.register(
+            "/api/v0/devices", {"status": "ok", "devices": [_device_payload(6364, hardware="UNMAPPED-HW-6364")]}
+        )
+        for path in ("/api/v0/inventory/6364", "/api/v0/inventory/6364/all"):
+            librenms_server.register(path, {"status": "error", "message": "No inventory found"}, status=404)
+        job = _job(make_superuser("background-missing-chassis-owner"), "missing-chassis")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=True, show_disabled=True, server_key=SERVER_KEY
+        )
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        assert any(seen["path"] == "/api/v0/inventory/6364" for seen in librenms_server.requests)
+        reads_of_the_job = len(librenms_server.requests)
+        client.force_login(job.user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        (shown,) = response.context["table"].data
+        assert shown["device_id"] == 6364
+        page_paths = [seen["path"] for seen in librenms_server.requests[reads_of_the_job:]]
+        assert not any(path.startswith("/api/v0/inventory/6364") for path in page_paths), page_paths
 
     def test_meta_name_is_stable(self):
         from netbox_librenms_plugin.jobs import FilterDevicesJob
@@ -415,32 +772,6 @@ class TestQueuedImportRunsAsTheQueuedRequest:
 
 @pytest.mark.django_db
 class TestImportDevicesJob:
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            pytest.param({"import_plans": [], "server_key": SERVER_KEY}, id="current-fields"),
-            pytest.param({"device_ids": [6411], "vm_imports": {}, "server_key": SERVER_KEY}, id="legacy-fields"),
-        ],
-    )
-    def test_a_payload_queued_before_the_upgrade_fails_without_importing(self, librenms_server, payload):
-        """A job queued without the request has no change-log identity, so it must not import."""
-        from core.choices import JobStatusChoices
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.jobs import ImportDevicesJob
-
-        job = _job(make_superuser("background-no-request-owner"), "no-request-import")
-        device_count = Device.objects.count()
-
-        ImportDevicesJob.handle(job=job, **payload)
-
-        job.refresh_from_db()
-        assert job.status == JobStatusChoices.STATUS_ERRORED
-        assert "Import job payload has no request. Submit the import again." in job.error
-        assert job.data == {}
-        assert Device.objects.count() == device_count
-        assert librenms_server.requests == []
-
     def test_mixed_device_and_vm_batch_imports_real_objects_and_persists_ids(self, librenms_server):
         from dcim.models import Device, DeviceRole
         from virtualization.models import VirtualMachine
@@ -461,7 +792,7 @@ class TestImportDevicesJob:
             ),
             6402: _device_payload(6402, hostname="background-imported-vm"),
         }
-        librenms_server.register("/api/v0/devices/6401", {"status": "ok", "devices": [rows[6401]]})
+        _serve(librenms_server, rows)
 
         ImportDevicesJob(job).run(
             request=queued_request(job.user),
@@ -481,7 +812,6 @@ class TestImportDevicesJob:
             ],
             server_key=SERVER_KEY,
             sync_options={"sync_interfaces": False, "sync_cables": False},
-            libre_devices_cache=rows,
         )
 
         job.refresh_from_db()
@@ -502,6 +832,7 @@ class TestImportDevicesJob:
     def test_unresolved_row_is_skipped_while_a_checked_row_imports(self, librenms_server):
         from dcim.models import Device, DeviceRole
 
+        from netbox_librenms_plugin.import_utils.bulk_import import LIBRENMS_ROW_UNREADABLE
         from netbox_librenms_plugin.jobs import ImportDevicesJob
 
         infrastructure = make_device("background-unresolved-infrastructure")
@@ -517,7 +848,7 @@ class TestImportDevicesJob:
                 location=infrastructure.site.name,
             )
         }
-        librenms_server.register("/api/v0/devices/6404", {"status": "ok", "devices": [rows[6404]]})
+        _serve(librenms_server, rows)
         ImportDevicesJob(job).run(
             request=queued_request(job.user),
             import_plans=[
@@ -530,7 +861,6 @@ class TestImportDevicesJob:
                 for device_id in (6403, 6404)
             ],
             server_key=SERVER_KEY,
-            libre_devices_cache=rows,
         )
 
         job.refresh_from_db()
@@ -538,13 +868,14 @@ class TestImportDevicesJob:
         assert job.data["success_count"] == 1
         assert job.data["failed_count"] == 1
         assert job.data["errors"][0]["device_id"] == 6403
-        assert "couldn't be read to verify them" in job.data["errors"][0]["error"]
+        assert job.data["errors"][0]["error"] == LIBRENMS_ROW_UNREADABLE
 
     def test_a_lone_row_whose_stack_read_failed_is_skipped_not_imported(self, librenms_server):
         """One row runs the same pre-check as many: an unreadable stack must not import VC-less."""
         from dcim.models import Device, DeviceRole
 
         from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
+        from netbox_librenms_plugin.import_utils.bulk_import import LIBRENMS_ROW_UNREADABLE
         from netbox_librenms_plugin.jobs import ImportDevicesJob
         from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 
@@ -560,7 +891,7 @@ class TestImportDevicesJob:
                 location=infrastructure.site.name,
             )
         }
-        librenms_server.register("/api/v0/devices/6421", {"status": "ok", "devices": [rows[6421]]})
+        _serve(librenms_server, rows)
         # A 500 is a failed read, unlike the 404 that means "this device holds no inventory".
         librenms_server.register("/api/v0/inventory/6421", {"status": "error"}, status=500)
 
@@ -581,14 +912,63 @@ class TestImportDevicesJob:
                 }
             ],
             server_key=SERVER_KEY,
-            libre_devices_cache=rows,
         )
 
         job.refresh_from_db()
         assert not Device.objects.filter(name="background-unreadable-stack").exists()
         assert job.data["success_count"] == 0
         assert job.data["errors"][0]["device_id"] == 6421
-        assert "couldn't be read to verify them" in job.data["errors"][0]["error"]
+        assert job.data["errors"][0]["error"] == LIBRENMS_ROW_UNREADABLE
+
+    @pytest.mark.parametrize("bad", ["\x00", "\ud800"], ids=["nul-byte", "lone-surrogate"])
+    def test_a_member_serial_that_postgresql_cannot_store_refuses_the_stack_before_the_name_pattern(
+        self, librenms_server, bad
+    ):
+        """No lookup reads the member serial, so the job stores the stack refusal before the name pattern quotes it."""
+        from core.choices import JobStatusChoices
+        from dcim.models import Device, DeviceRole, VirtualChassis
+
+        from netbox_librenms_plugin.jobs import ImportDevicesJob
+        from netbox_librenms_plugin.models import LibreNMSSettings
+        from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
+        from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+        settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
+        settings_row.vc_member_name_pattern = "-{serial}"
+        settings_row.save()
+        infrastructure = make_device("background-nul-member-infrastructure")
+        user = _import_user("nul-member", vms=False)
+        user = grant_view_permission(user, "view", DeviceRole, constraints={"pk": infrastructure.role_id})
+        user = grant_view_permission(user, "add", VirtualChassis)
+        job = _job(user, "nul-member-import")
+        rows = {
+            6431: _device_payload(
+                6431,
+                hostname="background-nul-member-stack",
+                hardware=infrastructure.device_type.model,
+                location=infrastructure.site.name,
+                serial="NUL-MASTER-6431",
+            )
+        }
+        _seed_stack(librenms_server, 6431, serials=("NUL-MASTER-6431", f"NUL{bad}MEMBER-6431"))
+        _serve(librenms_server, rows)
+
+        ImportDevicesJob.handle(
+            job,
+            request=queued_request(job.user),
+            import_plans=[
+                {"source_device_id": 6431, "object_type": "device", "role_id": infrastructure.role_id, "rack_id": None}
+            ],
+            server_key=SERVER_KEY,
+        )
+
+        job.refresh_from_db()
+        assert job.status == JobStatusChoices.STATUS_COMPLETED, (job.error, job.log_entries)
+        assert not Device.objects.filter(name__startswith="background-nul-member-stack").exists()
+        refusal = f"Stack member 2: {SERIAL_UNSTORABLE_REFUSAL}"
+        [error] = job.data["errors"]
+        assert (error["device_id"], error["error"]) == (6431, refusal)
+        assert any(refusal in entry["message"] for entry in job.log_entries)
 
     def test_cross_mode_collision_blocks_the_whole_batch(self, librenms_server):
         from dcim.models import Device
@@ -603,6 +983,7 @@ class TestImportDevicesJob:
             6405: _device_payload(6405, hostname=target.name, sysName=target.name),
             6406: _device_payload(6406, hostname=target.name, sysName=target.name),
         }
+        _serve(librenms_server, rows)
         device_count = Device.objects.count()
         vm_count = VirtualMachine.objects.count()
 
@@ -623,7 +1004,6 @@ class TestImportDevicesJob:
                 },
             ],
             server_key=SERVER_KEY,
-            libre_devices_cache=rows,
         )
 
         job.refresh_from_db()
@@ -658,7 +1038,6 @@ class TestImportDevicesJob:
                     }
                 ],
                 server_key=SERVER_KEY,
-                libre_devices_cache={6407: _device_payload(6407)},
             )
 
         job.refresh_from_db()
@@ -672,6 +1051,7 @@ class TestImportDevicesJob:
         cluster = make_cluster("background-vm-only-cluster")
         user = _import_user("vm-only", devices=False)
         job = _job(user, "vm-only-import")
+        _serve(librenms_server, {6408: _device_payload(6408, hostname="background-vm-only")})
 
         ImportDevicesJob(job).run(
             request=queued_request(job.user),
@@ -684,7 +1064,6 @@ class TestImportDevicesJob:
                 }
             ],
             server_key=SERVER_KEY,
-            libre_devices_cache={6408: _device_payload(6408, hostname="background-vm-only")},
         )
 
         job.refresh_from_db()
