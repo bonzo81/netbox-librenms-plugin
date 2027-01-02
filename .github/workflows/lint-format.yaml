@@ -5,10 +5,12 @@ on:
     branches:
       - master
       - develop
+      - next-develop
   pull_request:
     branches:
       - master
       - develop
+      - next-develop
 
 permissions:
   contents: read
