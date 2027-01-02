@@ -268,6 +268,19 @@ class TestGetLibreNMSIdDictServerKey:
         assert result == 31
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk))["default"] == 31
 
+    def test_a_discovered_row_holds_no_snmp_credentials(self, settings, librenms_server):
+        """A name lookup drops the SNMP secrets of the row, as a lookup by ID does."""
+        from netbox_librenms_plugin.identity_rule import discover_host
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        device = make_device("discovered-credentials-device")
+        secrets = dict.fromkeys(("community", "authname", "authpass", "cryptopass"), "test-secret")
+        librenms_server.register_device_row(device.name, 43, hostname=device.name, snmpver="v3", **secrets)
+
+        checked = discover_host(api_for(settings, librenms_server.url), device, store=False)
+
+        assert checked.row == {"device_id": 43, "ip": "192.0.2.200", "hostname": device.name, "snmpver": "v3"}
+
     def test_store_librenms_id_via_hostname_lookup(self, settings, librenms_server):
         """A hostname lookup writes only the bound server mapping."""
         from dcim.models import Device
