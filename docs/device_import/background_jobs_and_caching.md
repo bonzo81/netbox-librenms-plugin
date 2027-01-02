@@ -55,7 +55,9 @@ The cache includes both LibreNMS device data AND NetBox reference data used in t
 
 Every search matches each row against NetBox again. A device that you add, rename, link or delete in NetBox shows in the next search without a cache clear.
 
-The import and the device details dialog use the newest device details that the plugin read from LibreNMS, also when you open an older cached search. For example, a search reads a new serial after an earlier cached search shows the old serial. An import from the earlier search then stores the new serial. The background import job reads each selected device directly from LibreNMS when it runs. If device details change while the job waits in the queue, the job can import the new values.
+The device details dialog and the import read each device directly from LibreNMS, also when the search results come from the cache. This applies to an import in the background and to a synchronous import. If the device details change after the search, for example the serial, the dialog shows the new values and the import stores them. A background import reads the details when the job runs, so it also uses a change that occurs while the job waits in the queue.
+
+If LibreNMS is unavailable, the dialog shows an error and the import skips the devices that it cannot read, also when the cached search still shows their rows.
 
 This means if you add a new role, create a new rack, or add a new cluster in NetBox, those changes won't appear in the import table dropdowns until you clear the cache or wait for it to expire (the configured cache timeout). Host Device choices use NetBox's live selector instead of this cached reference data.
 
