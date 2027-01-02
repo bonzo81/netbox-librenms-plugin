@@ -252,6 +252,22 @@ The migration adds a **Number from 1** rule for each manufacturer with the slug 
   description: "LibreNMS reports Cisco stack members from 0; Cisco numbers switches from 1."
 ```
 
+### Cisco stacks numbered from 0 before the upgrade
+
+The migration does not renumber existing members. A Cisco stack is affected when its members have the positions `0, 1, 2` in NetBox, because a version without this rule imported it with the numbers that LibreNMS reports. Version 0.4.8 numbers such a stack from 1, so the Cisco stacks that it imported are correct. When the members of an affected stack have serials, the Modules tab shows an alert and no rows directly after the upgrade, although nobody changed a rule.
+
+To find the affected stacks, open the NetBox device list with the filter `?manufacturer=cisco&vc_position=0` (use the slug of your Cisco manufacturer). For each virtual chassis in the list:
+
+1. Edit the virtual chassis in NetBox.
+2. Add 1 to the position of every member, and save the form one time. NetBox accepts the new positions together.
+3. Refresh the Modules tab.
+
+If you change the members one at a time, for example through the API, start with the member at the highest position. Two members of a virtual chassis cannot have the same position. A new position does not change the name of a member, so rename a member if its name contains the old position.
+
+Do not set the Cisco rule to **Reported numbers** to remove the alert. The alert goes away, but the next Cisco stack that you import is then numbered from 0 and its port names do not agree with its member positions.
+
+Version 0.4.8 also numbers the stacks of other manufacturers from 1 when LibreNMS reports them from 0. If the Modules tab shows this alert for such a stack, add a **Number from 1** rule for its manufacturer, or renumber its members as LibreNMS reports them.
+
 ## Port Stack LAG Patterns
 
 Port Stack LAG Patterns help the plugin interpret LibreNMS port-stack relationships for a particular LibreNMS operating system identifier.
