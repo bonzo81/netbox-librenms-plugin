@@ -34,6 +34,7 @@ body { margin: 0; font: 14px/1.4 sans-serif; }
 .ms-3 { margin-left: 1rem !important; }
 .text-nowrap { white-space: nowrap !important; }
 .small { font-size: .875em; }
+.visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
 .badge { display: inline-flex; gap: .25rem; padding: .25em .5em; font-size: .857em; white-space: nowrap; }
 .btn { display: inline-flex; padding: .25rem .5rem; white-space: nowrap; }
 .modal, .d-none { display: none !important; }
@@ -133,6 +134,34 @@ def test_the_information_sync_card_fits_a_phone_width_page(page, model_name):
 
     assert state["scrollWidth"] <= state["innerWidth"], state
     assert state["card"][0] <= state["table"][0] and state["table"][1] <= state["card"][1], state
+
+
+@pytest.mark.parametrize("width", [PHONE_WIDTH, 1440])
+def test_the_serial_and_its_state_icons_share_one_line(page, width):
+    """A serial that NetBox stores in another form shows its check and its stored-form marker on the same line."""
+    html = _render_sync_page(
+        "device", serial_matches=True, serial_admitted=True, serial_stored_form_differs=True, serial_sync_offered=True
+    )
+    page.set_viewport_size({"width": width, "height": 800})
+    page.set_content(f"<style>{NETBOX_PAGE_CSS}</style><div class='page-body'>{html}</div>")
+    page.add_style_tag(path=str(STYLE_PATH))
+
+    state = page.locator("td", has=page.locator("[data-stored-form-sync]")).evaluate(
+        """(cell) => {
+            const serial = document.createRange();
+            serial.selectNodeContents(cell.firstChild);
+            const middle = (rect) => (rect.top + rect.bottom) / 2;
+            const line = serial.getBoundingClientRect();
+            const marker = cell.querySelector("[data-stored-form-sync]").getBoundingClientRect();
+            return {
+                sameLine: middle(marker) > line.top && middle(marker) < line.bottom,
+                inside: marker.right <= cell.getBoundingClientRect().right,
+                icons: cell.querySelectorAll("i.mdi").length,
+            };
+        }"""
+    )
+
+    assert state == {"sameLine": True, "inside": True, "icons": 2}
 
 
 # The prose words that break other than at a hyphen. A name or serial wider than its cell breaks inside, so the

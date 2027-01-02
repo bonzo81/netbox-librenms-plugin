@@ -424,12 +424,17 @@
                             <td>
                                 {{ librenms_device_serial }}
                                 {% if serial_matches %}
-                                <span class="text-success ms-1" title="Serial matches NetBox">
-                                    <i class="mdi mdi-check-circle"></i>
+                                <span class="text-nowrap">
+                                    <span class="text-success ms-1" title="Serial matches NetBox">
+                                        <i class="mdi mdi-check-circle"></i>
+                                    </span>
+                                    {% if serial_stored_form_differs %}
+                                    <span class="text-info ms-1" title="NetBox stores '{{ object.serial }}', which names the same hardware.{% if serial_sync_offered %} Sync to store the LibreNMS text." data-stored-form-sync{% else %}"{% endif %}>
+                                        <i class="mdi mdi-information-outline" aria-hidden="true"></i>
+                                        <span class="visually-hidden">Stored form differs</span>
+                                    </span>
+                                    {% endif %}
                                 </span>
-                                {% if serial_stored_form_differs %}
-                                <span class="badge text-bg-info ms-1" title="NetBox stores '{{ object.serial }}', which names the same hardware.{% if serial_sync_offered %} Sync to store the LibreNMS text." data-stored-form-sync{% else %}"{% endif %}>stored form differs</span>
-                                {% endif %}
                                 {% endif %}
                             </td>
                         </tr>
